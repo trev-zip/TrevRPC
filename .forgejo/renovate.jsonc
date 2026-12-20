@@ -36,6 +36,9 @@
 
   // repository
   "extends": ["config:recommended"],
+  // the prost and opentelemetry-rust groups below replace these monorepo groups. Presets come
+  // after this file's packageRules, so they'd otherwise take those packages back
+  "ignorePresets": ["group:tokio-prostMonorepo", "group:opentelemetry-rustMonorepo"],
   // Renovate runs once a day, so the default of 2 PRs per hour caps creation
   // at 2 PRs per run. Keep the default cap of 10 open PRs to limit CI load
   // and rebase churn.
@@ -363,6 +366,98 @@
       "matchManagers": ["gomod", "npm"],
       "matchPackageNames": ["@connectrpc/**", "connectrpc.com/**"],
       "groupName": "connectrpc"
+    },
+
+    // group the rust protobuf stack. protox, prost-reflect and prost-protovalidate build on prost
+    // and tonic-prost on prost and tonic, so a breaking prost release fails each of them on its
+    // own. The tokio-prost monorepo preset would group prost alone and leave the rest out, so it's
+    // ignored above in favour of this group
+    {
+      "matchManagers": ["cargo"],
+      "matchSourceUrls": [
+        "https://github.com/tokio-rs/prost",
+        "https://github.com/grpc/grpc-rust",
+        "https://github.com/hyperium/tonic",
+        "https://github.com/andrewhickman/protox",
+        "https://github.com/andrewhickman/prost-reflect",
+        "https://github.com/zs-dima/prost-protovalidate"
+      ],
+      "groupName": "prost",
+      "separateMajorMinor": false
+    },
+
+    // group opentelemetry-rust with tracing-opentelemetry, which comes from another repo but
+    // requires the opentelemetry release it was built for, so neither updates alone. It replaces
+    // the opentelemetry-rust monorepo preset, which is ignored above
+    {
+      "matchManagers": ["cargo"],
+      "matchSourceUrls": [
+        "https://github.com/open-telemetry/opentelemetry-rust",
+        "https://github.com/tokio-rs/tracing-opentelemetry"
+      ],
+      "groupName": "opentelemetry-rust",
+      "separateMajorMinor": false
+    },
+
+    // group the buffa crates, whose generated code fits only the runtime of the same release, with
+    // connect-rust (in the rust bench baseline), which requires the buffa release it was built for
+    {
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["buffa", "buffa-*", "connectrpc", "connectrpc-build"],
+      "groupName": "buffa",
+      "separateMajorMinor": false
+    },
+
+    // group protobuf-py's runtime with its generator: trevrpc-py and protoc-gen-trevrpc-py each
+    // allow one minor version of them, and the generated code fits only the runtime of its release
+    {
+      "matchManagers": ["pep621"],
+      "matchPackageNames": ["protobuf-py", "protoc-gen-py"],
+      "groupName": "protobuf-py",
+      "separateMajorMinor": false
+    },
+
+    // group protobuf-es's runtime, generator and plugin framework, which release in lockstep and
+    // whose generated code fits only the runtime of its release
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": [
+        "@bufbuild/protobuf",
+        "@bufbuild/protoc-gen-es",
+        "@bufbuild/protoplugin"
+      ],
+      "groupName": "protobuf-es",
+      "separateMajorMinor": false
+    },
+
+    // group solid's packages, which release in lockstep
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["solid-js", "@solidjs/web"],
+      "groupName": "solid",
+      "separateMajorMinor": false
+    },
+
+    // group golang.org/x, whose modules often release together and require each other's newer
+    // releases, so they come in one PR instead of several on the same day
+    {
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["golang.org/x/**"],
+      "groupName": "golang.org/x"
+    },
+
+    // group apple's swift packages, so each set of releases runs the swift builds once instead of
+    // once per package. swift-nio-quic, its helpers and swift-network-evolution stay out: they're
+    // reviewed by hand (see above), which would hold back the whole group
+    {
+      "matchManagers": ["swift"],
+      "matchPackageNames": [
+        "apple/**",
+        "!apple/swift-nio-quic",
+        "!apple/swift-nio-quic-helpers",
+        "!apple/swift-network-evolution"
+      ],
+      "groupName": "apple-swift"
     }
   ]
 }
