@@ -33,6 +33,7 @@ from typing import Literal
 from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
 from ._connection_stats import ConnectionStats, tcp_stats
+from ._failure import internal_failure
 from ._frames import MAX_FRAME_HEADER_SIZE, client_connection_window
 from ._send_rank import DEFAULT_RANK, URGENCIES, SendRanks
 from ._status import Code, TrevRpcError
@@ -988,6 +989,8 @@ class QMuxSession:
             self._terminated(_unavailable(str(error) or type(error).__name__))
         except asyncio.CancelledError:
             raise
+        except Exception as error:
+            self._failed(error)
 
     def _handle_record(self, data: bytes) -> None:
         for frame in parse_frames(data):
@@ -1202,6 +1205,15 @@ class QMuxSession:
                 self._check_drained()
         except OSError as error:  # ssl.SSLError and ConnectionError are ones
             self._terminated(_unavailable(str(error) or type(error).__name__))
+        except Exception as error:
+            self._failed(error)
+            # The CONNECTION_CLOSE was this loop's to send, without the record building that
+            # raised.
+            frame = self._close_frame
+            if frame is not None and not writer.is_closing():
+                with contextlib.suppress(Exception):
+                    writer.write(record(frame))
+                self._close_transport()
 
     def _check_drained(self) -> None:
         for state in list(self._blocked):
@@ -1354,21 +1366,35 @@ class QMuxSession:
         if self.error is not None:
             return
         self._closed_locally = True
-        self._close_frame = application_close_frame(0, "client closed")
-        self._terminated(TrevRpcError(Code.CANCELLED, "transport closed locally"))
-        self._closing()
+        self._close(
+            application_close_frame(0, "client closed"),
+            TrevRpcError(Code.CANCELLED, "transport closed locally"),
+        )
 
     def _fail(self, error: QMuxError) -> None:
         """Closes the session after a protocol error of the peer's."""
+        self._close(
+            transport_close_frame(error.code, error.frame_type, error.reason),
+            _unavailable(f"QMux protocol error: {error}"),
+        )
+
+    def _failed(self, error: Exception) -> None:
+        """Ends the session after its own code raised in its reader or writer task (see
+        `_failure`), which would otherwise end the task with nothing to fail the session's calls.
+        The peer gets a CONNECTION_CLOSE with INTERNAL_ERROR."""
+        self._close(
+            transport_close_frame(ErrorCode.INTERNAL_ERROR, 0, "internal error"),
+            internal_failure("QMux", error),
+        )
+
+    def _close(self, frame: bytes, error: TrevRpcError) -> None:
+        """Ends the session with `error` and lets the writer send `frame`, a CONNECTION_CLOSE,
+        within the grace period: a write loop held in drain() by a peer that stopped reading never
+        gets to it."""
         if self.error is not None:
             return
-        self._close_frame = transport_close_frame(error.code, error.frame_type, error.reason)
-        self._terminated(_unavailable(f"QMux protocol error: {error}"))
-        self._closing()
-
-    def _closing(self) -> None:
-        """Lets the writer send the CONNECTION_CLOSE, within the grace period: a write loop held
-        in drain() by a peer that stopped reading never gets to it."""
+        self._close_frame = frame
+        self._terminated(error)
         self._wake.set()
         self._arm_abort()
 

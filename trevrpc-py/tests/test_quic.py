@@ -19,17 +19,27 @@ from aioquic.buffer import Buffer, BufferWriter
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
-from aioquic.quic.packet import QuicFrameType, QuicStreamFrame
+from aioquic.quic.packet import QuicErrorCode, QuicFrameType, QuicStreamFrame
 from aioquic.quic.packet_builder import QuicDeliveryState
 from aioquic.quic.recovery import QuicPacketPacer
 from aioquic.quic.stream import QuicStream
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodKind, TrevRpcError
+from trevrpc._qmux import QMuxSession
 from trevrpc._quic import _RECEIVE_BATCH, ALPN, QuicTransport, _CreditConnection, _Pacer
 from trevrpc._stream import Stream
 from trevrpc._wire import RpcPriority
 
-from .server import FLOOD_MESSAGE, HANG_GUARD, WAIT, TestServer, _certificate, start_server
+from .server import (
+    FLOOD_MESSAGE,
+    HANG_GUARD,
+    WAIT,
+    TestServer,
+    _certificate,
+    _QMuxServerSession,
+    _QuicProtocol,
+    start_server,
+)
 
 
 def _method(name: str, kind: MethodKind) -> Method[StringValue, StringValue]:
@@ -447,6 +457,83 @@ class PathMtuTest(QuicTest):
             await asyncio.sleep(0.01)
 
 
+class _Bug(Exception):
+    """An exception the connection's own code raises, as a bug would."""
+
+
+class _InternalFailure(QuicTest):
+    """An exception the connection's own code raises where no call sees it, in a callback of the
+    event loop's or a task of the connection's, fails the connection's calls with `INTERNAL` and
+    is logged, instead of leaving calls without a deadline waiting forever. The server is told,
+    and the channel reconnects for the next call."""
+
+    async def connect(self) -> QuicTransport | QMuxSession:
+        await self.channel.unary(UNARY, s("connect"))
+        connection = self.channel._connection
+        assert isinstance(connection, QuicTransport | QMuxSession)
+        return connection
+
+    def break_receiving(self, connection: QuicTransport | QMuxSession) -> mock._patch[object]:
+        assert isinstance(connection, QuicTransport)
+        return mock.patch.object(connection._quic, "receive_datagram", side_effect=_Bug("receive"))
+
+    def break_sending(self, connection: QuicTransport | QMuxSession) -> mock._patch[object]:
+        assert isinstance(connection, QuicTransport)
+        return mock.patch.object(connection._quic, "_write_application", side_effect=_Bug("send"))
+
+    def server_told(self) -> bool:
+        """Whether the server's connection was closed with INTERNAL_ERROR."""
+        protocol = self.server.connections[0]
+        assert isinstance(protocol, _QuicProtocol)
+        event = protocol._quic._close_event
+        return event is not None and event.error_code == QuicErrorCode.INTERNAL_ERROR
+
+    async def expect_internal(self, call: Awaitable[object], patch: mock._patch[object]) -> None:
+        """Runs `call` with the connection broken by `patch`: it fails with `INTERNAL`, the
+        connection logs the bug, and asyncio's exception handler never sees it."""
+        with (
+            self.assertLogs("trevrpc", "ERROR") as logs,
+            self.assertNoLogs("asyncio", "ERROR"),
+            patch,
+        ):
+            error = await self.expect_status(call, Code.INTERNAL)
+        self.assertIn("internal error", error.message)
+        self.assertIsInstance(logs.records[0].exc_info and logs.records[0].exc_info[1], _Bug)
+        await self.server.changed.wait_until(self.server_told)
+        # The channel reconnects for the next call.
+        self.assertEqual((await self.channel.unary(UNARY, s("again"))).value, "again")
+        self.assertEqual(len(self.server.connections), 2)
+
+
+class InternalFailureTest(_InternalFailure):
+    async def test_a_failure_receiving_fails_the_calls(self) -> None:
+        connection = await self.connect()
+        await self.expect_internal(
+            self.channel.unary(UNARY, s("x")), self.break_receiving(connection)
+        )
+
+    async def test_a_failure_sending_fails_the_calls(self) -> None:
+        connection = await self.connect()
+        await self.expect_internal(
+            self.channel.unary(UNARY, s("x")), self.break_sending(connection)
+        )
+
+
+class TimerFailureTest(_InternalFailure):
+    async def test_a_failure_in_a_timer_fails_the_calls(self) -> None:
+        """A timer is all that runs the connection while a call waits on a quiet server: the
+        idle timeout at the latest."""
+        await self.channel.close()
+        self.channel = self.new_channel(idle_timeout=0.5)
+        connection = await self.connect()
+        assert isinstance(connection, QuicTransport)
+        task = asyncio.create_task(self.channel.unary(HANG, s("")))
+        await self.server.call(1)
+        await self.expect_internal(
+            task, mock.patch.object(connection._quic, "handle_timer", side_effect=_Bug("timer"))
+        )
+
+
 class QMuxCallTest(CallTest):
     transport = "tcp"
 
@@ -461,6 +548,26 @@ class QMuxFlowControlTest(FlowControlTest):
 
 class QMuxStreamLimitTest(StreamLimitTest):
     transport = "tcp"
+
+
+class QMuxInternalFailureTest(InternalFailureTest):
+    transport = "tcp"
+
+    @override
+    def break_receiving(self, connection: QuicTransport | QMuxSession) -> mock._patch[object]:
+        assert isinstance(connection, QMuxSession)
+        return mock.patch.object(connection, "_handle_record", side_effect=_Bug("receive"))
+
+    @override
+    def break_sending(self, connection: QuicTransport | QMuxSession) -> mock._patch[object]:
+        assert isinstance(connection, QMuxSession)
+        return mock.patch.object(connection, "_append_stream_data", side_effect=_Bug("send"))
+
+    @override
+    def server_told(self) -> bool:
+        session = self.server.connections[0]
+        assert isinstance(session, _QMuxServerSession)
+        return session.error is not None and session.error.message.endswith("internal error")
 
 
 class RaceTest(QuicTest):

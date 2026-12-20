@@ -26,6 +26,7 @@ aioquic's own asyncio streams neither pause writers nor hold back the peer, so t
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import socket
 import ssl
 from collections import deque
@@ -41,7 +42,7 @@ from aioquic.quic.connection import (
     stream_is_client_initiated,
 )
 from aioquic.quic.exceptions import ConnectionStateError, DatagramFrameCapacityError
-from aioquic.quic.packet import QuicFrameType, QuicPacketType
+from aioquic.quic.packet import QuicErrorCode, QuicFrameType, QuicPacketType
 from aioquic.quic.packet_builder import QuicDeliveryState, QuicPacketBuilderStop
 from aioquic.quic.recovery import QuicPacketPacer
 
@@ -49,6 +50,7 @@ from ._compression import ConnectionCompression
 from ._connection_metadata import ConnectionMetadataState
 from ._connection_stats import ConnectionStats, quic_stats
 from ._datagram import MAX_DATAGRAM_FRAME_SIZE, SEND_QUEUE, DatagramReceiver
+from ._failure import internal_failure
 from ._frames import MAX_FRAME_HEADER_SIZE
 from ._message_flow import MessageStreamIntake
 from ._message_stream import IgnoredStream, message_stream_flow
@@ -817,21 +819,24 @@ class QuicTransport:
         address = self._address
         received = 0
         self._arrival_at = None
-        for _ in range(_RECEIVE_BATCH):
-            try:
-                data = sock.recv(_MAX_UDP_PAYLOAD)
-            except BlockingIOError, InterruptedError:
-                break
-            except OSError:
-                # ICMP errors, such as an unreachable port, are left to QUIC's own timeouts: a
-                # later datagram may still get through.
-                continue
-            received += len(data)
-            quic.receive_datagram(data, address, now=loop.time())
-        if received:
-            self.bytes_received += received
-            self._process_events()
-            self._transmit()
+        try:
+            for _ in range(_RECEIVE_BATCH):
+                try:
+                    data = sock.recv(_MAX_UDP_PAYLOAD)
+                except BlockingIOError, InterruptedError:
+                    break
+                except OSError:
+                    # ICMP errors, such as an unreachable port, are left to QUIC's own timeouts:
+                    # a later datagram may still get through.
+                    continue
+                received += len(data)
+                quic.receive_datagram(data, address, now=loop.time())
+            if received:
+                self.bytes_received += received
+                self._process_events()
+                self._transmit()
+        except Exception as error:
+            self._failed(error)
 
     def arrival_time(self) -> float:
         """When the read of the socket whose datagrams are being handled returned, which is read
@@ -1169,20 +1174,23 @@ class QuicTransport:
         self._transmit_scheduled = False
         if self._sock is None or self.error is not None:
             return
-        now = self._loop.time()
-        for data, _ in self._quic.datagrams_to_send(now=now):
-            self.bytes_sent += len(data)
-            self._send(data)
-        if self._unsent_streams:
-            quic = self._quic
-            for stream_id in [i for i in self._unsent_streams if quic.unsent(i) == 0]:
-                self._unsent_streams.pop(stream_id)[0](stream_id)
-        if self._blocked:
-            for stream in list(self._blocked):
-                if self._quic.unsent(stream.id) <= _SEND_LOW_WATER:
-                    self._blocked.discard(stream)
-                    stream.on_drained()
-        self._schedule_timer()
+        try:
+            now = self._loop.time()
+            for data, _ in self._quic.datagrams_to_send(now=now):
+                self.bytes_sent += len(data)
+                self._send(data)
+            if self._unsent_streams:
+                quic = self._quic
+                for stream_id in [i for i in self._unsent_streams if quic.unsent(i) == 0]:
+                    self._unsent_streams.pop(stream_id)[0](stream_id)
+            if self._blocked:
+                for stream in list(self._blocked):
+                    if self._quic.unsent(stream.id) <= _SEND_LOW_WATER:
+                        self._blocked.discard(stream)
+                        stream.on_drained()
+            self._schedule_timer()
+        except Exception as error:
+            self._failed(error)
 
     def _schedule_timer(self) -> None:
         timer_at = self._quic.get_timer()
@@ -1198,9 +1206,31 @@ class QuicTransport:
     def _on_timer(self) -> None:
         self._timer = None
         self._timer_at = None
-        self._quic.handle_timer(now=self._loop.time())
-        self._process_events()
-        self._transmit()
+        try:
+            self._quic.handle_timer(now=self._loop.time())
+            self._process_events()
+            self._transmit()
+        except Exception as error:
+            self._failed(error)
+
+    def _failed(self, error: Exception) -> None:
+        """Ends the connection after its own code, or aioquic's, raised in a callback of the event
+        loop's (see `_failure`). Without this the connection would stop sending and arm no timer,
+        not even its idle timeout, so its calls would wait forever. The server gets a
+        CONNECTION_CLOSE with INTERNAL_ERROR if aioquic can still build one; building it writes
+        nothing else, so the code that raised does not run again."""
+        failure = internal_failure("QUIC", error)
+        if self.error is not None:
+            return
+        with contextlib.suppress(Exception):
+            # The connection fails either way, and the server's idle timeout ends its side.
+            self._quic.close(
+                error_code=QuicErrorCode.INTERNAL_ERROR, reason_phrase="client internal error"
+            )
+            for data, _ in self._quic.datagrams_to_send(now=self._loop.time()):
+                self.bytes_sent += len(data)
+                self._send(data)
+        self._terminated(failure)
 
     # Called by streams
 

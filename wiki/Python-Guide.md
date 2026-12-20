@@ -169,7 +169,7 @@ except trevrpc.TrevRpcError as error:
 
 The `buf.validate.Violations` detail of a request that broke its validation rules decodes with protovalidate's type, `error.find_details(protovalidate.ViolationsPb)`, or with `trevrpc.protovalidate.violations(error)`; see [Request validation](#request-validation).
 
-Transport failures map to the same codes as the other clients: a server that cannot be reached, or a connection that ends mid-call, is `UNAVAILABLE`; a stream the server reset is `CANCELLED`; a response that breaks the protocol, such as one that ends before its status, is `INTERNAL`.
+Transport failures map to the same codes as the other clients: a server that cannot be reached, or a connection that ends mid-call, is `UNAVAILABLE`; a stream the server reset is `CANCELLED`; a response that breaks the protocol, such as one that ends before its status, is `INTERNAL`. An exception the connection's own code, or aioquic's, raises while it runs is `INTERNAL` too: the connection closes and fails its calls, the traceback is logged as an error on the `trevrpc` logger, and the channel connects again for the next call.
 
 ### Request validation
 
