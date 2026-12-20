@@ -13,7 +13,7 @@ packages = [
   { name = "gleam_stdlib", version = "1.3.2", build_tools = ["gleam"], requirements = [], otp_app = "gleam_stdlib", source = "hex", outer_checksum = "04442C1CCACFAB10349D5CC4FCA0CE6BEF23234731499BE2E24FDDFD0F9DFAF3" },
   { name = "gleeunit", version = "1.11.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "gleeunit", source = "hex", outer_checksum = "EC31ABA74256AEA531EDF8169931D775BBB384FED0A8A1BDC4DD9354E3E21826" },
   { name = "idna", version = "8.0.0", build_tools = ["rebar3"], requirements = [], otp_app = "idna", source = "hex", outer_checksum = "E0C5CE7846F14515AF66142A55B8097D5F46D10DF9235E781F168BEF5622BCF9" },
-  { name = "protovalidate", version = "0.2.1", build_tools = ["gleam"], requirements = ["cel_expr", "gleam_stdlib"], otp_app = "protovalidate", source = "hex", outer_checksum = "587CB5AF7411A88040B4E5B712F3376F48E17A07398F40C815745640960A6900" },
+  { name = "protovalidate", version = "0.2.2", build_tools = ["gleam"], requirements = ["cel_expr", "gleam_stdlib"], otp_app = "protovalidate", source = "hex", outer_checksum = "92340BF352E3E32D96E00CA4BE2A7866660B1BBC960E2D93A1F2E010E7C1EA86" },
   { name = "qmux", version = "1.13.0", build_tools = ["gleam"], requirements = [], source = "local", path = "../qmux" },
   { name = "telemetry", version = "1.4.3", build_tools = ["rebar3"], requirements = [], otp_app = "telemetry", source = "hex", outer_checksum = "17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4" },
   { name = "trevrpc", version = "1.14.1", build_tools = ["gleam"], requirements = ["erlang_h1", "erlang_ws", "gleam_stdlib", "qmux", "telemetry", "trevrpc_h2", "trevrpc_quic", "trevrpc_webtransport"], source = "local", path = ".." },

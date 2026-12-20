@@ -1,5 +1,5 @@
 {
-  "originHash" : "a776d3c462ec01adf226977ba2e6ac21ad2bd672a79ece80038385c08dca85f8",
+  "originHash" : "0a39ce69acbdc8947e848ca7dd44f7ce2248893df69358135843587b4dbe4bce",
   "pins" : [
     {
       "identity" : "cel-swift",
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-collections.git",
       "state" : {
-        "revision" : "1fafba0208bc3daf47ecd707fc41d2f40c4337e7",
-        "version" : "1.7.7"
+        "revision" : "c423e344e9d88520855da70b8e51c38624895e8b",
+        "version" : "1.7.8"
       }
     },
     {
@@ -150,8 +150,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jpsim/Yams.git",
       "state" : {
-        "revision" : "a2bfbce1e81b25c497111762e8082d1062c9cee0",
-        "version" : "6.3.0"
+        "revision" : "ec58c1dfc0eed69642d2a68458449e72edcdcabf",
+        "version" : "6.4.1"
       }
     },
     {
