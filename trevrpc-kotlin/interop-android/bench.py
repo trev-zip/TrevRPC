@@ -71,6 +71,7 @@ from run import (
     Outcomes,
     RunnerError,
     collect_logcat,
+    install,
     instrument,
     parse_instrumentation,
     probe,
@@ -123,6 +124,8 @@ TRANSPORTS = {"quic": "http3", "tcp": "http2"}
 # Where the digests of the installed APKs are kept on the device, so that a run installs them only
 # when they changed.
 INSTALLED = "/data/local/tmp/trevrpc-bench-apks"
+# Any device, a phone as well as an emulator, gets this long to install an APK, and longer while
+# its log keeps moving (run.install).
 INSTALL_TIMEOUT = 180
 # How long the instrumentation may take on top of the warmup and the window: starting the test
 # process and Cronet, connecting, the 10 s the last operations get to finish, and closing.
@@ -288,7 +291,7 @@ def ensure_installed(
         return
     note("installing the interop app and its test APK")
     for apk in (app_apk, test_apk):
-        _ = run_checked([*adb, "install", "-r", str(apk)], timeout=INSTALL_TIMEOUT, env=env)
+        install(adb, apk, env, INSTALL_TIMEOUT)
     _ = run_checked([*adb, "shell", f"echo '{wanted}' > {INSTALLED}"], env=env)
 
 

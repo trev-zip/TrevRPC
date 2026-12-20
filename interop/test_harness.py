@@ -9,6 +9,7 @@ import shlex
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -371,6 +372,52 @@ class ServiceTest(unittest.TestCase):
             )  # fmt: skip
 
         self.assertIn("DNS:localhost, IP Address:127.0.0.1, IP Address:10.0.2.2", text)
+
+
+class RunCheckedTest(unittest.TestCase):
+    def test_returns_stdout_and_passes_input(self) -> None:
+        self.assertEqual("hello\n", harness.run_checked(["cat"], input_text="hello\n"))
+
+    def test_reports_a_failure_with_its_stderr(self) -> None:
+        with self.assertRaisesRegex(harness.RunnerError, r"^exited 3: sh -c .*\nbroken$"):
+            _ = harness.run_checked(["sh", "-c", "echo broken >&2; exit 3"])
+
+    def test_kills_a_command_and_what_it_started_at_its_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "marker"
+            # The background child holds stdout open after the shell is gone, and touches the
+            # marker a second later unless it was killed with the shell.
+            script = f"cat >/dev/null; (sleep 1; touch {marker}) & wait"
+            started = time.monotonic()
+            with self.assertRaisesRegex(
+                harness.RunnerError, r"^timed out after 0.5s: sh -c 'cat >/dev/null; \(sleep 1;"
+            ):
+                _ = harness.run_checked(["sh", "-c", script], timeout=0.5, input_text="x")
+
+            self.assertLess(time.monotonic() - started, 5)
+            time.sleep(1.5)
+            self.assertFalse(marker.exists())
+
+    def test_asks_a_deadline_until_it_expires(self) -> None:
+        class Checks:
+            def __init__(self) -> None:
+                self.asked = 0
+
+            def next_check(self) -> float:
+                return 0.1
+
+            def expired(self) -> bool:
+                self.asked += 1
+                return self.asked == 3
+
+            def describe(self) -> str:
+                return "after 3 checks"
+
+        deadline = Checks()
+        with self.assertRaisesRegex(harness.RunnerError, r"^timed out after 3 checks: sleep 30$"):
+            _ = harness.run_checked(["sleep", "30"], deadline=deadline)
+
+        self.assertEqual(3, deadline.asked)
 
 
 class ScenarioExemptionTest(unittest.TestCase):

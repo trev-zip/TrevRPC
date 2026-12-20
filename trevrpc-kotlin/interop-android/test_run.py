@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 import zipfile
 from collections.abc import Generator
@@ -381,6 +382,10 @@ def write_executable(path: Path, lines: list[str]) -> None:
 #   wifi-stuck         how many `svc wifi disable` calls to ignore ("forever" ignores them all)
 #   dumpsys-0, -1, ... `dumpsys connectivity` prints these in turn, then repeats the last
 #   ping-fails         if present, `ping` gets no answer
+#   boot-polls         how many `getprop sys.boot_completed` calls answer before the boot completes
+#   log-moves          if present, each `logcat -t 1` prints a newer line, or for as many reads as
+#                      it holds a number, then the same one; without it, always the same one
+#   install-fails      if present, `install` exits 1
 # The server knows two emulators: emulator-5554 belongs to another run, and emulator-5556 answers to
 # the AVD name the fake emulator was started with. `reboot` changes the boot ID.
 FAKE_ADB = """\
@@ -420,7 +425,20 @@ elif arguments[:1] == ["-s"]:
     elif command == ["get-state"]:
         print("device")
     elif command == ["shell", "getprop", "sys.boot_completed"]:
-        print("1")
+        polls = int(read("getprop-calls", "0")) + 1
+        _ = (root / "getprop-calls").write_text(str(polls))
+        print("1" if polls > int(read("boot-polls", "0")) else "")
+    elif command == ["logcat", "-t", "1", "-v", "epoch"]:
+        lines = int(read("log-lines", "0"))
+        moves = read("log-moves", None)
+        if moves is not None and (not moves or lines < int(moves)):
+            lines += 1
+        _ = (root / "log-lines").write_text(str(lines))
+        print(f"{lines}.000000 1 1 I init: line {lines}")
+    elif command[:2] == ["install", "-r"]:
+        if (root / "install-fails").exists():
+            sys.exit("adb: failed to install: INSTALL_FAILED_INSUFFICIENT_STORAGE")
+        print("Success")
     elif command == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
         print("boot-" + read("boots", "0"))
     elif command == ["reboot"]:
@@ -484,8 +502,8 @@ def adb_calls(root: Path) -> list[list[str]]:
 
 
 @contextlib.contextmanager
-def booted_emulator(root: Path, stderr: io.StringIO | None = None) -> Generator[run.Emulator]:
-    """An Emulator on the fake tools in ROOT that has booted; it is shut down afterwards. The
+def fake_emulator(root: Path, stderr: io.StringIO | None = None) -> Generator[run.Emulator]:
+    """An Emulator on the fake tools in ROOT that has started; it is shut down afterwards. The
     runner's progress lines go to `stderr`, or nowhere."""
     tools = fake_android_tools(root)
     path = f"{tools}{os.pathsep}{os.environ.get('PATH', '')}"
@@ -495,10 +513,17 @@ def booted_emulator(root: Path, stderr: io.StringIO | None = None) -> Generator[
     ):
         emulator = run.Emulator(root, root, run.DEFAULT_SYSTEM_IMAGE)
         try:
-            emulator.wait_for_boot()
             yield emulator
         finally:
             emulator.shutdown()
+
+
+@contextlib.contextmanager
+def booted_emulator(root: Path, stderr: io.StringIO | None = None) -> Generator[run.Emulator]:
+    """A fake_emulator that has booted."""
+    with fake_emulator(root, stderr) as emulator:
+        emulator.wait_for_boot()
+        yield emulator
 
 
 class EmulatorTest(unittest.TestCase):
@@ -548,6 +573,232 @@ class EmulatorTest(unittest.TestCase):
                 _ = run.Emulator(root, root, run.DEFAULT_SYSTEM_IMAGE)
 
             self.assertFalse((root / "avd-name").exists())
+
+
+@mock.patch.object(run, "STALL_TIMEOUT", 1)
+@mock.patch.object(run, "BOOT_TIMEOUT", 2)
+class SlowBootTest(unittest.TestCase):
+    def test_a_boot_that_keeps_logging_gets_past_its_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "log-moves").touch()
+            (root / "boot-polls").write_text("4", encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.object(run, "BOOT_LIMIT", 30), fake_emulator(root, stderr) as emulator:
+                emulator.wait_for_boot()
+
+            # It booted on the fifth poll, past the 2 s timeout.
+            self.assertEqual("5", (root / "getprop-calls").read_text(encoding="utf-8"))
+            self.assertRegex(stderr.getvalue(), r"emulator booted in ([3-9]|\d{2,})s;")
+
+    def test_a_boot_whose_log_is_still_fails_at_its_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "boot-polls").write_text("1000", encoding="utf-8")
+            with (
+                mock.patch.object(run, "BOOT_LIMIT", 30),
+                fake_emulator(root) as emulator,
+                self.assertRaisesRegex(
+                    run.WaitTimeout,
+                    r"^emulator did not boot within (2s|\d+s, .* until its log was still for 1s)$",
+                ),
+            ):
+                emulator.wait_for_boot()
+
+            self.assertLess(int((root / "getprop-calls").read_text(encoding="utf-8")), 10)
+
+    def test_a_boot_whose_log_goes_still_fails_a_stall_after_its_last_line(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "log-moves").write_text("4", encoding="utf-8")
+            (root / "boot-polls").write_text("1000", encoding="utf-8")
+            with (
+                mock.patch.object(run, "BOOT_LIMIT", 30),
+                fake_emulator(root) as emulator,
+                self.assertRaisesRegex(
+                    run.WaitTimeout,
+                    r"^emulator did not boot within \d+s, waiting past 2s while the device "
+                    + r"logged, until its log was still for 1s$",
+                ),
+            ):
+                emulator.wait_for_boot()
+
+            # It read every moving line, then stopped a second after the last one, long before
+            # the limit.
+            self.assertEqual("4", (root / "log-lines").read_text(encoding="utf-8"))
+            self.assertLess(int((root / "getprop-calls").read_text(encoding="utf-8")), 15)
+
+    def test_a_boot_that_logs_but_never_completes_fails_at_its_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "log-moves").touch()
+            (root / "boot-polls").write_text("1000", encoding="utf-8")
+            with (
+                mock.patch.object(run, "BOOT_LIMIT", 4),
+                fake_emulator(root) as emulator,
+                self.assertRaisesRegex(
+                    run.WaitTimeout,
+                    r"^emulator did not boot within \d+s, waiting past 2s while the device "
+                    + r"logged, until the 4s limit$",
+                ),
+            ):
+                emulator.wait_for_boot()
+
+
+class InstallTest(unittest.TestCase):
+    def test_reads_the_log_only_once_its_emulator_has_registered(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with fake_emulator(root) as emulator:
+                before = emulator.latest_log_line()
+                emulator.wait_for_boot()
+                after = emulator.latest_log_line()
+
+            self.assertIsNone(before)
+            self.assertEqual("0.000000 1 1 I init: line 0", after)
+            logcats = [call for call in adb_calls(root) if call[:1] == ["logcat"]]
+            self.assertEqual([["logcat", "-t", "1", "-v", "epoch"]], logcats)
+
+    def test_installs_an_apk_on_the_device(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            apk = root / "app.apk"
+            apk.touch()
+            with booted_emulator(root) as emulator:
+                run.install(emulator.adb_command(), apk, emulator.env)
+
+            self.assertIn(["install", "-r", str(apk)], adb_calls(root))
+
+    def test_reports_a_failed_install(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "install-fails").touch()
+            with (
+                booted_emulator(root) as emulator,
+                self.assertRaisesRegex(
+                    run.RunnerError, r"^exited 1: adb -s emulator-5556 install -r .*\n.*STORAGE$"
+                ),
+            ):
+                run.install(emulator.adb_command(), root / "app.apk", emulator.env)
+
+    def test_execute_installs_both_apks_through_install(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app_apk, test_apk = root / "app.apk", root / "test.apk"
+            app_apk.touch()
+            test_apk.touch()
+            args = run.parse_args(
+                ["--server-command", "server", "--output", str(root / "out"), "--work-dir",
+                 str(root / "work"), "--app-apk", str(app_apk), "--test-apk", str(test_apk)]
+            )  # fmt: skip
+            emulator = mock.MagicMock()
+            emulator.adb_command.return_value = ["adb", "-s", "emulator-5556"]
+            emulator.env = {"ANDROID_ADB_SERVER_PORT": "5037"}
+            server = mock.MagicMock(scenarios=None)
+            server.stop.return_value = None
+            installs: list[tuple[list[str], Path, dict[str, str] | None]] = []
+
+            def record_install(adb: list[str], apk: Path, env: dict[str, str] | None) -> None:
+                installs.append((adb, apk, env))
+
+            with (
+                mock.patch.object(run, "require_commands"),
+                mock.patch.object(run, "require_free_space"),
+                mock.patch.object(run, "generate_certificate"),
+                mock.patch.object(run, "extract_dictionary"),
+                mock.patch.object(run, "start_server", return_value=server),
+                mock.patch.object(run, "Emulator", return_value=emulator),
+                mock.patch.object(run, "collect_logcat"),
+                mock.patch.object(run, "run_instrumentation", return_value=run.Outcomes()),
+                mock.patch.object(run, "install", record_install),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                _ = run.execute(args)
+
+            self.assertEqual(
+                [
+                    (["adb", "-s", "emulator-5556"], app_apk, emulator.env),
+                    (["adb", "-s", "emulator-5556"], test_apk, emulator.env),
+                ],
+                installs,
+            )
+
+
+class LogLines:
+    """A latest_log stand-in whose line changes on every read, on the first `moves` reads, or
+    never, and which records when it last changed."""
+
+    def __init__(self, moving: bool, moves: int | None = None) -> None:
+        self.moving = moving
+        self.moves = moves
+        self.reads = 0
+        self.changed = time.monotonic()
+        self.line = 0
+
+    def __call__(self) -> str:
+        self.reads += 1
+        if self.moving and (self.moves is None or self.line < self.moves):
+            self.line += 1
+            self.changed = time.monotonic()
+        return f"line {self.line}"
+
+
+@mock.patch.object(run, "STALL_TIMEOUT", 1)
+class PatientRunCheckedTest(unittest.TestCase):
+    def test_returns_the_output_of_a_command_that_outlasts_its_timeout_while_the_log_moves(
+        self,
+    ) -> None:
+        patience = run.Patience(1, 30, LogLines(moving=True))
+
+        output = run.run_checked(["sh", "-c", "sleep 3; echo done"], deadline=patience)
+
+        self.assertEqual("done\n", output)
+
+    def test_stops_a_command_at_its_timeout_when_the_log_is_still(self) -> None:
+        patience = run.Patience(2, 30, LogLines(moving=False))
+
+        with self.assertRaisesRegex(
+            run.RunnerError,
+            r"^timed out within (2s|\d+s, .* until its log was still for 1s): sleep 30$",
+        ):
+            _ = run.run_checked(["sleep", "30"], deadline=patience)
+
+        self.assertLess(patience.elapsed(), 10)
+
+    def test_stops_a_command_a_stall_after_the_log_goes_still(self) -> None:
+        log = LogLines(moving=True, moves=3)
+        patience = run.Patience(1, 30, log)
+
+        with self.assertRaisesRegex(run.RunnerError, r"until its log was still for 1s: sleep 30$"):
+            _ = run.run_checked(["sleep", "30"], deadline=patience)
+
+        self.assertEqual(3, log.line)
+        stopped_after = time.monotonic() - log.changed
+        self.assertGreaterEqual(stopped_after, 1)
+        self.assertLess(stopped_after, 5)
+
+    def test_stops_a_command_at_its_limit_while_the_log_moves(self) -> None:
+        patience = run.Patience(1, 3, LogLines(moving=True))
+
+        with self.assertRaisesRegex(run.RunnerError, r"until the 3s limit: sleep 30$"):
+            _ = run.run_checked(["sleep", "30"], deadline=patience)
+
+        self.assertLess(patience.elapsed(), 10)
+
+    def test_without_a_limit_it_never_reads_the_log(self) -> None:
+        log = LogLines(moving=True)
+        patience = run.Patience(1, 1, log)
+
+        with self.assertRaisesRegex(run.RunnerError, r"^timed out within 1s: sleep 30$"):
+            _ = run.run_checked(["sleep", "30"], deadline=patience)
+
+        self.assertEqual(0, log.reads)
+
+    def test_reports_a_failed_command_with_its_output(self) -> None:
+        patience = run.Patience(5, 5, LogLines(moving=False))
+
+        with self.assertRaisesRegex(run.RunnerError, r"^exited 3: sh -c .*\nbroken$"):
+            _ = run.run_checked(["sh", "-c", "echo broken >&2; exit 3"], deadline=patience)
 
 
 class MobileDataTest(unittest.TestCase):

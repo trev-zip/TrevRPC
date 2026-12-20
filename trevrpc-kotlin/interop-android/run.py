@@ -65,6 +65,15 @@ CA_DIRECTORY = "/system/etc/security/cacerts"
 # A cold boot takes about 20 s on an idle host, but CI runners that share their CPUs took up to
 # 155 s for a reboot.
 BOOT_TIMEOUT = 300
+# A slow device is not a stuck one: a first boot on a CI runner spent 167 s parsing the system
+# apps and missed BOOT_TIMEOUT, and an install right after a boot outlasted 90 s, while the device
+# logged every few seconds. A boot or an install still going at its timeout gets up to its limit
+# as long as the device's log keeps moving, and fails once the log has been still for
+# STALL_TIMEOUT. The slow boot's log never stopped for more than 17 s.
+BOOT_LIMIT = 600
+INSTALL_TIMEOUT = 90
+INSTALL_LIMIT = 300
+STALL_TIMEOUT = 60
 NETWORK_TIMEOUT = 60
 # `dumpsys connectivity` prints every network and request; on a loaded emulator it can take longer
 # than a quick probe allows.
@@ -101,6 +110,75 @@ def probe(command: list[str], env: dict[str, str] | None = None, timeout: float 
     except OSError, subprocess.TimeoutExpired:
         return None
     return result.stdout.strip() if result.returncode == 0 else None
+
+
+def latest_log_line(adb: list[str], env: dict[str, str] | None = None) -> str | None:
+    """The newest line of the device's log, with its time, which changes while the device does
+    anything; None if ADB could not read it."""
+    return probe([*adb, "logcat", "-t", "1", "-v", "epoch"], env)
+
+
+class Patience:
+    """A deadline that a busy device stretches, for Emulator.wait_until and run_checked.
+
+    It expires `timeout` seconds after it was made, unless `latest_log`, the device's newest log
+    line, changed within the last STALL_TIMEOUT seconds: then it holds while the log keeps
+    changing, up to `limit` seconds. The log is read only from STALL_TIMEOUT before the timeout.
+    """
+
+    def __init__(self, timeout: float, limit: float, latest_log: Callable[[], str | None]):
+        self.timeout = timeout
+        self.limit = max(limit, timeout)
+        self.latest_log = latest_log
+        self.started = time.monotonic()
+        self._log: str | None = None
+        self._moved = self.started
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.started
+
+    def next_check(self) -> float:
+        return 1.0
+
+    def expired(self) -> bool:
+        elapsed = self.elapsed()
+        if self.limit > self.timeout and elapsed >= self.timeout - STALL_TIMEOUT:
+            # The first line read starts the stall clock, as nothing earlier compares with it.
+            log = self.latest_log()
+            if log is not None and log != self._log:
+                self._moved = time.monotonic()
+                self._log = log
+        if elapsed < self.timeout:
+            return False
+        return elapsed >= self.limit or time.monotonic() - self._moved >= STALL_TIMEOUT
+
+    def describe(self) -> str:
+        """How long it waited, and why it stopped past its timeout, for an error message."""
+        elapsed = self.elapsed()
+        if self.limit == self.timeout or elapsed < self.timeout + 1:
+            return f"within {self.timeout:g}s"
+        reason = (
+            f"the {self.limit:g}s limit"
+            if elapsed >= self.limit
+            else f"its log was still for {STALL_TIMEOUT}s"
+        )
+        return (
+            f"within {elapsed:.0f}s, waiting past {self.timeout:g}s while the device logged, "
+            f"until {reason}"
+        )
+
+
+def install(
+    adb: list[str],
+    apk: Path,
+    env: dict[str, str] | None = None,
+    timeout: float = INSTALL_TIMEOUT,
+) -> None:
+    """Installs APK, replacing any installed version, on the device ADB reaches. A device that
+    has just booted can take minutes, so the install waits past `timeout` while the device keeps
+    logging, up to INSTALL_LIMIT."""
+    patience = Patience(timeout, INSTALL_LIMIT, lambda: latest_log_line(adb, env))
+    _ = run_checked([*adb, "install", "-r", str(apk)], env=env, deadline=patience)
 
 
 # --- interop server --------------------------------------------------------------------------
@@ -295,15 +373,28 @@ class Emulator:
                 return serial
         return None
 
-    def wait_until(self, condition: Callable[[], bool], description: str, timeout: int) -> None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+    def latest_log_line(self) -> str | None:
+        return latest_log_line(self.adb_command(), self.env) if self.serial else None
+
+    def wait_until(
+        self,
+        condition: Callable[[], bool],
+        description: str,
+        timeout: int,
+        limit: int | None = None,
+    ) -> None:
+        """Waits for CONDITION for TIMEOUT seconds, or with LIMIT, as Patience does: up to LIMIT
+        while the emulator's log keeps moving."""
+        patience = Patience(timeout, limit or timeout, self.latest_log_line)
+        while True:
             self._require_running()
             if condition():
                 return
+            if patience.expired():
+                break
             time.sleep(1)
         self._require_running()
-        raise WaitTimeout(f"emulator did not {description} within {timeout}s")
+        raise WaitTimeout(f"emulator did not {description} {patience.describe()}")
 
     def _require_running(self) -> None:
         if self.adb_server.poll() is not None:
@@ -331,7 +422,7 @@ class Emulator:
             )
 
         started = time.monotonic()
-        self.wait_until(booted, "boot", BOOT_TIMEOUT)
+        self.wait_until(booted, "boot", BOOT_TIMEOUT, BOOT_LIMIT)
         note(f"emulator booted in {time.monotonic() - started:.0f}s; {host_load()}")
 
     def prepare(self, ca: Path, work_dir: Path) -> None:
@@ -787,8 +878,8 @@ def execute(args: Options) -> Outcomes:
         )
         emulator = Emulator(args.work_dir, args.output, args.system_image)
         emulator.prepare(certificate.ca, args.work_dir)
-        _ = emulator.adb("install", "-r", str(args.app_apk), timeout=90)
-        _ = emulator.adb("install", "-r", str(args.test_apk), timeout=90)
+        for apk in (args.app_apk, args.test_apk):
+            install(emulator.adb_command(), apk, emulator.env)
         _ = emulator.adb("logcat", "-c")
         outcomes = run_instrumentation(
             emulator, server.port(args.transport), args.transport, server.scenarios, args.output

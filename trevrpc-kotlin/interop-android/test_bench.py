@@ -286,6 +286,44 @@ class EmulatorTest(unittest.TestCase):
         self.assertTrue(FakeEmulator.instances[0].stopped)
 
 
+class EnsureInstalledTest(unittest.TestCase):
+    def test_installs_both_apks_through_run_install_with_its_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app_apk, test_apk = root / "app.apk", root / "test.apk"
+            _ = app_apk.write_bytes(b"app")
+            _ = test_apk.write_bytes(b"test")
+            adb = ["adb", "-s", "phone"]
+            env = {"ANDROID_SERIAL": "phone"}
+            installs: list[tuple[list[str], Path, dict[str, str] | None, float]] = []
+            commands: list[list[str]] = []
+
+            def probe(command: list[str], _env: dict[str, str] | None = None) -> str | None:
+                return "device" if command[-1] == "get-state" else None
+
+            def record_install(
+                adb: list[str], apk: Path, env: dict[str, str] | None, timeout: float
+            ) -> None:
+                installs.append((adb, apk, env, timeout))
+
+            def record_command(command: list[str], **_: object) -> str:
+                commands.append(command)
+                return ""
+
+            with (
+                mock.patch.object(bench, "probe", probe),
+                mock.patch.object(bench, "install", record_install),
+                mock.patch.object(bench, "run_checked", record_command),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                bench.ensure_installed(adb, app_apk, test_apk, env)
+
+            # A phone keeps its 180 s before the log decides.
+            self.assertEqual([(adb, app_apk, env, 180), (adb, test_apk, env, 180)], installs)
+            self.assertEqual(1, len(commands))
+            self.assertIn(bench.digest(app_apk, test_apk), commands[0][-1])
+
+
 class OutcomeTest(unittest.TestCase):
     def test_returns_the_reported_result(self) -> None:
         self.assertEqual((RESULT, None), bench.outcome(PASSED))

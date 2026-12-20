@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, cast
+from typing import IO, Protocol, cast
 
 # Default flags a package wrapper sets for its runner; see parse_with_defaults.
 DEFAULTS_VARIABLE = "TREVRPC_RUNNER_DEFAULTS"
@@ -213,32 +213,89 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+class Deadline(Protocol):
+    """When run_checked stops a command that is still running."""
+
+    def next_check(self) -> float:
+        """How many seconds to wait for the command before asking `expired` again."""
+        ...
+
+    def expired(self) -> bool: ...
+
+    def describe(self) -> str:
+        """How long the command had, for the error once the deadline expired, such as
+        `after 60s`."""
+        ...
+
+
+class Timeout:
+    """A fixed deadline, `seconds` after it was made."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self.deadline = time.monotonic() + seconds
+
+    def next_check(self) -> float:
+        return max(0.0, self.deadline - time.monotonic())
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+    def describe(self) -> str:
+        return f"after {self.seconds}s"
+
+
 def run_checked(
     command: list[str],
     *,
     timeout: float = 60,
     input_text: str | None = None,
     env: dict[str, str] | None = None,
+    deadline: Deadline | None = None,
 ) -> str:
-    """Runs a command to completion and returns its stdout, raising RunnerError on failure."""
+    """Runs a command to completion and returns its stdout, raising RunnerError on failure.
+
+    The command runs in a process group of its own. Once `deadline` expires, by default `timeout`
+    seconds after it started, or the runner is interrupted, the whole group is killed and its
+    pipes are not read any further, so a process the command left behind cannot hold the runner.
+    """
+    deadline = deadline or Timeout(timeout)
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command,
-            input=input_text,
+            stdin=None if input_text is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            capture_output=True,
-            timeout=timeout,
             env=env,
-            check=False,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as error:
-        raise RunnerError(f"timed out after {timeout}s: {shlex.join(command)}") from error
     except OSError as error:
         raise RunnerError(f"could not run {shlex.join(command)}: {error}") from error
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        raise RunnerError(f"exited {result.returncode}: {shlex.join(command)}\n{detail}")
-    return result.stdout
+    with process:
+        try:
+            # communicate takes the input only on its first call.
+            pending_input = input_text
+            while True:
+                try:
+                    stdout, stderr = process.communicate(
+                        pending_input, timeout=deadline.next_check()
+                    )
+                    break
+                except subprocess.TimeoutExpired as error:
+                    pending_input = None
+                    if deadline.expired():
+                        raise RunnerError(
+                            f"timed out {deadline.describe()}: {shlex.join(command)}"
+                        ) from error
+        except BaseException:
+            signal_group(process.pid, signal.SIGKILL)
+            _ = process.wait()
+            raise
+    if process.returncode != 0:
+        detail = stderr.strip() or stdout.strip()
+        raise RunnerError(f"exited {process.returncode}: {shlex.join(command)}\n{detail}")
+    return stdout
 
 
 # How many lines of a failed cell's log the closing summary repeats.
