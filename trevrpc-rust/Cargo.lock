@@ -1600,9 +1600,9 @@ dependencies = [
 
 [[package]]
 name = "prost-protovalidate"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fbe7c2e9009a8f30b6304dc399ea2899a8aabc5db58a3ea826faad21d0a3e0c"
+checksum = "c325109d6ec63e8ac5e500d262f617f5e39cc0d5a08ffe05658d07f9576e0b2a"
 dependencies = [
  "cel",
  "chrono",
@@ -1618,9 +1618,9 @@ dependencies = [
 
 [[package]]
 name = "prost-protovalidate-types"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c32865994a7e3906fb3bd9cfde589330874cf2e10568c7fc08a2cb1ccf8bd842"
+checksum = "dc50eac286bed0eb81408eb8d9c356d5fcff15effb7a307d3c4ede46f9289d3d"
 dependencies = [
  "prost",
  "prost-build",
