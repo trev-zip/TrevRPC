@@ -89,6 +89,8 @@
         "bench/baseline/go/echopb/echopbconnect/*.connect.go",
         "trevrpc-js/package.json",
         "trevrpc-js/package-lock.json",
+        "trevrpc-js/effect/package-lock.json",
+        "trevrpc-js/protovalidate/package-lock.json",
         "trevrpc-erlang/rebar.config",
         "trevrpc-erlang/rebar.lock",
         "trevrpc-erlang/interop/rebar.lock",
@@ -191,7 +193,12 @@
       "matchManagers": ["nix"],
       "postUpgradeTasks": {
         "commands": ["nix run .#sync-playwright"],
-        "fileFilters": ["trevrpc-js/package.json", "trevrpc-js/package-lock.json"],
+        "fileFilters": [
+          "trevrpc-js/package.json",
+          "trevrpc-js/package-lock.json",
+          "trevrpc-js/effect/package-lock.json",
+          "trevrpc-js/protovalidate/package-lock.json"
+        ],
         "executionMode": "branch"
       }
     },

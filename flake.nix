@@ -378,6 +378,17 @@
                 --save-dev \
                 --save-exact \
                 "playwright@${pkgs.playwright-driver.version}"
+
+              # these depend on trevrpc-js through "file:..", so their locks copy its
+              # dependencies, playwright among them, into their ".." entry
+              for package in effect protovalidate; do
+                npm install \
+                  --prefix "trevrpc-js/$package" \
+                  --package-lock-only \
+                  --ignore-scripts \
+                  --no-audit \
+                  --no-fund
+              done
             '';
           };
 
