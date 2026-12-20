@@ -319,11 +319,12 @@
       "postUpdateOptions": ["npmInstallTwice"]
     },
 
-    // group quic-go across every trevrpc-go module that requires it directly,
-    // so the library and the modules built against it update together
+    // group quic-go across every go module that requires it: the trevrpc-go
+    // modules, so the library and the modules built against it update
+    // together, and the Go bench baseline, so bench/ compares TrevRPC with
+    // Connect over HTTP/3 on the same quic-go
     {
       "matchManagers": ["gomod"],
-      "matchFileNames": ["trevrpc-go/**/go.mod"],
       "matchPackageNames": ["github.com/quic-go/**"],
       "groupName": "quic-go",
       "separateMajorMinor": false
