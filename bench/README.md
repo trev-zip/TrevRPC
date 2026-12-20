@@ -87,8 +87,8 @@ cells take two runs and noisy ones up to N.
 reads, with that table's options (scenarios, sizes, concurrency, payload,
 compression modes, netem profiles, messages, pause, duration) as defaults; explicit
 flags still override them. The tables are in [`tables.py`](tables.py):
-`comparison`, `compression`, `link`, `lossy`, `metadata`, `datagrams`,
-`validation`, `browser`, `browser-compression`, `browser-lossy`, `access`, `coverage`, `priority`, `live`, `video`, `burst` and `first-call`.
+`comparison`, `compression`, `structured`, `structured-compression`, `link`, `lossy`, `metadata`, `datagrams`,
+`validation`, `browser`, `browser-compression`, `browser-structured`, `browser-lossy`, `access`, `coverage`, `priority`, `live`, `video`, `burst` and `first-call`.
 `burst` runs `burst-stream` with `--pause 1` and `--messages 100`, for 20 s after 2 s of warmup
 (see [`burst-stream`](#client)).
 They refer to the packaged servers and clients
@@ -128,10 +128,10 @@ one's modes). The TrevRPC transports are `quic`, `tcp`, and the browsers'
 `webtransport` and `websocket` lanes.
 
 The trained dictionary comes from `payload.py`: `run.py` generates its training
-samples, which are `records` messages, trains an 8 KiB dictionary with ID 2 using `zstd --train` (the result
+samples for the run's payload, `records` text or, for `structured`, the Protobuf encoding of
+`EchoRequest {records}`, trains an 8 KiB dictionary with ID 2 using `zstd --train` (the result
 is the same on every run), starts every TrevRPC server with `--dictionary`, and
-passes it to the `dictionary` modes' clients. Since it knows only `records`
-text, the `dictionary` modes do not run the `structured` payload. `wire_bytes_per_msg` is the
+passes it to the `dictionary` modes' clients. `wire_bytes_per_msg` is the
 number to compare across modes: it counts what the client's connection actually
 carried, framing and TLS included.
 
@@ -1083,5 +1083,6 @@ with every request's records, in order.
   strings, and Rust's generated messages own theirs, so its clients allocate
   every string field of every record.
 - It runs in `unary`, `server-stream`, `client-stream` and `bidi`, whose
-  requests and responses carry it, with every compression mode but the
-  `dictionary` ones: the dictionary is trained on `records` messages.
+  requests and responses carry it, with every compression mode; the
+  `dictionary` modes use a dictionary trained on its encoded messages
+  (`payload.encode_structured`, which encodes them as every client does).

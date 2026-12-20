@@ -61,6 +61,26 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(text.startswith("".join(r.line() for r in records).encode("ascii")))
         self.assertEqual(json.loads(records[0].line()), dataclasses.asdict(records[0]))
 
+    def test_structured_messages_encode_as_the_clients_do(self) -> None:
+        # The clients' payload_bytes: the mean encoded size of the first 100 messages.
+        for size, mean in ((64, 96.93), (1024, 483.07)):
+            generator = payload.Records(payload.WORKER_SEED)
+            total = sum(
+                len(payload.encode_structured(generator.structured(size))) for _ in range(100)
+            )
+            self.assertAlmostEqual(mean, total / 100)
+        # EchoRequest.records (field 11, length-delimited), then LogRecord's ts (field 1, varint).
+        record = payload.Records(payload.WORKER_SEED).structured(64)
+        self.assertEqual(bytes((0x5A,)), payload.encode_structured(record)[:1])
+        self.assertEqual(bytes((0x08,)), payload.encode_structured(record)[2:3])
+
+    def test_structured_training_samples_are_encoded_messages(self) -> None:
+        samples = payload.training_samples("structured")
+
+        self.assertEqual(payload.TRAINING_MESSAGES, len(samples))
+        generator = payload.Records(payload.TRAINING_SEED)
+        self.assertEqual(payload.encode_structured(generator.structured(64)), samples[0])
+
     def test_training_samples_cycle_through_the_sizes(self) -> None:
         samples = payload.training_samples()
 

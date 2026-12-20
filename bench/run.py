@@ -754,14 +754,15 @@ def runs(compression: str, transport: str, scenario: str) -> bool:
     return scenario in COMPRESSED_SCENARIOS
 
 
-def train_dictionary(directory: Path) -> Path:
-    """Trains the benchmark's dictionary from payload.py's samples with `zstd --train` in
-    DIRECTORY and returns its path. The same samples always give the same dictionary."""
+def train_dictionary(directory: Path, kind: str = "records") -> Path:
+    """Trains the benchmark's dictionary for the payload KIND, records or structured, from
+    payload.py's samples with `zstd --train` in DIRECTORY and returns its path. The same samples
+    always give the same dictionary."""
     samples = directory / "samples"
     samples.mkdir()
-    for index, sample in enumerate(payload.training_samples()):
+    for index, sample in enumerate(payload.training_samples(kind)):
         _ = (samples / f"{index:04}").write_bytes(sample)
-    dictionary = directory / "records.dict"
+    dictionary = directory / f"{kind}.dict"
     command = ["zstd", "-q", "-f", "--train", "-r", str(samples), "-o", str(dictionary)]
     try:
         _ = subprocess.run(
@@ -1457,13 +1458,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error(f"unknown compression modes: {', '.join(sorted(unknown))}")
     if args.payload == "repeat" and set(args.compressions) != {"none"}:
         parser.error("compression modes other than none need --payload records or structured")
-    if args.payload == "structured" and (
-        dictionary_modes := set(args.compressions) & {"dictionary", "stream-dictionary"}
-    ):
-        parser.error(
-            f"{', '.join(sorted(dictionary_modes))} train their dictionary on records messages, "
-            "not structured ones"
-        )
     return args
 
 
@@ -1600,7 +1594,7 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
     compressions: tuple[str, ...] = tuple(args.compressions)
     # Servers hold the trained dictionary only when a mode uses it, so zstd is needed only then.
     dictionary = (
-        train_dictionary(work)
+        train_dictionary(work, args.payload)
         if servers and set(compressions) & set(DICTIONARY_COMPRESSIONS)
         else None
     )

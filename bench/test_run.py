@@ -517,21 +517,12 @@ class CompressionTest(unittest.TestCase):
         )
         self.assertEqual(["zstd"], args.compressions)
 
-    def test_the_structured_payload_runs_no_dictionary_mode(self) -> None:
-        # The dictionary is trained on records messages.
-        for mode in ("dictionary", "stream-dictionary"):
-            with (
-                self.subTest(mode=mode),
-                self.assertRaises(SystemExit),
-                contextlib.redirect_stderr(io.StringIO()),
-            ):
-                _ = run.parse_args(
-                    ["--baseline", "go=b", "--payload", "structured", "--compressions", mode]
-                )
+    def test_the_structured_payload_runs_every_compression_mode(self) -> None:
+        compressions = ",".join(run.COMPRESSIONS)
         args = run.parse_args(
-            ["--baseline", "go=b", "--payload", "structured", "--compressions", "none,zstd,stream"]
+            ["--baseline", "go=b", "--payload", "structured", "--compressions", compressions]
         )
-        self.assertEqual(["none", "zstd", "stream"], args.compressions)
+        self.assertEqual(list(run.COMPRESSIONS), args.compressions)
 
     def test_the_dictionary_is_trained_the_same_way_every_time(self) -> None:
         if shutil.which("zstd") is None:
@@ -543,6 +534,20 @@ class CompressionTest(unittest.TestCase):
         self.assertEqual(dictionaries[0], dictionaries[1])
         # A zstd-format dictionary with ID 2.
         self.assertEqual(bytes.fromhex("37a430ec02000000"), dictionaries[0][:8])
+
+    def test_the_structured_payload_has_a_dictionary_of_its_own(self) -> None:
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd is not installed")
+        with tempfile.TemporaryDirectory() as records, tempfile.TemporaryDirectory() as structured:
+            text = run.train_dictionary(Path(records)).read_bytes()
+            fields = run.train_dictionary(Path(structured), "structured")
+            self.assertEqual("structured.dict", fields.name)
+            fields_bytes = fields.read_bytes()
+        self.assertNotEqual(text, fields_bytes)
+        self.assertEqual(bytes.fromhex("37a430ec02000000"), fields_bytes[:8])
+        # It learned the records' field tags and their values, not a records line's keys.
+        self.assertIn(b"us-east-1", fields_bytes)
+        self.assertNotIn(b'"latency_ms":', fields_bytes)
 
 
 class MatrixTest(unittest.TestCase):

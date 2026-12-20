@@ -160,11 +160,62 @@ class Records:
             records.append(record)
 
 
-def training_samples() -> list[bytes]:
-    """The messages the benchmark's dictionary is trained on: TRAINING_MESSAGES of the training
-    sizes in turn, from TRAINING_SEED, so they never repeat a worker's messages."""
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _field(number: int, value: int | str | bytes) -> bytes:
+    """One Protobuf field: a varint for an int, length-delimited for text and bytes."""
+    if isinstance(value, int):
+        return _varint(number << 3) + _varint(value)
+    data = value.encode("ascii") if isinstance(value, str) else value
+    return _varint(number << 3 | 2) + _varint(len(data)) + data
+
+
+# EchoRequest.records' field number in interop.proto.
+ECHO_REQUEST_RECORDS = 11
+
+
+def encode_structured(records: list[Record]) -> bytes:
+    """The Protobuf encoding of an EchoRequest that carries only these records, as every client
+    encodes it: LogRecord's fields in field-number order, none of them zero."""
+    return b"".join(
+        _field(
+            ECHO_REQUEST_RECORDS,
+            b"".join(
+                _field(number, value)
+                for number, value in enumerate(
+                    (
+                        record.ts,
+                        record.service,
+                        record.region,
+                        record.method,
+                        record.route,
+                        record.status,
+                        record.latency_ms,
+                        record.trace,
+                        record.user,
+                    ),
+                    start=1,
+                )
+            ),
+        )
+        for record in records
+    )
+
+
+def training_samples(kind: str = "records") -> list[bytes]:
+    """The messages the benchmark's dictionary for the payload KIND is trained on:
+    TRAINING_MESSAGES of the training sizes in turn, from TRAINING_SEED, so they never repeat a
+    worker's messages. For `records` they are the message text; for `structured`, the encoded
+    EchoRequest, since the records' field tags and lengths repeat as much as their keys do."""
     generator = Records(TRAINING_SEED)
-    return [
-        generator.message(TRAINING_SIZES[index % len(TRAINING_SIZES)])
-        for index in range(TRAINING_MESSAGES)
-    ]
+    sizes = [TRAINING_SIZES[index % len(TRAINING_SIZES)] for index in range(TRAINING_MESSAGES)]
+    if kind == "structured":
+        return [encode_structured(generator.structured(size)) for size in sizes]
+    return [generator.message(size) for size in sizes]

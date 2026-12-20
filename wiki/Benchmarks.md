@@ -146,8 +146,8 @@ xychart-beta horizontal
     bar [79, 80, 84, 135, 147, 210, 255]
 ```
 
-- Plain JSON runs ahead of connect-web and gRPC-Web in Chromium: 2.0-2.1k unary calls per second with 64 workers against 1.6-1.8k, and 135-147k small streamed messages, as newline-delimited JSON, against 79-84k. TrevRPC runs 2.4-3.2 times JSON's unary calls and 1.4-1.9 times its small streamed messages, and is the only one of them that streams requests: `fetch` cannot, so the others have no client-streaming or bidirectional calls in a browser.
-- With 4 KiB messages, JSON over HTTP/2 streams the most of any browser lane: 51k messages per second with 64 streams, against 36k for connect-web and gRPC-Web and 32-35k for TrevRPC.
+- Plain JSON runs ahead of connect-web and gRPC-Web in Chromium: 2.0-2.1k unary calls per second with 64 workers against 1.6-1.8k, and 135-147k small streamed messages, as newline-delimited JSON, against 79-84k. On [structured records](#structured-payloads-in-the-browser), which connect-web and gRPC-Web decode in JavaScript and JSON with the browser's native parser, its lead grows to 1.4-1.5 times. TrevRPC runs 2.4-3.2 times JSON's unary calls and 1.4-1.9 times its small streamed messages, 1.7-2.0 times its streamed structured ones, and is the only one of them that streams requests: `fetch` cannot, so the others have no client-streaming or bidirectional calls in a browser.
+- With 4 KiB strings, JSON over HTTP/2 streams the most of any browser lane: 51k messages per second with 64 streams, against 36k for connect-web and gRPC-Web and 32-35k for TrevRPC. With 4 KiB of structured records, TrevRPC over WebTransport streams the most, 60k against JSON's 36k and connect-web's 25k.
 - On a lossy link the transport decides: TrevRPC over WebTransport, and JSON and connect-web over HTTP/3, carry about twice what the lanes over TCP do, and WebTransport about as much as a native client over QUIC.
 - Chromium is far slower than a native client for every protocol: at most about 5-7k unary calls per second over TrevRPC's lanes, whichever TrevRPC server answers, against 74k from TrevRPC's Go client.
 
@@ -261,7 +261,7 @@ The Erlang, Swift and Android clients report no wire bytes.
 `--concurrency` is the number of workers sharing one channel, each with one call or stream in flight. The channel uses one connection, except that the Rust and Erlang clients spread QUIC calls over several once they work them hard enough ([Rust](Rust-Guide.md#several-quic-connections), [Erlang](Erlang-Guide.md#several-quic-connections)). The defaults (64-byte messages, concurrency 1 and 64, 5 s runs after 1 s of warmup) take a few minutes.
 
 - **Repeats.** `--repeat N` runs each cell up to N times and reports the run with the median messages per second. With `--tolerance PERCENT`, a cell stops repeating once two of its runs agree within that share.
-- **Tables.** `--table NAME` runs only the cells one table on this page reads, with its options: `comparison`, `compression`, `link`, `lossy`, `metadata`, `datagrams`, `validation`, `burst`, `priority`, `live`, `video`, `browser`, `browser-compression`, `browser-lossy`, `access`, or `coverage` (see [`bench/tables.py`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/tables.py)).
+- **Tables.** `--table NAME` runs only the cells one table on this page reads, with its options: `comparison`, `compression`, `structured`, `structured-compression`, `link`, `lossy`, `metadata`, `datagrams`, `validation`, `burst`, `priority`, `live`, `video`, `browser`, `browser-compression`, `browser-structured`, `browser-lossy`, `access`, or `coverage` (see [`bench/tables.py`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/tables.py)).
 - **Run length.** The loopback tables run 3 s per cell after 0.5 s of warmup, which measured the same as 5 s after 1 s within the runs' spread; the tables of impaired links, [Lossy links](#lossy-links), [Access networks](#access-networks), [Poor coverage](#poor-coverage) and the browsers' lossy link, run 20 s after 3 s, since deep queues take seconds to settle and outages and TCP's backoffs need several per window. An operation counts, with its latency, when it finishes inside the window, whenever it started. A streaming message counts when it moves inside the window, provided its call succeeds: a server-stream response when it arrives, a client-stream request when it is sent. So a call that straddles either end of the window still counts the messages it moved inside it, and cells whose calls take a sizeable part of the window, or run longer than it, read their real rate.
 - **Total time.** The twelve tables of the 2026-12-03 session ([The bench host](#the-bench-host)), all but `priority`, `live` and `burst`, took 10 hours 52 minutes with `--repeat 3 --tolerance 3` on the [bench host](#the-bench-host), with the Erlang runtime named: 2 hours 35 minutes for the lossy links, 4 hours 14 minutes for the access networks, 58 minutes for poor coverage, 1 hour 58 minutes for the three browser tables, and 1 hour 7 minutes for the other six. The Android client's pass over the same tables took another 1 hour 55 minutes. The `burst` table took 33 minutes for the native clients and about 14 minutes for one Android pass of three rounds.
 
@@ -285,7 +285,7 @@ The JSON results (`results.jsonl` in the output directory) carry the same fields
 
 The results on this page come from one machine, the bench host: a dedicated Ryzen 7 5800X (8 cores, 16 threads) with 27 GB of memory, running NixOS with Linux 6.18. Benchmarks run through `bench-run`, which pins them to 7 of the 8 cores (both threads of each, 14 in all) and keeps the host's CI jobs off those cores while a benchmark runs. The cores run at their base clock, 3.8 GHz, with boost turned off and the `performance` governor, so that runs repeat. The benchmark's client and server share the 14 threads.
 
-Every table is the median of up to three runs (`--table NAME --repeat 3 --tolerance 3`) of TrevRPC at `d7e97047` (`main` after [#833](https://trev.zip/llc/TrevRPC/pulls/833), version 1.14.1), from one session on 2026-12-03 and 2026-12-04, before each language had a baseline of its own: their gRPC and Connect columns are grpc-go's and connect-go's. It ran every table first with the Go, Rust and Erlang servers and clients, the Python client, the baselines and Chromium, then every table again with only the Android client and the Go server, so that the emulator never ran next to another client's cells. Most loopback cells spread under 3% across their runs, Erlang's and Android's more; lossy links, where a run can hit a burst at the wrong moment, spread far more, over TCP most.
+Every table is the median of up to three runs (`--table NAME --repeat 3 --tolerance 3`) of TrevRPC at `d7e97047` (`main` after [#833](https://trev.zip/llc/TrevRPC/pulls/833), version 1.14.1), from one session on 2026-12-03 and 2026-12-04, before each language had a baseline of its own: their gRPC and Connect columns are grpc-go's and connect-go's. The [structured tables](#structured-payloads) come from a later session of their own, on 2026-12-20. It ran every table first with the Go, Rust and Erlang servers and clients, the Python client, the baselines and Chromium, then every table again with only the Android client and the Go server, so that the emulator never ran next to another client's cells. Most loopback cells spread under 3% across their runs, Erlang's and Android's more; lossy links, where a run can hit a burst at the wrong moment, spread far more, over TCP most.
 
 Earlier revisions of this page ran on the same machine with boost on and the benchmark free to use all 16 threads, and before 2026-11-06 on a shared container; and until this one, they counted only operations that started and ended inside the window ([#817](https://trev.zip/llc/TrevRPC/issues/817)), which read cells whose calls take a sizeable part of the window low. So do not compare numbers with older revisions; compare a change by alternating old and new binaries in one session.
 
@@ -361,6 +361,69 @@ The Android client (`trevrpc-kotlin`, on Cronet) runs in an Android emulator on 
 - **Over loopback the emulator is the limit.** Every Android cell runs at 2-22% of Go's client, below even Chromium's TrevRPC lanes for unary calls (2.8-6.3k calls per second). A single unary call takes 1.7 ms at the median over HTTP/3 and 0.56 ms over HTTP/2, and an upload of 100 64-byte messages 16-18 ms, about 170 µs per message. HTTP/2 runs ahead of HTTP/3 in most cells; a single `bidi` stream over HTTP/2 waits about 1.6 ms per round trip, against 0.4 ms over HTTP/3.
 - **On a link the emulator stops mattering.** On the [lossy links](#lossy-links) Cronet's HTTP/3 carries 1.4-2.1 times what the faster of gRPC and Connect does, as much as Go's QUIC or more, and has the shortest tail of any lane: at about 1% loss in bursts, 24% of its `bidi` round trips take longer than 40 ms, against 66% over Go's QUIC and 98-100% over TCP. Its HTTP/2 runs level with the baselines. On the [access networks](#access-networks) it runs within a few percent of the native clients, except for downloads on Wi-Fi (4.9k messages per second over HTTP/3 against 7.0-7.6k) and a slower median call on LTE (137 ms against 118-123 ms).
 
+## Structured payloads
+
+Every other table on this page sends one string per message, which Protobuf writes as a tag, a length and a copy of its bytes, about the cheapest work a codec can do. The `structured` payload sends the same log records as the [`records`](#compression) payload, but as typed fields: a `LogRecord` message per record, with a timestamp, five strings and three numbers, so that encoding and decoding real data is part of the measurement. A message holds the whole records that fit in its size as `records` text: five at 1 KiB, which Protobuf encodes in 483 bytes, and about 21 at 4 KiB, in 2,025. Each cell runs twice, on `structured` and on `records`, the same records as one string of 1,024 or 4,096 bytes, so that the second table shows what the fields cost each client next to carrying the same data as text (see [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#structured)).
+
+These tables come from a session of their own on the [bench host](#the-bench-host), on 2026-12-20, with the same settings as the others but newer code (`main` after [#1268](https://trev.zip/llc/TrevRPC/pulls/1268)), so compare their cells with each other rather than with the other tables. The Swift client is the stock build, whose QUIC uploads and large downloads stall under load ([#1107](https://trev.zip/llc/TrevRPC/issues/1107)), and the Android client did not run.
+
+`--table structured`, thousands of messages per second; the gRPC and Connect columns are grpc-go's and connect-go's, and the TrevRPC columns each runtime's client against its own server, or Python's and Swift's against the Go server:
+
+| Scenario, size, workers    | gRPC | Connect | Go QUIC | Rust QUIC | Erlang QUIC | Python QUIC | Swift QUIC | Go QMux | Rust QMux | Erlang QMux | Python QMux | Swift QMux |
+| -------------------------- | ---- | ------- | ------- | --------- | ----------- | ----------- | ---------- | ------- | --------- | ----------- | ----------- | ---------- |
+| `unary`, 1 KiB, 1          | 9.0  | 6.0     | 6.6     | 10.9      | 3.3         | 1.8         | 4.2        | 9.3     | 10.9      | 3.4         | 2.6         | 6.9        |
+| `unary`, 1 KiB, 64         | 74   | 22      | 51      | 100       | 30          | 3.9         | 47         | 63      | 134       | 26          | 4.7         | 61         |
+| `unary`, 4 KiB, 64         | 54   | 16.8    | 32      | 69        | 13.7        | 1.4         | 25         | 40      | 83        | 13.6        | 1.8         | 38         |
+| `server-stream`, 1 KiB, 1  | 196  | 51      | 125     | 255       | 66          | 28          | 125        | 144     | 243       | 90          | 56          | 157        |
+| `server-stream`, 1 KiB, 64 | 606  | 201     | 461     | 1,491     | 328         | 32          | 172        | 511     | 1,829     | 329         | 57          | 716        |
+| `server-stream`, 4 KiB, 64 | 243  | 79      | 139     | 384       | 111         | 9.2         | 10.5       | 180     | 447       | 125         | 17.1        | 254        |
+| `client-stream`, 1 KiB, 1  | 83   | 45      | 54      | 114       | 10.9        | 5.7         | 19.0       | 72      | 123       | 12.9        | 7.0         | 37         |
+| `client-stream`, 1 KiB, 64 | 385  | 71      | 237     | 630       | 77          | 5.9         | 47         | 280     | 741       | 92          | 7.2         | 240        |
+| `client-stream`, 4 KiB, 64 | 148  | 60      | 66      | 160       | 20          | 1.8         | 9.0        | 94      | 186       | 24          | 2.1         | 89         |
+| `bidi`, 1 KiB, 1           | 12.8 | 13.0    | 8.7     | 12.5      | 4.2         | 2.0         | 6.3        | 13.1    | 14.7      | 4.4         | 3.1         | 10.3       |
+| `bidi`, 1 KiB, 64          | 172  | 58      | 113     | 135       | 43          | 4.7         | 85         | 151     | 183       | 42          | 5.8         | 132        |
+| `bidi`, 4 KiB, 64          | 84   | 38      | 54      | 83        | 16.7        | 1.5         | 43         | 67      | 103       | 17.7        | 1.9         | 64         |
+
+The same cells as a share of what each client carries on `records`:
+
+| Scenario, size, workers    | gRPC | Connect | Go QUIC | Rust QUIC | Erlang QUIC | Python QUIC | Swift QUIC | Go QMux | Rust QMux | Erlang QMux | Python QMux | Swift QMux |
+| -------------------------- | ---- | ------- | ------- | --------- | ----------- | ----------- | ---------- | ------- | --------- | ----------- | ----------- | ---------- |
+| `unary`, 1 KiB, 1          | 90%  | 97%     | 92%     | 91%       | 94%         | 95%         | 96%        | 89%     | 93%       | 93%         | 94%         | 92%        |
+| `unary`, 1 KiB, 64         | 83%  | 103%    | 88%     | 93%       | 91%         | 104%        | 111%       | 101%    | 92%       | 83%         | 92%         | 98%        |
+| `unary`, 4 KiB, 64         | 74%  | 106%    | 109%    | 86%       | 93%         | 105%        | 122%       | 96%     | 76%       | 81%         | 89%         | 93%        |
+| `server-stream`, 1 KiB, 1  | 67%  | 95%     | 73%     | 83%       | 86%         | 120%        | 195%       | 62%     | 52%       | 71%         | 81%         | 69%        |
+| `server-stream`, 1 KiB, 64 | 112% | 134%    | 119%    | 115%      | 83%         | 139%        | 515%       | 97%     | 154%      | 101%        | 77%         | 118%       |
+| `server-stream`, 4 KiB, 64 | 125% | 141%    | 115%    | 100%      | 111%        | 124%        | 248%       | 99%     | 141%      | 99%         | 52%         | 134%       |
+| `client-stream`, 1 KiB, 1  | 82%  | 88%     | 94%     | 74%       | 98%         | 108%        | 366%       | 68%     | 56%       | 89%         | 91%         | 88%        |
+| `client-stream`, 1 KiB, 64 | 131% | 99%     | 151%    | 109%      | 92%         | 107%        | 263%       | 116%    | 117%      | 93%         | 88%         | 145%       |
+| `client-stream`, 4 KiB, 64 | 134% | 101%    | 129%    | 119%      | 87%         | 101%        | 415%       | 118%    | 115%      | 83%         | 86%         | 110%       |
+| `bidi`, 1 KiB, 1           | 87%  | 90%     | 93%     | 89%       | 92%         | 98%         | 95%        | 81%     | 90%       | 87%         | 95%         | 87%        |
+| `bidi`, 1 KiB, 64          | 70%  | 118%    | 98%     | 89%       | 85%         | 104%        | 103%       | 90%     | 89%       | 81%         | 88%         | 103%       |
+| `bidi`, 4 KiB, 64          | 62%  | 120%    | 116%    | 82%       | 93%         | 103%        | 131%       | 78%     | 78%       | 83%         | 85%         | 83%        |
+
+Each language's own gRPC and Connect libraries ([Comparison with gRPC and Connect](#comparison-with-grpc-and-connect)), thousands of messages per second and their share of `records`:
+
+| Scenario, size, workers    | tonic        | connect-rust | grpcbox     | grpcio    | connect-py | grpc-swift |
+| -------------------------- | ------------ | ------------ | ----------- | --------- | ---------- | ---------- |
+| `unary`, 1 KiB, 1          | 7.5 (90%)    | 9.0 (92%)    | 2.1 (97%)   | 2.5 (95%) | 2.0 (96%)  | 2.7 (97%)  |
+| `unary`, 1 KiB, 64         | 42 (101%)    | 47 (105%)    | 6.0 (121%)  | 4.7 (92%) | 3.9 (89%)  | 17.5 (98%) |
+| `unary`, 4 KiB, 64         | 36 (106%)    | 41 (110%)    | 5.1 (87%)   | 1.8 (88%) | 1.7 (90%)  | 15.8 (96%) |
+| `server-stream`, 1 KiB, 1  | 214 (54%)    | 305 (77%)    | 18.6 (60%)  | 25 (100%) | 19.3 (90%) | 97 (88%)   |
+| `server-stream`, 1 KiB, 64 | 1,187 (169%) | 1,261 (156%) | 21 (68%)    | 48 (101%) | 48 (81%)   | 246 (119%) |
+| `server-stream`, 4 KiB, 64 | 315 (137%)   | 321 (141%)   | 14.2 (125%) | 35 (92%)  | 18.0 (38%) | 119 (134%) |
+| `client-stream`, 1 KiB, 1  | 88 (41%)     | 82 (95%)     | 10.5 (91%)  | 4.8 (98%) | 6.9 (93%)  | 62 (85%)   |
+| `client-stream`, 1 KiB, 64 | 482 (111%)   | 105 (103%)   | 12.2 (99%)  | 5.4 (94%) | 7.2 (93%)  | 125 (115%) |
+| `client-stream`, 4 KiB, 64 | 134 (115%)   | 72 (103%)    | 7.4 (119%)  | 1.9 (90%) | 2.0 (86%)  | 73 (122%)  |
+| `bidi`, 1 KiB, 1           | 16.2 (88%)   | 15.8 (86%)   | 3.9 (90%)   | 3.5 (92%) | 3.8 (96%)  | 5.8 (101%) |
+| `bidi`, 1 KiB, 64          | 78 (101%)    | 79 (101%)    | 15.0 (135%) | 5.5 (90%) | 5.8 (88%)  | 57 (100%)  |
+| `bidi`, 4 KiB, 64          | 63 (110%)    | 66 (114%)    | 10.2 (99%)  | 1.9 (87%) | 1.9 (84%)  | 44 (118%)  |
+
+- **What the fields cost.** One worker at a time, where encoding and decoding take a share of each call, the fields cost most where the messages stream: Go's client and server stream 62-73% as many 1 KiB `server-stream` messages as on `records`, Rust's 52-83%, grpc-go 67% and tonic 54%; uploads cost the most in Rust, at 56-74% over TrevRPC and 41% over tonic. Unary calls and `bidi` round trips, which wait on the round trip more than on the codec, keep about 80-100%.
+- **What fewer bytes save.** A structured message is half the size of the same records as text, so with 64 workers, where the connection's bytes are the limit, most clients carry more messages than on `records`: Rust 100-154% of its `server-stream` messages, Go over QUIC 115-151% of its streamed ones, and grpc-go and connect-go 99-141%.
+- **Rust leads with 64 workers.** It streams 1.5 million 1 KiB messages per second over QUIC and 1.8 million over QMux, against grpc-go's 606k and tonic's 1.19 million, uploads 630-741k against 385k and 482k, and runs 100-134k unary calls against 74k. Go's client runs behind grpc-go in every 64-worker cell here, over QMux closest (85-88% of its 1 KiB unary calls and `bidi` round trips).
+- **Erlang and Python.** Erlang's client and server, which encode with gpb, keep 81-94% in most cells, more evenly than the others, since there the fields' cost and the smaller messages' saving come close. Python's client over QUIC, limited by the packets it handles in Python, carries 95-139% of `records`, and over QMux, where decoding is the limit, 52-95%.
+- **Noise.** grpc-go's `bidi` with 64 workers is the one cell whose runs here disagree: the [compression table](#structured-payloads-compressed)'s uncompressed run of the same cell carried 210k round trips at 1 KiB, against 172k here, 86% of `records` rather than 70%. Swift's QUIC shares are over 100% because its `records` uploads and downloads stall on [#1107](https://trev.zip/llc/TrevRPC/issues/1107).
+
 ## Browsers
 
 `--browser chromium` runs the browser client in Chromium, next to connect-web and gRPC-Web, which call a connect-go server through `fetch`, and plain JSON, which calls a `net/http` handler with `encoding/json` on the same server (see [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#browsers)). Each cell opens a page in headless Chromium whose workers share one channel, or one connect-web transport; every run first checks that it runs over its lane: the channel's transport, or the HTTP version of a first call. `fetch` cannot stream a request, so connect-web, gRPC-Web and JSON run `unary` and `server-stream` only.
@@ -425,13 +488,40 @@ Cells over TCP spread widely under this loss: gRPC-Web's three `server-stream` r
 \* From its two runs without failures. In the third the Erlang channel, finding its QUIC connection failed, connected over QMux instead, and 64,576 of its calls failed in the window ([#837](https://trev.zip/llc/TrevRPC/issues/837)); ten more runs of the cell right after the session stayed on QUIC without failures..
 
 - **Small messages.** TrevRPC runs 2.5-3.9 times connect-web and gRPC-Web: with 64 workers, 5.1-6.3k unary calls per second against 1.6-1.8k, and 210-255k streamed 64-byte messages against 79-84k. One call at a time, a unary call takes 200 µs at the median over WebSocket and 340 µs over WebTransport, against 940-1,000 µs.
-- **Plain JSON.** JSON through `fetch` runs ahead of connect-web and gRPC-Web in nearly every cell, over the same HTTP version: 2.0-2.1k unary calls per second with 64 workers against 1.6-1.8k, 835-885 µs for one call against 940-1,000 µs, and 135-147k streamed 64-byte messages against 79-84k. TrevRPC still runs 2.4-3.2 times its unary calls and 1.4-1.9 times its small streamed messages.
-- **Large messages.** With 4 KiB messages and 64 streams, JSON over HTTP/2 streams 51k messages per second, connect-web over HTTP/2 and gRPC-Web 36k, and TrevRPC 32-35k; over HTTP/3, JSON and connect-web fall to 15-17k.
+- **Plain JSON.** JSON through `fetch` runs ahead of connect-web and gRPC-Web in nearly every cell, over the same HTTP version: 2.0-2.1k unary calls per second with 64 workers against 1.6-1.8k, 835-885 µs for one call against 940-1,000 µs, and 135-147k streamed 64-byte messages against 79-84k. TrevRPC still runs 2.4-3.2 times its unary calls and 1.4-1.9 times its small streamed messages. On structured records JSON's lead over connect-web and gRPC-Web grows (see [below](#structured-payloads-in-the-browser)).
+- **Large messages.** With 4 KiB messages and 64 streams, JSON over HTTP/2 streams 51k messages per second, connect-web over HTTP/2 and gRPC-Web 36k, and TrevRPC 32-35k; over HTTP/3, JSON and connect-web fall to 15-17k. These messages are one string; with [structured records](#structured-payloads-in-the-browser) TrevRPC leads.
 - **Streaming requests.** Only TrevRPC streams requests from a browser: connect-web, gRPC-Web and JSON reach the server through `fetch`, which sends a request body whole.
 - **WebSocket and WebTransport.** WebSocket leads unary calls (6.3k per second against 5.1k with 64 workers, 200 µs against 340 µs for one), and WebTransport leads with many small streamed messages: `server-stream` at 255k messages per second against 210k, `client-stream` at 90k against 44k, and `bidi` at 31k round trips against 15k. Opening a WebTransport stream, writing to it and closing it each cross into Chromium's network service, where a QMux stream lives in the page.
 - **The server.** Against the Rust server the WebTransport lanes run level to 15% faster than against the Go server, and the WebSocket lanes from 11% slower to 14% faster. Against the Erlang server WebSocket runs close: with 64 workers it is the fastest of the three on `unary` (7.2k calls per second), `client-stream` and `bidi`, and the slowest on `server-stream` (153k messages per second against 210-230k). WebTransport against it runs slower: 3.6k unary calls, 73k uploaded 64-byte messages against 90-97k, and 27k downloaded ones against 255-277k, since, when this was measured, an Erlang WebTransport session returned each stream's credit only when its one process was done with the stream's data (the session has returned it as each call reads since [#609](https://trev.zip/llc/TrevRPC/issues/609), and these cells have not been measured again); 64 uploads of 400 KiB at once now complete, at 4.6k messages per second against 16-17k.
 - **The browser is the limit.** Every lane runs far below a native client: Chromium tops out at about 5-7k unary calls per second over TrevRPC's lanes, where TrevRPC's Go client runs 74k and connect-go's 23k over loopback.
 - **Lossy links.** On the lossy link the transport decides, not the RPC protocol. TrevRPC over WebTransport carries 1.6-4.5 times what it does over WebSocket against the same server, and 0.9-1.2 times what that server's native client does over QUIC, since the link is now the limit. JSON and connect-web over HTTP/3 keep up on the calls they can make (766-794 unary calls per second against 825 over WebTransport to the Go server, and 887-982 `server-stream` messages against 902), while connect-web, gRPC-Web and JSON over HTTP/2 carry 72-468, about what TrevRPC over WebSocket does (202-502).
+
+### Structured payloads in the browser
+
+The browser table sends one string per message, which hides what decoding real data costs each lane. `--table browser-structured` runs its cells on the [`structured`](#structured-payloads) payload at 1 KiB and 4 KiB, from the same session as the native [structured tables](#structured-payloads), and again on `records`, the same records as one string. The JSON lanes post the records as an array of objects, with the keys of a `records` line, and decode them with `JSON.parse`: their bodies take 973 bytes at 1 KiB and 4,042 at 4 KiB, twice what Protobuf takes (483 and 2,025). connect-web and gRPC-Web decode with protobuf-es and TrevRPC's lanes with the codecs `protoc-gen-trevrpc-js` generates, both in JavaScript. Thousands of messages per second, and each cell's share of what it carries on `records`; TrevRPC's lanes against the Go server, and Go's client over QUIC and connect-go's for reference:
+
+| Scenario, size, workers    | Go QUIC    | connect-go  | WebTransport | WebSocket   | connect-web | connect-web, HTTP/3 | gRPC-Web   | JSON       | JSON, HTTP/3 |
+| -------------------------- | ---------- | ----------- | ------------ | ----------- | ----------- | ------------------- | ---------- | ---------- | ------------ |
+| `unary`, 1 KiB, 1          | 6.6 (92%)  | 6.0 (97%)   | 2.6 (98%)    | 3.8 (97%)   | 0.9 (98%)   | 0.9 (97%)           | 0.9 (97%)  | 1.0 (101%) | 1.1 (99%)    |
+| `unary`, 1 KiB, 64         | 51 (88%)   | 23 (104%)   | 4.3 (98%)    | 5.0 (106%)  | 1.6 (103%)  | 1.6 (100%)          | 1.5 (103%) | 1.8 (98%)  | 1.9 (100%)   |
+| `unary`, 4 KiB, 1          | 4.3 (84%)  | 4.9 (96%)   | 2.1 (100%)   | 3.0 (95%)   | 0.8 (101%)  | 0.8 (98%)           | 0.8 (99%)  | 0.9 (99%)  | 0.9 (98%)    |
+| `unary`, 4 KiB, 64         | 32 (109%)  | 16.9 (106%) | 3.5 (101%)   | 3.8 (104%)  | 1.3 (104%)  | 1.3 (102%)          | 1.3 (105%) | 1.6 (103%) | 1.5 (101%)   |
+| `server-stream`, 1 KiB, 1  | 125 (73%)  | 53 (94%)    | 100 (104%)   | 93 (109%)   | 27 (83%)    | 39 (95%)            | 27 (81%)   | 35 (102%)  | 45 (98%)     |
+| `server-stream`, 1 KiB, 64 | 461 (118%) | 200 (133%)  | 153 (139%)   | 124 (123%)  | 52 (90%)    | 52 (136%)           | 53 (92%)   | 77 (105%)  | 37 (116%)    |
+| `server-stream`, 4 KiB, 1  | 45 (62%)   | 42 (110%)   | 48 (116%)    | 33 (116%)   | 19.7 (78%)  | 20 (92%)            | 19.6 (78%) | 21 (101%)  | 19.8 (105%)  |
+| `server-stream`, 4 KiB, 64 | 140 (115%) | 79 (141%)   | 60 (178%)    | 41 (122%)   | 25 (69%)    | 25 (158%)           | 25 (71%)   | 36 (106%)  | 15.5 (114%)  |
+| `client-stream`, 1 KiB, 1  | 54 (94%)   | 45 (88%)    | 28 (104%)    | 21 (108%)   |             |                     |            |            |              |
+| `client-stream`, 1 KiB, 64 | 236 (151%) | 70 (98%)    | 33 (101%)    | 26 (110%)   |             |                     |            |            |              |
+| `client-stream`, 4 KiB, 1  | 15.5 (73%) | 23 (72%)    | 11.0 (104%)  | 8.9 (109%)  |             |                     |            |            |              |
+| `client-stream`, 4 KiB, 64 | 67 (132%)  | 61 (102%)   | 12.4 (94%)   | 10.4 (112%) |             |                     |            |            |              |
+| `bidi`, 1 KiB, 1           | 8.6 (92%)  | 12.8 (88%)  | 6.8 (100%)   | 5.8 (98%)   |             |                     |            |            |              |
+| `bidi`, 1 KiB, 64          | 113 (98%)  | 58 (117%)   | 20 (101%)    | 10.2 (104%) |             |                     |            |            |              |
+| `bidi`, 4 KiB, 1           | 5.3 (85%)  | 8.7 (90%)   | 4.1 (95%)    | 4.0 (100%)  |             |                     |            |            |              |
+| `bidi`, 4 KiB, 64          | 54 (117%)  | 38 (119%)   | 10.4 (103%)  | 6.4 (102%)  |             |                     |            |            |              |
+
+- **JSON pulls ahead of connect-web.** With 64 streams, JSON over HTTP/2 streams 77k structured 1 KiB messages per second against connect-web's 52k and gRPC-Web's 53k, 1.5 times as many, and 36k 4 KiB ones against 25k, 1.4 times. On `records` its lead was 1.3 times at 1 KiB (73k against 58k), and at 4 KiB connect-web was slightly ahead (36k against 34k). Over HTTP/2, connect-web and gRPC-Web stream 69-92% of what they do on `records`, while JSON, which parses twice the bytes but in the browser's native code, streams 101-106%.
+- **HTTP/3 and unary calls.** Over HTTP/3 every fetch lane streams more structured messages than `records` with 64 streams, since the messages are smaller (connect-web 136-158%, JSON 114-116%), but they stay at 15-52k. Unary calls run 0.8-1.9k per second on every fetch lane whatever the payload (97-105% of `records`): `fetch` is the limit.
+- **TrevRPC leads on structured data.** WebTransport streams 153k structured 1 KiB messages per second with 64 streams, twice JSON's 77k, and 60k at 4 KiB, 1.7 times JSON's 36k; with one stream, 100k at 1 KiB against JSON's 35k. TrevRPC's lanes carry 104-178% of their `records` rate when downloading, since a structured message is half the bytes, and 94-112% of it on the calls only they can make, uploads and `bidi`.
 
 ### Compression in the browser
 
@@ -539,6 +629,51 @@ Thousands of messages per second over a 100 Mbit/s link with a 20 ms round trip 
 - **Constrained links.** On the 100 Mbit/s link, where bandwidth is the limit, every compressed mode multiplies throughput. TrevRPC's dictionary mode streams 1 KiB messages 43-80% faster than gRPC's and Connect's gzip and zstd, since its messages are 28-34% smaller. `bidi` reaches the round-trip limit (64 workers per 20 ms) once compressed, whatever the method.
 - **`client-stream` with `stream` compression.** Clients compress requests [optimistically](Protocol-and-Wire-Format.md#optimistic-stream-compression), without waiting for the server's answer, so a burst upload compresses from its third message, and the scenario's single response, the concatenation of every request, is compressed [without a dictionary](Compression.md#compression-without-a-dictionary). On the 100 Mbit/s link that takes the `stream` mode from 5.6k to 22.6k 1 KiB messages per second, past gRPC's zstd (17.5k) and within about 10% of a trained dictionary.
 - **Baseline memory.** The baseline's gRPC zstd uses a shared, bounded encoder and decoder: `mostynb/go-grpc-compression`'s own, with klauspost's default 8 MiB window and decoders returned to their pool only through finalizers, grew the gRPC server past 1 GB per cell.
+
+### Structured payloads, compressed
+
+The tables above compress `records`, log records as JSON text, where every message repeats the keys. `--table structured-compression` compresses the same records as typed fields, the [`structured`](#structured-payloads) payload, where Protobuf has already replaced the keys with one-byte tags. Its dictionary is trained the same way, on encoded `structured` messages. The `stream-zstd` mode is `stream` without [field compression](Compression.md#field-compression), which `stream` adds where both peers implement it (the Go, Rust, Python and Erlang clients); the Swift client has none, so it does not run `stream-zstd`. These cells come from the same session as the [structured tables](#structured-payloads).
+
+Wire bytes per message, `bidi` with 64 workers:
+
+| Runtime, size      | `none` | `gzip` | `zstd` | `dictionary` | `stream` | `stream-zstd` | `stream-dictionary` |
+| ------------------ | ------ | ------ | ------ | ------------ | -------- | ------------- | ------------------- |
+| Go QUIC, 1 KiB     | 1,013  |        |        | 513          | 430      | 568           | 402                 |
+| Rust QUIC, 1 KiB   | 1,040  |        |        | 541          | 455      | 595           | 428                 |
+| Python QUIC, 1 KiB | 1,017  |        |        | 510          | 424      | 560           | 393                 |
+| gRPC, 1 KiB        | 1,005  | 809    | 809    |              |          |               |                     |
+| Connect, 1 KiB     | 1,040  | 831    | 832    |              |          |               |                     |
+| Go QUIC, 4 KiB     | 4,160  |        |        | 1,920        | 1,471    | 1,984         | 1,495               |
+| Rust QUIC, 4 KiB   | 4,195  |        |        | 1,943        | 1,495    | 2,005         | 1,517               |
+| Python QUIC, 4 KiB | 4,199  |        |        | 1,917        | 1,467    | 1,988         | 1,524               |
+| gRPC, 4 KiB        | 4,097  | 2,248  | 2,366  |              |          |               |                     |
+| Connect, 4 KiB     | 4,152  | 2,282  | 2,391  |              |          |               |                     |
+
+Thousands of messages per second over loopback, 1 KiB, 64 workers:
+
+| Runtime, scenario          | `none` | `gzip` | `zstd` | `dictionary` | `stream` | `stream-zstd` | `stream-dictionary` |
+| -------------------------- | ------ | ------ | ------ | ------------ | -------- | ------------- | ------------------- |
+| gRPC, `bidi`               | 210    | 65     | 95     |              |          |               |                     |
+| Connect, `bidi`            | 58     | 46     | 51     |              |          |               |                     |
+| Go QUIC, `bidi`            | 112    |        |        | 96           | 63       | 73            | 63                  |
+| Rust QUIC, `bidi`          | 134    |        |        | 106          | 78       | 86            | 73                  |
+| Erlang QUIC, `bidi`        | 43     |        |        | 38           | 17.8     | 33            | 17.9                |
+| Python QUIC, `bidi`        | 4.7    |        |        | 4.6          | 1.9      | 4.2           | 1.9                 |
+| Swift QUIC, `bidi`         | 86     |        |        | 79           | 52       |               | 52                  |
+| Go QMux, `bidi`            | 151    |        |        | 114          | 71       | 83            | 71                  |
+| Rust QMux, `bidi`          | 181    |        |        | 139          | 90       | 101           | 83                  |
+| Erlang QMux, `bidi`        | 42     |        |        | 35           | 17.1     | 31            | 17.4                |
+| Python QMux, `bidi`        | 5.8    |        |        | 5.2          | 2.1      | 4.8           | 2.1                 |
+| Swift QMux, `bidi`         | 133    |        |        | 109          | 62       |               | 62                  |
+| Rust QUIC, `unary`         | 100    |        |        | 82           | 77       | 77            | 82                  |
+| gRPC, `unary`              | 74     | 50     | 67     |              |          |               |                     |
+| Rust QUIC, `client-stream` | 628    |        |        | 480          | 394      | 398           | 425                 |
+| Rust QMux, `client-stream` | 742    |        |        | 509          | 421      | 422           | 459                 |
+| gRPC, `client-stream`      | 388    | 138    | 177    |              |          |               |                     |
+
+- **Size.** Protobuf alone brings a 1 KiB message to half its size as text, so there is less left to compress: gRPC's and Connect's gzip and zstd take 80% of the uncompressed bytes at 1 KiB and 55-58% at 4 KiB, against 42-44% and 27-28% on `records`. TrevRPC's modes take 39-57% at 1 KiB and 35-48% at 4 KiB.
+- **Field compression.** It does most here, where each field of a record is a value of its own: the `stream` mode carries 24-26% fewer bytes than `stream-zstd`, the same stream compression without it (430 bytes per round trip against 568 at 1 KiB, 1,471 against 1,984 at 4 KiB), and, without a dictionary to train or deploy, fewer than a trained dictionary (513 and 1,920). Starting the stream from the dictionary saves 7% more at 1 KiB and nothing at 4 KiB.
+- **CPU.** Over loopback the bytes field compression saves cost throughput: Go's and Rust's `bidi` round trips run 9-15% slower with it than with `stream-zstd`, Erlang's 45-46% and Python's 55-56%. A trained dictionary costs Go and Rust 14-25% of their round trips, against 55% for gRPC's zstd and 69% for its gzip, each next to its own table's uncompressed run (210k for gRPC; against the [structured table](#structured-payloads)'s 172k it would be about 45% and 62%).
 
 ## Lossy links
 

@@ -469,6 +469,33 @@ TABLES: dict[str, Table] = {
         },
         compression,
     ),
+    # The structured payload, which makes each codec encode and decode typed fields, on the
+    # comparison table's cells; 64 and 256 bytes are both one record, so 1 KiB (5) and 4 KiB (21).
+    "structured": Table(
+        "Structured payloads: encoding cost",
+        {
+            **LOOPBACK,
+            "payload": "structured",
+            "scenarios": ["unary", "server-stream", "client-stream", "bidi"],
+            "sizes": [1024, 4096],
+            "concurrency": [1, 64],
+        },
+        comparison,
+    ),
+    "structured-compression": Table(
+        "Compression of structured payloads",
+        {
+            **LOOPBACK,
+            "payload": "structured",
+            "compressions": ALL_COMPRESSIONS,
+            "scenarios": ["unary", "client-stream", "bidi"],
+            "sizes": [1024, 4096],
+            "concurrency": [64],
+        },
+        # Every client's cells, since each runtime's field compression (stream against
+        # stream-zstd) is what the structured payload's fields show.
+        own_server_go_or_trevrpc,
+    ),
     "link": Table(
         "Compression over a 100 Mbit/s link with a 20 ms round trip",
         {
@@ -527,6 +554,19 @@ TABLES: dict[str, Table] = {
             "concurrency": [64],
         },
         browser_compression,
+    ),
+    # The browser table's lanes on the structured payload, where the JSON lanes decode objects
+    # and connect-web decodes Protobuf in JavaScript.
+    "browser-structured": Table(
+        "Browsers with structured payloads",
+        {
+            **LOOPBACK,
+            "payload": "structured",
+            "scenarios": ["unary", "server-stream", "client-stream", "bidi"],
+            "sizes": [1024, 4096],
+            "concurrency": [1, 64],
+        },
+        browser,
     ),
     "browser-lossy": Table(
         "Browsers on a lossy link",
