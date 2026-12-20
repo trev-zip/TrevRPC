@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
 )
 
@@ -172,6 +173,17 @@ func pending(done chan error) bool {
 	}
 }
 
+// awaitEarlyCalls waits until server has served the early-data call and
+// holds the call of the other method, both sent early on a connection whose
+// relay holds back the server's answer: they reach the server as 0-RTT
+// packets however late the client sends them.
+func awaitEarlyCalls(t *testing.T, server *earlyServer, held *atomic.Int32) {
+	t.Helper()
+	eventually(t, "the server serving the early-data call and holding the call sent early", func() bool {
+		return server.safeEarly.Load() == 1 && held.Load() == 1
+	})
+}
+
 // countHeldCalls counts the calls the server starts holding until the
 // handshake of their connection completes, for the length of the test.
 func countHeldCalls(t *testing.T) *atomic.Int32 {
@@ -189,8 +201,8 @@ func TestEarlyDataRunsOnlyOptedInCallsBeforeTheHandshake(t *testing.T) {
 	tlsConfig := earlyClientTLS(pki)
 	primeSession(t, server, tlsConfig)
 
-	// The relay holds back the packets that complete the client's handshake
-	// until the test releases them.
+	// The relay holds back the server's answer, and then the packets that
+	// complete the client's handshake, until the test lets them through.
 	relay := startQUICRelay(t, server.listener.Addr())
 	channel := dialEarly(t, relay.addr(), tlsConfig)
 	if channelEarly(t, channel) == nil {
@@ -207,8 +219,9 @@ func TestEarlyDataRunsOnlyOptedInCallsBeforeTheHandshake(t *testing.T) {
 	honest := goCallEarly(channel, earlyUnsafeMethod)
 
 	// The early-data call is served while the handshake is held back.
+	awaitEarlyCalls(t, server, held)
+	relay.answer()
 	awaitCall(t, "the early-data call", safe)
-	eventually(t, "the server holding the call sent early", func() bool { return held.Load() == 1 })
 	if !pending(lying) || !pending(honest) || server.unsafe.Load() != 0 {
 		t.Fatal("the other method ran before the handshake completed")
 	}
@@ -250,8 +263,9 @@ func TestEarlyDataReplayRunsNoOtherCall(t *testing.T) {
 	channel := dialEarly(t, relay.addr(), tlsConfig)
 	safe := goCallEarly(channel, earlySafeMethod, WithEarlyData())
 	lying := goCallEarly(channel, earlyUnsafeMethod, WithEarlyData())
+	awaitEarlyCalls(t, server, held)
+	relay.answer()
 	awaitCall(t, "the early-data call", safe)
-	eventually(t, "the server holding the call sent early", func() bool { return held.Load() == 1 })
 	relay.release()
 	awaitCall(t, "the call sent early", lying)
 	if got := server.unsafe.Load(); got != 1 {
@@ -337,7 +351,11 @@ func TestEarlyDataRejectedSendsCallsAgain(t *testing.T) {
 	tlsConfig := earlyClientTLS(pki)
 	primeSession(t, server, tlsConfig)
 
-	channel := dialEarly(t, refusing.listener.Addr().String(), tlsConfig)
+	// The relay holds back the server's answer until the client sent a call
+	// early.
+	relay := startQUICRelay(t, refusing.listener.Addr())
+	relay.release()
+	channel := dialEarly(t, relay.addr(), tlsConfig)
 	early := channelEarly(t, channel)
 	if early == nil {
 		t.Fatal("the resumed connection holds no 0-RTT keys")
@@ -347,6 +365,8 @@ func TestEarlyDataRejectedSendsCallsAgain(t *testing.T) {
 		wg.Go(func() { callEarly(t, channel, earlySafeMethod, WithEarlyData()) })
 	}
 	wg.Go(func() { callEarly(t, channel, earlyUnsafeMethod) })
+	eventually(t, "a call sent early", relay.sentZeroRTT)
+	relay.answer()
 	wg.Wait()
 	if !early.rejected {
 		t.Fatal("the server accepted 0-RTT")
@@ -365,19 +385,68 @@ func TestEarlyDataRejectedSendsCallsAgain(t *testing.T) {
 	callEarly(t, channel, earlyUnsafeMethod)
 }
 
-// quicRelay forwards the datagrams of one QUIC client to a server. It holds
-// back the client's datagrams that carry Handshake or 1-RTT packets, which
-// complete its handshake, until release, and records the others, its Initial
-// and 0-RTT packets, which an attacker can replay.
+// The server can reject 0-RTT before the dialing goroutine looks at the
+// connection, when the goroutine runs late: the channel still switches the
+// connection over to the streams of its handshake.
+func TestEarlyDataRejectedBeforeTheChannelUsesTheConnection(t *testing.T) {
+	pki := newTestPKI(t)
+	key := newTicketKey(t)
+	server := startEarlyServer(t, pki, key, true)
+	refusing := startEarlyServer(t, pki, key, false)
+	tlsConfig := earlyClientTLS(pki)
+	primeSession(t, server, tlsConfig)
+
+	// The hook holds the dialing goroutine until the handshake completes,
+	// and records that the connection was dialed with 0-RTT keys, which the
+	// server then rejected: the race the channel has to handle.
+	var sentEarly, rejected atomic.Bool
+	testHookQUICDialed = func(conn *quic.Conn) {
+		sentEarly.Store(pendingHandshake(conn) != nil)
+		rejected.Store(waitForHandshake(conn) && !conn.ConnectionState().Used0RTT)
+	}
+	t.Cleanup(func() { testHookQUICDialed = nil })
+	channel := dialEarly(t, refusing.listener.Addr().String(), tlsConfig)
+	if !sentEarly.Load() {
+		t.Fatal("the connection completed its handshake before the dial returned, without 0-RTT keys")
+	}
+	if !rejected.Load() {
+		t.Fatal("the server did not reject 0-RTT")
+	}
+	if channelEarly(t, channel) != nil {
+		t.Fatal("the connection holds 0-RTT keys after its handshake completed")
+	}
+	callEarly(t, channel, earlySafeMethod, WithEarlyData())
+	callEarly(t, channel, earlyUnsafeMethod)
+	if got := refusing.safeEarly.Load() + refusing.unsafeEarly.Load(); got != 0 {
+		t.Errorf("%d calls ran from early data the server rejected", got)
+	}
+}
+
+// quicRelay forwards the datagrams between one QUIC client and a server. It
+// holds back everything the server sends until answer, and the client's
+// datagrams that carry Handshake or 1-RTT packets, which complete its
+// handshake, until release. It records the client's other datagrams, its
+// Initial and 0-RTT packets, which an attacker can replay.
+//
+// Until the server's answer arrives, the client has neither 1-RTT keys nor
+// the connection ID the server chose, so it sends every call as a 0-RTT
+// packet to the connection ID of its Initial, however late it sends it: with
+// 1-RTT keys it would send calls in 1-RTT packets, which the relay holds, and
+// a replica does not know the server's connection ID.
 type quicRelay struct {
 	conn     *net.UDPConn
 	upstream *net.UDPConn
 
-	mu       sync.Mutex
-	client   *net.UDPAddr
-	early    [][]byte
-	held     [][]byte
+	mu     sync.Mutex
+	client *net.UDPAddr
+	early  [][]byte
+	held   [][]byte
+	// answers are the server's datagrams held back until answer.
+	answers  [][]byte
+	answered bool
 	released bool
+	// sentEarly says the client sent a 0-RTT packet.
+	sentEarly bool
 }
 
 func startQUICRelay(t *testing.T, server net.Addr) *quicRelay {
@@ -402,8 +471,27 @@ func startQUICRelay(t *testing.T, server net.Addr) *quicRelay {
 
 func (r *quicRelay) addr() string { return r.conn.LocalAddr().String() }
 
-// release forwards the datagrams held back so far, and every later one at
-// once.
+// answer forwards the server's datagrams held back so far, and every later
+// one at once.
+func (r *quicRelay) answer() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.answered = true
+	for _, datagram := range r.answers {
+		_, _ = r.conn.WriteToUDP(datagram, r.client)
+	}
+	r.answers = nil
+}
+
+// sentZeroRTT reports whether the client has sent a 0-RTT packet.
+func (r *quicRelay) sentZeroRTT() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.sentEarly
+}
+
+// release forwards the client's datagrams held back so far, and every later
+// one at once.
 func (r *quicRelay) release() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -424,7 +512,8 @@ func (r *quicRelay) forwardFromClient() {
 		datagram := bytes.Clone(buffer[:n])
 		r.mu.Lock()
 		r.client = client
-		advances := advancesHandshake(datagram)
+		advances, zeroRTT := readClientDatagram(datagram)
+		r.sentEarly = r.sentEarly || zeroRTT
 		if !advances {
 			r.early = append(r.early, datagram)
 		} else if !r.released {
@@ -445,11 +534,14 @@ func (r *quicRelay) forwardToClient() {
 			return
 		}
 		r.mu.Lock()
-		client := r.client
-		r.mu.Unlock()
-		if client != nil {
-			_, _ = r.conn.WriteToUDP(buffer[:n], client)
+		// The server answers only a client that sent it something, so the
+		// client's address is known.
+		if !r.answered {
+			r.answers = append(r.answers, bytes.Clone(buffer[:n]))
+		} else {
+			_, _ = r.conn.WriteToUDP(buffer[:n], r.client)
 		}
+		r.mu.Unlock()
 	}
 }
 
@@ -483,48 +575,52 @@ func (r *quicRelay) replay(t *testing.T, server net.Addr) {
 	}
 }
 
-// advancesHandshake reports whether a client datagram carries a Handshake or
-// 1-RTT packet: the client's Finished, or what it sends once it has sent it.
-// It reads the long headers of QUIC version 1 to find coalesced packets.
-func advancesHandshake(datagram []byte) bool {
+// readClientDatagram reports whether a client datagram carries a Handshake
+// or 1-RTT packet, the client's Finished or what it sends once it has sent
+// it, and whether it carries a 0-RTT packet. It reads the long headers of
+// QUIC version 1 to find coalesced packets.
+func readClientDatagram(datagram []byte) (advances, zeroRTT bool) {
 	for len(datagram) > 0 && !allZero(datagram) {
 		if datagram[0]&0x80 == 0 {
-			return true // a short header: 1-RTT
+			return true, zeroRTT // a short header, 1-RTT, runs to the end
 		}
 		packetType := (datagram[0] >> 4) & 0x3
-		if packetType == 2 {
-			return true // Handshake
+		switch packetType {
+		case 1:
+			zeroRTT = true
+		case 2:
+			advances = true // Handshake
 		}
 		i := 5
 		if len(datagram) <= i {
-			return false
+			return advances, zeroRTT
 		}
 		i += 1 + int(datagram[i]) // destination connection ID
 		if len(datagram) <= i {
-			return false
+			return advances, zeroRTT
 		}
 		i += 1 + int(datagram[i]) // source connection ID
 		if len(datagram) <= i {
-			return false
+			return advances, zeroRTT
 		}
 		if packetType == 0 { // Initial: the token
 			tokenLen, n, err := quicvarint.Parse(datagram[i:])
 			if err != nil {
-				return false
+				return advances, zeroRTT
 			}
 			i += n + int(tokenLen)
 		}
 		length, n, err := quicvarint.Parse(datagram[i:])
 		if err != nil {
-			return false
+			return advances, zeroRTT
 		}
 		i += n + int(length)
 		if i > len(datagram) {
-			return false
+			return advances, zeroRTT
 		}
 		datagram = datagram[i:]
 	}
-	return false
+	return advances, zeroRTT
 }
 
 func allZero(data []byte) bool {

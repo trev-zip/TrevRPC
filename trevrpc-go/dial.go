@@ -220,6 +220,9 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 		}
 		return nil, Unavailable("transport unavailable: " + err.Error())
 	}
+	if testHookQUICDialed != nil {
+		testHookQUICDialed(conn)
+	}
 	client := newStreamClient(connOpener{conn}, c.maxFrameSize)
 	// Each connection negotiates its dictionaries afresh.
 	client.compression = newClientCompression(c.compression)
@@ -230,12 +233,26 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 	client.datagrams = newDatagramMux(conn, 0, false, 0)
 	setDatagrams := func() { client.datagrams.noDatagrams = !conn.ConnectionState().SupportsDatagrams.Remote }
 	var early *earlyHandshake
-	if c.earlyData && pendingHandshake(conn) != nil {
+	switch {
+	case c.earlyData && pendingHandshake(conn) != nil:
 		// The connection resumed a session and holds 0-RTT keys. Calls with
 		// a flow, the only ones that read whether the server takes
 		// datagrams, wait until the handshake settles.
 		early = newEarlyHandshake(conn, setDatagrams)
-	} else {
+	case c.earlyData && !conn.ConnectionState().Used0RTT:
+		// The handshake completed before this goroutine looked, and the
+		// server may have rejected 0-RTT, which leaves the connection
+		// without streams until it switches over. The switch returns at
+		// once, and changes nothing when the connection sent no early data.
+		if _, err := conn.NextConnection(ctx); err != nil {
+			_ = conn.CloseWithError(0, "")
+			if ctx.Err() != nil {
+				return nil, statusFromContextError(ctx.Err())
+			}
+			return nil, Unavailable("transport unavailable: " + err.Error())
+		}
+		setDatagrams()
+	default:
 		setDatagrams()
 	}
 	return &streamGeneration{
@@ -255,6 +272,10 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 		early: early,
 	}, nil
 }
+
+// testHookQUICDialed, when set by a test, runs once Connect has dialed a QUIC
+// connection, before it looks at the connection's handshake.
+var testHookQUICDialed func(*quic.Conn)
 
 // streamGeneration is one connection owned by a Channel. Every transport
 // carries RPCs on one bidirectional stream each, so only opening streams and
