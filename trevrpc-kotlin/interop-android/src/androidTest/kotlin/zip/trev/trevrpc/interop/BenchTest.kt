@@ -1,6 +1,8 @@
 package zip.trev.trevrpc.interop
 
 import android.os.Bundle
+import android.system.Os
+import android.system.OsConstants
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -24,6 +26,7 @@ import zip.trev.trevrpc.cronet.CronetTransportOptions
 import zip.trev.trevrpc.cronet.addTrevRpcQuicHint
 import zip.trev.trevrpc.interop.bench.BenchConfig
 import zip.trev.trevrpc.interop.bench.BenchException
+import zip.trev.trevrpc.interop.bench.ProcSelfReader
 import zip.trev.trevrpc.interop.bench.SystemBenchClock
 import zip.trev.trevrpc.interop.bench.calls
 import zip.trev.trevrpc.interop.bench.measure
@@ -99,7 +102,13 @@ class BenchTest {
                                     this,
                                     clock,
                                 ) { message -> validationBench.calls(config.validation, message) }
-                            measure(config, workloads, clock)
+                            // What the app's process uses, which the host cannot read on the device.
+                            val usage =
+                                ProcSelfReader(
+                                    Os.sysconf(OsConstants._SC_CLK_TCK),
+                                    Os.sysconf(OsConstants._SC_PAGESIZE),
+                                )
+                            measure(config, workloads, clock, usage)
                         }
                     summarize(config, measured, clock.unixMicros(measured.window.start))
                 }

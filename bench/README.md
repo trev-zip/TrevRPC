@@ -378,12 +378,30 @@ outside their processes, so that no client and no baseline has to measure itself
   windows of 10 to 20 s that is well under 1%; the flake check's windows of 0.2 s give coarse
   figures only. Each sample costs the runner about 0.4 ms of CPU time, so it keeps less than
   half a percent of a core busy.
-- The browser lanes' client is `trevrpc-interop-browser`'s whole tree: Node, which runs
-  Playwright and serves the page, and the Chromium it launches for each cell, with its browser,
-  renderer, network service and GPU processes. So their client figures are what the browser
-  costs, not only the page's JavaScript.
-- The Android client's records have no `client_usage`: it runs in its emulator, whose CPU time
-  holds the guest system's and QEMU's too. Its `server_usage` is measured as any other.
+- Each sample also reads every process's command line (`/proc/PID/cmdline`) for its role. A
+  Chromium process has the role of its `--type`: `renderer` (the page's JavaScript, Blink and the
+  zstd WebAssembly codec), `gpu`, `zygote`, `network` for the network service (QUIC, TLS and
+  HTTP/3 for WebTransport and fetch, and TCP for the WebSocket and HTTP/2 lanes) and `utility`
+  for its other utility processes. A Firefox content process has the role of its type, `renderer`
+  for a tab and `network` for the socket process. Either's main process is `browser`, Chromium's
+  crash handler `crashpad`, and every other process `driver`. A process changes roles when it
+  runs another program, or when a Chromium zygote's child renames itself after the fork; what it
+  used before stays with the role it had.
+- A browser lane's `client_usage` counts the browser's processes only, without its driver: Node,
+  which runs Playwright and serves the page, and is test harness, not what the browser costs an
+  application. Its `processes` holds what each role used, the driver's included, each with the
+  same fields as `client_usage`. Native clients have no `processes`: their whole tree is the
+  client. A browser's figures are still what the browser costs, not only the page's JavaScript,
+  and they include Chromium's own memory, of hundreds of megabytes.
+- The Android client runs on its phone or emulator, where the host cannot tell its CPU time from
+  the emulator's and the guest system's, so it measures itself and reports `client_usage` in its
+  result, with the same fields, which `run.py` keeps. `BenchTest` reads `/proc/self/stat` at the
+  start and at the end of the window and `/proc/self/status` after the run: the app's process,
+  Cronet's network threads included, but not what the system does for it, such as binder calls
+  or the kernel's network stack outside the app's system calls. On a phone, CPU time per message
+  is what a call costs in battery. On an emulator it is the guest's virtual CPU time, which a busy
+  host skews, so it compares cells on one host, not with the native clients. Its `server_usage`
+  is measured as any other.
 - With `--remote`, the server runs elsewhere, so the records have no `server_usage`. The
   early-data relay of `--early-hold` runs in the runner, and counts for neither.
 - The Python and Swift baselines call the Go baseline's server, so their `server_usage` is that
@@ -752,7 +770,8 @@ for the whole run.
   `client-stream`, `bidi`, `paced`, `burst-stream`, `validation-unary` and
   `validation-client-stream` over one connection with the `repeat` payload, or the four Echo
   scenarios with the `structured` one, and no compression,
-  refuses other cells with exit status 2, and reports no `wire_B/msg`.
+  refuses other cells with exit status 2, and reports no `wire_B/msg`. It reports its own
+  `client_usage` (see [CPU and memory](#cpu-and-memory)).
 - `--size` (default 64) is the length of `EchoRequest.message` in bytes, or for
   `structured` how much records text its records fit in.
 - `--concurrency` (default 1) is the number of workers, each with exactly one

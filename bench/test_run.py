@@ -1674,6 +1674,29 @@ class UsageTest(unittest.TestCase):
         self.assertNotIn("server_usage", client_only.record)
         self.assertIsNone(client_only.server_us_per_msg)
 
+    def test_a_client_that_measures_itself_keeps_its_usage(self) -> None:
+        reported = {"user_s": 0.5, "system_s": 0.25, "cores": 0.375, "cpu_us_per_msg": 7500.0,
+                    "rss_bytes": 1 << 20, "peak_rss_bytes": 2 << 20}  # fmt: skip
+        result = run.parse_result(
+            "android", "go", json.dumps({**RESULT, **WINDOW_START, "client_usage": reported})
+        )
+        self.assertEqual(7500.0, result.client_us_per_msg)
+
+        # The runner measured the server only, as it does for the Android client.
+        measured = run.with_usage(result, WindowSampler(None, SERVER_USAGE), 2)
+
+        self.assertEqual(reported, measured.record["client_usage"])
+        self.assertIn("server_usage", measured.record)
+        # wire_B/msg, payload_B, client_us/msg, server_us/msg
+        row = run.summary([measured]).splitlines()[1].split()
+        self.assertEqual(["-", "-", "7500", "2000"], row[18:22])
+
+    def test_a_reported_usage_must_be_valid(self) -> None:
+        for reported in ["fast", {"user_s": 1}, {"user_s": 1, "system_s": 0, "cores": "1"}]:
+            with self.subTest(reported=reported), self.assertRaises(ValueError):
+                record = {**RESULT, "client_usage": reported}
+                _ = run.parse_result("android", "go", json.dumps(record))
+
     def test_a_window_without_messages_has_no_cpu_time_per_message(self) -> None:
         record = {**RESULT, "ops": 0, "msgs": 0, "ops_per_sec": 0, "msgs_per_sec": 0,
                   **WINDOW_START}  # fmt: skip

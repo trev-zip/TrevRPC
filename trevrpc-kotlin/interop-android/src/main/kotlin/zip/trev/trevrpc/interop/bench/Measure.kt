@@ -2,6 +2,7 @@ package zip.trev.trevrpc.interop.bench
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
@@ -237,33 +238,56 @@ class OperationLoop(
     }
 }
 
-/** The window and what every worker measured in it. */
+/**
+ * The window and what every worker measured in it, and what the app's process used in it, when
+ * [measure] was given a [UsageReader] and every reading succeeded.
+ */
 class Measured(
     val window: Window,
     val tallies: List<Tally>,
+    val usage: UsageWindow? = null,
 )
 
 /**
  * Runs one worker per workload for [BenchConfig.warmupSeconds], then for the measured window of
  * [BenchConfig.durationSeconds]. Workers still running [GRACE] after the window are cancelled.
- * An exception other than a failed operation fails the run.
+ * An exception other than a failed operation fails the run. With [usage], it reads what the app's
+ * process had used at the start and at the end of the window, and once the workers are done, for
+ * its peak resident set over the run.
  */
 suspend fun measure(
     config: BenchConfig,
     workloads: List<Workload>,
     clock: BenchClock,
+    usage: UsageReader? = null,
 ): Measured =
     coroutineScope {
         val start = clock.nanoTime() + (config.warmupSeconds * 1e9).roundToLong()
         val window = Window(start, start + (config.durationSeconds * 1e9).roundToLong(), config.timelineMillis)
         val tallies = workloads.map { Tally(window) }
         val workers = workloads.mapIndexed { index, workload -> launch { workload.work(tallies[index], window) } }
+        val readings =
+            usage?.let { reader ->
+                reader to
+                    async {
+                        clock.sleepUntil(window.start)
+                        val first = reader.read()
+                        clock.sleepUntil(window.end)
+                        first to reader.read()
+                    }
+            }
         val graceEnd = window.end + GRACE.inWholeNanoseconds
         if (withTimeoutOrNull((graceEnd - clock.nanoTime()).coerceAtLeast(0).nanoseconds) { workers.joinAll() } == null) {
             workers.forEach { it.cancel() }
             workers.joinAll()
         }
-        Measured(window, tallies)
+        val used =
+            readings?.let { (reader, pending) ->
+                val (first, last) = pending.await()
+                val after = reader.read()
+                if (first != null && last != null && after != null) UsageWindow(first, last, after, reader.ticksPerSecond) else null
+            }
+        Measured(window, tallies, used)
     }
 
 /** The nearest-rank percentile [p] of sorted nanosecond latencies, in microseconds. */
@@ -280,7 +304,9 @@ fun percentileMicros(
  * started at [startUnixMicros] by the wall clock, which the line and its timeline carry: the runner
  * measures what the server used in the window from it. Throws [BenchException] when no
  * operation finished inside the window and no message moved there. Without an operation that
- * finished inside, `ops` is 0 and the line has no `latency_us`.
+ * finished inside, `ops` is 0 and the line has no `latency_us`. With [Measured.usage] the line
+ * says what the app's process used in the window, as `client_usage` (see [clientUsage]): the host
+ * cannot measure a client that runs on a device.
  */
 fun summarize(
     config: BenchConfig,
@@ -364,6 +390,7 @@ fun summarize(
                 .put("msgs", timeline),
         )
     }
+    measured.usage?.let { json.put("client_usage", clientUsage(it, seconds, messages)) }
     return json.toString()
 }
 

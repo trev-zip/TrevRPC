@@ -30,6 +30,8 @@ and no compression, and refuses other cells with exit status 2. The payload is `
 `structured` (log records as typed fields) in unary, server-stream, client-stream and bidi, whose
 requests and responses carry it; the `records` payload, which is for compression, is refused. It
 reports `payload_bytes`, but no `wire_bytes_per_msg`: Cronet exposes no connection byte counts.
+It reports what the app's process used in the window as `client_usage`, from `/proc/self`, since
+the host cannot measure it.
 With `--client-validation on`, the validation scenarios check each request against its rules with
 protovalidate-javalite before sending it, as an app with client-side validation does.
 

@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import override
+from typing import cast, override
 
 import usage
 
@@ -32,9 +32,10 @@ class FakeProc:
         peak: int | None = None,
         start: int = 1,
         comm: str = "worker",
+        argv: list[str] | None = None,
     ) -> None:
-        """Writes a process's stat, with CPU times in seconds and sizes in bytes, and its status
-        with its VmHWM, if any."""
+        """Writes a process's stat, with CPU times in seconds and sizes in bytes, its status with
+        its VmHWM, if any, and its command line, by default a native client's."""
         directory = self.root / str(pid)
         directory.mkdir(exist_ok=True)
         ticks, page = self.proc.ticks, self.proc.page
@@ -45,11 +46,22 @@ class FakeProc:
         _ = (directory / "stat").write_text(f"{pid} ({comm}) {' '.join(map(str, fields))}\n")
         status = "Name:\tworker\n" + ("" if peak is None else f"VmHWM:\t{peak // 1024} kB\n")
         _ = (directory / "status").write_text(status)
+        command = argv if argv is not None else ["/bin/trevrpc-interop-go", "bench"]
+        _ = (directory / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in command))
 
     def end(self, pid: int) -> None:
-        for name in ("stat", "status"):
+        for name in ("stat", "status", "cmdline"):
             (self.root / str(pid) / name).unlink()
         (self.root / str(pid)).rmdir()
+
+
+# The command lines of a Chromium browser lane's processes, as Playwright starts them.
+NODE = ["/nix/store/x-nodejs/bin/node", "/nix/store/x-trevrpc-js/interop-browser/bench-cli.js"]
+CHROME = "/nix/store/x-playwright-browsers/chromium-1200/chrome-linux/chrome"
+BROWSER = [CHROME, "--disable-field-trial-config", "--headless", "--remote-debugging-pipe"]
+RENDERER = [CHROME, "--type=renderer", "--enable-crash-reporter", "--lang=en-US"]
+NETWORK = [CHROME, "--type=utility", "--utility-sub-type=network.mojom.NetworkService"]
+GPU = [CHROME, "--type=gpu-process", "--headless"]
 
 
 class Clock:
@@ -100,6 +112,43 @@ class ProcTest(unittest.TestCase):
         self.assertEqual(os.getppid(), stat.ppid)
         self.assertGreater(stat.rss, 0)
         self.assertGreater(proc.peak_rss(os.getpid()) or 0, 0)
+
+
+class RoleTest(unittest.TestCase):
+    def test_names_a_browsers_processes_by_what_they_do(self) -> None:
+        cases: list[tuple[list[str], str]] = [
+            (BROWSER, "browser"),
+            (RENDERER, "renderer"),
+            (NETWORK, "network"),
+            ([CHROME, "--type=utility", "--utility-sub-type=storage.mojom.StorageService"],
+             "utility"),
+            (GPU, "gpu"),
+            ([CHROME, "--type=zygote", "--no-zygote-sandbox"], "zygote"),
+            (["/x/chrome_crashpad_handler", "--database=/tmp/crash"], "crashpad"),
+            (["/x/chrome-headless-shell", "--headless"], "browser"),
+            (["/x/firefox/firefox", "-no-remote", "-headless"], "browser"),
+            (["/x/firefox/firefox", "-contentproc", "-isForBrowser", "{uuid}", "123", "tab"],
+             "renderer"),
+            (["/x/firefox/firefox", "-contentproc", "{uuid}", "123", "socket"], "network"),
+            (["/x/firefox/firefox", "-contentproc", "{uuid}", "123", "rdd"], "rdd"),
+            (NODE, usage.DRIVER),
+            (["/bin/trevrpc-interop-go", "bench", "--scenario", "unary"], usage.DRIVER),
+            ([], usage.DRIVER),
+        ]  # fmt: skip
+        for argv, expected in cases:
+            with self.subTest(argv=argv):
+                self.assertEqual(expected, usage.role(argv))
+
+    def test_reads_a_command_line_that_its_process_rewrote_into_one_string(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fake = FakeProc(Path(directory))
+            fake.set(7, 1)
+            _ = (Path(directory) / "7" / "cmdline").write_bytes(" ".join(RENDERER).encode())
+
+            argv = fake.proc.cmdline(7)
+
+        self.assertEqual(RENDERER, argv)
+        self.assertEqual("renderer", usage.role(argv or []))
 
 
 class SamplerTest(unittest.TestCase):
@@ -220,6 +269,114 @@ class SamplerTest(unittest.TestCase):
             self.at(1002)
 
         self.assertEqual([2.0, 3.0, 3.0, 3.0], [s.user for s in self.client_samples()])
+
+    def test_a_browser_lane_counts_the_browsers_processes_by_role(self) -> None:
+        fake = self.fake
+        mib = 1 << 20
+
+        def run(at: float, scale: float) -> None:
+            fake.set(20, 1, user=1 * scale, rss=50 * mib, peak=60 * mib, argv=NODE)
+            fake.set(21, 20, user=0.5 * scale, rss=200 * mib, peak=300 * mib, argv=BROWSER)
+            fake.set(22, 21, user=2 * scale, system=1 * scale, rss=100 * mib, peak=150 * mib,
+                     argv=RENDERER)  # fmt: skip
+            fake.set(23, 21, user=1 * scale, system=2 * scale, rss=20 * mib, peak=40 * mib,
+                     argv=NETWORK)  # fmt: skip
+            fake.set(24, 21, user=0.1 * scale, rss=10 * mib, peak=20 * mib, argv=GPU)
+            self.at(at)
+
+        with self.sampler:
+            fake.set(20, 1, argv=NODE)
+            self.sampler.watch(20)
+            run(1001, 1)
+            run(1002, 2)
+
+        client, _ = self.sampler.window(1001, 1002)
+        assert client is not None
+        # The browser's processes, without Node.
+        self.assertAlmostEqual(3.6, client.user)
+        self.assertAlmostEqual(3.0, client.system)
+        self.assertEqual(330 * mib, client.rss)
+        self.assertEqual(510 * mib, client.peak_rss)
+        processes = client.processes
+        self.assertEqual({"browser", "renderer", "network", "gpu", usage.DRIVER}, set(processes))
+        self.assertAlmostEqual(2.0, processes["renderer"].user)
+        self.assertAlmostEqual(1.0, processes["renderer"].system)
+        self.assertAlmostEqual(2.0, processes["network"].system)
+        self.assertAlmostEqual(1.0, processes[usage.DRIVER].user)
+        self.assertEqual(60 * mib, processes[usage.DRIVER].peak_rss)
+        self.assertEqual({}, processes["renderer"].processes)
+        record = client.record(100)
+        self.assertEqual(66000.0, record["cpu_us_per_msg"])
+        self.assertEqual(
+            {"user_s": 2.0, "system_s": 1.0, "cores": 3.0, "cpu_us_per_msg": 30000.0,
+             "rss_bytes": 100 * mib, "peak_rss_bytes": 150 * mib},
+            cast(dict[str, object], record["processes"])["renderer"],
+        )  # fmt: skip
+
+    def test_a_native_client_counts_its_whole_tree_without_roles(self) -> None:
+        fake = self.fake
+        with self.sampler:
+            fake.set(20, 1, user=1)
+            fake.set(21, 20, user=1, argv=["/bin/sh", "-c", "helper"])
+            self.sampler.watch(20)
+            fake.set(20, 1, user=2)
+            fake.set(21, 20, user=3, argv=["/bin/sh", "-c", "helper"])
+            self.at(1001)
+
+        client, _ = self.sampler.window(1000, 1001)
+        assert client is not None
+        self.assertAlmostEqual(3.0, client.user)
+        self.assertEqual({}, client.processes)
+        self.assertNotIn("processes", client.record(1))
+
+    def test_a_process_keeps_its_cpu_time_in_the_role_it_takes(self) -> None:
+        fake = self.fake
+        with self.sampler:
+            fake.set(20, 1, argv=NODE)
+            # Node forked it, and it has not run Chromium yet.
+            fake.set(21, 20, user=0.01, argv=NODE)
+            self.sampler.watch(20)
+            fake.set(21, 20, user=1, argv=BROWSER)
+            self.at(1001)
+            # Then a Chromium zygote's child, which renames itself after the fork.
+            fake.set(22, 21, user=0.01, argv=BROWSER)
+            self.at(1002)
+            fake.set(22, 21, user=2, argv=RENDERER)
+            self.at(1003)
+            # A renderer that exits keeps counting as a renderer.
+            fake.end(22)
+            self.at(1004)
+
+        client, _ = self.sampler.window(1000, 1004)
+        assert client is not None
+        # What each used before it changed roles stays with the role it had: the 0.01 s before
+        # Node's child ran Chromium with Node, which it used before the window, and the 0.01 s
+        # before the zygote's child renamed itself with the browser.
+        self.assertAlmostEqual(1.99, client.processes["renderer"].user)
+        self.assertAlmostEqual(1.0, client.processes["browser"].user)
+        self.assertAlmostEqual(0.0, client.processes[usage.DRIVER].user)
+        self.assertAlmostEqual(2.99, client.user)
+
+    def test_a_zombie_keeps_its_role(self) -> None:
+        fake = self.fake
+        mib = 1 << 20
+        with self.sampler:
+            fake.set(20, 1, argv=NODE)
+            fake.set(21, 20, argv=BROWSER)
+            self.sampler.watch(20)
+            fake.set(22, 21, user=1, rss=100 * mib, peak=150 * mib, argv=RENDERER)
+            self.at(1001)
+            # It exited and its parent has not reaped it yet: its command line is empty.
+            fake.set(22, 21, user=2, peak=150 * mib, argv=[])
+            self.at(1002)
+
+        client, _ = self.sampler.window(1000, 1002)
+        assert client is not None
+        self.assertEqual(set(), {"renderer"} - set(client.processes))
+        self.assertAlmostEqual(2.0, client.processes["renderer"].user)
+        self.assertEqual(150 * mib, client.processes["renderer"].peak_rss)
+        self.assertEqual(0, client.processes[usage.DRIVER].peak_rss)
+        self.assertEqual(150 * mib, client.peak_rss)
 
     def test_no_window_without_a_sample_or_a_tree(self) -> None:
         with self.sampler:

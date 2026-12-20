@@ -599,7 +599,24 @@ def parse_result(
         payload_bytes=(
             None if record.get("payload_bytes") is None else number_field(record, "payload_bytes")
         ),
+        client_us_per_msg=reported_cpu_per_msg(record),
     )
+
+
+def reported_cpu_per_msg(record: dict[str, object]) -> float | None:
+    """The CPU time per message of the `client_usage` a client reported itself, as the Android
+    client does, which runs where the runner cannot measure it, or None without one."""
+    reported = record.get("client_usage")
+    if reported is None:
+        return None
+    if not isinstance(reported, dict):
+        raise ValueError("no valid 'client_usage'")
+    reported = cast(dict[str, object], reported)
+    for name in ("user_s", "system_s", "cores"):
+        _ = number_field(reported, name)
+    if reported.get("cpu_us_per_msg") is None:
+        return None
+    return number_field(reported, "cpu_us_per_msg")
 
 
 def recoveries(record: Mapping[str, object], outages: list[tuple[float, float]]) -> list[float]:
@@ -662,7 +679,8 @@ def with_usage(result: Result, sampler: usage.Sampler | None, duration: float) -
     """The result with what its client's and its server's processes used in its measured window,
     `duration` seconds from its `window_start_unix_us`, as `client_usage` and `server_usage` in
     its record (see usage.Usage.record), for the trees the sampler measured. A result without a
-    window start, as an older client's, gets neither."""
+    window start, as an older client's, gets neither. A client the sampler did not measure keeps
+    the `client_usage` it reported itself, if any."""
     if sampler is None or result.record.get("window_start_unix_us") is None:
         return result
     start = number_field(result.record, "window_start_unix_us") / 1e6
@@ -674,7 +692,9 @@ def with_usage(result: Result, sampler: usage.Sampler | None, duration: float) -
     return replace(
         result,
         record=record,
-        client_us_per_msg=None if client is None else client.per_msg(result.msgs),
+        client_us_per_msg=(
+            result.client_us_per_msg if client is None else client.per_msg(result.msgs)
+        ),
         server_us_per_msg=None if server is None else server.per_msg(result.msgs),
     )
 
@@ -995,8 +1015,8 @@ class Runner:
                 stdout=subprocess.PIPE,
                 stderr=stderr,
                 env={**os.environ, **self.client_env.get(client, {})},
-                # The Android client runs in its emulator, where the runner cannot tell its CPU
-                # time from the emulator's and the guest's.
+                # The Android client runs on its device or emulator, where the runner cannot tell
+                # its CPU time from the emulator's and the guest's: it reports its own.
                 started=None if sampler is None or client == ANDROID_CLIENT else sampler.watch,
             )
         line = completed.stdout.strip()

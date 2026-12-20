@@ -21,6 +21,16 @@ let
       echo "$unmeasured" >&2
       exit 1
     fi
+    # The browser lanes' client_usage counts the browser's processes, by role, without the driver.
+    unsplit=$(jq -r 'select(.client == "chromium")
+      | select((.client_usage.processes | type) != "object"
+        or (.client_usage.processes | has("renderer") and has("driver") | not))
+      | "\(.transport) to \(.server): \(.scenario)"' "$out"/*/results.jsonl)
+    if [ -n "$unsplit" ]; then
+      echo "browser runs without a renderer and a driver in client_usage.processes:" >&2
+      echo "$unsplit" >&2
+      exit 1
+    fi
   '';
 in
 runCommand "trevrpc-bench-check"

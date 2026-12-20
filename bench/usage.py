@@ -6,22 +6,66 @@ A sampler thread reads the process tree of the client and of the server, every p
 from the one the runner started, every SAMPLE_INTERVAL seconds while the client runs. The client's
 window is known only once it reports it, so the samples are kept, and `Sampler.window` reads the
 CPU time each tree used between the window's start and end off them by linear interpolation.
+
+Each process has a role, from its command line (see `role`): a browser's processes by what they do,
+and every other process as the `DRIVER`. A tree with a browser in it counts the browser's processes
+only, and says what each role used; a browser lane's driver is Node, which runs Playwright and
+serves the page, test harness rather than what the browser costs.
 """
 
 from __future__ import annotations
 
 import itertools
 import os
+import re
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # How often the sampler reads the trees, in seconds. A sample reads the stat of every process of
 # both trees, and lists /proc to find new ones, so it costs about 0.4 ms of the runner's CPU time
 # with 600 processes on the machine: less than half a percent of a core at this interval.
 SAMPLE_INTERVAL = 0.1
+# How long after a tree first sees a process its samples read the process's role again, in
+# seconds: a forked process runs another program, and a Chromium zygote's child renames itself,
+# within milliseconds of the fork, and command lines of browsers run to kilobytes.
+ROLE_SETTLE = 2.0
+# The role of every process that is not a browser's: a native client and its helpers, a server, or
+# the driver of a browser lane.
+DRIVER = "driver"
+# The roles of a browser's processes, by Chromium's --type, or the type of a Firefox content
+# process, where they differ from it.
+CHROMIUM_TYPES = {"gpu-process": "gpu"}
+CHROMIUM_UTILITIES = {"network.mojom.NetworkService": "network"}
+FIREFOX_TYPES = {"tab": "renderer", "socket": "network"}
+# The executables of a browser's main process, by their name.
+BROWSER_EXECUTABLES = re.compile(r"chrom|headless_shell|firefox")
+
+
+def role(argv: list[str]) -> str:
+    """A process's role, from its command line: a Chromium child process by its --type (a
+    `renderer`, `gpu`, `network` for the network service, any other utility as `utility`,
+    `zygote` and so on), a Firefox content process by its type, the last argument (`renderer`
+    for a tab, `network` for the socket process, `gpu`, `rdd` and so on), either's main process
+    as `browser`, Chromium's crash handler as `crashpad`, and every other process as DRIVER."""
+    if not argv:
+        return DRIVER
+    flags = dict(
+        arg.removeprefix("--").split("=", 1) for arg in argv if arg.startswith("--") and "=" in arg
+    )
+    kind = flags.get("type")
+    if kind == "utility":
+        return CHROMIUM_UTILITIES.get(flags.get("utility-sub-type", ""), "utility")
+    if kind is not None:
+        return CHROMIUM_TYPES.get(kind, kind)
+    if "-contentproc" in argv:
+        return FIREFOX_TYPES.get(argv[-1], argv[-1])
+    name = Path(argv[0]).name
+    if "crashpad" in name:
+        return "crashpad"
+    return "browser" if BROWSER_EXECUTABLES.search(name) else DRIVER
 
 
 @dataclass(frozen=True)
@@ -79,6 +123,16 @@ class Proc:
         except IndexError, ValueError:
             return None
 
+    def cmdline(self, pid: int) -> list[str] | None:
+        """The process's command line, or None once it is gone or has none: a zombie, which has
+        exited and waits for its parent to reap it, has an empty one. A process that rewrote it,
+        as Chromium's zygote's children do, may hold its arguments in one string with spaces."""
+        try:
+            text = (self.root / str(pid) / "cmdline").read_bytes().decode(errors="replace")
+        except OSError:
+            return None
+        return text.replace("\0", " ").split() or None
+
     def peak_rss(self, pid: int) -> int | None:
         """The process's peak resident set (VmHWM) in bytes, or None once it is gone."""
         try:
@@ -96,35 +150,62 @@ class Proc:
 
 
 @dataclass(frozen=True)
-class Sample:
-    """A tree's state at `at`, by the wall clock: the CPU time its processes have used, counting
-    the processes that have exited by what they had used when last seen, its resident set, and
-    the sum of its processes' peak resident sets, when the tree's peaks are read."""
+class Part:
+    """What the processes of one role of a tree had used at a sample: their CPU time, counting
+    those that exited by what they had used when last seen, their resident set, and the sum of
+    their peak resident sets, when the tree's peaks are read."""
 
-    at: float
     user: float
     system: float
     rss: int
     peak_rss: int | None
 
 
+@dataclass(frozen=True)
+class Sample:
+    """A tree's state at `at`, by the wall clock, by the role of its processes."""
+
+    at: float
+    roles: Mapping[str, Part]
+
+    @property
+    def user(self) -> float:
+        """The user CPU time of every role."""
+        return sum(part.user for part in self.roles.values())
+
+    @property
+    def system(self) -> float:
+        """The system CPU time of every role."""
+        return sum(part.system for part in self.roles.values())
+
+
 class Tree:
     """A process and its descendants, found by their parent process IDs. A process stays in the
     tree once it is in, even when its parent exits and it is reparented. A process that exits
     keeps counting the CPU time it had used when last seen, so the tree's CPU time never goes
-    down; it misses what the process used after the sample before it exited."""
+    down; it misses what the process used after the sample before it exited.
+
+    Samples read a process's role again (see `role`) for ROLE_SETTLE seconds after the tree first
+    sees it: a new process starts with its parent's command line until it runs another program,
+    or until a Chromium zygote's child renames itself. The CPU time it used before it changed
+    roles stays with the role it had, so that no role's CPU time goes down."""
 
     root: int
     # Whether samples read the processes' peak resident sets, which costs a read of each one's
     # status on top of its stat.
     peaks: bool
-    # The processes in the tree, with their last stat.
+    # The processes in the tree, with their last stat and role, and the user and system CPU time
+    # they had used when they took that role.
     members: dict[int, Stat]
-    # The CPU time of the processes of the tree that exited.
-    gone_user: float
-    gone_system: float
-    # The largest peak resident set each process of the tree had when last seen, exited or not.
-    peak: dict[int, int]
+    roles: dict[int, str]
+    offsets: dict[int, tuple[float, float]]
+    # When the tree first saw each process, by the wall clock.
+    seen: dict[int, float]
+    # The CPU time of the processes of the tree that exited, by their last role.
+    gone: dict[str, tuple[float, float]]
+    # The largest peak resident set each process of the tree had when last seen, exited or not,
+    # with its last role.
+    peak: dict[int, tuple[str, int]]
     samples: list[Sample]
     # Whether a sample found the root, without which the tree says nothing.
     found: bool
@@ -133,8 +214,10 @@ class Tree:
         self.root = root
         self.peaks = peaks
         self.members = {}
-        self.gone_user = 0.0
-        self.gone_system = 0.0
+        self.roles = {}
+        self.offsets = {}
+        self.seen = {}
+        self.gone = {}
         self.peak = {}
         self.samples = []
         self.found = False
@@ -142,12 +225,12 @@ class Tree:
     def sample(self, proc: Proc, at: float, new: dict[int, Stat]) -> None:
         """Reads the tree's processes at `at`. `new` holds the stat of every process that appeared
         since the last sample of any tree, among which the tree finds its new members."""
-        for pid, last in list(self.members.items()):
+        previous = dict(self.members)
+        for pid, last in previous.items():
             stat = proc.stat(pid)
             if stat is None or stat.start != last.start:
-                del self.members[pid]
-                self.gone_user += last.user
-                self.gone_system += last.system
+                self.leave(pid, last)
+                del self.members[pid], self.roles[pid], self.offsets[pid], self.seen[pid]
             else:
                 self.members[pid] = stat
         # A new process may be the child of another new one, whichever was listed first.
@@ -158,56 +241,118 @@ class Tree:
             for pid in found:
                 self.members[pid] = pending.pop(pid)
             self.found = True
-        if self.peaks:
-            for pid in self.members:
-                if (peak := proc.peak_rss(pid)) is not None:
-                    self.peak[pid] = max(peak, self.peak.get(pid, 0))
+        for pid, stat in self.members.items():
+            settled = at - self.seen.setdefault(pid, at) > ROLE_SETTLE
+            argv = None if settled else proc.cmdline(pid)
+            now = DRIVER if argv is None else role(argv)
+            if pid not in self.roles:
+                self.roles[pid], self.offsets[pid] = now, (0.0, 0.0)
+            elif argv is not None and now != self.roles[pid]:
+                # What it used up to the last sample stays with its old role.
+                last = previous.get(pid, stat)
+                self.leave(pid, last)
+                self.roles[pid], self.offsets[pid] = now, (last.user, last.system)
+            if self.peaks and (peak := proc.peak_rss(pid)) is not None:
+                self.peak[pid] = (self.roles[pid], max(peak, self.peak.get(pid, ("", 0))[1]))
+        totals = {name: (user, system, 0) for name, (user, system) in self.gone.items()}
+        for pid, stat in self.members.items():
+            user, system, rss = totals.get(self.roles[pid], (0.0, 0.0, 0))
+            user_offset, system_offset = self.offsets[pid]
+            totals[self.roles[pid]] = (
+                user + stat.user - user_offset,
+                system + stat.system - system_offset,
+                rss + stat.rss,
+            )
+        peaks: dict[str, int] = {}
+        for name, peak in self.peak.values():
+            peaks[name] = peaks.get(name, 0) + peak
         self.samples.append(
             Sample(
                 at=at,
-                user=self.gone_user + sum(stat.user for stat in self.members.values()),
-                system=self.gone_system + sum(stat.system for stat in self.members.values()),
-                rss=sum(stat.rss for stat in self.members.values()),
-                peak_rss=sum(self.peak.values()) if self.peaks else None,
+                roles={
+                    name: Part(
+                        user=user,
+                        system=system,
+                        rss=rss,
+                        peak_rss=peaks.get(name, 0) if self.peaks else None,
+                    )
+                    for name, (user, system, rss) in totals.items()
+                },
             )
         )
+
+    def leave(self, pid: int, last: Stat) -> None:
+        """Keeps what a process used in its role, from when it took the role to its `last` stat,
+        once it exits or takes another role."""
+        name = self.roles[pid]
+        user_offset, system_offset = self.offsets[pid]
+        user, system = self.gone.get(name, (0.0, 0.0))
+        self.gone[name] = (user + last.user - user_offset, system + last.system - system_offset)
 
     def window(self, start: float, end: float) -> Usage | None:
         """What the tree used between `start` and `end`, by the wall clock, or None if no sample
         found its root. CPU time is interpolated between the samples on either side of each end,
         and the window is cut to the samples' span: the first sample comes right after the
-        process starts, before its window, and the last after it exits, after its window."""
+        process starts, before its window, and the last after it exits, after its window.
+
+        A tree with a browser's processes in it counts those only, and says what each role used
+        in `processes`, its driver's included."""
         if not self.found or end <= start:
             return None
-        user_start, system_start = cpu_at(self.samples, start)
-        user_end, system_end = cpu_at(self.samples, end)
+        names = sorted({name for sample in self.samples for name in sample.roles})
+        browser = [name for name in names if name != DRIVER]
+        usages = {name: self.part(start, end, [name]) for name in names}
+        if not browser:
+            return self.part(start, end, names)
+        return replace(self.part(start, end, browser), processes=usages)
+
+    def part(self, start: float, end: float, names: list[str]) -> Usage:
+        """What the processes of the roles `names` used between `start` and `end`."""
+        user_start, system_start = cpu_at(self.samples, start, names)
+        user_end, system_end = cpu_at(self.samples, end, names)
         inside = [sample for sample in self.samples if sample.at <= end]
+
+        def rss(sample: Sample) -> int:
+            return sum(sample.roles[name].rss for name in names if name in sample.roles)
+
+        peak_rss = (
+            sum(
+                self.samples[-1].roles[name].peak_rss or 0
+                for name in names
+                if name in self.samples[-1].roles
+            )
+            if self.peaks
+            else max(rss(sample) for sample in self.samples)
+        )
         return Usage(
             user=user_end - user_start,
             system=system_end - system_start,
             seconds=end - start,
-            rss=inside[-1].rss if inside else None,
-            peak_rss=(
-                self.samples[-1].peak_rss
-                if self.peaks
-                else max(sample.rss for sample in self.samples)
-            ),
+            rss=rss(inside[-1]) if inside else None,
+            peak_rss=peak_rss,
         )
 
 
-def cpu_at(samples: list[Sample], at: float) -> tuple[float, float]:
-    """The user and system CPU time the samples' tree had used at `at`, interpolated linearly
-    between the samples on either side, or the first or last sample's outside their span."""
+def cpu_at(samples: list[Sample], at: float, names: list[str]) -> tuple[float, float]:
+    """The user and system CPU time the processes of the roles `names` had used at `at`,
+    interpolated linearly between the samples on either side, or the first or last sample's
+    outside their span. A role a sample has no process of yet counts none."""
+
+    def cpu(sample: Sample) -> tuple[float, float]:
+        parts = [sample.roles[name] for name in names if name in sample.roles]
+        return sum(part.user for part in parts), sum(part.system for part in parts)
+
     if at <= samples[0].at:
-        return samples[0].user, samples[0].system
+        return cpu(samples[0])
     for before, after in itertools.pairwise(samples):
         if before.at <= at <= after.at:
             share = (at - before.at) / (after.at - before.at) if after.at > before.at else 1.0
+            (user_before, system_before), (user_after, system_after) = cpu(before), cpu(after)
             return (
-                before.user + (after.user - before.user) * share,
-                before.system + (after.system - before.system) * share,
+                user_before + (user_after - user_before) * share,
+                system_before + (system_after - system_before) * share,
             )
-    return samples[-1].user, samples[-1].system
+    return cpu(samples[-1])
 
 
 @dataclass(frozen=True)
@@ -223,6 +368,8 @@ class Usage:
     seconds: float
     rss: int | None
     peak_rss: int | None
+    # What each role of a tree with a browser in it used, by role.
+    processes: Mapping[str, Usage] = field(default_factory=dict[str, "Usage"])
 
     @property
     def cpu(self) -> float:
@@ -247,6 +394,10 @@ class Usage:
             record["rss_bytes"] = self.rss
         if self.peak_rss is not None:
             record["peak_rss_bytes"] = self.peak_rss
+        if self.processes:
+            record["processes"] = {
+                name: usage.record(msgs) for name, usage in self.processes.items()
+            }
         return record
 
 
