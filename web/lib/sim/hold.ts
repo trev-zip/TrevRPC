@@ -19,8 +19,8 @@ export type HoldLineOptions = {
   /** Where along the line, from 0 to 1, a message is lost, or null when it gets through. */
   lossAt: (id: number) => number | null;
   /**
-   * Seconds between a loss and the message's resend reaching where it was lost, which
-   * `resendDelay` can change later.
+   * Seconds between a loss and the sender sending the message again, which `resendDelay` can
+   * change later. The resend then crosses at the line's pace to where it was lost.
    */
   resendDelay: number;
 };
@@ -30,7 +30,7 @@ export type HeldBall = {
   readonly stream: number;
   /** How far along the line it is, from 0 to 1. */
   at: number;
-  /** Whether this is a resend of a lost message. */
+  /** Whether this is a resend of a lost message, which has filled its hole. */
   readonly resent: boolean;
   /** Whether a lost message ahead of it holds it up. */
   held: boolean;
@@ -42,6 +42,11 @@ export type Hole = {
   readonly stream: number;
   readonly at: number;
   readonly since: number;
+  /**
+   * How far along the line, from 0, the resend is once the sender has sent it, or null before. It
+   * crosses over what the hole holds up, which waits behind the hole, not for the resend.
+   */
+  resend: number | null;
 };
 
 /** A message lost where and when it was. */
@@ -51,13 +56,17 @@ export type Loss = { readonly stream: number; readonly at: number; readonly time
  * Messages crossing a lossy line that stop where they are while a lost message ahead of them is
  * resent, rather than going on to wait at the receiver: a picture of what a lost message holds up,
  * which keeps every message in sight. The sender of what a loss holds up waits too, so messages
- * keep the spacing they were sent with, and nothing ever overlaps.
+ * keep the spacing they were sent with, and only a resend, crossing over what waits for it, ever
+ * overlaps another.
  */
 export class HoldLine {
   now = 0;
   /** Seconds a message takes to cross. Changing it keeps every message where it is. */
   latency: number;
-  /** Seconds between a loss and its resend, which a change applies to the holes there are. */
+  /**
+   * Seconds between a loss and the sender sending it again, which a change applies to the holes
+   * whose resend isn't sent yet.
+   */
   resendDelay: number;
   readonly balls: HeldBall[] = [];
   readonly holes: Hole[] = [];
@@ -100,10 +109,17 @@ export class HoldLine {
     this.now += dt;
     const interval = streams / rate;
 
-    // Resends fill the holes they are due at.
+    // The sender resends each lost message once it is due, and the resend crosses to its hole and
+    // fills it.
     for (let index = 0; index < this.holes.length;) {
       const hole = this.holes[index]!;
-      if (this.now - hole.since < resendDelay) {
+      if (hole.resend === null) {
+        const sent = this.now - hole.since - resendDelay;
+        if (sent >= 0) hole.resend = sent / latency;
+      } else {
+        hole.resend += dt / latency;
+      }
+      if (hole.resend === null || hole.resend < hole.at) {
         index++;
         continue;
       }
@@ -139,7 +155,13 @@ export class HoldLine {
           this.lost++;
           this.losses.push({ stream: ball.stream, at: lossAt, time: this.now });
           if (this.options.scope !== "none") {
-            this.holes.push({ id: ball.id, stream: ball.stream, at: lossAt, since: this.now });
+            this.holes.push({
+              id: ball.id,
+              stream: ball.stream,
+              at: lossAt,
+              since: this.now,
+              resend: null,
+            });
           }
           continue;
         }

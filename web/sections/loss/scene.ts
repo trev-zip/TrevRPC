@@ -14,10 +14,11 @@ import {
 /** Seconds a message takes to cross the stage. */
 const latency = 2.4;
 /**
- * Seconds a loss holds things up before the resend fills its place: about a round trip, so it
- * stretches with the crossing.
+ * Seconds after a loss that the client sends the message again, once it learns of the loss, so it
+ * stretches with the crossing. The resend then crosses to the hole, so a loss holds things up for
+ * longer the further across it happens.
  */
-const resendDelay = 1.4;
+const resendDelay = 0.35;
 /** Far more loss than a real link has, so that the animation shows it often. */
 export const lossRate = 0.07;
 /** Seconds a loss flashes for. */
@@ -43,7 +44,8 @@ export type LossyOptions = {
 /**
  * The same messages over a lossy link once per row, each row with its own idea of what a loss
  * holds up; every row loses the same messages. A lost message flashes and leaves a hole, and what
- * it holds up stops where it is, greyed, until the resend fills the hole and it all moves on.
+ * it holds up stops where it is, greyed, while the client sends it again. The resend crosses over
+ * what waits until it fills the hole, and then it all moves on.
  */
 export function createLossyScene(options: LossyOptions): Scene {
   const { rows, streams, rate } = options;
@@ -99,11 +101,11 @@ export function createLossyScene(options: LossyOptions): Scene {
             fill: ball.held ? palette.messageStale : palette.message,
             edge: ball.held ? palette.foregroundFaint : palette.messageEdge,
             alpha: 1,
-            ring: ball.resent ? palette.lost : undefined,
           });
         }
 
-        // Each hole is a dashed ring where the lost message was, until its resend arrives.
+        // Each hole is a dashed ring where the lost message was, until its resend arrives, which
+        // crosses over the messages that wait for it.
         const { ctx } = view;
         for (const hole of line.holes) {
           ctx.setLineDash([3, 3]);
@@ -113,6 +115,14 @@ export function createLossyScene(options: LossyOptions): Scene {
           ctx.arc(x(hole.at), laneY(hole.stream), radius, 0, Math.PI * 2);
           ctx.stroke();
           ctx.setLineDash([]);
+        }
+        for (const hole of line.holes) {
+          if (hole.resend === null) continue;
+          drawBall(view, x(hole.resend), laneY(hole.stream), radius, {
+            fill: palette.message,
+            edge: palette.messageEdge,
+            alpha: 1,
+          });
         }
         for (const loss of line.losses) {
           const age = (line.now - loss.time) / flash;

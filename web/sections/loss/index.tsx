@@ -24,7 +24,7 @@ export function Loss() {
       visual={
         <Stage
           scene={createLossScene()}
-          label="Two pipes carry the same messages from four calls and lose the same ones. In the TCP pipe, every message behind a lost one stops and greys out until the lost one is sent again. In the QUIC pipe each call has its own lane, and only the lost message's lane stops."
+          label="Two pipes carry the same messages from four calls and lose the same ones. In the TCP pipe, every message behind a lost one stops and greys out while the client sends the lost one again, and moves on once the resend, crossing over them, fills its place. In the QUIC pipe each call has its own lane, and only the lost message's lane stops."
           class={band("h-[24rem] md:h-[28rem]")}
         />
       }
@@ -36,7 +36,7 @@ export function Loss() {
       <p>
         QUIC orders each stream on its own, so the same loss holds up only the call it belonged to.
         A lost message flashes red and leaves a hole. Everything it holds up stops and greys out
-        until it is sent again, about a round trip later, and comes back with a red ring.
+        while the client sends it again, until the resend catches up and fills the hole.
       </p>
       <p class="text-sm">
         The animation loses about 1 in {Math.round(1 / lossRate)} messages, far more than a real

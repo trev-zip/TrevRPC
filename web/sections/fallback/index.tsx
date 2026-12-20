@@ -50,8 +50,8 @@ export function Fallback() {
       visual={
         <Stage
           scene={createFallbackScene()}
-          label="A client connects to a server over two pipes, QUIC on top and TCP below, taking turns between an open network and one with a firewall across the QUIC pipe. On the open network, the hollow handshake ball crosses the QUIC pipe and the calls follow it. Behind the firewall, the handshake stops at the wall; a moment later the client starts a handshake on the TCP pipe, and the calls go that way."
-          class={band("h-[20rem] md:h-[22rem]")}
+          label="Two clients connect to a server at the same time, each over two pipes, QUIC on top and TCP below: one on an open network, the other behind a firewall across its QUIC pipe. On the open network, the hollow handshake ball crosses the QUIC pipe and the calls follow it. Right behind each QUIC handshake, the client starts another on the TCP pipe, and the two race. On the open network QUIC's arrives first and the calls follow it. Behind the firewall, QUIC's handshake stops at the wall, TCP's gets through, and the calls go that way."
+          class={band("h-[28rem] md:h-[32rem]")}
         />
       }
     >

@@ -30,7 +30,7 @@ export function Validation() {
       visual={
         <Stage
           scene={createValidationScene()}
-          label="Requests fly from the client to the server, and some, marked with a cross, break their rules. Where only the server checks, a bad request crosses to the server and a red error comes back. Where the client checks too, a bad request flashes red and stops just after it leaves the client."
+          label="Requests fly from the client to the server, and some, marked with a cross, break their rules. Where only the server checks, a bad request crosses to the server and a red error comes back. Where the client checks too, a bad request turns back at the client's own check, just after it leaves, and the red error is back at once."
           class={band("h-[20rem] md:h-[22rem]")}
         />
       }

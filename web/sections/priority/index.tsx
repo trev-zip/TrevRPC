@@ -30,8 +30,8 @@ export function Priority() {
       visual={
         <Stage
           scene={createPriorityScene()}
-          label="Two pipes, each one connection carrying a backup's pieces to the server, one after another. Every few seconds the app makes a call whose request goes in four numbered pieces with a ring, and the server answers once all four arrive. At the same priority, the call's pieces take turns with the backup's. With the backup at urgency 7, the four pieces go out one after another ahead of it, and the answer comes back sooner."
-          class={band("h-[18rem] md:h-[20rem]")}
+          label="Two rows, each a call's stream and a backup's stream in lanes of their own that join into one connection to the server. The backup's pieces queue where the lanes join. Every few seconds the app makes the same call in both rows, whose request goes in four numbered pieces with a ring that set off together, and the server answers once all four arrive, back along the call's lane. At the same priority, the connection takes a piece from each stream in turn. With the backup at urgency 7, the call's four pieces go through first, and the answer comes back sooner."
+          class={band("h-[22rem] md:h-[25rem]")}
         />
       }
     >

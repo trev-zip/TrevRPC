@@ -1,5 +1,6 @@
 import type { Effect, Link, Message } from "$lib/sim";
 
+import { gap, QueuedLine } from "./line";
 import type { Palette } from "./palette";
 
 /**
@@ -255,7 +256,11 @@ export type LinkDrawing<T> = {
   /** Where messages enter and leave the pipe; `to` is left of `from` for a link running leftwards. */
   from: number;
   to: number;
-  y: number;
+  /**
+   * The height of the lane messages run along, or the height of a message's lane at each `x`, for
+   * a lane that bends, such as one that joins another.
+   */
+  y: number | ((x: number, message: Message<T>) => number);
   /** The radius of a message. */
   radius: (message: Message<T>) => number;
   /** Changes to a message's default look. */
@@ -270,11 +275,8 @@ export type LinkDrawing<T> = {
   quietLosses?: boolean;
 };
 
-/** The room between neighboring messages that queue. */
-const gap = 3;
-
 /** Where each link's messages were last drawn, along the link, so that what happens next starts there. */
-const drawn = new WeakMap<Link<never>, Map<string, number>>();
+const lines = new WeakMap<Link<never>, QueuedLine>();
 
 /**
  * Draws a link's messages: queued behind where it starts, crossing, and what just happened to them.
@@ -292,36 +294,22 @@ export function drawLink<T>(view: View, link: Link<T>, drawing: LinkDrawing<T>):
   const style = (message: Message<T>) => drawing.style?.(message, base) ?? base;
 
   const key = link as unknown as Link<never>;
-  const previous = drawn.get(key) ?? new Map<string, number>();
-  const next = new Map<string, number>();
-  next.set("time", link.now);
-  const lastTime = previous.get("time");
-  const dt = lastTime === undefined ? Infinity : link.now - lastTime;
-  // A message whose place moves forward at once, such as when the one ahead of it in a queue
-  // leaves, glides there instead of jumping: no faster than half again as fast as messages cross.
-  const glide = (message: Message<T>, target: number) => {
-    const before = previous.get(`m${message.id}`);
-    if (before === undefined || target <= before || dt > 0.5) return target;
-    return Math.min(target, before + speed * 1.5 * dt);
-  };
-
-  // The back of the message ahead, which the next one stops behind.
-  let ahead =
+  const line = lines.get(key) ?? new QueuedLine();
+  lines.set(key, line);
+  const front =
     drawing.barrier === undefined ? Infinity : (drawing.barrier - drawing.from) * direction;
-  const follow = (message: Message<T>, target: number) => {
-    const r = drawing.radius(message);
-    const along = glide(message, Math.min(target, ahead - gap - r));
-    ahead = along - r;
-    next.set(`m${message.id}`, along);
-    return along;
-  };
+  line.frame(link.now, speed, front);
+  const follow = (message: Message<T>, target: number) =>
+    line.place(`m${message.id}`, target, drawing.radius(message));
+  const lane = drawing.y;
+  const y = (message: Message<T>, along: number) =>
+    typeof lane === "number" ? lane : lane(x(along), message);
   const draw = (message: Message<T>, along: number, look: BallStyle) =>
-    drawBall(view, x(along), drawing.y, drawing.radius(message), look);
+    drawBall(view, x(along), y(message, along), drawing.radius(message), look);
   const startOf = (effect: Effect<T>) => {
     const id = `e${effect.kind}${effect.message.id}:${effect.at}`;
-    const start =
-      previous.get(id) ?? previous.get(`m${effect.message.id}`) ?? effect.progress * length;
-    next.set(id, start);
+    const start = line.was(id) ?? line.was(`m${effect.message.id}`) ?? effect.progress * length;
+    line.keep(id, start);
     return start;
   };
 
@@ -333,7 +321,7 @@ export function drawLink<T>(view: View, link: Link<T>, drawing: LinkDrawing<T>):
       .sort((a, b) => b.along - a.along);
     for (const { effect, along } of leaving) {
       const message = effect.message;
-      ahead = Math.min(ahead, along - drawing.radius(message));
+      line.block(along - drawing.radius(message));
       const age = (link.now - effect.at) / link.linger;
       draw(message, along, { ...style(message), alpha: 1 - age ** 3 });
     }
@@ -359,15 +347,15 @@ export function drawLink<T>(view: View, link: Link<T>, drawing: LinkDrawing<T>):
     const message = effect.message;
     const start = startOf(effect);
     const age = (link.now - effect.at) / link.linger;
-    const y = drawing.y;
+    const at = y(message, start);
     const r = drawing.radius(message);
     switch (effect.kind) {
       case "lost":
-        if (!drawing.quietLosses) drawLoss(view, x(start), y, r, age);
+        if (!drawing.quietLosses) drawLoss(view, x(start), at, r, age);
         break;
       case "dropped":
         // Dropped from where it waited, it falls out of the pipe and fades.
-        drawBall(view, x(start), y + 70 * age * age, r, {
+        drawBall(view, x(start), at + 70 * age * age, r, {
           ...style(message),
           fill: palette.messageStale,
           edge: palette.foregroundFaint,
@@ -377,7 +365,6 @@ export function drawLink<T>(view: View, link: Link<T>, drawing: LinkDrawing<T>):
     }
   }
 
-  drawn.set(key, next);
   return x(tail);
 }
 

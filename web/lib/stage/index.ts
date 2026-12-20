@@ -20,6 +20,7 @@ export {
   type PipePoint,
   type View,
 } from "./draw";
+export { gap, QueuedLine } from "./line";
 export { reducedMotion } from "./motion";
 export { onPaletteChange, palette, type Palette } from "./palette";
 export { Stage, type Scene } from "./stage";

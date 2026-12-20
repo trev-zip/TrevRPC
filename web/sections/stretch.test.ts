@@ -78,43 +78,52 @@ describe("recordingStage", () => {
 describe("a stretched stage", () => {
   const status = /^(connected|no answer|not needed|starts if)/;
 
-  it("keeps QUIC ahead of the fallback on an open network", () => {
-    // QUIC's handshake takes 3.3 s to cross at a stretch of 3, and the fallback waits 4.2 s.
+  it("races the fallback right behind QUIC, which wins on an open network", () => {
+    // At a stretch of 3 a handshake takes 3.3 s to cross, and the fallback starts at 0.9 s.
     const stage = recordingStage(createFallbackScene(), 1920, 3);
-    stage.run(2.5);
+    stage.run(0.5);
     expect(stage.labels().filter((label) => status.test(label))).toEqual([
       "starts if QUIC isn't ready soon",
+      "starts if QUIC isn't ready soon",
     ]);
-    stage.run(1.5);
+    stage.run(2);
+    expect(stage.labels().filter((label) => status.test(label))).toEqual(["no answer"]);
+    stage.run(1.1);
     expect(stage.labels().filter((label) => status.test(label))).toEqual([
       "connected: carrying the calls",
       "not needed",
+      "no answer",
     ]);
   });
 
   it("delays the fallback by the stretch that comes after an attempt starts", () => {
-    // Stretched at 0.5 s, QUIC's handshake is under halfway across and arrives at about 2.3 s,
-    // after the 1.4 s the fallback was first set for.
+    // Stretched at 0.2 s, before the 0.3 s it was first set for, the fallback starts at 0.9 s.
     const fallback = createFallbackScene();
     const stage = recordingStage(fallback, 1920, 1);
-    stage.run(0.5);
+    stage.run(0.2);
     fallback.stretch!(3);
-    stage.run(1.1);
+    stage.run(0.6);
     expect(stage.labels().filter((label) => status.test(label))).toEqual([
       "starts if QUIC isn't ready soon",
+      "starts if QUIC isn't ready soon",
     ]);
-    stage.run(1);
-    expect(stage.labels().filter((label) => status.test(label))).toEqual([
-      "connected: carrying the calls",
-      "not needed",
-    ]);
+    stage.run(0.2);
+    expect(stage.labels().filter((label) => status.test(label))).toEqual([]);
   });
 
   it("falls back where UDP is blocked", () => {
-    // The second attempt, from 19.5 s, is blocked: the fallback starts at 23.7 s and connects at 27 s.
+    // Behind the firewall, the fallback's handshake, which left at 0.9 s, connects at 4.2 s.
     const stage = recordingStage(createFallbackScene(), 1920, 3);
-    stage.run(28);
+    stage.run(4);
     expect(stage.labels().filter((label) => status.test(label))).toEqual([
+      "connected: carrying the calls",
+      "not needed",
+      "no answer",
+    ]);
+    stage.run(0.4);
+    expect(stage.labels().filter((label) => status.test(label))).toEqual([
+      "connected: carrying the calls",
+      "not needed",
       "no answer",
       "connected: carrying the calls",
     ]);
@@ -138,19 +147,18 @@ describe("a stretched stage", () => {
     const answers = /^Save answered/;
     const seconds = (labels: string[]) =>
       labels.slice(0, 2).map((label) => Number.parseFloat(label.replace(/^\D+/, "")));
-    // The first call is made at 2 s, and answered by 6.6 s unstretched and 12.2 s at 3.
-    const plain = seconds(labelsOver(recordingStage(createPriorityScene(), 600, 1), 7, answers));
+    // The first call is made at 3 s, and answered by 7.9 s unstretched and 17.6 s at 3.
+    const plain = seconds(labelsOver(recordingStage(createPriorityScene(), 600, 1), 8, answers));
     const stage = recordingStage(createPriorityScene(), 1920, 3);
-    const stretched = seconds(labelsOver(stage, 13, answers));
-    expect(plain).toEqual([3.8, 4.6]);
-    // Each answer takes 3.8 s and 4.55 s, which rounds either way.
-    stretched.forEach((answer, index) =>
-      expect(Math.abs(answer - plain[index]!)).toBeLessThan(0.11),
-    );
+    const stretched = seconds(labelsOver(stage, 18, answers));
+    // The crossings, 4.8 s, and the turns the call's pieces take to go in, at 0.4 s a turn: 3.5
+    // with the backup at urgency 7, and 6.5 taking turns with it.
+    expect(plain).toEqual([6.2, 7.4]);
+    expect(stretched).toEqual(plain);
 
-    // The next call, at 14.1 s at a stretch of 3, is answered too.
+    // The next call, at 22.4 s at a stretch of 3, is answered too.
     const statuses: string[] = [];
-    for (let t = 0; t < 14; t += 0.25) {
+    for (let t = 0; t < 20; t += 0.25) {
       stage.run(0.25);
       statuses.push(stage.labels().find((label) => label.startsWith("Save"))!);
     }

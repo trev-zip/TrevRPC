@@ -21,8 +21,8 @@ the page.
 | `compression` | pipes packed with log records, each as big as it is on the wire, so smaller ones fit more of them     |
 | `droppable`   | live frames over a link that congests: a stream's send queue grows, a droppable call drops stale ones |
 | `datagrams`   | the same losses on a stream, which holds up what follows, and as datagrams, which just lose the one   |
-| `priority`    | a call sharing a connection with a backup: taking turns at the same urgency, going first ahead of 7   |
-| `validation`  | requests that break their rules, turned back at the server's check, or failed at the client's own one |
+| `priority`    | a call's stream and a backup's joining one connection: taking turns, or the call going first          |
+| `validation`  | requests that break their rules, turned back at the server's check, or at the client's own one        |
 | `speed`       | races between gRPC, Connect and TrevRPC at their measured rates, for three benchmarks                 |
 | `start`       | how to start, and links to the guides                                                                 |
 
@@ -49,10 +49,10 @@ and a place along it where a message may be lost, such as a check that rejects i
 
 The lost-packets and datagrams sections show what a loss holds up with a `HoldLine`: a lost
 message leaves a hole, and what it holds up (every message behind it on a TCP connection, those of
-its own stream on QUIC, nothing for datagrams) stops where it is, greyed, until the resend fills the
-hole about a round trip later. The held messages really wait at the receiver, but stopping them in
-place shows what can't move on without piling them up out of sight. Losses come from a hash of the
-message, so every row loses the same ones.
+its own stream on QUIC, nothing for datagrams) stops where it is, greyed, while the sender sends it
+again: the resend crosses over what waits for it until it fills the hole. The held messages really
+wait at the receiver, but stopping them in place shows what can't move on without piling them up
+out of sight. Losses come from a hash of the message, so every row loses the same ones.
 
 The compression section needs no simulation:
 its pipes are conveyor belts of balls drawn to scale, packed in staggered rows and spaced so that
@@ -61,8 +61,10 @@ each pipe carries the same bytes a second.
 [`lib/stage`](lib/stage) draws them: pipes, and a link's messages as they queue, cross, and are
 delivered, lost or dropped. A link's messages are one line, from those just delivered and leaving
 to those still queued, and none passes the one ahead of it: one that catches up stops behind it,
-and one whose place moves forward at once, as in a queue whose head leaves, glides there. Its
-colors are the theme's, read from [`theme.css`](theme.css), and follow the theme switch.
+and one whose place moves forward at once, as in a queue whose head leaves, glides there; a scene
+that draws a queue of its own lines it up the same way with [`QueuedLine`](lib/stage/line.ts). A
+link's lane can bend, as two streams' lanes do where they join one connection. Its colors are the theme's,
+read from [`theme.css`](theme.css), and follow the theme switch.
 
 Every stage runs on one shared animation loop, at no more than 60 to 75 frames a second, and draws
 on an opaque canvas, which composites faster than a transparent one. Balls are drawn one path each:

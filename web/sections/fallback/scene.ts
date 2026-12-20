@@ -16,15 +16,16 @@ import {
 const latency = 1.1;
 /**
  * Seconds after starting QUIC that the client starts the fallback too, standing for its 300 ms. It
- * is longer than a handshake takes to cross, so that on an open network QUIC is ready first, and it
- * stretches with the crossing.
+ * is shorter than a handshake takes to cross, so that the fallback's handshake follows right behind
+ * QUIC's and races it; on an open network QUIC's still arrives first. It stretches with the
+ * crossing, so that the handshakes are as far apart on any stage.
  */
-const fallbackDelay = 1.4;
+const fallbackDelay = 0.3;
 /**
- * Seconds each attempt lasts, after which the client starts over on the other kind of network. An
- * attempt is mostly crossings, so it stretches with them.
+ * Seconds each attempt lasts, after which both clients start over. An attempt is mostly crossings,
+ * so it stretches with them.
  */
-const cycle = 6.5;
+const cycle = 7;
 /** Seconds between the calls the client makes once connected. */
 const callInterval = 0.28;
 /** Where the firewall stands across the QUIC pipe, as a fraction of the stage's width. */
@@ -39,9 +40,15 @@ type Transport = {
   response: Link<Packet>;
 };
 
+type Network = { name: string; short: string; blocked: boolean };
+
+const networks: Network[] = [
+  { name: "Open network", short: "Open network", blocked: false },
+  { name: "UDP blocked by a firewall", short: "UDP blocked", blocked: true },
+];
+
 type Attempt = {
-  world: World;
-  /** Whether UDP is blocked, as by a firewall, on this attempt. */
+  /** Whether UDP is blocked, as by a firewall, on this attempt's network. */
   blocked: boolean;
   quic: Transport;
   tcp: Transport;
@@ -56,19 +63,18 @@ type Attempt = {
 };
 
 /**
- * A client connecting where UDP may be blocked. It starts QUIC, and the TCP fallback a moment
- * later unless QUIC is ready by then; whichever connects first carries the calls. Attempts take
- * turns: on an open network QUIC wins at once, and where a firewall drops UDP the fallback does.
+ * Two clients connecting at the same time, one on an open network and one where a firewall drops
+ * UDP. Each starts QUIC, and the TCP fallback a moment later unless QUIC is ready by then;
+ * whichever connects first carries the calls. On the open network QUIC wins at once, and behind
+ * the firewall the fallback does.
  */
 export function createFallbackScene(): Scene {
   let width = 1000;
-  let attempts = 0;
-  let attempt: Attempt;
+  let world: World;
+  let attempts: Attempt[];
   let stretch = 1;
 
-  const start = () => {
-    const world = new World(stretch);
-    const blocked = attempts++ % 2 === 1;
+  const attempt = (blocked: boolean): Attempt => {
     const transport = (name: string, short: string, udp: boolean): Transport => {
       const response = world.link<Packet>({ latency });
       const request = world.link<Packet>({
@@ -90,7 +96,6 @@ export function createFallbackScene(): Scene {
       return self;
     };
     const current: Attempt = {
-      world,
       blocked,
       quic: transport("QUIC over UDP", "QUIC", true),
       tcp: transport("QMux over TLS over TCP, the fallback", "QMux over TCP", false),
@@ -109,43 +114,74 @@ export function createFallbackScene(): Scene {
     };
     current.quic.request.send({ data: { handshake: true } });
     world.after(fallbackDelay * stretch, current.checkFallback);
-    attempt = current;
+    return current;
+  };
+  const start = () => {
+    world = new World(stretch);
+    attempts = networks.map((network) => attempt(network.blocked));
   };
   start();
 
   return {
     step(dt) {
-      attempt.world.advance(dt);
-      if (attempt.world.now > cycle * stretch) start();
+      world.advance(dt);
+      if (world.now > cycle * stretch) start();
     },
     stretch: (factor) => {
       stretch = factor;
-      attempt.world.stretch(factor);
+      world.stretch(factor);
       // The fallback may be due sooner, or later, than it was set for.
-      attempt.world.after(0, attempt.checkFallback);
+      for (const current of attempts) world.after(0, current.checkFallback);
     },
     draw(view) {
       width = view.width;
       const { palette } = view;
       const compact = isCompact(view);
       const layout = layoutRows(view, {
-        rows: 2,
+        rows: 2 * networks.length,
         below: 18,
-        maxRowHeight: 150,
-        half: (rowHeight) => Math.min(rowHeight * 0.2, 24),
+        maxRowHeight: 130,
+        half: (rowHeight) => Math.min(rowHeight * 0.2, 22),
       });
-      const radius = layout.half * 0.38;
+      const radius = layout.half * 0.4;
       const style = (message: Message<Packet>, base: BallStyle): BallStyle =>
         message.data.handshake ? handshake(view, base) : base;
 
-      [attempt.quic, attempt.tcp].forEach((transport, index) => {
+      const rows = attempts.flatMap((attempt, index) =>
+        [attempt.quic, attempt.tcp].map((transport) => ({
+          attempt,
+          network: networks[index]!,
+          transport,
+        })),
+      );
+      rows.forEach(({ attempt, network, transport }, index) => {
         const y = layout.rows[index]!;
         const udp = transport === attempt.quic;
+        if (udp && index > 0) {
+          // A line between the networks, halfway from the last one's note to this one's label.
+          const { ctx } = view;
+          const between = (layout.rows[index - 1]! + layout.half + y - layout.half) / 2 + 2;
+          ctx.save();
+          ctx.strokeStyle = palette.line;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(layout.left, between);
+          ctx.lineTo(layout.right, between);
+          ctx.stroke();
+          ctx.restore();
+        }
         const active = attempt.connected === transport;
         drawPipe(view, y, layout.half);
         drawRowLabel(view, layout, y, compact ? transport.short : transport.name, {
           color: active ? palette.foreground : palette.foregroundSubtle,
         });
+        if (udp) {
+          drawRowLabel(view, layout, y, compact ? network.short : network.name, {
+            side: "right",
+            color: network.blocked ? palette.lost : palette.foreground,
+            weight: 700,
+          });
+        }
 
         let status = "";
         let color = palette.foregroundFaint;

@@ -45,7 +45,8 @@ describe("HoldLine", () => {
   });
 
   it("holds every message behind a loss on a connection, and its sender, until the resend", () => {
-    // Message 2 leaves at 1.5 s and is lost halfway across at 6.5 s; its resend is due at 9.5 s.
+    // Message 2 leaves at 1.5 s and is lost halfway across at 6.5 s; it is sent again at 9.5 s,
+    // and the resend fills its hole halfway across at 14.5 s.
     const hold = line("connection");
     run(hold, 6.7);
 
@@ -61,24 +62,50 @@ describe("HoldLine", () => {
     expect(hold.balls.length).toBe(sent);
     expect(hold.balls.filter((ball) => ball.at < 0.5).map((ball) => ball.at)).toEqual(positions);
 
-    run(hold, 1.5);
+    run(hold, 5.6);
+    expect(hold.holes.map((hole) => hole.id)).toEqual([2]);
+    expect(hold.balls.filter((ball) => ball.at < 0.5).map((ball) => ball.at)).toEqual(positions);
+    run(hold, 0.2);
     expect(hold.holes).toEqual([]);
     expect(hold.balls.some((ball) => ball.id === 2 && ball.resent)).toBe(true);
     expect(hold.balls.every((ball) => !ball.held)).toBe(true);
   });
 
+  it("sends the resend from the sender, which crosses at the line's pace to the hole", () => {
+    // Message 2 is lost halfway across at 6.5 s and sent again at 9.5 s.
+    const hold = line("stream");
+    run(hold, 9.4);
+    expect(hold.holes.map((hole) => hole.resend)).toEqual([null]);
+
+    run(hold, 2.1);
+    expect(hold.holes[0]!.resend).toBeCloseTo(0.2);
+    // It keeps its place when the line's latency changes, and goes on at the new pace.
+    hold.latency = 20;
+    run(hold, 2);
+    expect(hold.holes[0]!.resend).toBeCloseTo(0.3);
+
+    // It fills the hole at 17.5 s, where the message was lost, and goes on from there.
+    run(hold, 3.9);
+    expect(hold.holes.map((hole) => hole.id)).toEqual([2]);
+    run(hold, 0.2);
+    expect(hold.holes).toEqual([]);
+    const resent = hold.balls.find((ball) => ball.id === 2)!;
+    expect(resent.resent).toBe(true);
+    expect(resent.at).toBeGreaterThanOrEqual(0.5);
+    expect(resent.at).toBeLessThan(0.51);
+  });
+
   it("resends after the delay there is when the resend is due, even for a hole made before", () => {
-    // Message 2 is lost at 6.5 s, so a resend delay of 5 s makes its resend due at 11.5 s.
+    // Message 2 is lost at 6.5 s, so a resend delay of 5 s sends it again at 11.5 s.
     const hold = line("stream");
     run(hold, 6.7);
     expect(hold.holes.map((hole) => hole.id)).toEqual([2]);
 
     hold.resendDelay = 5;
     run(hold, 4.6);
-    expect(hold.holes.map((hole) => hole.id)).toEqual([2]);
+    expect(hold.holes.map((hole) => hole.resend)).toEqual([null]);
     run(hold, 0.4);
-    expect(hold.holes).toEqual([]);
-    expect(hold.balls.some((ball) => ball.id === 2 && ball.resent)).toBe(true);
+    expect(hold.holes[0]!.resend).toBeGreaterThan(0);
   });
 
   it("holds only the lost message's own stream on a stream", () => {

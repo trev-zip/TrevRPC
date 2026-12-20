@@ -15,7 +15,8 @@ const latency = 2;
 const spacing = 0.2;
 /** Seconds a call waits after it ends before it starts again. */
 const rest = 1.2;
-const streamed = 4;
+/** How many messages a streaming call's stream carries. */
+const streamed = 12;
 
 type Handlers = {
   /** Called with how many requests of this call the server has had. */

@@ -30,7 +30,7 @@ export function Datagrams() {
       visual={
         <Stage
           scene={createDatagramsScene()}
-          label="Two pipes carry the same stream of messages and lose the same ones. On the stream, the messages after a lost one stop and grey out until it is sent again. As datagrams, a lost message flashes red and is gone, and the rest fly on."
+          label="Two pipes carry the same stream of messages and lose the same ones. On the stream, the messages after a lost one stop and grey out until the client's resend of it catches up and fills its place. As datagrams, a lost message flashes red and is gone, and the rest fly on."
           class={band("h-[17rem] md:h-[19rem]")}
         />
       }

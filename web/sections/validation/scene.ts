@@ -24,7 +24,7 @@ const rate = 2.2;
 const invalidRate = 0.3;
 /** How far beyond the stage messages start and end, in pixels. */
 const offstage = 40;
-/** Seconds a rejected request takes to turn back at the server's check. */
+/** Seconds a rejected request takes to turn back at a check. */
 const turn = 0.45;
 /** Seconds a check's InvalidArgument shows for after it rejects a request. */
 const statusShown = 1.2;
@@ -56,8 +56,8 @@ type Lane = {
   request: Link<Request>;
   response: Link<Request>;
   /**
-   * The InvalidArgument status: the rejected request turning back at the server's check, then
-   * crossing back to the client.
+   * The InvalidArgument status: the rejected request turning back at the check that rejected it,
+   * then going back to the client.
    */
   error: Link<Request>;
 };
@@ -69,10 +69,10 @@ function checkpoints(view: View) {
 }
 
 /**
- * Requests, some of which break their buf.validate rules. Where only the server checks them, a bad
- * one crosses to the server's check and turns back there as an InvalidArgument status; where the
- * client checks them too, a bad one fails at its check, before it is sent. Good requests pass both
- * checks, and their responses come back.
+ * Requests, some of which break their buf.validate rules. A bad one turns back as an
+ * InvalidArgument status at the first check it meets: where only the server checks them, it
+ * crosses to the server's check first; where the client checks them too, the client's check turns
+ * it back before it is sent. Good requests pass both checks, and their responses come back.
  */
 export function createValidationScene(): Scene {
   const world = new World();
@@ -94,9 +94,7 @@ export function createValidationScene(): Scene {
       // A bad request stops at the first check it meets.
       lossAt: (message) =>
         message.data.valid ? null : at(row.clientChecks ? checks.client : checks.server),
-      onLose: (message) => {
-        if (!row.clientChecks) error.send({ data: message.data });
-      },
+      onLose: (message) => error.send({ data: message.data }),
       onDeliver: (message) => world.after(0.15, () => response.send({ data: message.data })),
     });
     return { request, response, error };
@@ -162,8 +160,8 @@ export function createValidationScene(): Scene {
           y: requestY,
           radius: () => radius,
           style: request,
-          // On the server's side the bad request turns back as the error; it doesn't flash.
-          quietLosses: !row.clientChecks,
+          // The bad request turns back at the check as the error; it doesn't flash.
+          quietLosses: true,
         });
         drawLink(view, lane.response, {
           from: view.width + offstage,
@@ -172,18 +170,16 @@ export function createValidationScene(): Scene {
           radius: () => radius,
         });
 
-        // A request the server rejects slows into a U-turn at its check, from the request lane
-        // down to the response lane, turning red, and goes back as the status.
-        lane.error.latency = turn + (checks.server + offstage) / speed();
+        // A rejected request slows into a U-turn at the check, from the request lane down to the
+        // response lane, turning red, and goes back as the status.
+        const checkX = row.clientChecks ? checks.client : checks.server;
+        lane.error.latency = turn + (checkX + offstage) / speed();
         const bend = (responseY - requestY) / 2;
         for (const message of lane.error.flying) {
           const age = lane.error.now - message.departedAt;
           const turned = Math.min(1, age / turn);
           const angle = Math.PI * ease(turned);
-          const x =
-            age < turn
-              ? checks.server + bend * Math.sin(angle)
-              : checks.server - speed() * (age - turn);
+          const x = age < turn ? checkX + bend * Math.sin(angle) : checkX - speed() * (age - turn);
           drawBall(view, x, requestY + bend * (1 - Math.cos(angle)), radius, {
             fill: mix(palette.message, palette.lost, turned),
             edge: mix(palette.messageEdge, palette.lost, turned),
@@ -203,7 +199,6 @@ export function createValidationScene(): Scene {
           const status = "InvalidArgument";
           const size = compact ? 10 : 12;
           const half = textWidth(view, status, { size, weight: 600 }) / 2 + 6;
-          const checkX = row.clientChecks ? checks.client : checks.server;
           drawText(
             view,
             status,
