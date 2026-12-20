@@ -321,11 +321,12 @@ func (echoServer) Unary(ctx context.Context, request *interoppb.EchoRequest) (*i
 		return nil, err
 	}
 	suffix := trevrpc.RequestMetadataFromContext(ctx)["interop-suffix"]
-	return &interoppb.EchoResponse{Message: request.Message + string(suffix)}, nil
+	return &interoppb.EchoResponse{Message: request.Message + string(suffix), Records: request.Records}, nil
 }
 
 func (echoServer) ClientStream(ctx context.Context, requests trevrpc.MessageStream[*interoppb.EchoRequest]) (*interoppb.EchoResponse, error) {
 	var message strings.Builder
+	var records []*interoppb.LogRecord
 	var count uint32
 	for request, err := range trevrpc.Messages(requests) {
 		if err != nil {
@@ -335,12 +336,13 @@ func (echoServer) ClientStream(ctx context.Context, requests trevrpc.MessageStre
 			return nil, failure(request)
 		}
 		message.WriteString(request.Message)
+		records = append(records, request.Records...)
 		count++
 	}
 	if err := answerHeader(ctx); err != nil {
 		return nil, err
 	}
-	return &interoppb.EchoResponse{Message: message.String(), Index: count}, nil
+	return &interoppb.EchoResponse{Message: message.String(), Index: count, Records: records}, nil
 }
 
 func (echoServer) ServerStream(ctx context.Context, request *interoppb.EchoRequest) (trevrpc.MessageStream[*interoppb.EchoResponse], error) {
@@ -361,7 +363,7 @@ type countedEcho struct {
 
 func (s *countedEcho) Recv() (*interoppb.EchoResponse, error) {
 	if s.sent < s.request.Count {
-		response := &interoppb.EchoResponse{Message: s.request.Message, Index: s.sent}
+		response := &interoppb.EchoResponse{Message: s.request.Message, Index: s.sent, Records: s.request.Records}
 		s.sent++
 		return response, nil
 	}
@@ -389,8 +391,9 @@ type bidiEcho struct {
 	ctx            context.Context
 	requests       trevrpc.MessageStream[*interoppb.EchoRequest]
 	reportPriority bool
-	// message is what the echoes of the current request carry.
+	// message and records are what the echoes of the current request carry.
 	message string
+	records []*interoppb.LogRecord
 	// index is the number of the request being answered, counting from 0.
 	index uint32
 	// current is the request being answered, and pending how many more echoes
@@ -410,16 +413,16 @@ func (s *bidiEcho) Recv() (*interoppb.EchoResponse, error) {
 		}
 		s.current = request
 		if s.reportPriority {
-			s.pending, s.message = 1, callPriority(s.ctx)
+			s.pending, s.message, s.records = 1, callPriority(s.ctx), nil
 		} else {
 			if request.FailCode != 0 {
 				return nil, failure(request)
 			}
-			s.pending, s.message = max(request.Count, 1), request.Message
+			s.pending, s.message, s.records = max(request.Count, 1), request.Message, request.Records
 		}
 	}
 	s.pending--
-	return &interoppb.EchoResponse{Message: s.message, Index: s.index}, nil
+	return &interoppb.EchoResponse{Message: s.message, Index: s.index, Records: s.records}, nil
 }
 
 func (s *bidiEcho) Close() error { return s.requests.Close() }

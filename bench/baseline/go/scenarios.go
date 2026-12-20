@@ -7,8 +7,6 @@ import (
 	"io"
 	"sync/atomic"
 	"time"
-
-	"trev.zip/llc/trevrpc/bench/baseline/go/echopb"
 )
 
 // worker runs one operation at a time on behalf of a single benchmark worker.
@@ -55,25 +53,18 @@ func newWorker(ctx context.Context, client echoClient, cfg benchConfig, payload 
 	}
 }
 
-func checkSize(got, want int) error {
-	if got != want {
-		return fmt.Errorf("response message is %d bytes, want %d", got, want)
-	}
-	return nil
-}
-
 type unaryWorker struct {
 	client  echoClient
 	payload benchPayload
 }
 
 func (w *unaryWorker) do(ctx context.Context, _ *benchMoments) (int, error) {
-	req := &echopb.EchoRequest{Message: w.payload.next()}
-	resp, err := w.client.Unary(ctx, req)
+	message := w.payload.next()
+	resp, err := w.client.Unary(ctx, message.echoRequest())
 	if err != nil {
 		return 0, err
 	}
-	return 1, checkSize(len(resp.GetMessage()), len(req.GetMessage()))
+	return 1, message.checkEcho(resp)
 }
 
 func (*unaryWorker) close() {}
@@ -85,7 +76,9 @@ type serverStreamWorker struct {
 }
 
 func (w *serverStreamWorker) do(ctx context.Context, moments *benchMoments) (int, error) {
-	req := &echopb.EchoRequest{Message: w.payload.next(), Count: uint32(w.messages)}
+	message := w.payload.next()
+	req := message.echoRequest()
+	req.Count = uint32(w.messages)
 	stream, err := w.client.ServerStream(ctx, req)
 	if err != nil {
 		return 0, err
@@ -99,7 +92,7 @@ func (w *serverStreamWorker) do(ctx context.Context, moments *benchMoments) (int
 		if err != nil {
 			return 0, err
 		}
-		if err := checkSize(len(resp.GetMessage()), len(req.GetMessage())); err != nil {
+		if err := message.checkEcho(resp); err != nil {
 			return 0, err
 		}
 		received++
@@ -124,10 +117,12 @@ func (w *clientStreamWorker) do(ctx context.Context, moments *benchMoments) (int
 	if err != nil {
 		return 0, err
 	}
-	sent := 0
+	sent, records := 0, 0
 	for range w.messages {
-		req := &echopb.EchoRequest{Message: w.payload.next()}
-		sent += len(req.GetMessage())
+		message := w.payload.next()
+		req := message.echoRequest()
+		sent += len(message.text)
+		records += len(message.records)
 		if err := stream.Send(req); err != nil {
 			// Send reports io.EOF when the stream has ended; the status is
 			// available from the receive side.
@@ -142,8 +137,9 @@ func (w *clientStreamWorker) do(ctx context.Context, moments *benchMoments) (int
 	if err != nil {
 		return 0, err
 	}
-	if err := checkSize(len(resp.GetMessage()), sent); err != nil {
-		return 0, err
+	if len(resp.GetMessage()) != sent || len(resp.GetRecords()) != records {
+		return 0, fmt.Errorf("response has %d bytes and %d records, want %d and %d",
+			len(resp.GetMessage()), len(resp.GetRecords()), sent, records)
 	}
 	if int(resp.GetIndex()) != w.messages {
 		return 0, fmt.Errorf("server counted %d requests, want %d", resp.GetIndex(), w.messages)
@@ -189,14 +185,14 @@ func (w *bidiWorker) do(context.Context, *benchMoments) (int, error) {
 			return 0, err
 		}
 	}
-	req := &echopb.EchoRequest{Message: w.payload.next()}
-	if err := w.stream.Send(req); err != nil {
+	message := w.payload.next()
+	if err := w.stream.Send(message.echoRequest()); err != nil {
 		w.reset()
 		return 0, err
 	}
 	resp, err := w.stream.Recv()
 	if err == nil {
-		err = checkSize(len(resp.GetMessage()), len(req.GetMessage()))
+		err = message.checkEcho(resp)
 	}
 	if err == nil && resp.GetIndex() != w.next {
 		err = fmt.Errorf("echo index %d, want %d", resp.GetIndex(), w.next)

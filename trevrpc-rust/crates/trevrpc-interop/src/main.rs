@@ -20,7 +20,7 @@
 //!                            [--duration 5] [--warmup 1]
 //!                            [--messages 100] [--rate 100] [--pause 1] [--metadata-size 0]
 //!                            [--metadata-scope call|connection]
-//!                            [--payload repeat|records]
+//!                            [--payload repeat|records|structured]
 //!                            [--compression none|dictionary|stream|stream-zstd|stream-dictionary]
 //!                            [--dictionary <file>] [--min-quic-connections 1]
 //!                            [--validation none|standard|cel] [--client-validation off|on]

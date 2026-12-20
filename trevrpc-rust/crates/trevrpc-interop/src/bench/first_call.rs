@@ -134,7 +134,7 @@ impl Worker {
     /// response, until the connection has received a new session ticket, so that the next
     /// connection resumes; a connection that gets none in time fails the operation.
     async fn operation(&mut self) -> Result<Answer, String> {
-        let message = self.messages.next();
+        let message = self.messages.next().text;
         let tickets = self
             .sessions
             .as_ref()

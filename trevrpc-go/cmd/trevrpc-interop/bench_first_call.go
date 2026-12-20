@@ -81,7 +81,7 @@ func (o *firstCallOperation) run(ctx context.Context, _ *benchMoments) (int, err
 		return 0, err
 	}
 	o.channel = channel
-	request := &interoppb.EchoRequest{Message: o.payload.next()}
+	request := &interoppb.EchoRequest{Message: o.payload.next().text}
 	var response *interoppb.EchoResponse
 	if o.early {
 		var trailers trevrpc.Metadata

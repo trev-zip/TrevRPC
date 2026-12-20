@@ -271,6 +271,7 @@ The summary table has one row per cell. Its columns:
 - `MB/s`: payload throughput, `msgs/s * size`.
 - `p50us` and `p99us`: whole-operation latency percentiles in microseconds, of the operations that finished inside the window. For `bidi` that is one ping-pong; for streaming scenarios it is a whole call. A cell in which no call finished inside the window, but messages moved there, shows `-`.
 - `wire_B/msg`: bytes the client's connections sent and received per message, including framing, acknowledgements, flow control, and encryption overhead. QUIC counts packet bytes, and gRPC and Connect count bytes on the TCP connection under TLS; the QMux clients and the Erlang and Android clients do not report it.
+- `payload_B`: the mean encoded size of a request that carries only the payload, its `message` or, for the `structured` payload, its records. It shows `-` for the live scenarios, whose frames carry no payload, and for clients that do not report it.
 - `lost%`: for the `unreliable-*` scenarios, the share of messages sent but not delivered.
 - `key_p99us`: for the [video scenarios](#video-frames), the p99 of how long after it was due each keyframe arrived, in microseconds, counting one that never arrived until its call ended.
 - `key_lost%`: for the video scenarios, the share of the keyframes due in the window that never arrived.

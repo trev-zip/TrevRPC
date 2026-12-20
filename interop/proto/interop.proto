@@ -35,9 +35,29 @@ message EchoRequest {
   // DroppableEcho.Bidi: when set, send this request's responses with this
   // urgency of their own (message options), instead of the call's priority.
   optional uint32 urgency = 10;
+  // The load benchmark's structured payload (bench/README.md): log records
+  // as typed fields, which Echo answers as it answers message.
+  repeated LogRecord records = 11;
 }
 
 message EchoResponse {
   string message = 1;
   uint32 index = 2;
+  repeated LogRecord records = 3;
+}
+
+// One log record of the load benchmark's structured payload, the fields of a
+// line of its records payload (bench/payload.py).
+message LogRecord {
+  // Milliseconds since the Unix epoch.
+  uint64 ts = 1;
+  string service = 2;
+  string region = 3;
+  string method = 4;
+  string route = 5;
+  uint32 status = 6;
+  uint32 latency_ms = 7;
+  // 32 lowercase hex digits.
+  string trace = 8;
+  uint32 user = 9;
 }

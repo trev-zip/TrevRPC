@@ -8,7 +8,8 @@ trevrpc-bench-baseline-erlang bench  --addr <host:port> --ca <pem> [--server-nam
                                      [--transport grpc] --scenario <name> [--size N]
                                      [--concurrency N] [--duration S] [--warmup S]
                                      [--messages N] [--metadata-size N]
-                                     [--payload repeat|records] [--compression none|gzip]
+                                     [--payload repeat|records|structured]
+                                     [--compression none|gzip]
                                      [--slow-us N] [--timeline-ms N] [--tcp-addr <ignored>]
 ```
 

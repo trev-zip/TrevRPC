@@ -303,6 +303,7 @@ async fn prost_client_calls_a_buffa_server() {
         proto::EchoResponse {
             message: "unary".to_owned(),
             index: 0,
+            ..Default::default()
         }
     );
 
@@ -322,6 +323,7 @@ async fn prost_client_calls_a_buffa_server() {
         [0, 1].map(|index| proto::EchoResponse {
             message: "many".to_owned(),
             index,
+            ..Default::default()
         })
     );
 

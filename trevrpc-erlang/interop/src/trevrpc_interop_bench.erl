@@ -81,6 +81,10 @@ option), which stands in for the session cache of the other clients.
 %% bench client takes it.
 -define(MAX_PAUSE, 86400).
 
+%% The scenarios that run the structured payload: the four Echo calls, whose
+%% requests and responses carry it.
+-define(STRUCTURED_SCENARIOS, ["unary", "server-stream", "client-stream", "bidi"]).
+
 -define(SCENARIOS, [
     "unary",
     "server-stream",
@@ -119,7 +123,7 @@ option), which stands in for the session cache of the other clients.
     pause :: float(),
     duration :: float(),
     warmup :: float(),
-    payload :: repeat | records,
+    payload :: trevrpc_interop_payload:kind(),
     compression :: string(),
     validation :: string(),
     client_validation :: boolean(),
@@ -235,6 +239,7 @@ config(Flags) ->
             case flag(Flags, "payload", "repeat") of
                 "repeat" -> repeat;
                 "records" -> records;
+                "structured" -> structured;
                 Other -> usage("unknown --payload ~s", [Other])
             end,
         compression = flag(Flags, "compression", "none"),
@@ -274,8 +279,8 @@ validate(#config{scenario = Scenario} = Config) ->
         usage("--validation ~s runs the validation scenarios only", [Config#config.validation]),
     not Config#config.client_validation orelse validated(Config) orelse
         usage("--client-validation on runs the validation scenarios only", []),
-    live(Config) andalso Config#config.payload =/= repeat andalso
-        usage("--payload records does not run the ~s scenario", [Scenario]),
+    payload_runs(Config) orelse
+        usage("--payload ~s does not run the ~s scenario", [Config#config.payload, Scenario]),
     first_call(Config) andalso Config#config.transport =/= quic andalso
         usage("--transport ~s does not run the ~s scenario, which runs over quic only", [
             Config#config.transport, Scenario
@@ -327,6 +332,15 @@ validate(#config{scenario = Scenario} = Config) ->
     [usage(Message, []) || {false, Message} <- Checks],
     ok.
 
+%% Whether the scenario runs --payload: the live scenarios, whose frames carry
+%% no message, run repeat only, and structured runs the four Echo calls.
+payload_runs(#config{payload = repeat}) ->
+    true;
+payload_runs(#config{payload = records} = Config) ->
+    not live(Config);
+payload_runs(#config{payload = structured, scenario = Scenario}) ->
+    lists:member(Scenario, ?STRUCTURED_SCENARIOS).
+
 %% The scenarios each --compression mode runs. The stream modes call
 %% CompressedEcho, whose streaming methods allow stream compression and whose
 %% Unary allows compression without a dictionary.
@@ -373,6 +387,12 @@ video(#config{}) -> false.
 %% second: a keyframe a second, at least one.
 video_gop(Rate) ->
     max(round(Rate), 1).
+
+%% The result's payload_bytes: the mean encoded size of an EchoRequest that
+%% carries only the payload, measured on a payload of its own, outside the
+%% window.
+payload_bytes(#config{payload = Kind, size = Size}) ->
+    trevrpc_interop_payload:payload_bytes(Kind, Size).
 
 %% The mean payload of the scenario's messages: --size, but for the video
 %% scenarios, whose keyframes are larger, the mean over a group of pictures.
@@ -926,11 +946,12 @@ operation(#config{scenario = "validation-unary"} = Config, Channel, Window) ->
 operation(#config{scenario = "server-stream", messages = Count} = Config, Channel, Window) ->
     Options = options(Config, Window),
     fun(#{payload := Payload} = State) ->
-        {Message, Next} = trevrpc_interop_payload:next(Payload),
-        Request = #{message => Message, count => Count},
+        {Fields, Next} = trevrpc_interop_payload:request(Payload),
+        Request = Fields#{count => Count},
         case ?ECHO:server_stream(Channel, Request, Options) of
             {ok, Call} ->
-                Received = finish(Call, receive_all(Call, byte_size(Message), 0, [])),
+                Shape = trevrpc_interop_payload:shape(Fields),
+                Received = finish(Call, receive_all(Call, Shape, 0, [])),
                 case Received of
                     {ok, Count, Moments, _Trailers} ->
                         {ok, Count, 0, Moments, State#{payload := Next}};
@@ -953,16 +974,16 @@ operation(#config{scenario = "bidi"} = Config, Channel, Window) ->
     Service = service(Config),
     Options = options(Config, Window),
     fun(#{payload := Payload, call := Open} = State) ->
-        {Message, Next} = trevrpc_interop_payload:next(Payload),
-        Sent = byte_size(Message),
+        {Fields, Next} = trevrpc_interop_payload:request(Payload),
         maybe
             {ok, Call} ?=
                 case Open of
                     undefined -> Service:bidi(Channel, Options);
                     _ -> {ok, Open}
                 end,
-            ok ?= trevrpc_client:send(Call, #{message => Message}),
-            {ok, #{message := <<_:Sent/binary>>}} ?= trevrpc_client:recv(Call),
+            ok ?= trevrpc_client:send(Call, Fields),
+            {ok, Echo} ?= trevrpc_client:recv(Call),
+            ok ?= echo(trevrpc_interop_payload:shape(Fields), Echo),
             {ok, 1, 0, [], State#{payload := Next, call := Call}}
         else
             Other ->
@@ -983,7 +1004,7 @@ operation(
                         maybe
                             ok ?= trevrpc_client:send(Call, #{message => Message, count => Count}),
                             ok ?= trevrpc_client:close_send(Call),
-                            receive_all(Call, byte_size(Message), 0, [])
+                            receive_all(Call, {byte_size(Message), 0}, 0, [])
                         end
                     );
                 Error ->
@@ -1011,7 +1032,8 @@ operation(
                         maybe
                             ok ?= send_n(Call, #{message => Message}, Count),
                             ok ?= trevrpc_client:close_send(Call),
-                            {ok, 0, [], Trailers} ?= receive_all(Call, byte_size(Message), 0, []),
+                            {ok, 0, [], Trailers} ?=
+                                receive_all(Call, {byte_size(Message), 0}, 0, []),
                             received(Trailers)
                         end
                     );
@@ -1031,28 +1053,31 @@ operation(
     end.
 
 %% A unary operation: `Unary` called with the request `Request` makes of
-%% each payload, whose message comes back.
+%% each payload, which comes back.
 unary(Unary, Request, Config, Channel, Window) ->
     Options = options(Config, Window),
     fun(#{payload := Payload} = State) ->
-        {Message, Next} = trevrpc_interop_payload:next(Payload),
-        Sent = byte_size(Message),
-        case Unary(Channel, Request(Message), Options) of
-            {ok, #{message := <<_:Sent/binary>>}, _} -> {ok, 1, 0, [], State#{payload := Next}};
-            {ok, Reply, _} -> {error, failure({ok, Reply}), State#{payload := Next}};
-            Error -> {error, failure(Error), State#{payload := Next}}
+        {Fields, Next} = trevrpc_interop_payload:request(Payload),
+        case Unary(Channel, Request(Fields), Options) of
+            {ok, Reply, _} ->
+                case echo(trevrpc_interop_payload:shape(Fields), Reply) of
+                    ok -> {ok, 1, 0, [], State#{payload := Next}};
+                    Mismatch -> {error, failure(Mismatch), State#{payload := Next}}
+                end;
+            Error ->
+                {error, failure(Error), State#{payload := Next}}
         end
     end.
 
 %% A client-streaming operation: a call that `Open` opens sends `messages`
-%% requests that `Request` makes of the payloads, whose messages come back
-%% concatenated, with their count.
+%% requests that `Request` makes of the payloads, whose messages and records
+%% come back concatenated, with their count.
 client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window) ->
     Options = options(Config, Window),
     fun(#{payload := Payload} = State) ->
         case Open(Channel, Options) of
             {ok, Call} ->
-                {Sent, Moments, Next} = send_payloads(Call, Request, Payload, Count, 0, []),
+                {Sent, Moments, Next} = send_payloads(Call, Request, Payload, Count, {0, 0}, []),
                 Result = finish(
                     Call,
                     case Sent of
@@ -1061,8 +1086,11 @@ client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window
                     end
                 ),
                 case Result of
-                    {ok, #{index := Count, message := Echo}} when byte_size(Echo) =:= Sent ->
-                        {ok, Count, 0, Moments, State#{payload := Next}};
+                    {ok, #{index := Count} = Echo} ->
+                        case echo(Sent, Echo) of
+                            ok -> {ok, Count, 0, Moments, State#{payload := Next}};
+                            Mismatch -> {error, failure(Mismatch), State#{payload := Next}}
+                        end;
                     _ ->
                         {error, failure(Result), State#{payload := Next}}
                 end;
@@ -1071,13 +1099,21 @@ client_stream(Open, Request, #config{messages = Count} = Config, Channel, Window
         end
     end.
 
-echo_request(Message) -> #{message => Message}.
+echo_request(Fields) -> Fields.
+
+%% `ok` if `Response` echoes what `Shape` says, else the result a failed
+%% operation reports it by.
+echo(Shape, Response) ->
+    case trevrpc_interop_payload:echoes(Shape, Response) of
+        true -> ok;
+        false -> {ok, Response}
+    end.
 
 %% The request the validation scenarios send, as bench/README.md has it:
 %% values that keep every rule of StandardBenchRequest and CelBenchRequest,
 %% and the payload in `message`, as the Go and Rust clients send it. The
 %% three request types have the same encoding.
-bench_request(Message) ->
+bench_request(#{message := Message}) ->
     #{
         request_id => <<"0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20">>,
         email => <<"alice@example.com">>,
@@ -1125,9 +1161,11 @@ failure({_, #{code := Code} = Status}) ->
     iolist_to_binary(io_lib:format("~s: ~ts", [Code, maps:get(message, Status, <<>>)]));
 failure({eof, _Trailers}) ->
     <<"the call ended before its responses">>;
-failure({ok, #{message := Message}}) when is_binary(Message) ->
+failure({ok, #{message := Message} = Response}) when is_binary(Message) ->
     iolist_to_binary(
-        io_lib:format("a response of ~b bytes that is not the echo", [byte_size(Message)])
+        io_lib:format("a response of ~b bytes and ~b records that is not the echo", [
+            byte_size(Message), length(maps:get(records, Response, []))
+        ])
     );
 failure({ok, _Response}) ->
     <<"a response that is not the echo">>;
@@ -1147,31 +1185,37 @@ finish(Call, Result) ->
     trevrpc_client:cancel(Call),
     Result.
 
-%% Reads responses of `Size` bytes until the call ends, noting when each
-%% arrived.
-receive_all(Call, Size, Received, Moments) ->
+%% Reads responses that echo what `Shape` says until the call ends, noting
+%% when each arrived.
+receive_all(Call, Shape, Received, Moments) ->
     case trevrpc_client:recv(Call) of
-        {ok, #{message := <<_:Size/binary>>}} ->
-            At = erlang:monotonic_time(nanosecond),
-            receive_all(Call, Size, Received + 1, [At | Moments]);
+        {ok, Response} = Result ->
+            case trevrpc_interop_payload:echoes(Shape, Response) of
+                true ->
+                    At = erlang:monotonic_time(nanosecond),
+                    receive_all(Call, Shape, Received + 1, [At | Moments]);
+                false ->
+                    Result
+            end;
         {eof, Trailers} ->
             {ok, Received, Moments, Trailers};
         Other ->
             Other
     end.
 
-%% Sends `Count` requests, each with the payload's next message, noting when
-%% each send returned, and returns how many bytes they carried, or the
+%% Sends `Count` requests, each with the payload's next fields, noting when
+%% each send returned, and returns the shape of what they carried, or the
 %% failed send's error.
 send_payloads(_Call, _Request, Payload, 0, Sent, Moments) ->
     {Sent, Moments, Payload};
-send_payloads(Call, Request, Payload, Count, Sent, Moments) ->
-    {Message, Next} = trevrpc_interop_payload:next(Payload),
-    case trevrpc_client:send(Call, Request(Message)) of
+send_payloads(Call, Request, Payload, Count, {Bytes, Records}, Moments) ->
+    {Fields, Next} = trevrpc_interop_payload:request(Payload),
+    case trevrpc_client:send(Call, Request(Fields)) of
         ok ->
             At = erlang:monotonic_time(nanosecond),
+            {Size, Number} = trevrpc_interop_payload:shape(Fields),
             send_payloads(
-                Call, Request, Next, Count - 1, Sent + byte_size(Message), [At | Moments]
+                Call, Request, Next, Count - 1, {Bytes + Size, Records + Number}, [At | Moments]
             );
         {_, Status} ->
             {{error, Status}, Moments, Next}
@@ -1933,15 +1977,20 @@ summarize(Config, Window, Transport, Tallies) ->
                 payload => atom_to_binary(Config#config.payload),
                 compression => list_to_binary(Config#config.compression)
             },
+            Sized =
+                case live(Config) of
+                    true -> Fields;
+                    false -> Fields#{payload_bytes => payload_bytes(Config)}
+                end,
             %% Without an operation that finished inside the window there is
             %% no latency, only the messages that moved there.
             Result =
                 case Samples of
                     0 ->
-                        Fields;
+                        Sized;
                     _ ->
                         Sorted = list_to_tuple(Latencies),
-                        Fields#{
+                        Sized#{
                             latency_us => #{
                                 p50 => percentile_us(Sorted, 0.50),
                                 p90 => percentile_us(Sorted, 0.90),

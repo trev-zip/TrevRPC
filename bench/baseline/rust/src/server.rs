@@ -183,6 +183,7 @@ impl grpc::echo_server::Echo for GrpcEcho {
         Ok(tonic::Response::new(grpc::EchoResponse {
             message,
             index: 0,
+            records: request.records,
         }))
     }
 
@@ -192,17 +193,20 @@ impl grpc::echo_server::Echo for GrpcEcho {
     ) -> Result<tonic::Response<grpc::EchoResponse>, Status> {
         let mut requests = request.into_inner();
         let mut message = String::new();
+        let mut records = Vec::new();
         let mut count = 0_u32;
         while let Some(request) = requests.message().await? {
             if request.fail_code != 0 {
                 return Err(grpc_failure(request.fail_code, &request.fail_message));
             }
             message.push_str(&request.message);
+            records.extend(request.records);
             count = count.wrapping_add(1);
         }
         Ok(tonic::Response::new(grpc::EchoResponse {
             message,
             index: count,
+            records,
         }))
     }
 
@@ -215,11 +219,12 @@ impl grpc::echo_server::Echo for GrpcEcho {
         let request = request.into_inner();
         let failure = (request.fail_code != 0)
             .then(|| Err(grpc_failure(request.fail_code, &request.fail_message)));
-        let message = request.message;
+        let (message, records) = (request.message, request.records);
         let responses = (0..request.count).map(move |index| {
             Ok(grpc::EchoResponse {
                 message: message.clone(),
                 index,
+                records: records.clone(),
             })
         });
         Ok(tonic::Response::new(Box::pin(
@@ -236,13 +241,18 @@ impl grpc::echo_server::Echo for GrpcEcho {
         let requests = request.into_inner().map(|item| {
             item.map(|request| Echoed {
                 message: request.message,
+                records: request.records,
                 count: request.count,
                 fail_code: request.fail_code,
                 fail_message: request.fail_message,
             })
         });
-        let responses = bidi_responses(requests, grpc_failure, |message, index| {
-            grpc::EchoResponse { message, index }
+        let responses = bidi_responses(requests, grpc_failure, |message, records, index| {
+            grpc::EchoResponse {
+                message,
+                index,
+                records,
+            }
         });
         Ok(tonic::Response::new(Box::pin(responses)))
     }
@@ -258,12 +268,36 @@ fn connect_failure(code: u32, message: &str) -> ConnectError {
     )
 }
 
-fn connect_response(message: String, index: u32) -> connect::EchoResponse {
+fn connect_response(
+    message: String,
+    records: Vec<connect::LogRecord>,
+    index: u32,
+) -> connect::EchoResponse {
     connect::EchoResponse {
         message,
         index,
+        records,
         ..Default::default()
     }
+}
+
+/// The records of a request, which the response echoes, copied out of the request's buffer.
+fn connect_records(records: &[connect::LogRecordView<'_>]) -> Vec<connect::LogRecord> {
+    records
+        .iter()
+        .map(|record| connect::LogRecord {
+            ts: record.ts,
+            service: record.service.to_owned(),
+            region: record.region.to_owned(),
+            method: record.method.to_owned(),
+            route: record.route.to_owned(),
+            status: record.status,
+            latency_ms: record.latency_ms,
+            trace: record.trace.to_owned(),
+            user: record.user,
+            ..Default::default()
+        })
+        .collect()
 }
 
 // The handlers name their concrete return types, which the generated trait leaves opaque.
@@ -282,7 +316,11 @@ impl connect::Echo for ConnectEcho {
         if let Some(suffix) = ctx.header(SUFFIX_KEY).and_then(|value| value.to_str().ok()) {
             message.push_str(suffix);
         }
-        Response::ok(connect_response(message, 0))
+        Response::ok(connect_response(
+            message,
+            connect_records(&request.records),
+            0,
+        ))
     }
 
     async fn client_stream(
@@ -291,6 +329,7 @@ impl connect::Echo for ConnectEcho {
         mut requests: connectrpc::InboundStream<connect::EchoRequest>,
     ) -> ServiceResult<connect::EchoResponse> {
         let mut message = String::new();
+        let mut records = Vec::new();
         let mut count = 0_u32;
         while let Some(request) = requests.next().await {
             let request = request?;
@@ -298,9 +337,10 @@ impl connect::Echo for ConnectEcho {
                 return Err(connect_failure(request.fail_code(), request.fail_message()));
             }
             message.push_str(request.message());
+            records.extend(connect_records(request.records()));
             count = count.wrapping_add(1);
         }
-        Response::ok(connect_response(message, count))
+        Response::ok(connect_response(message, records, count))
     }
 
     async fn server_stream(
@@ -312,8 +352,9 @@ impl connect::Echo for ConnectEcho {
         let failure = (request.fail_code != 0)
             .then(|| Err(connect_failure(request.fail_code, request.fail_message)));
         let message = request.message.to_owned();
-        let responses =
-            (0..request.count).map(move |index| Ok(connect_response(message.clone(), index)));
+        let records = connect_records(&request.records);
+        let responses = (0..request.count)
+            .map(move |index| Ok(connect_response(message.clone(), records.clone(), index)));
         Response::stream_ok(stream::iter(responses).chain(stream::iter(failure)))
     }
 
@@ -325,6 +366,7 @@ impl connect::Echo for ConnectEcho {
         let requests = requests.map(|item| {
             item.map(|request| Echoed {
                 message: request.message().to_owned(),
+                records: connect_records(request.records()),
                 count: request.count(),
                 fail_code: request.fail_code(),
                 fail_message: request.fail_message().to_owned(),
@@ -334,9 +376,11 @@ impl connect::Echo for ConnectEcho {
     }
 }
 
-/// The fields of a `Bidi` request its responses depend on, whichever library decoded it.
-struct Echoed {
+/// The fields of a `Bidi` request its responses depend on, whichever library decoded it, with the
+/// library's own type `R` of a record.
+struct Echoed<R> {
     message: String,
+    records: Vec<R>,
     count: u32,
     fail_code: u32,
     fail_message: String,
@@ -345,20 +389,21 @@ struct Echoed {
 /// `Bidi`'s responses to `requests`: `max(count, 1)` echoes of the `i`th request with index `i`,
 /// ending with the status of the first request with a `fail_code`, or with the first error, or
 /// with OK at the end of the requests.
-fn bidi_responses<E, R>(
-    requests: impl Stream<Item = Result<Echoed, E>> + Send + Unpin + 'static,
+fn bidi_responses<E, L, R>(
+    requests: impl Stream<Item = Result<Echoed<L>, E>> + Send + Unpin + 'static,
     failure: fn(u32, &str) -> E,
-    response: fn(String, u32) -> R,
+    response: fn(String, Vec<L>, u32) -> R,
 ) -> impl Stream<Item = Result<R, E>> + Send + 'static
 where
     E: Send + 'static,
+    L: Clone + Send + 'static,
     R: Send + 'static,
 {
-    struct State<S> {
+    struct State<S, L> {
         requests: S,
         index: u32,
-        // The message still to echo and how many more times.
-        pending: Option<(String, u32)>,
+        // The message and records still to echo and how many more times.
+        pending: Option<(String, Vec<L>, u32)>,
         done: bool,
     }
     let state = State {
@@ -372,14 +417,14 @@ where
             if state.done {
                 return None;
             }
-            if let Some((message, remaining)) = state.pending.take() {
+            if let Some((message, records, remaining)) = state.pending.take() {
                 let index = state.index;
                 if remaining > 1 {
-                    state.pending = Some((message.clone(), remaining - 1));
+                    state.pending = Some((message.clone(), records.clone(), remaining - 1));
                 } else {
                     state.index = state.index.wrapping_add(1);
                 }
-                return Some((Ok(response(message, index)), state));
+                return Some((Ok(response(message, records, index)), state));
             }
             match state.requests.next().await {
                 None => return None,
@@ -394,7 +439,9 @@ where
                         state,
                     ));
                 }
-                Some(Ok(request)) => state.pending = Some((request.message, request.count.max(1))),
+                Some(Ok(request)) => {
+                    state.pending = Some((request.message, request.records, request.count.max(1)));
+                }
             }
         }
     })
@@ -406,9 +453,10 @@ mod tests {
 
     use super::{Echoed, bidi_responses};
 
-    fn request(message: &str, count: u32, fail_code: u32) -> Result<Echoed, String> {
+    fn request(message: &str, count: u32, fail_code: u32) -> Result<Echoed<u32>, String> {
         Ok(Echoed {
             message: message.to_owned(),
+            records: vec![u32::from(message.as_bytes()[0])],
             count,
             fail_code,
             fail_message: "failed".to_owned(),
@@ -439,6 +487,29 @@ mod tests {
         assert_eq!(status.message(), "slow down");
     }
 
+    /// Both services answer a unary request with its records, as they do with its message.
+    #[tokio::test]
+    async fn unary_echoes_the_records() {
+        use crate::proto::grpc::{EchoRequest, LogRecord, echo_server::Echo as _};
+
+        let request = tonic::Request::new(EchoRequest {
+            records: vec![
+                LogRecord {
+                    user: 7,
+                    ..Default::default()
+                },
+                LogRecord {
+                    user: 8,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let response = super::GrpcEcho.unary(request).await.unwrap().into_inner();
+        let users: Vec<u32> = response.records.iter().map(|record| record.user).collect();
+        assert_eq!(users, [7, 8]);
+    }
+
     #[tokio::test]
     async fn bidi_echoes_each_request_count_times_and_stops_at_a_failure() {
         let requests = stream::iter(vec![
@@ -450,16 +521,17 @@ mod tests {
         let responses: Vec<_> = bidi_responses(
             requests,
             |code, message| format!("{code} {message}"),
-            |message, index| (message, index),
+            |message, records, index| (message, records, index),
         )
         .collect()
         .await;
+        // Every echo carries the records of its request, as it carries its message.
         assert_eq!(
             responses,
             vec![
-                Ok(("a".to_owned(), 0)),
-                Ok(("b".to_owned(), 1)),
-                Ok(("b".to_owned(), 1)),
+                Ok(("a".to_owned(), vec![97], 0)),
+                Ok(("b".to_owned(), vec![98], 1)),
+                Ok(("b".to_owned(), vec![98], 1)),
                 Err("5 failed".to_owned()),
             ]
         );

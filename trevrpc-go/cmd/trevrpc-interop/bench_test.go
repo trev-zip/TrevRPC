@@ -758,8 +758,14 @@ func checkBenchLine(t *testing.T, output, scenario, transport string, size, meta
 		t.Fatalf("wire_bytes_per_msg present = %v, want %v", hasWire, wantWire)
 	}
 	if hasWire {
-		if value, ok := wire.(float64); !ok || value <= 0 || (!compressed && value < float64(size)) {
-			t.Errorf("wire_bytes_per_msg = %v, want at least the %d payload bytes", wire, size)
+		// An uncompressed message carries at least its payload: size bytes,
+		// or payload_bytes, which differs from size for the structured payload.
+		payload := float64(size)
+		if _, ok := got["payload_bytes"]; ok {
+			payload = number("payload_bytes")
+		}
+		if value, ok := wire.(float64); !ok || value <= 0 || (!compressed && value < payload) {
+			t.Errorf("wire_bytes_per_msg = %v, want at least the %v payload bytes", wire, payload)
 		}
 	}
 }
@@ -820,6 +826,48 @@ func TestBenchCompressionModesShrinkTheRecordsPayload(t *testing.T) {
 	for _, compression := range []string{"dictionary", "stream", "stream-dictionary"} {
 		if wire[compression] >= wire["none"] {
 			t.Errorf("%s carried %.0f bytes per round trip, no fewer than none's %.0f", compression, wire[compression], wire["none"])
+		}
+	}
+}
+
+// TestBenchStructuredPayloadRunsTheEchoScenarios runs each scenario that has
+// the structured payload against the test server, uncompressed and, where the
+// mode runs, stream-compressed through CompressedEcho: the server echoes the
+// records, every client check passes, and the line reports payload_bytes.
+func TestBenchStructuredPayloadRunsTheEchoScenarios(t *testing.T) {
+	certFile, ports := startBenchServer(t)
+	const size = 1024
+	for _, scenario := range structuredScenarios {
+		for _, compression := range []string{"none", "stream"} {
+			if !slices.Contains(benchCompressions[compression], scenario) && benchCompressions[compression] != nil {
+				continue
+			}
+			t.Run(scenario+"/"+compression, func(t *testing.T) {
+				stdout := benchLine(t,
+					"bench",
+					"--addr", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports.Native)),
+					"--ca", certFile,
+					"--scenario", scenario,
+					"--size", strconv.Itoa(size),
+					"--messages", "5",
+					"--concurrency", "2",
+					"--duration", "0.2",
+					"--warmup", "0.1",
+					"--payload", "structured",
+					"--compression", compression,
+				)
+				checkBenchLine(t, stdout, scenario, "quic", size, 0, 5, true, compression != "none")
+				checkBenchModes(t, stdout, "structured", compression)
+				var result struct {
+					PayloadBytes *float64 `json:"payload_bytes"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+					t.Fatal(err)
+				}
+				if result.PayloadBytes == nil || *result.PayloadBytes != payloadBytes("structured", size) {
+					t.Errorf("payload_bytes = %v, want %g", result.PayloadBytes, payloadBytes("structured", size))
+				}
+			})
 		}
 	}
 }
@@ -905,6 +953,8 @@ func TestBenchCommandLineErrors(t *testing.T) {
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "unary", "--client-validation", "on"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--client-validation", "on"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--payload", "records"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "paced", "--payload", "structured"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "validation-unary", "--payload", "structured"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live-droppable", "--compression", "stream"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--compression", "dictionary", "--dictionary", "d"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--rate", "0"},
@@ -1559,7 +1609,7 @@ func TestStreamingOperationsNoteWhenEachMessageMoved(t *testing.T) {
 	echo := interoppb.NewEchoClient(channel)
 	for name, operation := range map[string]benchOperation{
 		"server-stream": &serverStreamOperation{client: echo, payload: newBenchPayload("repeat", 8, 0), count: 3},
-		"client-stream": &clientStreamOperation[*interoppb.EchoRequest]{open: echo.ClientStream, request: newEchoRequest, payload: newBenchPayload("repeat", 8, 0), count: 3},
+		"client-stream": &clientStreamOperation[*interoppb.EchoRequest]{open: echo.ClientStream, request: benchMessage.echoRequest, payload: newBenchPayload("repeat", 8, 0), count: 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var w benchWorker

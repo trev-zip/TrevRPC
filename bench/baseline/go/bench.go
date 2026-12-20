@@ -64,7 +64,7 @@ func parseBenchFlags(args []string) (benchConfig, error) {
 	fs.Float64Var(&warmup, "warmup", 1, "warmup seconds")
 	fs.IntVar(&cfg.messages, "messages", 100, "messages per streaming call")
 	fs.IntVar(&cfg.metadataSize, "metadata-size", 0, "bytes of the bench-pad request metadata entry sent with every call; 0 sends none")
-	fs.StringVar(&cfg.payload, "payload", "repeat", "EchoRequest.message: repeat (x repeated) or records (a new log-records message per request)")
+	fs.StringVar(&cfg.payload, "payload", "repeat", "what requests carry: repeat (x repeated in message), records (a new log-records message per request) or structured (new log records as EchoRequest.records)")
 	fs.StringVar(&cfg.compression, "compression", "none", "none, gzip or zstd")
 	fs.IntVar(&cfg.slowUS, "slow-us", 0, "count the operations slower than this many microseconds as slow; 0 counts none")
 	fs.IntVar(&cfg.timelineMS, "timeline-ms", 0, "count the messages delivered in each interval of this many milliseconds of the window; 0 counts none")
@@ -91,8 +91,10 @@ func parseBenchFlags(args []string) (benchConfig, error) {
 		return cfg, errors.New("--duration must be > 0 and --warmup >= 0")
 	case cfg.slowUS < 0, cfg.timelineMS < 0:
 		return cfg, errors.New("--slow-us and --timeline-ms must be >= 0")
-	case cfg.payload != "repeat" && cfg.payload != "records":
-		return cfg, fmt.Errorf("--payload must be repeat or records, not %q", cfg.payload)
+	case !slices.Contains(benchPayloads, cfg.payload):
+		return cfg, fmt.Errorf("--payload must be one of %s, not %q", strings.Join(benchPayloads, ", "), cfg.payload)
+	case cfg.payload == "structured" && !slices.Contains(structuredScenarios, cfg.scenario):
+		return cfg, fmt.Errorf("--payload structured does not run the %s scenario", cfg.scenario)
 	case !slices.Contains(compressions, cfg.compression):
 		return cfg, fmt.Errorf("--compression must be one of %s", strings.Join(compressions, ", "))
 	case cfg.compression != "none" && !slices.Contains(compressedScenarios, cfg.scenario):
@@ -131,8 +133,11 @@ type benchResult struct {
 	// LatencyUS is nil when no operation finished inside the window.
 	LatencyUS       *latencySummary `json:"latency_us,omitempty"`
 	WireBytesPerMsg *float64        `json:"wire_bytes_per_msg,omitempty"`
-	Payload         string          `json:"payload"`
-	Compression     string          `json:"compression"`
+	// PayloadBytes is the mean encoded size of an EchoRequest that carries
+	// only the payload (see payloadBytes).
+	PayloadBytes float64 `json:"payload_bytes"`
+	Payload      string  `json:"payload"`
+	Compression  string  `json:"compression"`
 	// Slow counts the measured operations slower than --slow-us, and is nil
 	// without it.
 	Slow *uint64 `json:"slow,omitempty"`
@@ -467,6 +472,7 @@ func summarize(cfg benchConfig, results []workerResult, wire wireSample) (benchR
 		MetadataSize: cfg.metadataSize,
 		Concurrency:  cfg.concurrency,
 		Payload:      cfg.payload,
+		PayloadBytes: payloadBytes(cfg.payload, cfg.size),
 		Compression:  cfg.compression,
 		DurationS:    seconds,
 		Ops:          uint64(len(latencies)),

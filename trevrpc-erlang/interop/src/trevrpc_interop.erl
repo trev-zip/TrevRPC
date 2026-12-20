@@ -15,7 +15,8 @@ trevrpc-interop-erlang bench  --addr <host:port> --ca <pem> [--server-name local
                               [--min-quic-connections N] [--max-quic-connections N]
                               [--duration S]
                               [--warmup S] [--messages N] [--rate N] [--metadata-size N]
-                              [--metadata-scope call] [--payload repeat|records]
+                              [--metadata-scope call]
+                              [--payload repeat|records|structured]
                               [--compression MODE] [--dictionary <file>]
                               [--validation none|standard|cel] [--client-validation off|on]
                               [--slow-us N] [--timeline-ms N]
@@ -278,7 +279,8 @@ unary(#{message := Message} = Request, Call) ->
     case failure(Request) of
         none ->
             Suffix = maps:get(<<"interop-suffix">>, trevrpc_call:metadata(Call), <<>>),
-            Result = ok(Call, response(<<Message/binary, Suffix/binary>>, 0)),
+            Records = maps:get(records, Request, []),
+            Result = ok(Call, response(<<Message/binary, Suffix/binary>>, 0, Records)),
             transport_trailer(Call),
             priority_trailer(Call),
             Result;
@@ -372,17 +374,32 @@ plain(#{text := Text}, Call) ->
 
 client_stream(Call) ->
     start(Call),
-    client_stream(Call, [], 0).
+    client_stream(Call, [], [], 0).
 
-client_stream(Call, Messages, Count) ->
+%% Echoes the messages and the records of every request, each joined in order.
+client_stream(Call, Messages, Records, Count) ->
     case trevrpc_call:recv(Call) of
         {ok, #{message := Message} = Request} ->
             case failure(Request) of
-                none -> client_stream(Call, [Message | Messages], Count + 1);
-                Status -> {error, Status}
+                none ->
+                    client_stream(
+                        Call,
+                        [Message | Messages],
+                        [maps:get(records, Request, []) | Records],
+                        Count + 1
+                    );
+                Status ->
+                    {error, Status}
             end;
         eof ->
-            ok(Call, response(iolist_to_binary(lists:reverse(Messages)), Count));
+            ok(
+                Call,
+                response(
+                    iolist_to_binary(lists:reverse(Messages)),
+                    Count,
+                    lists:append(lists:reverse(Records))
+                )
+            );
         {error, Status} ->
             {error, Status}
     end.
@@ -395,7 +412,7 @@ server_stream(Request, Call) ->
     end.
 
 echo_stream(#{message := Message, count := Count} = Request, Call) ->
-    Sent = send_responses(Call, Message, Count),
+    Sent = send_responses(Call, response(Message, 0, maps:get(records, Request, [])), Count),
     case {Sent, failure(Request)} of
         {ok, none} -> ok(Call);
         {ok, Status} -> {error, Status};
@@ -458,8 +475,11 @@ bidi(Call, Answer, Index) ->
 
 echo_answer(Call, #{message := Message, count := Count} = Request, Index) ->
     case failure(Request) of
-        none -> send_copies(Call, response(Message, Index), max(Count, 1));
-        Status -> {error, Status}
+        none ->
+            Response = response(Message, Index, maps:get(records, Request, [])),
+            send_copies(Call, Response, max(Count, 1));
+        Status ->
+            {error, Status}
     end.
 
 priority_answer(Call, _Request, Index) ->
@@ -474,18 +494,18 @@ send_copies(Call, Response, Count) ->
         Error -> Error
     end.
 
-%% Sends `Count` responses carrying `Message`, numbered from 0, making each
-%% as it goes: the bench's bulk call asks for a million, and a list of them
-%% all would take the handler hundreds of milliseconds and a heap of tens of
+%% Sends `Count` copies of `Response`, numbered from 0, making each as it
+%% goes: the bench's bulk call asks for a million, and a list of them all
+%% would take the handler hundreds of milliseconds and a heap of tens of
 %% megabytes to build before the first one left.
-send_responses(Call, Message, Count) ->
-    send_responses(Call, Message, 0, Count, #{}).
+send_responses(Call, Response, Count) ->
+    send_responses(Call, Response, 0, Count, #{}).
 
-send_responses(_Call, _Message, Index, Count, _Options) when Index >= Count ->
+send_responses(_Call, _Response, Index, Count, _Options) when Index >= Count ->
     ok;
-send_responses(Call, Message, Index, Count, Options) ->
-    case trevrpc_call:send(Call, response(Message, Index), Options) of
-        ok -> send_responses(Call, Message, Index + 1, Count, Options);
+send_responses(Call, Response, Index, Count, Options) ->
+    case trevrpc_call:send(Call, Response#{index => Index}, Options) of
+        ok -> send_responses(Call, Response, Index + 1, Count, Options);
         Error -> Error
     end.
 
@@ -537,7 +557,7 @@ unreliable(Call) ->
 unreliable(Call, Received) ->
     case trevrpc_call:recv(Call) of
         {ok, #{message := Message, count := Count}} ->
-            case send_responses(Call, Message, Count) of
+            case send_responses(Call, response(Message, 0), Count) of
                 ok -> unreliable(Call, Received + 1);
                 Error -> Error
             end;
@@ -577,7 +597,7 @@ droppable(Call, Received) ->
                 },
                 maps:with([urgency], Request)
             ),
-            case send_responses(Call, Message, 0, Count, Options) of
+            case send_responses(Call, response(Message, 0), 0, Count, Options) of
                 ok -> droppable(Call, Received + 1);
                 Error -> Error
             end;
@@ -602,3 +622,10 @@ supersede_filters(Request) ->
 
 response(Message, Index) ->
     #{message => Message, index => Index}.
+
+%% An Echo response, which also carries the structured payload's `Records`
+%% unless there are none, as ValidatedEcho's responses have no such field.
+response(Message, Index, []) ->
+    response(Message, Index);
+response(Message, Index, Records) ->
+    (response(Message, Index))#{records => Records}.

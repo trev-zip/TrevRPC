@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-
-	"trev.zip/llc/trevrpc/bench/baseline/go/echopb"
 )
 
 // firstCallScenarios are the scenarios of bench/README.md's First calls that
@@ -56,12 +54,12 @@ func (w *firstCallWorker) do(ctx context.Context, _ *benchMoments) (int, error) 
 		return 0, err
 	}
 	w.conn = &conn
-	req := &echopb.EchoRequest{Message: w.payload.next()}
-	resp, err := conn.client.Unary(ctx, req)
+	message := w.payload.next()
+	resp, err := conn.client.Unary(ctx, message.echoRequest())
 	if err != nil {
 		return 0, err
 	}
-	return 1, checkSize(len(resp.GetMessage()), len(req.GetMessage()))
+	return 1, message.checkEcho(resp)
 }
 
 // settle waits, after a successful call that resumes, for the session ticket

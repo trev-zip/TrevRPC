@@ -167,9 +167,10 @@ class SummaryTest(unittest.TestCase):
         row = run.summary([result]).splitlines()[1].split()
 
         self.assertEqual(["live-droppable", "102400", "0", "1", "1", "60"], row[:6])
-        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, lost%, late%
+        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, payload_B, lost%,
+        # late%
         self.assertEqual(
-            ["14", "14", "1.48", "35000", "240000", "-", "-", "-", "3.33", "-"], row[11:21]
+            ["14", "14", "1.48", "35000", "240000", "-", "-", "-", "-", "3.33", "-"], row[11:22]
         )
         self.assertIsNone(result.wire_bytes_per_msg)
         self.assertIsNone(result.late_percent)
@@ -197,20 +198,28 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(
             ["bidi", "64", "0", "4", "1", "-", "-", "quic", "none", "go", "go"], bidi[:11]
         )
-        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, lost%, late%,
-        # early%, recov_ms, spread%
+        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, payload_B, lost%,
+        # late%, early%, recov_ms, spread%
         self.assertEqual(
-            ["1234", "1234", "12.34", "10", "30", "-", "-", "-", "0", "-", "-", "-", "-"],
+            ["1234", "1234", "12.34", "10", "30", "-", "-", "-", "-", "0", "-", "-", "-", "-"],
             bidi[11:],
         )
         self.assertEqual(["unary", "rust", "go"], [unary[0], unary[9], unary[10]])
-        self.assertEqual(["80", "33.33", "-", "-", "-", "-"], unary[18:])
+        self.assertEqual(["80", "-", "33.33", "-", "-", "-", "-"], unary[18:])
+
+    def test_shows_the_encoded_payload_size(self) -> None:
+        record = {**RESULT, "payload": "structured", "payload_bytes": 812.4}
+        result = run.parse_result("go", "go", json.dumps(record))
+
+        # wire_B/msg, payload_B
+        self.assertEqual(["-", "812"], run.summary([result]).splitlines()[1].split()[18:20])
+        self.assertEqual(812.4, result.payload_bytes)
 
     def test_an_early_data_row_shows_the_share_of_calls_that_went_early(self) -> None:
         record = {**RESULT, "scenario": "first-call-early", "early_ops": 75}
         row = run.summary([run.parse_result("go", "go", json.dumps(record))]).splitlines()[1]
         # lost%, late%, early%
-        self.assertEqual(["0", "-", "75"], row.split()[19:22])
+        self.assertEqual(["0", "-", "75"], row.split()[20:23])
 
     def test_shows_the_rate_of_paced_runs_in_rate_order(self) -> None:
         paced = {**RESULT, "scenario": "unreliable-paced"}
@@ -501,6 +510,22 @@ class CompressionTest(unittest.TestCase):
             ["--baseline", "go=b", "--payload", "records", "--compressions", "zstd"]
         )
         self.assertEqual(["zstd"], args.compressions)
+
+    def test_the_structured_payload_runs_no_dictionary_mode(self) -> None:
+        # The dictionary is trained on records messages.
+        for mode in ("dictionary", "stream-dictionary"):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaises(SystemExit),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                _ = run.parse_args(
+                    ["--baseline", "go=b", "--payload", "structured", "--compressions", mode]
+                )
+        args = run.parse_args(
+            ["--baseline", "go=b", "--payload", "structured", "--compressions", "none,zstd,stream"]
+        )
+        self.assertEqual(["none", "zstd", "stream"], args.compressions)
 
     def test_the_dictionary_is_trained_the_same_way_every_time(self) -> None:
         if shutil.which("zstd") is None:
@@ -1449,6 +1474,27 @@ class AndroidClientTest(unittest.TestCase):
             with self.subTest(client=client):
                 self.assertTrue(tables.refused(replace(cell, client=client)))
         self.assertFalse(tables.refused(replace(cell, client="swift", compression="stream")))
+
+    def test_tables_run_the_structured_payload_on_the_echo_scenarios_of_its_clients(self) -> None:
+        cell = tables.Cell(
+            client="go", server="go", transport="quic", scenario="unary", payload="structured",
+            compression="none", size=1024, metadata_size=0, metadata_scope="call",
+            concurrency=1, connections=1, rate=None, validation=None, netem=None,
+        )  # fmt: skip
+
+        for client in tables.STRUCTURED_CLIENTS:
+            for scenario in tables.STRUCTURED_SCENARIOS:
+                with self.subTest(client=client, scenario=scenario):
+                    self.assertFalse(
+                        tables.refused(replace(cell, client=client, scenario=scenario))
+                    )
+        for scenario in ("paced", "burst-stream", "validation-unary", "first-call"):
+            with self.subTest(scenario=scenario):
+                self.assertTrue(tables.refused(replace(cell, scenario=scenario)))
+        for client in ("python", "swift", "chromium", "grpc-python"):
+            with self.subTest(client=client):
+                self.assertTrue(tables.refused(replace(cell, client=client)))
+                self.assertFalse(tables.refused(replace(cell, client=client, payload="records")))
 
     def test_tables_check_requests_on_the_client_only_where_the_client_does(self) -> None:
         cell = tables.Cell(

@@ -14,20 +14,38 @@ const (
 )
 
 // jsonRequest and jsonResponse are EchoRequest and EchoResponse as the JSON
-// API spells them, with only the fields the benchmark uses.
+// API spells them, with only the fields the benchmark uses. The structured
+// payload's records are an array of objects, decoded into Go structs as a
+// REST service decodes its data; the other payloads leave it out.
 type jsonRequest struct {
-	Message string `json:"message"`
-	Count   uint32 `json:"count,omitempty"`
+	Message string       `json:"message"`
+	Count   uint32       `json:"count,omitempty"`
+	Records []jsonRecord `json:"records,omitempty"`
 }
 
 type jsonResponse struct {
-	Message string `json:"message"`
-	Index   uint32 `json:"index"`
+	Message string       `json:"message"`
+	Index   uint32       `json:"index"`
+	Records []jsonRecord `json:"records,omitempty"`
+}
+
+// jsonRecord is LogRecord as the JSON API spells it, with the keys of a line
+// of the records payload.
+type jsonRecord struct {
+	TS        uint64 `json:"ts"`
+	Service   string `json:"service"`
+	Region    string `json:"region"`
+	Method    string `json:"method"`
+	Route     string `json:"route"`
+	Status    uint32 `json:"status"`
+	LatencyMS uint32 `json:"latency_ms"`
+	Trace     string `json:"trace"`
+	User      uint32 `json:"user"`
 }
 
 // mountJSON adds the JSON API to mux, written as a typical net/http service
 // is: encoding/json in each direction, uncompressed. POST /json/unary echoes
-// the request's message; POST /json/server-stream answers with count
+// the request's message and records; POST /json/server-stream answers with count
 // responses as newline-delimited JSON, flushing each line as it is written,
 // as connect-go flushes each streamed message.
 func mountJSON(mux *http.ServeMux) {
@@ -37,7 +55,7 @@ func mountJSON(mux *http.ServeMux) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jsonResponse{Message: req.Message})
+		_ = json.NewEncoder(w).Encode(jsonResponse{Message: req.Message, Records: req.Records})
 	})
 	mux.HandleFunc("POST "+jsonServerStreamPath, func(w http.ResponseWriter, r *http.Request) {
 		req, ok := decodeJSONRequest(w, r)
@@ -47,7 +65,7 @@ func mountJSON(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		encoder := json.NewEncoder(w)
 		flusher := http.NewResponseController(w)
-		resp := jsonResponse{Message: req.Message}
+		resp := jsonResponse{Message: req.Message, Records: req.Records}
 		for i := range req.Count {
 			resp.Index = i
 			if encoder.Encode(resp) != nil || flusher.Flush() != nil {

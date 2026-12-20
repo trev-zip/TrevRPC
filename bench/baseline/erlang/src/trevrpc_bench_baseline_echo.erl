@@ -9,8 +9,8 @@ service: grpcbox calls each method's snake-cased function.
 -define(SUFFIX, <<"interop-suffix">>).
 
 -doc """
-Echoes the message, with the `interop-suffix` metadata value appended, or
-fails with `fail_code`.
+Echoes the message, with the `interop-suffix` metadata value appended, and
+the records, or fails with `fail_code`.
 """.
 -spec unary(ctx:t(), interop_pb:echo_request()) ->
     {ok, interop_pb:echo_response(), ctx:t()} | {grpc_error, {binary(), binary()}}.
@@ -18,38 +18,46 @@ unary(_Ctx, #{fail_code := Code} = Request) when Code =/= 0 ->
     {grpc_error, status(Request)};
 unary(Ctx, Request) ->
     Suffix = maps:get(?SUFFIX, grpcbox_metadata:from_incoming_ctx(Ctx), <<>>),
-    {ok, #{message => <<(maps:get(message, Request, <<>>))/binary, Suffix/binary>>, index => 0},
-        Ctx}.
+    Message = <<(maps:get(message, Request, <<>>))/binary, Suffix/binary>>,
+    {ok, response(Message, 0, maps:get(records, Request, [])), Ctx}.
 
 -doc """
-Reads every request, then answers with their messages concatenated and
-their count, or fails with the first `fail_code`.
+Reads every request, then answers with their messages concatenated, their
+records joined in order and their count, or fails with the first
+`fail_code`.
 """.
 -spec client_stream(reference(), grpcbox_stream:t()) ->
     {ok, interop_pb:echo_response(), grpcbox_stream:t()}.
 client_stream(Ref, Stream) ->
-    client_stream(Ref, Stream, [], 0).
+    client_stream(Ref, Stream, [], [], 0).
 
-client_stream(Ref, Stream, Messages, Count) ->
+client_stream(Ref, Stream, Messages, Records, Count) ->
     receive
         {Ref, eos} ->
             Message = iolist_to_binary(lists:reverse(Messages)),
-            {ok, #{message => Message, index => Count}, Stream};
+            {ok, response(Message, Count, lists:append(lists:reverse(Records))), Stream};
         {Ref, #{fail_code := Code} = Request} when Code =/= 0 ->
             fail(Request);
         {Ref, Request} ->
-            client_stream(Ref, Stream, [maps:get(message, Request, <<>>) | Messages], Count + 1)
+            client_stream(
+                Ref,
+                Stream,
+                [maps:get(message, Request, <<>>) | Messages],
+                [maps:get(records, Request, []) | Records],
+                Count + 1
+            )
     end.
 
 -doc """
-Sends `count` echoes of the message, then ends with `fail_code` if it is
-set.
+Sends `count` echoes of the message and the records, then ends with
+`fail_code` if it is set.
 """.
 -spec server_stream(interop_pb:echo_request(), grpcbox_stream:t()) -> ok.
 server_stream(Request, Stream) ->
     Message = maps:get(message, Request, <<>>),
+    Records = maps:get(records, Request, []),
     lists:foreach(
-        fun(Index) -> grpcbox_stream:send(#{message => Message, index => Index}, Stream) end,
+        fun(Index) -> grpcbox_stream:send(response(Message, Index, Records), Stream) end,
         lists:seq(0, maps:get(count, Request, 0) - 1)
     ),
     case Request of
@@ -72,13 +80,18 @@ bidi(Ref, Stream, Index) ->
         {Ref, #{fail_code := Code} = Request} when Code =/= 0 ->
             fail(Request);
         {Ref, Request} ->
-            Response = #{message => maps:get(message, Request, <<>>), index => Index},
+            Response = response(
+                maps:get(message, Request, <<>>), Index, maps:get(records, Request, [])
+            ),
             lists:foreach(
                 fun(_) -> grpcbox_stream:send(Response, Stream) end,
                 lists:seq(1, max(maps:get(count, Request, 0), 1))
             ),
             bidi(Ref, Stream, Index + 1)
     end.
+
+response(Message, Index, Records) ->
+    #{message => Message, index => Index, records => Records}.
 
 status(Request) ->
     {integer_to_binary(maps:get(fail_code, Request)), maps:get(fail_message, Request, <<>>)}.

@@ -7,7 +7,7 @@ language's gRPC and Connect baselines and the browsers' lanes; see README.md.
            [--table NAME]
            [--scenarios LIST] [--sizes LIST] [--metadata-sizes LIST] [--metadata-scopes LIST]
            [--concurrency LIST] [--connections LIST]
-           [--payload repeat|records] [--compressions LIST]
+           [--payload repeat|records|structured] [--compressions LIST]
            [--duration SECONDS] [--warmup SECONDS] [--messages N] [--rates LIST]
            [--pause SECONDS] [--validations LIST] [--client-validations LIST]
            [--repeat N] [--tolerance PERCENT]
@@ -174,7 +174,7 @@ EMULATOR_HOST = "10.0.2.2"
 # The command that runs a browser's lanes, from the trevrpc-js package.
 BROWSER_COMMAND = ["trevrpc-interop-browser"]
 BROWSERS = ("chromium", "firefox")
-PAYLOADS = ("repeat", "records")
+PAYLOADS = ("repeat", "records", "structured")
 # Each compression mode, with the transports that have it; see README.md.
 COMPRESSIONS = {
     "none": (*NATIVE_TRANSPORTS, *BASELINE_TRANSPORTS, *BROWSER_TRANSPORTS),
@@ -208,7 +208,7 @@ UNCONNECTED = "could not connect"
 COLUMNS = (
     "scenario", "size", "md", "conc", "conns", "rate", "rules", "transport", "compression",
     "client", "server", "ops/s", "msgs/s", "MB/s", "p50us", "p99us", "key_p99us", "key_lost%",
-    "wire_B/msg", "lost%", "late%", "early%", "recov_ms", "spread%",
+    "wire_B/msg", "payload_B", "lost%", "late%", "early%", "recov_ms", "spread%",
 )  # fmt: skip
 # Over an emulated link, an operation, or a paced message, is late when it takes longer than this
 # many round trips of the link. Only the scenarios whose operation is one round trip count late
@@ -364,6 +364,9 @@ class Result:
     # How many of the operations the server ran from 0-RTT early data, for the scenarios of
     # EARLY_DATA_SCENARIOS.
     early_ops: float | None = None
+    # The mean encoded size of a request that carries only the payload, which the live scenarios
+    # and older clients do not report.
+    payload_bytes: float | None = None
 
     @property
     def early_percent(self) -> float | None:
@@ -421,6 +424,7 @@ class Result:
             "-" if self.keyframe_p99_us is None else str(math.floor(self.keyframe_p99_us)),
             "-" if self.keyframe_lost_percent is None else hundredths(self.keyframe_lost_percent),
             "-" if self.wire_bytes_per_msg is None else str(math.floor(self.wire_bytes_per_msg)),
+            "-" if self.payload_bytes is None else str(math.floor(self.payload_bytes)),
             hundredths(lost),
             "-" if late is None else hundredths(late),
             "-" if self.early_percent is None else hundredths(self.early_percent),
@@ -584,6 +588,9 @@ def parse_result(
         keyframes=None if keyframe_counts is None else keyframe_counts[0],
         keyframes_lost=None if keyframe_counts is None else keyframe_counts[1],
         early_ops=early_ops,
+        payload_bytes=(
+            None if record.get("payload_bytes") is None else number_field(record, "payload_bytes")
+        ),
     )
 
 
@@ -1344,7 +1351,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--payload",
         choices=PAYLOADS,
         default="repeat",
-        help="what each request message holds: the letter x repeated, or realistic records",
+        help="what each request holds: the letter x repeated, realistic records as text, or the "
+        "same records as typed fields (structured)",
     )
     _ = parser.add_argument(
         "--compressions",
@@ -1399,7 +1407,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if unknown := set(args.compressions) - set(COMPRESSIONS):
         parser.error(f"unknown compression modes: {', '.join(sorted(unknown))}")
     if args.payload == "repeat" and set(args.compressions) != {"none"}:
-        parser.error("compression modes other than none need --payload records")
+        parser.error("compression modes other than none need --payload records or structured")
+    if args.payload == "structured" and (
+        dictionary_modes := set(args.compressions) & {"dictionary", "stream-dictionary"}
+    ):
+        parser.error(
+            f"{', '.join(sorted(dictionary_modes))} train their dictionary on records messages, "
+            "not structured ones"
+        )
     return args
 
 

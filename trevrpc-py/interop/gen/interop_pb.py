@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from protobuf import DescFile
 
 
-_EchoRequestFields: TypeAlias = Literal["message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer", "urgency"]
+_EchoRequestFields: TypeAlias = Literal["message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer", "urgency", "records"]
 
 class EchoRequest(Message[_EchoRequestFields]):
     """
@@ -86,9 +86,16 @@ class EchoRequest(Message[_EchoRequestFields]):
             ```proto
             optional uint32 urgency = 10;
             ```
+        records:
+            The load benchmark's structured payload (bench/README.md): log records
+            as typed fields, which Echo answers as it answers message.
+
+            ```proto
+            repeated trevrpc.interop.v1.LogRecord records = 11;
+            ```
     """
 
-    __slots__ = ("message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer", "urgency")
+    __slots__ = ("message", "count", "fail_code", "fail_message", "supersede", "group", "layer", "supersede_before_group", "supersede_from_layer", "urgency", "records")
 
     if TYPE_CHECKING:
 
@@ -105,6 +112,7 @@ class EchoRequest(Message[_EchoRequestFields]):
             supersede_before_group: int = 0,
             supersede_from_layer: int = 0,
             urgency: int | None = None,
+            records: list[LogRecord] | None = None,
         ) -> None:
             pass
 
@@ -118,8 +126,9 @@ class EchoRequest(Message[_EchoRequestFields]):
         supersede_before_group: int
         supersede_from_layer: int
         urgency: int
+        records: list[LogRecord]
 
-_EchoResponseFields: TypeAlias = Literal["message", "index"]
+_EchoResponseFields: TypeAlias = Literal["message", "index", "records"]
 
 class EchoResponse(Message[_EchoResponseFields]):
     """
@@ -136,9 +145,13 @@ class EchoResponse(Message[_EchoResponseFields]):
             ```proto
             uint32 index = 2;
             ```
+        records:
+            ```proto
+            repeated trevrpc.interop.v1.LogRecord records = 3;
+            ```
     """
 
-    __slots__ = ("message", "index")
+    __slots__ = ("message", "index", "records")
 
     if TYPE_CHECKING:
 
@@ -147,19 +160,105 @@ class EchoResponse(Message[_EchoResponseFields]):
             *,
             message: str = "",
             index: int = 0,
+            records: list[LogRecord] | None = None,
         ) -> None:
             pass
 
         message: str
         index: int
+        records: list[LogRecord]
+
+_LogRecordFields: TypeAlias = Literal["ts", "service", "region", "method", "route", "status", "latency_ms", "trace", "user"]
+
+class LogRecord(Message[_LogRecordFields]):
+    """
+    One log record of the load benchmark's structured payload, the fields of a
+    line of its records payload (bench/payload.py).
+
+    ```proto
+    message trevrpc.interop.v1.LogRecord
+    ```
+
+    Attributes:
+        ts:
+            Milliseconds since the Unix epoch.
+
+            ```proto
+            uint64 ts = 1;
+            ```
+        service:
+            ```proto
+            string service = 2;
+            ```
+        region:
+            ```proto
+            string region = 3;
+            ```
+        method:
+            ```proto
+            string method = 4;
+            ```
+        route:
+            ```proto
+            string route = 5;
+            ```
+        status:
+            ```proto
+            uint32 status = 6;
+            ```
+        latency_ms:
+            ```proto
+            uint32 latency_ms = 7;
+            ```
+        trace:
+            32 lowercase hex digits.
+
+            ```proto
+            string trace = 8;
+            ```
+        user:
+            ```proto
+            uint32 user = 9;
+            ```
+    """
+
+    __slots__ = ("ts", "service", "region", "method", "route", "status", "latency_ms", "trace", "user")
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            ts: int = 0,
+            service: str = "",
+            region: str = "",
+            method: str = "",
+            route: str = "",
+            status: int = 0,
+            latency_ms: int = 0,
+            trace: str = "",
+            user: int = 0,
+        ) -> None:
+            pass
+
+        ts: int
+        service: str
+        region: str
+        method: str
+        route: str
+        status: int
+        latency_ms: int
+        trace: str
+        user: int
 
 
 _DESC = file_desc(
-    b'\n\rinterop.proto\x12\x12trevrpc.interop.v1"\xda\x02\n\x0bEchoRequest\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n\tfail_code\x18\x03 \x01(\rR\x08failCode\x12!\n\x0cfail_message\x18\x04 \x01(\tR\x0bfailMessage\x12\x1c\n\tsupersede\x18\x05 \x01(\x08R\tsupersede\x12\x14\n\x05group\x18\x06 \x01(\x04R\x05group\x12\x14\n\x05layer\x18\x07 \x01(\rR\x05layer\x124\n\x16supersede_before_group\x18\x08 \x01(\x04R\x14supersedeBeforeGroup\x120\n\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer\x12\x1d\n\x07urgency\x18\n \x01(\rH\x00R\x07urgency\x88\x01\x01B\n\n\x08_urgency">\n\x0cEchoResponse\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n\x04Echo\x12J\n\x05Unary\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\x12S\n\x0cClientStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x01\x12S\n\x0cServerStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse0\x01\x12M\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x010\x01b\x06proto3',
+    b'\n\rinterop.proto\x12\x12trevrpc.interop.v1"\x93\x03\n\x0bEchoRequest\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n\tfail_code\x18\x03 \x01(\rR\x08failCode\x12!\n\x0cfail_message\x18\x04 \x01(\tR\x0bfailMessage\x12\x1c\n\tsupersede\x18\x05 \x01(\x08R\tsupersede\x12\x14\n\x05group\x18\x06 \x01(\x04R\x05group\x12\x14\n\x05layer\x18\x07 \x01(\rR\x05layer\x124\n\x16supersede_before_group\x18\x08 \x01(\x04R\x14supersedeBeforeGroup\x120\n\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer\x12\x1d\n\x07urgency\x18\n \x01(\rH\x00R\x07urgency\x88\x01\x01\x127\n\x07records\x18\x0b \x03(\x0b2\x1d.trevrpc.interop.v1.LogRecordR\x07recordsB\n\n\x08_urgency"w\n\x0cEchoResponse\x12\x18\n\x07message\x18\x01 \x01(\tR\x07message\x12\x14\n\x05index\x18\x02 \x01(\rR\x05index\x127\n\x07records\x18\x03 \x03(\x0b2\x1d.trevrpc.interop.v1.LogRecordR\x07records"\xdc\x01\n\tLogRecord\x12\x0e\n\x02ts\x18\x01 \x01(\x04R\x02ts\x12\x18\n\x07service\x18\x02 \x01(\tR\x07service\x12\x16\n\x06region\x18\x03 \x01(\tR\x06region\x12\x16\n\x06method\x18\x04 \x01(\tR\x06method\x12\x14\n\x05route\x18\x05 \x01(\tR\x05route\x12\x16\n\x06status\x18\x06 \x01(\rR\x06status\x12\x1d\n\nlatency_ms\x18\x07 \x01(\rR\tlatencyMs\x12\x14\n\x05trace\x18\x08 \x01(\tR\x05trace\x12\x12\n\x04user\x18\t \x01(\rR\x04user2\xcb\x02\n\x04Echo\x12J\n\x05Unary\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\x12S\n\x0cClientStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x01\x12S\n\x0cServerStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse0\x01\x12M\n\x04Bidi\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x010\x01b\x06proto3',
     [],
     {
         "EchoRequest": EchoRequest,
         "EchoResponse": EchoResponse,
+        "LogRecord": LogRecord,
     },
 )
 

@@ -119,7 +119,7 @@ func TestJSONAPI(t *testing.T) {
 			var index uint32
 			for ; lines.Scan(); index++ {
 				var line jsonResponse
-				if err := json.Unmarshal(lines.Bytes(), &line); err != nil || line != (jsonResponse{Message: "s", Index: index}) {
+				if err := json.Unmarshal(lines.Bytes(), &line); err != nil || line.Message != "s" || line.Index != index || line.Records != nil {
 					t.Fatalf("server stream line %d: %q, err = %v", index, lines.Bytes(), err)
 				}
 			}

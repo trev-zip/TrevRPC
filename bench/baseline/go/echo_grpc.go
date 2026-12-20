@@ -82,7 +82,7 @@ func (echoServer) Unary(ctx context.Context, req *echopb.EchoRequest) (*echopb.E
 		message += suffix
 	}
 	finish()
-	return &echopb.EchoResponse{Message: message}, nil
+	return &echopb.EchoResponse{Message: message, Records: req.GetRecords()}, nil
 }
 
 func (echoServer) ClientStream(stream grpc.ClientStreamingServer[echopb.EchoRequest, echopb.EchoResponse]) error {
@@ -91,6 +91,7 @@ func (echoServer) ClientStream(stream grpc.ClientStreamingServer[echopb.EchoRequ
 		return err
 	}
 	var message strings.Builder
+	var records []*echopb.LogRecord
 	var count uint32
 	for {
 		req, err := stream.Recv()
@@ -104,10 +105,11 @@ func (echoServer) ClientStream(stream grpc.ClientStreamingServer[echopb.EchoRequ
 			return failure(req)
 		}
 		message.WriteString(req.GetMessage())
+		records = append(records, req.GetRecords()...)
 		count++
 	}
 	finish()
-	return stream.SendAndClose(&echopb.EchoResponse{Message: message.String(), Index: count})
+	return stream.SendAndClose(&echopb.EchoResponse{Message: message.String(), Index: count, Records: records})
 }
 
 func (echoServer) ServerStream(req *echopb.EchoRequest, stream grpc.ServerStreamingServer[echopb.EchoResponse]) error {
@@ -116,7 +118,7 @@ func (echoServer) ServerStream(req *echopb.EchoRequest, stream grpc.ServerStream
 		return err
 	}
 	// One response value is reused: Send marshals it before returning.
-	resp := &echopb.EchoResponse{Message: req.GetMessage()}
+	resp := &echopb.EchoResponse{Message: req.GetMessage(), Records: req.GetRecords()}
 	for i := range req.GetCount() {
 		resp.Index = i
 		if err := stream.Send(resp); err != nil {
@@ -149,7 +151,7 @@ func (echoServer) Bidi(stream grpc.BidiStreamingServer[echopb.EchoRequest, echop
 			return failure(req)
 		}
 		// Each request asks for max(count, 1) echoes.
-		resp.Message, resp.Index = req.GetMessage(), i
+		resp.Message, resp.Records, resp.Index = req.GetMessage(), req.GetRecords(), i
 		for range max(req.GetCount(), 1) {
 			if err := stream.Send(resp); err != nil {
 				return err

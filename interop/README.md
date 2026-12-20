@@ -146,6 +146,11 @@ Servers implement it exactly as follows.
 | `ServerStream` | Send `count` responses `{message: request.message, index: i}` for `i` in `0..count`. Then end with status `fail_code` / `fail_message` if `fail_code != 0`, otherwise `OK`.                                                  |
 | `Bidi`         | For the `i`-th request: if `fail_code != 0`, end with that status; otherwise send `max(count, 1)` responses `{message: request.message, index: i}`. End with `OK` at request EOF.                                            |
 
+Every response also carries `records`, as it carries `message`: `Unary`,
+`ServerStream` and `Bidi` answer with the request's records, and `ClientStream`
+with every request's records, in order. They are the load benchmark's
+[structured payload](../bench/README.md#structured); no interop scenario sends any.
+
 Every failure of `Echo` with `fail_code` 8 (`RESOURCE_EXHAUSTED`) also carries a
 [`google.rpc.RetryInfo`](../wiki/Operations-Limits-and-Security.md#rate-limiting) status detail
 whose `retry_delay` is `{seconds: 1, nanos: 500000000}`, so that every client reads a retry delay

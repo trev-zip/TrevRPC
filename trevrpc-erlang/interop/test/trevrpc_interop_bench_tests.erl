@@ -50,6 +50,10 @@ bench_test_() ->
             [
                 {"records, stream compression with and without fields, metadata, two channels and two QUIC connections each",
                     {timeout, 60, fun() -> options(Env) end}},
+                {"structured, on the Echo scenarios, with and without stream compression",
+                    {timeout, 120, fun() -> structured(Env) end}},
+                {"the Echo calls echo the records of their requests",
+                    {timeout, 60, fun() -> echo_records(Env) end}},
                 {"metadata as connection metadata",
                     {timeout, 60, fun() -> connection_metadata(Env) end}},
                 {"the validation scenarios, with each rule set",
@@ -399,6 +403,88 @@ options(#{flags := Flags}) ->
         Compression <- ["stream", "stream-zstd"]
     ].
 
+%% The structured payload runs the four Echo scenarios, whose requests and
+%% responses carry its records, and every echo is checked for them; the result
+%% has the mean encoded size of the payload, which the live scenarios, whose
+%% frames carry none, leave out.
+structured(#{flags := Flags}) ->
+    Size = 1024,
+    Expected = trevrpc_interop_payload:payload_bytes(structured, Size),
+    ?assert(Expected > 0 andalso Expected < Size),
+    [
+        begin
+            Result = measured(Flags#{
+                "transport" => Transport,
+                "scenario" => Scenario,
+                "payload" => "structured",
+                "size" => integer_to_list(Size),
+                "compression" => Compression
+            }),
+            ?assertMatch(#{errors := 0, payload := <<"structured">>}, Result),
+            ?assert(maps:get(ops, Result) > 0),
+            ?assertEqual(Expected, maps:get(payload_bytes, Result))
+        end
+     || Transport <- ["quic", "tcp"],
+        Scenario <- ["unary", "server-stream", "client-stream", "bidi"],
+        Compression <- ["none", "stream"],
+        Compression =:= "none" orelse Scenario =/= "server-stream"
+    ],
+    ?assertMatch(
+        #{payload_bytes := 66.0},
+        measured(Flags#{"transport" => "quic", "scenario" => "unary", "size" => "64"})
+    ),
+    ?assertMatch(
+        #{payload_bytes := 1027.0},
+        measured(Flags#{
+            "transport" => "quic", "scenario" => "paced", "payload" => "records", "size" => "1024"
+        })
+    ),
+    ?assertNot(
+        is_map_key(
+            payload_bytes, measured(Flags#{"transport" => "quic", "scenario" => "live"})
+        )
+    ).
+
+%% Echo.Unary, ServerStream and Bidi answer a request's records as they do its
+%% message, and Echo.ClientStream answers the records of every request, in
+%% order.
+echo_records(#{flags := Flags}) ->
+    {ok, Channel} = trevrpc_interop_client:connect(Flags, quic, #{}),
+    try
+        {Requests, _} = lists:mapfoldl(
+            fun(_, Payload) -> trevrpc_interop_payload:request(Payload, 1024) end,
+            trevrpc_interop_payload:new(structured, 1024, 0),
+            lists:seq(1, 3)
+        ),
+        [#{records := First} | _] = Requests,
+        ?assert(length(First) > 1),
+        {ok, #{records := First, message := <<>>}, _} =
+            trevrpc_interop_v1_echo:unary(Channel, hd(Requests), #{}),
+        {ok, Stream} = trevrpc_interop_v1_echo:server_stream(
+            Channel, (hd(Requests))#{count => 2}, #{}
+        ),
+        {ok, #{records := First, index := 0}} = trevrpc_client:recv(Stream),
+        {ok, #{records := First, index := 1}} = trevrpc_client:recv(Stream),
+        ?assertMatch({eof, _}, trevrpc_client:recv(Stream)),
+        {ok, Bidi} = trevrpc_interop_v1_echo:bidi(Channel, #{}),
+        [
+            begin
+                ok = trevrpc_client:send(Bidi, Request),
+                ?assertMatch({ok, #{records := Records, index := Index}}, trevrpc_client:recv(Bidi))
+            end
+         || {Index, #{records := Records} = Request} <- lists:enumerate(0, Requests)
+        ],
+        ok = trevrpc_client:close_send(Bidi),
+        {ok, Upload} = trevrpc_interop_v1_echo:client_stream(Channel, #{}),
+        [ok = trevrpc_client:send(Upload, Request) || Request <- Requests],
+        Joined = lists:append([Records || #{records := Records} <- Requests]),
+        ?assertMatch(
+            {ok, #{records := Joined, index := 3}}, trevrpc_client:close_and_recv(Upload)
+        )
+    after
+        trevrpc_channel:close(Channel)
+    end.
+
 connection_metadata(#{flags := Flags}) ->
     [
         begin
@@ -546,6 +632,25 @@ refusals(#{flags := Flags}) ->
     %% The live scenarios run the repeat payload without compression only,
     %% and their frames are at most 4 MiB.
     Refused(#{"scenario" => "live", "payload" => "records"}),
+    %% The structured payload runs the four Echo scenarios only.
+    [
+        Refused(#{"scenario" => Scenario, "payload" => "structured"})
+     || Scenario <- [
+            "unreliable-server-stream",
+            "unreliable-client-stream",
+            "paced",
+            "unreliable-paced",
+            "paced-bulk",
+            "paced-background",
+            "burst-stream",
+            "validation-unary",
+            "validation-client-stream",
+            "live",
+            "live-droppable",
+            "first-call"
+        ]
+    ],
+    Refused(#{"scenario" => "unary", "payload" => "nope"}),
     Refused(#{"scenario" => "live-droppable", "compression" => "stream"}),
     Refused(#{"scenario" => "live", "size" => "4194305"}),
     %% The keyframes of the video scenarios are four times as large.
@@ -899,8 +1004,12 @@ failure_test() ->
         trevrpc_interop_bench:failure({invalid, Status})
     ),
     ?assertEqual(
-        <<"a response of 3 bytes that is not the echo">>,
+        <<"a response of 3 bytes and 0 records that is not the echo">>,
         trevrpc_interop_bench:failure({ok, #{message => <<"abc">>}})
+    ),
+    ?assertEqual(
+        <<"a response of 0 bytes and 2 records that is not the echo">>,
+        trevrpc_interop_bench:failure({ok, #{message => <<>>, records => [#{}, #{}]}})
     ),
     ?assertEqual(
         <<"the call ended before its responses">>,

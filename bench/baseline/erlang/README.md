@@ -22,6 +22,6 @@ Large tails remain with many streams, as stock chatterbox schedules them. A stre
 
 ## Flags
 
-`--metadata-size N` sends one `bench-pad` metadata entry of N `x` bytes with every call, and `--slow-us` and `--timeline-ms` add `slow` and `timeline` as the [client contract](../../README.md#client) describes. `--tcp-addr` is accepted and ignored.
+`--payload structured` sends the records of `bench/payload.py` as the `records` field of `EchoRequest` instead of text in `message`, and the server echoes them as it echoes `message` (`ClientStream` answers every request's records joined in order); the client checks that every echo has the message bytes and records it sent. The results carry `payload_bytes`, the mean encoded size of a request that carries only the payload. `--metadata-size N` sends one `bench-pad` metadata entry of N `x` bytes with every call, and `--slow-us` and `--timeline-ms` add `slow` and `timeline` as the [client contract](../../README.md#client) describes. `--tcp-addr` is accepted and ignored.
 
-The tests (`rebar3 eunit`, which the `trevrpc-bench-baseline-erlang-test` check runs with xref, Dialyzer and ELP's lint) check the records payload against `bench/payload.py`'s digest and the chatterbox patch, and run every scenario, with and without compression, against the server, each client in a VM of its own as the benchmark runs it.
+The tests (`rebar3 eunit`, which the `trevrpc-bench-baseline-erlang-test` check runs with xref, Dialyzer and ELP's lint) check the records and structured payloads against `bench/payload.py`'s digests and the chatterbox patch, and run every scenario, with and without compression, against the server, each client in a VM of its own as the benchmark runs it.

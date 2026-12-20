@@ -45,7 +45,10 @@ type EchoRequest struct {
 	SupersedeFromLayer   uint32 `protobuf:"varint,9,opt,name=supersede_from_layer,json=supersedeFromLayer,proto3" json:"supersede_from_layer,omitempty"`
 	// DroppableEcho.Bidi: when set, send this request's responses with this
 	// urgency of their own (message options), instead of the call's priority.
-	Urgency       *uint32 `protobuf:"varint,10,opt,name=urgency,proto3,oneof" json:"urgency,omitempty"`
+	Urgency *uint32 `protobuf:"varint,10,opt,name=urgency,proto3,oneof" json:"urgency,omitempty"`
+	// The load benchmark's structured payload (bench/README.md): log records
+	// as typed fields, which Echo answers as it answers message.
+	Records       []*LogRecord `protobuf:"bytes,11,rep,name=records,proto3" json:"records,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -150,10 +153,18 @@ func (x *EchoRequest) GetUrgency() uint32 {
 	return 0
 }
 
+func (x *EchoRequest) GetRecords() []*LogRecord {
+	if x != nil {
+		return x.Records
+	}
+	return nil
+}
+
 type EchoResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Message       string                 `protobuf:"bytes,1,opt,name=message,proto3" json:"message,omitempty"`
 	Index         uint32                 `protobuf:"varint,2,opt,name=index,proto3" json:"index,omitempty"`
+	Records       []*LogRecord           `protobuf:"bytes,3,rep,name=records,proto3" json:"records,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -202,11 +213,130 @@ func (x *EchoResponse) GetIndex() uint32 {
 	return 0
 }
 
+func (x *EchoResponse) GetRecords() []*LogRecord {
+	if x != nil {
+		return x.Records
+	}
+	return nil
+}
+
+// One log record of the load benchmark's structured payload, the fields of a
+// line of its records payload (bench/payload.py).
+type LogRecord struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Milliseconds since the Unix epoch.
+	Ts        uint64 `protobuf:"varint,1,opt,name=ts,proto3" json:"ts,omitempty"`
+	Service   string `protobuf:"bytes,2,opt,name=service,proto3" json:"service,omitempty"`
+	Region    string `protobuf:"bytes,3,opt,name=region,proto3" json:"region,omitempty"`
+	Method    string `protobuf:"bytes,4,opt,name=method,proto3" json:"method,omitempty"`
+	Route     string `protobuf:"bytes,5,opt,name=route,proto3" json:"route,omitempty"`
+	Status    uint32 `protobuf:"varint,6,opt,name=status,proto3" json:"status,omitempty"`
+	LatencyMs uint32 `protobuf:"varint,7,opt,name=latency_ms,json=latencyMs,proto3" json:"latency_ms,omitempty"`
+	// 32 lowercase hex digits.
+	Trace         string `protobuf:"bytes,8,opt,name=trace,proto3" json:"trace,omitempty"`
+	User          uint32 `protobuf:"varint,9,opt,name=user,proto3" json:"user,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LogRecord) Reset() {
+	*x = LogRecord{}
+	mi := &file_interop_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LogRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LogRecord) ProtoMessage() {}
+
+func (x *LogRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_interop_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LogRecord.ProtoReflect.Descriptor instead.
+func (*LogRecord) Descriptor() ([]byte, []int) {
+	return file_interop_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *LogRecord) GetTs() uint64 {
+	if x != nil {
+		return x.Ts
+	}
+	return 0
+}
+
+func (x *LogRecord) GetService() string {
+	if x != nil {
+		return x.Service
+	}
+	return ""
+}
+
+func (x *LogRecord) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
+}
+
+func (x *LogRecord) GetMethod() string {
+	if x != nil {
+		return x.Method
+	}
+	return ""
+}
+
+func (x *LogRecord) GetRoute() string {
+	if x != nil {
+		return x.Route
+	}
+	return ""
+}
+
+func (x *LogRecord) GetStatus() uint32 {
+	if x != nil {
+		return x.Status
+	}
+	return 0
+}
+
+func (x *LogRecord) GetLatencyMs() uint32 {
+	if x != nil {
+		return x.LatencyMs
+	}
+	return 0
+}
+
+func (x *LogRecord) GetTrace() string {
+	if x != nil {
+		return x.Trace
+	}
+	return ""
+}
+
+func (x *LogRecord) GetUser() uint32 {
+	if x != nil {
+		return x.User
+	}
+	return 0
+}
+
 var File_interop_proto protoreflect.FileDescriptor
 
 const file_interop_proto_rawDesc = "" +
 	"\n" +
-	"\rinterop.proto\x12\x12trevrpc.interop.v1\"\xda\x02\n" +
+	"\rinterop.proto\x12\x12trevrpc.interop.v1\"\x93\x03\n" +
 	"\vEchoRequest\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\rR\x05count\x12\x1b\n" +
@@ -218,12 +348,25 @@ const file_interop_proto_rawDesc = "" +
 	"\x16supersede_before_group\x18\b \x01(\x04R\x14supersedeBeforeGroup\x120\n" +
 	"\x14supersede_from_layer\x18\t \x01(\rR\x12supersedeFromLayer\x12\x1d\n" +
 	"\aurgency\x18\n" +
-	" \x01(\rH\x00R\aurgency\x88\x01\x01B\n" +
+	" \x01(\rH\x00R\aurgency\x88\x01\x01\x127\n" +
+	"\arecords\x18\v \x03(\v2\x1d.trevrpc.interop.v1.LogRecordR\arecordsB\n" +
 	"\n" +
-	"\b_urgency\">\n" +
+	"\b_urgency\"w\n" +
 	"\fEchoResponse\x12\x18\n" +
 	"\amessage\x18\x01 \x01(\tR\amessage\x12\x14\n" +
-	"\x05index\x18\x02 \x01(\rR\x05index2\xcb\x02\n" +
+	"\x05index\x18\x02 \x01(\rR\x05index\x127\n" +
+	"\arecords\x18\x03 \x03(\v2\x1d.trevrpc.interop.v1.LogRecordR\arecords\"\xdc\x01\n" +
+	"\tLogRecord\x12\x0e\n" +
+	"\x02ts\x18\x01 \x01(\x04R\x02ts\x12\x18\n" +
+	"\aservice\x18\x02 \x01(\tR\aservice\x12\x16\n" +
+	"\x06region\x18\x03 \x01(\tR\x06region\x12\x16\n" +
+	"\x06method\x18\x04 \x01(\tR\x06method\x12\x14\n" +
+	"\x05route\x18\x05 \x01(\tR\x05route\x12\x16\n" +
+	"\x06status\x18\x06 \x01(\rR\x06status\x12\x1d\n" +
+	"\n" +
+	"latency_ms\x18\a \x01(\rR\tlatencyMs\x12\x14\n" +
+	"\x05trace\x18\b \x01(\tR\x05trace\x12\x12\n" +
+	"\x04user\x18\t \x01(\rR\x04user2\xcb\x02\n" +
 	"\x04Echo\x12J\n" +
 	"\x05Unary\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse\x12S\n" +
 	"\fClientStream\x12\x1f.trevrpc.interop.v1.EchoRequest\x1a .trevrpc.interop.v1.EchoResponse(\x01\x12S\n" +
@@ -242,25 +385,28 @@ func file_interop_proto_rawDescGZIP() []byte {
 	return file_interop_proto_rawDescData
 }
 
-var file_interop_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_interop_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_interop_proto_goTypes = []any{
 	(*EchoRequest)(nil),  // 0: trevrpc.interop.v1.EchoRequest
 	(*EchoResponse)(nil), // 1: trevrpc.interop.v1.EchoResponse
+	(*LogRecord)(nil),    // 2: trevrpc.interop.v1.LogRecord
 }
 var file_interop_proto_depIdxs = []int32{
-	0, // 0: trevrpc.interop.v1.Echo.Unary:input_type -> trevrpc.interop.v1.EchoRequest
-	0, // 1: trevrpc.interop.v1.Echo.ClientStream:input_type -> trevrpc.interop.v1.EchoRequest
-	0, // 2: trevrpc.interop.v1.Echo.ServerStream:input_type -> trevrpc.interop.v1.EchoRequest
-	0, // 3: trevrpc.interop.v1.Echo.Bidi:input_type -> trevrpc.interop.v1.EchoRequest
-	1, // 4: trevrpc.interop.v1.Echo.Unary:output_type -> trevrpc.interop.v1.EchoResponse
-	1, // 5: trevrpc.interop.v1.Echo.ClientStream:output_type -> trevrpc.interop.v1.EchoResponse
-	1, // 6: trevrpc.interop.v1.Echo.ServerStream:output_type -> trevrpc.interop.v1.EchoResponse
-	1, // 7: trevrpc.interop.v1.Echo.Bidi:output_type -> trevrpc.interop.v1.EchoResponse
-	4, // [4:8] is the sub-list for method output_type
-	0, // [0:4] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	2, // 0: trevrpc.interop.v1.EchoRequest.records:type_name -> trevrpc.interop.v1.LogRecord
+	2, // 1: trevrpc.interop.v1.EchoResponse.records:type_name -> trevrpc.interop.v1.LogRecord
+	0, // 2: trevrpc.interop.v1.Echo.Unary:input_type -> trevrpc.interop.v1.EchoRequest
+	0, // 3: trevrpc.interop.v1.Echo.ClientStream:input_type -> trevrpc.interop.v1.EchoRequest
+	0, // 4: trevrpc.interop.v1.Echo.ServerStream:input_type -> trevrpc.interop.v1.EchoRequest
+	0, // 5: trevrpc.interop.v1.Echo.Bidi:input_type -> trevrpc.interop.v1.EchoRequest
+	1, // 6: trevrpc.interop.v1.Echo.Unary:output_type -> trevrpc.interop.v1.EchoResponse
+	1, // 7: trevrpc.interop.v1.Echo.ClientStream:output_type -> trevrpc.interop.v1.EchoResponse
+	1, // 8: trevrpc.interop.v1.Echo.ServerStream:output_type -> trevrpc.interop.v1.EchoResponse
+	1, // 9: trevrpc.interop.v1.Echo.Bidi:output_type -> trevrpc.interop.v1.EchoResponse
+	6, // [6:10] is the sub-list for method output_type
+	2, // [2:6] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_interop_proto_init() }
@@ -275,7 +421,7 @@ func file_interop_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_interop_proto_rawDesc), len(file_interop_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

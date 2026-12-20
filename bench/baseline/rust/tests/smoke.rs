@@ -280,6 +280,73 @@ fn connect_server_takes_many_client_streams_of_small_messages() {
     check(&line, "connect", "client-stream", 64);
 }
 
+/// The structured payload runs the four Echo scenarios over both transports, and the result line
+/// says what a request of it costs: more for larger messages, and less than the records text the
+/// message of that size stands for.
+#[test]
+fn bench_runs_the_structured_payload_in_the_echo_scenarios() {
+    let server = Server::start("structured");
+    for transport in TRANSPORTS {
+        for scenario in SCENARIOS {
+            let bytes: Vec<f64> = ["64", "1024"]
+                .into_iter()
+                .map(|size| {
+                    let line = server.bench(
+                        transport,
+                        &[
+                            "--scenario",
+                            scenario,
+                            "--size",
+                            size,
+                            "--concurrency",
+                            "2",
+                            "--messages",
+                            "10",
+                            "--payload",
+                            "structured",
+                            "--duration",
+                            "0.3",
+                            "--warmup",
+                            "0.05",
+                        ],
+                    );
+                    check(&line, transport, scenario, 2);
+                    assert_eq!(line["payload"], "structured", "{line}");
+                    line["payload_bytes"].as_f64().unwrap()
+                })
+                .collect();
+            assert!(
+                0.0 < bytes[0] && bytes[0] < bytes[1] && bytes[1] < 1024.0,
+                "{transport} {scenario}: {bytes:?}"
+            );
+        }
+    }
+}
+
+/// The text payloads report their encoded size too: the message field and its tag and length.
+#[test]
+fn bench_reports_the_encoded_size_of_the_payload() {
+    let server = Server::start("payload-bytes");
+    for (payload, size, want) in [("repeat", "64", 66.0), ("records", "1024", 1027.0)] {
+        let line = server.bench(
+            "grpc",
+            &[
+                "--scenario",
+                "unary",
+                "--size",
+                size,
+                "--payload",
+                payload,
+                "--duration",
+                "0.2",
+                "--warmup",
+                "0.05",
+            ],
+        );
+        assert_eq!(line["payload_bytes"].as_f64().unwrap(), want, "{line}");
+    }
+}
+
 #[test]
 fn bench_compresses_records_in_every_mode() {
     let server = Server::start("compression");
@@ -391,6 +458,14 @@ fn bench_refuses_what_it_does_not_run() {
         &["--scenario", "first-call", "--compression", "gzip"],
         &["--scenario", "first-call-resumed", "--compression", "zstd"],
         &["--scenario", "first-call-early"],
+        // The structured payload runs the four Echo scenarios only.
+        &["--scenario", "first-call", "--payload", "structured"],
+        &[
+            "--scenario",
+            "first-call-resumed",
+            "--payload",
+            "structured",
+        ],
     ] {
         let output = Command::new(BIN)
             .args(["bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem"])

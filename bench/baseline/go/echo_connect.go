@@ -115,11 +115,12 @@ func (connectEcho) Unary(ctx context.Context, req *echopb.EchoRequest) (*echopb.
 		message += suffix[0]
 	}
 	connectHeaders(ctx)()
-	return &echopb.EchoResponse{Message: message}, nil
+	return &echopb.EchoResponse{Message: message, Records: req.GetRecords()}, nil
 }
 
 func (connectEcho) ClientStream(ctx context.Context, stream echopbconnect.EchoClientStreamServerStream) (*echopb.EchoResponse, error) {
 	var message strings.Builder
+	var records []*echopb.LogRecord
 	var count uint32
 	for {
 		req, err := stream.Receive()
@@ -133,17 +134,18 @@ func (connectEcho) ClientStream(ctx context.Context, stream echopbconnect.EchoCl
 			return nil, connectFailure(req)
 		}
 		message.WriteString(req.GetMessage())
+		records = append(records, req.GetRecords()...)
 		count++
 	}
 
 	connectHeaders(ctx)()
-	return &echopb.EchoResponse{Message: message.String(), Index: count}, nil
+	return &echopb.EchoResponse{Message: message.String(), Index: count, Records: records}, nil
 }
 
 func (connectEcho) ServerStream(ctx context.Context, req *echopb.EchoRequest, stream echopbconnect.EchoServerStreamServerStream) error {
 	finish := connectHeaders(ctx)
 	// One response value is reused: Send marshals it before returning.
-	resp := &echopb.EchoResponse{Message: req.GetMessage()}
+	resp := &echopb.EchoResponse{Message: req.GetMessage(), Records: req.GetRecords()}
 	for i := range req.GetCount() {
 		resp.Index = i
 		if err := stream.Send(resp); err != nil {
@@ -173,7 +175,7 @@ func (connectEcho) Bidi(ctx context.Context, stream echopbconnect.EchoBidiServer
 			return connectFailure(req)
 		}
 		// Each request asks for max(count, 1) echoes.
-		resp.Message, resp.Index = req.GetMessage(), i
+		resp.Message, resp.Records, resp.Index = req.GetMessage(), req.GetRecords(), i
 		for range max(req.GetCount(), 1) {
 			if err := stream.Send(resp); err != nil {
 				return err

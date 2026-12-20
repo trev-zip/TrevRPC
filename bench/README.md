@@ -21,7 +21,7 @@ nix run .#trevrpc-bench -- --table validation --repeat 3 --tolerance 3
 bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...] [--browser NAME...]
              [--table NAME]
              [--scenarios LIST] [--sizes LIST] [--concurrency LIST] [--connections LIST]
-             [--metadata-sizes LIST] [--metadata-scopes LIST] [--payload repeat|records]
+             [--metadata-sizes LIST] [--metadata-scopes LIST] [--payload repeat|records|structured]
              [--compressions LIST] [--duration SECONDS] [--warmup SECONDS]
              [--messages N] [--rates LIST] [--pause SECONDS] [--validations LIST]
              [--client-validations LIST] [--early-hold SECONDS] [--repeat N] [--tolerance PERCENT]
@@ -102,7 +102,8 @@ check runs a very short matrix only to keep the tool working.
 
 `--payload records` replaces the default payload, the letter `x` repeated, with
 [realistic messages](#payload) that differ from each other, so compression has
-something real to work on. `--compressions LIST` (default `none`) then runs
+something real to work on, and `--payload structured` with the same records as
+typed fields. `--compressions LIST` (default `none`) then runs
 every cell once per compression mode, on the transports that have it:
 
 | Mode                | Transports        | What compresses                                                                                                                                                                                                                                                    |
@@ -126,9 +127,10 @@ one's modes). The TrevRPC transports are `quic`, `tcp`, and the browsers'
 `webtransport` and `websocket` lanes.
 
 The trained dictionary comes from `payload.py`: `run.py` generates its training
-samples, trains an 8 KiB dictionary with ID 2 using `zstd --train` (the result
+samples, which are `records` messages, trains an 8 KiB dictionary with ID 2 using `zstd --train` (the result
 is the same on every run), starts every TrevRPC server with `--dictionary`, and
-passes it to the `dictionary` modes' clients. `wire_bytes_per_msg` is the
+passes it to the `dictionary` modes' clients. Since it knows only `records`
+text, the `dictionary` modes do not run the `structured` payload. `wire_bytes_per_msg` is the
 number to compare across modes: it counts what the client's connection actually
 carried, framing and TLS included.
 
@@ -662,7 +664,7 @@ for the whole run.
                --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|burst-stream|validation-unary|validation-client-stream|live|live-droppable|live-video|live-video-layers|live-video-urgent|first-call|first-call-resumed|first-call-early
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
                [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS] [--metadata-size BYTES]
-               [--metadata-scope call|connection] [--payload repeat|records] [--compression MODE] [--dictionary FILE]
+               [--metadata-scope call|connection] [--payload repeat|records|structured] [--compression MODE] [--dictionary FILE]
                [--validation none|standard|cel] [--client-validation off|on]
                [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 ```
@@ -693,7 +695,8 @@ for the whole run.
   `client-stream`, `bidi`, `paced`, `burst-stream`, `validation-unary` and
   `validation-client-stream` over one connection with the `repeat` payload and no compression,
   refuses other cells with exit status 2, and reports no `wire_B/msg`.
-- `--size` (default 64) is the length of `EchoRequest.message` in bytes.
+- `--size` (default 64) is the length of `EchoRequest.message` in bytes, or for
+  `structured` how much records text its records fit in.
 - `--concurrency` (default 1) is the number of workers, each with exactly one
   call or stream in flight.
 - `--connections` (default 1) gives the workers that many channels, each
@@ -767,9 +770,12 @@ for the whole run.
   profile's outages. A message counts in the interval in which it moved, as `msgs` counts it,
   and a paced message in the one in which its echo arrived in time. `run.py` passes 50 for
   profiles with outages.
-- `--payload` (default `repeat`) is what `EchoRequest.message` holds: `repeat`
-  is `size` times the letter `x`, the same in every request; `records` is a
-  new [records](#payload) message for every request.
+- `--payload` (default `repeat`) is what each request carries: `repeat`
+  is `size` times the letter `x` in `EchoRequest.message`, the same in every request; `records` is a
+  new [records](#payload) message there for every request; `structured` is new
+  [structured](#structured) records in `EchoRequest.records` for every request, in
+  `unary`, `server-stream`, `client-stream` and `bidi` only. The Go, Rust and Erlang clients and
+  baselines run `structured` so far; `run.py` skips it for the others.
 - `--compression` (default `none`) is one of the [compression modes](#compression)
   the client's transport has; a client exits non-zero for a mode, or a mode and
   scenario, it does not run. The TrevRPC clients run `dictionary` and
@@ -858,6 +864,7 @@ non-zero if it could not connect or measure:
   "bytes_per_sec": 1039795.2,
   "latency_us": { "p50": 58.1, "p90": 66.0, "p99": 101.3, "p999": 240.7 },
   "wire_bytes_per_msg": 141.2,
+  "payload_bytes": 66,
   "lost": 0,
   "payload": "repeat",
   "compression": "none"
@@ -905,6 +912,15 @@ non-zero if it could not connect or measure:
   before the end sample, by a worker behind its schedule or a stalled
   process, can reach the wire after it. It is omitted where the transport
   stack does not expose connection statistics.
+- `payload_bytes` is the mean encoded size of an `EchoRequest` that carries
+  only the payload, `message` or `records`, over the first 100 messages of
+  worker 0's payload, which the client measures outside the window: `size`
+  plus the field's tag and length for `repeat` and `records` (66 at 64 bytes),
+  and for `structured` what its whole records come to in the client's codec:
+  in Protobuf, about half of `size` (483 bytes at 1024), since a field is a
+  number rather than a quoted key. Every Protobuf client reports the same
+  value for the same payload and size. The live scenarios, whose frames carry
+  no payload, omit it, and the summary shows it as `payload_B`.
 - `errors` counts failed operations. Workers carry on after an error.
 - `lost` counts messages sent but not delivered, for the `unreliable-*` and
   paced scenarios only (`0` elsewhere). Loss is not an error. For the paced
@@ -971,3 +987,38 @@ looks like this:
 Every request is a new message, so no two in a run are the same, while the
 fields that repeat (keys, services, regions, routes) are what a dictionary or a
 stream context can learn.
+
+### Structured
+
+The `structured` payload is the same records as typed fields, so that what a
+codec costs to encode and decode real data is part of the measurement: a
+`records` message is one string, which Protobuf copies and JSON escapes, about
+the cheapest work a codec can do. Its records are `LogRecord` messages in
+`EchoRequest.records`, from [`interop.proto`](../interop/proto/interop.proto),
+and the servers echo them back as they echo `message`: `ClientStream` answers
+with every request's records, in order.
+
+- A message holds as many whole records as fit in `size` bytes written as
+  `records` text, and at least one. The generator draws records as for
+  `records`, and the first one that does not fit is drawn and discarded, as
+  `records` discards the rest of its last record; the next message starts with
+  a new record. A record comes to about 190 bytes of text, so 64 and 256
+  bytes are both one record, 1024 five and 4096 about 21.
+- `size` is what the records come to as text, near what they come to as JSON;
+  Protobuf encodes them in about half of it. Each codec's message is a
+  different size, which is part of the result, and `payload_bytes` reports it.
+- `payload.STRUCTURED_GOLDEN_SHA256` is the SHA-256 of the messages of sizes
+  64, 256, 1024 and 4096 from worker 0's seed, each written as its records'
+  lines followed by an empty line. Every client's generator is checked against
+  it.
+- The clients check every echo as they check `message`'s length: the response
+  holds as many records as the request, or for `client-stream` as all its
+  requests.
+- Each client draws a request's records inside the measured loop, as it does a
+  `records` message, so building them counts too, and costs what each
+  language's message types cost: Go and Erlang share the generator's constant
+  strings, and Rust's generated messages own theirs, so its clients allocate
+  every string field of every record.
+- It runs in `unary`, `server-stream`, `client-stream` and `bidi`, whose
+  requests and responses carry it, with every compression mode but the
+  `dictionary` ones: the dictionary is trained on `records` messages.

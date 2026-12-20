@@ -99,7 +99,7 @@ func (c *benchConfig) register(flags *flag.FlagSet) {
 	flags.Float64Var(&c.pause, "pause", 1, "seconds a burst-stream worker leaves its stream idle between bursts")
 	flags.Float64Var(&c.duration, "duration", 5, "measured seconds")
 	flags.Float64Var(&c.warmup, "warmup", 1, "seconds run before measuring")
-	flags.StringVar(&c.payload, "payload", "repeat", "EchoRequest.message: repeat (x repeated) or records (a new log-records message per request)")
+	flags.StringVar(&c.payload, "payload", "repeat", "what requests carry: repeat (x repeated in message), records (a new log-records message per request) or structured (new log records as EchoRequest.records)")
 	flags.StringVar(&c.compression, "compression", "none", "none, dictionary, stream, stream-zstd or stream-dictionary")
 	flags.StringVar(&c.dictionary, "dictionary", "", "zstd dictionary file for the dictionary and stream-dictionary compression modes")
 	flags.StringVar(&c.validation, "validation", "none", "rules the validation scenarios' requests carry: none, standard or cel")
@@ -144,9 +144,10 @@ func (c *benchConfig) validate() error {
 		return fmt.Errorf("bench: --compression %s does not run the %s scenario", c.compression, c.scenario)
 	case c.usesDictionary() != (c.dictionary != ""):
 		return fmt.Errorf("bench: --compression %s and --dictionary go together", c.compression)
-	case c.payload != "repeat" && c.payload != "records":
+	case !slices.Contains(benchPayloads, c.payload):
 		return fmt.Errorf("bench: unknown --payload %q", c.payload)
-	case c.live() && c.payload != "repeat":
+	case c.live() && c.payload != "repeat",
+		c.payload == "structured" && !slices.Contains(structuredScenarios, c.scenario):
 		return fmt.Errorf("bench: --payload %s does not run the %s scenario", c.payload, c.scenario)
 	case c.firstCall() && c.transport != "quic":
 		return fmt.Errorf("bench: the %s scenario runs over --transport quic only", c.scenario)
@@ -219,6 +220,16 @@ func (c *benchConfig) bulkOptions() ([]trevrpc.CallOption, bool) {
 		return append(c.callOptions(), trevrpc.WithPriority(7, true)), true
 	}
 	return nil, false
+}
+
+// payloadBytes returns the result's payload_bytes, or nil for the live
+// scenarios, whose frames carry no payload.
+func (c *benchConfig) payloadBytes() *float64 {
+	if c.live() {
+		return nil
+	}
+	size := payloadBytes(c.payload, c.size)
+	return &size
 }
 
 // burst reports whether the scenario sends bursts separated by pauses.
@@ -368,10 +379,6 @@ func (c benchClients) clientStream(config benchConfig) openClientStream[*interop
 
 func newEchoResponse() *interoppb.EchoResponse { return &interoppb.EchoResponse{} }
 
-func newEchoRequest(message string) *interoppb.EchoRequest {
-	return &interoppb.EchoRequest{Message: message}
-}
-
 // bidi returns the Bidi call the compression mode uses.
 func (c benchClients) bidi(config benchConfig) openBidi {
 	if config.streamCompressed() {
@@ -385,22 +392,22 @@ func (c benchClients) bidi(config benchConfig) openBidi {
 // --size bytes.
 var benchScenarios = map[string]func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload{
 	"unary": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{operation: &unaryOperation[*interoppb.EchoRequest]{call: clients.unary(config), request: newEchoRequest, options: config.callOptions(), payload: payload}}
+		return operationLoop{operation: &unaryOperation[*interoppb.EchoRequest]{call: clients.unary(config), request: benchMessage.echoRequest, options: config.callOptions(), payload: payload}}
 	},
 	"server-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return operationLoop{operation: &serverStreamOperation{client: clients.echo, options: config.callOptions(), payload: payload, count: config.messages}}
 	},
 	"client-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{operation: &clientStreamOperation[*interoppb.EchoRequest]{open: clients.clientStream(config), request: newEchoRequest, options: config.callOptions(), payload: payload, count: config.messages}}
+		return operationLoop{operation: &clientStreamOperation[*interoppb.EchoRequest]{open: clients.clientStream(config), request: benchMessage.echoRequest, options: config.callOptions(), payload: payload, count: config.messages}}
 	},
 	"bidi": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return operationLoop{operation: &bidiOperation{open: clients.bidi(config), options: config.callOptions(), payload: payload}}
 	},
 	"unreliable-server-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{operation: &unreliableServerStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next(), count: config.messages}}
+		return operationLoop{operation: &unreliableServerStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next().text, count: config.messages}}
 	},
 	"unreliable-client-stream": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
-		return operationLoop{operation: &unreliableClientStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next(), count: config.messages}}
+		return operationLoop{operation: &unreliableClientStreamOperation{client: clients.unreliable, options: config.callOptions(), message: payload.next().text, count: config.messages}}
 	},
 	"paced": func(clients benchClients, config benchConfig, payload benchPayload) benchWorkload {
 		return &pacedWorkload{open: clients.echo.Bidi, options: config.callOptions(), payload: payload, interval: config.interval()}
@@ -441,7 +448,7 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 // around the next message.
 type unaryOperation[Req trevrpc.ProtoMessage] struct {
 	call    unaryCall[Req]
-	request func(message string) Req
+	request func(message benchMessage) Req
 	options []trevrpc.CallOption
 	payload benchPayload
 }
@@ -452,8 +459,8 @@ func (o *unaryOperation[Req]) run(ctx context.Context, _ *benchMoments) (int, er
 	if err != nil {
 		return 0, err
 	}
-	if len(response.Message) != len(message) {
-		return 0, fmt.Errorf("response has %d bytes, want %d", len(response.Message), len(message))
+	if err := message.checkEcho(response); err != nil {
+		return 0, err
 	}
 	return 1, nil
 }
@@ -469,7 +476,9 @@ type serverStreamOperation struct {
 
 func (o *serverStreamOperation) run(ctx context.Context, moments *benchMoments) (int, error) {
 	message := o.payload.next()
-	stream, err := o.client.ServerStream(ctx, &interoppb.EchoRequest{Message: message, Count: uint32(o.count)}, o.options...)
+	request := message.echoRequest()
+	request.Count = uint32(o.count)
+	stream, err := o.client.ServerStream(ctx, request, o.options...)
 	if err != nil {
 		return 0, err
 	}
@@ -483,8 +492,8 @@ func (o *serverStreamOperation) run(ctx context.Context, moments *benchMoments) 
 		if err != nil {
 			return 0, err
 		}
-		if len(response.Message) != len(message) {
-			return 0, fmt.Errorf("response has %d bytes, want %d", len(response.Message), len(message))
+		if err := message.checkEcho(response); err != nil {
+			return 0, err
 		}
 		received++
 		moments.moved()
@@ -501,7 +510,7 @@ func (*serverStreamOperation) close() {}
 // next messages on one client stream.
 type clientStreamOperation[Req trevrpc.ProtoMessage] struct {
 	open    openClientStream[Req]
-	request func(message string) Req
+	request func(message benchMessage) Req
 	options []trevrpc.CallOption
 	payload benchPayload
 	count   int
@@ -513,10 +522,11 @@ func (o *clientStreamOperation[Req]) run(ctx context.Context, moments *benchMome
 		return 0, err
 	}
 	defer closeQuietly(call)
-	sent := 0
+	sent, records := 0, 0
 	for range o.count {
 		message := o.payload.next()
-		sent += len(message)
+		sent += len(message.text)
+		records += len(message.records)
 		if err := call.Send(o.request(message)); err != nil {
 			return 0, err
 		}
@@ -526,9 +536,9 @@ func (o *clientStreamOperation[Req]) run(ctx context.Context, moments *benchMome
 	if err != nil {
 		return 0, err
 	}
-	if int(response.Index) != o.count || len(response.Message) != sent {
-		return 0, fmt.Errorf("response covers %d messages and %d bytes, want %d and %d",
-			response.Index, len(response.Message), o.count, sent)
+	if int(response.Index) != o.count || len(response.Message) != sent || len(response.Records) != records {
+		return 0, fmt.Errorf("response covers %d messages, %d bytes and %d records, want %d, %d and %d",
+			response.Index, len(response.Message), len(response.Records), o.count, sent, records)
 	}
 	return o.count, nil
 }
@@ -758,7 +768,7 @@ func (p *pacedWorkload) stream(ctx context.Context, schedule *pacedSchedule, nex
 	go func() { received <- receivePaced(call, schedule) }()
 	for ; next < len(schedule.sent) && err == nil; next++ {
 		if err = sleepUntil(ctx, schedule.base.Add(time.Duration(next)*p.interval)); err == nil {
-			request := &interoppb.EchoRequest{Message: pacedMessage(next, p.payload.next()), Count: 1}
+			request := &interoppb.EchoRequest{Message: pacedMessage(next, p.payload.next().text), Count: 1}
 			// A sender that wakes behind its schedule after the window, as
 			// after a stall, sends its overdue messages after the end sample:
 			// their bytes are not in it, as their echoes will not be.
@@ -924,7 +934,7 @@ func (b *burstWorkload) work(ctx context.Context, w *benchWorker, start, end tim
 // burst sends the request of burst number index on call and reads its count
 // echoes, noting when each arrived.
 func (b *burstWorkload) burst(call trevrpc.BidirectionalStreamingCall[*interoppb.EchoRequest, *interoppb.EchoResponse], index uint32, moments *benchMoments) error {
-	message := b.payload.next()
+	message := b.payload.next().text
 	if err := call.Send(&interoppb.EchoRequest{Message: message, Count: uint32(b.count)}); err != nil {
 		return err
 	}
@@ -999,17 +1009,14 @@ func (o *bidiOperation) run(ctx context.Context, _ *benchMoments) (int, error) {
 
 func (o *bidiOperation) roundTrip() error {
 	message := o.payload.next()
-	if err := o.call.Send(&interoppb.EchoRequest{Message: message}); err != nil {
+	if err := o.call.Send(message.echoRequest()); err != nil {
 		return err
 	}
 	response, err := o.call.Recv()
 	if err != nil {
 		return err
 	}
-	if len(response.Message) != len(message) {
-		return fmt.Errorf("response has %d bytes, want %d", len(response.Message), len(message))
-	}
-	return nil
+	return message.checkEcho(response)
 }
 
 func (o *bidiOperation) close() {
@@ -1254,6 +1261,10 @@ type benchResult struct {
 	Keyframes       *uint64  `json:"keyframes,omitempty"`
 	KeyframesLost   *uint64  `json:"keyframes_lost,omitempty"`
 	WireBytesPerMsg *float64 `json:"wire_bytes_per_msg,omitempty"`
+	// PayloadBytes is the mean encoded size of an EchoRequest that carries
+	// only the payload (see payloadBytes), which the live scenarios, whose
+	// frames carry no payload, do not report.
+	PayloadBytes *float64 `json:"payload_bytes,omitempty"`
 	// Lost counts the messages sent but not delivered, which only the
 	// unreliable scenarios can have.
 	Lost uint64 `json:"lost"`
@@ -1628,6 +1639,7 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		Keyframes:        config.keyframeCount(uint64(len(keyframes))),
 		KeyframesLost:    config.keyframeCount(keyframesLost),
 		EarlyOps:         earlyCount,
+		PayloadBytes:     config.payloadBytes(),
 	}, nil
 }
 

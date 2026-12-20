@@ -42,6 +42,7 @@ const SCENARIOS: [&str; 6] = [
     "first-call",
     "first-call-resumed",
 ];
+const PAYLOADS: [&str; 3] = ["repeat", "records", "structured"];
 /// The `--compression` modes, each of which compresses every message on its own, which is all
 /// gRPC and Connect offer, and the scenarios they run.
 const COMPRESSIONS: [&str; 3] = ["none", "gzip", "zstd"];
@@ -144,10 +145,15 @@ impl Config {
         if !SCENARIOS.contains(&config.scenario.as_str()) {
             return Err(format!("--scenario must be one of {}", SCENARIOS.join(", ")).into());
         }
-        if config.payload != "repeat" && config.payload != "records" {
+        if !PAYLOADS.contains(&config.payload.as_str()) {
+            return Err(format!("--payload must be one of {}", PAYLOADS.join(", ")).into());
+        }
+        // The first-call scenarios send the text payloads only: the structured payload runs the
+        // four Echo scenarios.
+        if config.payload == "structured" && config.first_call() {
             return Err(format!(
-                "--payload must be repeat or records, not {:?}",
-                config.payload
+                "--payload structured does not run the {} scenario",
+                config.scenario
             )
             .into());
         }
@@ -196,6 +202,9 @@ pub struct BenchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     wire_bytes_per_msg: Option<f64>,
     payload: String,
+    /// The mean encoded size of a request that carries only the payload, which `bench/README.md`
+    /// defines.
+    payload_bytes: f64,
     compression: String,
     /// The measured operations slower than `--slow-us`, without it `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,14 +296,6 @@ enum Worker {
     },
 }
 
-fn check_size(got: usize, want: usize) -> Result<(), BoxError> {
-    if got == want {
-        Ok(())
-    } else {
-        Err(format!("response message is {got} bytes, want {want}").into())
-    }
-}
-
 impl Worker {
     /// A worker of a first-call scenario. A resumed one has a session store of its own, so that
     /// workers do not resume each other's sessions.
@@ -354,8 +355,8 @@ impl Operation for Worker {
         match self {
             Self::Unary { client, payload } => {
                 let message = payload.next();
-                let want = message.len();
-                check_size(client.unary(message).await?.len, want)?;
+                let want = message.extent();
+                want.check(client.unary(message).await?.extent)?;
                 Ok(1)
             }
             Self::ServerStream {
@@ -364,11 +365,11 @@ impl Operation for Worker {
                 messages,
             } => {
                 let message = payload.next();
-                let want = message.len();
+                let want = message.extent();
                 let mut responses = client.server_stream(message, *messages).await?;
                 let mut received = 0_u32;
                 while let Some(echo) = responses.next().await? {
-                    check_size(echo.len, want)?;
+                    want.check(echo.extent)?;
                     received = received.saturating_add(1);
                     moments.moved();
                 }
@@ -383,7 +384,7 @@ impl Operation for Worker {
                 messages,
             } => {
                 let (echo, sent) = client.client_stream(*messages, payload, moments).await?;
-                check_size(echo.len, sent)?;
+                sent.check(echo.extent)?;
                 if usize::try_from(echo.index)? != *messages {
                     return Err(
                         format!("server counted {} requests, want {messages}", echo.index).into(),
@@ -405,12 +406,12 @@ impl Operation for Worker {
                     return Err("no bidi call".into());
                 };
                 let message = payload.next();
-                let want = message.len();
+                let want = message.extent();
                 let result = match open.round_trip(message).await {
                     Ok(echo) if echo.index != *next => {
                         Err(format!("echo index {}, want {next}", echo.index).into())
                     }
-                    Ok(echo) => check_size(echo.len, want),
+                    Ok(echo) => want.check(echo.extent).map_err(Into::into),
                     Err(err) => Err(err),
                 };
                 if result.is_err() {
@@ -426,7 +427,7 @@ impl Operation for Worker {
                 sessions,
             } => {
                 let message = payload.next();
-                let want = message.len();
+                let want = message.extent();
                 // A store of this connection's own, over the worker's, that tells when the
                 // connection has received a ticket.
                 let tickets = sessions
@@ -435,7 +436,7 @@ impl Operation for Worker {
                 let client = redialer.dial(tickets.as_ref()).await?;
                 let echo = client.unary(message).await?;
                 moments.answered();
-                check_size(echo.len, want)?;
+                want.check(echo.extent)?;
                 // rustls uses each ticket once, so the next connection resumes only if this one
                 // has received its own before it closes.
                 if let Some(tickets) = tickets {
@@ -803,6 +804,7 @@ fn summarize(
         wire_bytes_per_msg: (wire_msgs > 0 && !config.first_call())
             .then(|| wire.bytes as f64 / wire_msgs as f64),
         payload: config.payload.clone(),
+        payload_bytes: payload_bytes(&config.payload, config.size),
         compression: config.compression.clone(),
         slow: (!config.slow.is_zero()).then_some(slow),
         timeline: timeline.map(|msgs| TimelineResult {
@@ -813,6 +815,20 @@ fn summarize(
             msgs,
         }),
     })
+}
+
+/// How many messages `payload_bytes` measures.
+const PAYLOAD_SAMPLE_MESSAGES: usize = 100;
+
+/// The result's `payload_bytes`: the mean encoded size of an `EchoRequest` that carries only the
+/// payload, over the first `PAYLOAD_SAMPLE_MESSAGES` messages of worker 0. It measures a payload of
+/// its own, outside the measured window.
+fn payload_bytes(kind: &str, size: usize) -> f64 {
+    let mut payload = Payload::new(kind, size, 0);
+    let total: usize = (0..PAYLOAD_SAMPLE_MESSAGES)
+        .map(|_| prost::Message::encoded_len(&client::grpc_echo(payload.next(), 0)))
+        .sum();
+    total as f64 / PAYLOAD_SAMPLE_MESSAGES as f64
 }
 
 /// The nearest-rank percentile of `sorted`, in microseconds.
@@ -838,8 +854,8 @@ mod tests {
     use tokio::time::{Instant, sleep};
 
     use super::{
-        BoxError, Moments, Operation, Timeline, Window, WireSampler, WorkerOptions, percentile,
-        run_worker,
+        BoxError, Moments, Operation, Timeline, Window, WireSampler, WorkerOptions, payload_bytes,
+        percentile, run_worker,
     };
     use crate::wire::WireCounter;
 
@@ -925,6 +941,21 @@ mod tests {
         assert_eq!(result.msgs, 9);
         assert_eq!(result.slow, 9);
         assert_eq!(result.timeline.unwrap().msgs, vec![4, 5]);
+    }
+
+    /// `payload_bytes` is the encoded `EchoRequest` of the payload alone: the message field of a
+    /// text payload, tag and length included, and the records of a structured one, which grow with
+    /// the size and stay below the records text they stand for.
+    #[test]
+    fn payload_bytes_is_the_encoded_request() {
+        assert!((payload_bytes("repeat", 64) - 66.0).abs() < 1e-9);
+        assert!((payload_bytes("records", 1024) - 1027.0).abs() < 1e-9);
+        let small = payload_bytes("structured", 64);
+        let large = payload_bytes("structured", 4096);
+        assert!(
+            0.0 < small && small < large && large < 4096.0,
+            "{small} {large}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

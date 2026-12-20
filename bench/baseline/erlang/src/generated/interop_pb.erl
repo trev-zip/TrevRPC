@@ -62,17 +62,31 @@
         layer                   => non_neg_integer(), % = 7, optional, 32 bits
         supersede_before_group  => non_neg_integer(), % = 8, optional, 64 bits
         supersede_from_layer    => non_neg_integer(), % = 9, optional, 32 bits
-        urgency                 => non_neg_integer() % = 10, optional, 32 bits
+        urgency                 => non_neg_integer(), % = 10, optional, 32 bits
+        records                 => [log_record()]   % = 11, repeated
        }.
 
 -type echo_response() ::
       #{message                 => unicode:chardata(), % = 1, optional
-        index                   => non_neg_integer() % = 2, optional, 32 bits
+        index                   => non_neg_integer(), % = 2, optional, 32 bits
+        records                 => [log_record()]   % = 3, repeated
        }.
 
--export_type(['echo_request'/0, 'echo_response'/0]).
--type '$msg_name'() :: echo_request | echo_response.
--type '$msg'() :: echo_request() | echo_response().
+-type log_record() ::
+      #{ts                      => non_neg_integer(), % = 1, optional, 64 bits
+        service                 => unicode:chardata(), % = 2, optional
+        region                  => unicode:chardata(), % = 3, optional
+        method                  => unicode:chardata(), % = 4, optional
+        route                   => unicode:chardata(), % = 5, optional
+        status                  => non_neg_integer(), % = 6, optional, 32 bits
+        latency_ms              => non_neg_integer(), % = 7, optional, 32 bits
+        trace                   => unicode:chardata(), % = 8, optional
+        user                    => non_neg_integer() % = 9, optional, 32 bits
+       }.
+
+-export_type(['echo_request'/0, 'echo_response'/0, 'log_record'/0]).
+-type '$msg_name'() :: echo_request | echo_response | log_record.
+-type '$msg'() :: echo_request() | echo_response() | log_record().
 -export_type(['$msg_name'/0, '$msg'/0]).
 
 -if(?OTP_RELEASE >= 24).
@@ -93,7 +107,8 @@ encode_msg(Msg, MsgName, Opts) ->
     TrUserData = proplists:get_value(user_data, Opts),
     case MsgName of
         echo_request -> encode_msg_echo_request(id(Msg, TrUserData), TrUserData);
-        echo_response -> encode_msg_echo_response(id(Msg, TrUserData), TrUserData)
+        echo_response -> encode_msg_echo_response(id(Msg, TrUserData), TrUserData);
+        log_record -> encode_msg_log_record(id(Msg, TrUserData), TrUserData)
     end.
 
 
@@ -193,9 +208,17 @@ encode_msg_echo_request(#{} = M, Bin, TrUserData) ->
                  end;
              _ -> B8
          end,
+    B10 = case M of
+              #{urgency := F10} -> begin TrF10 = id(F10, TrUserData), e_varint(TrF10, <<B9/binary, 80>>, TrUserData) end;
+              _ -> B9
+          end,
     case M of
-        #{urgency := F10} -> begin TrF10 = id(F10, TrUserData), e_varint(TrF10, <<B9/binary, 80>>, TrUserData) end;
-        _ -> B9
+        #{records := F11} ->
+            TrF11 = id(F11, TrUserData),
+            if TrF11 == [] -> B10;
+               true -> e_field_echo_request_records(TrF11, B10, TrUserData)
+            end;
+        _ -> B10
     end.
 
 encode_msg_echo_response(Msg, TrUserData) -> encode_msg_echo_response(Msg, <<>>, TrUserData).
@@ -213,16 +236,146 @@ encode_msg_echo_response(#{} = M, Bin, TrUserData) ->
                  end;
              _ -> Bin
          end,
+    B2 = case M of
+             #{index := F2} ->
+                 begin
+                     TrF2 = id(F2, TrUserData),
+                     if TrF2 =:= 0 -> B1;
+                        true -> e_varint(TrF2, <<B1/binary, 16>>, TrUserData)
+                     end
+                 end;
+             _ -> B1
+         end,
     case M of
-        #{index := F2} ->
+        #{records := F3} ->
+            TrF3 = id(F3, TrUserData),
+            if TrF3 == [] -> B2;
+               true -> e_field_echo_response_records(TrF3, B2, TrUserData)
+            end;
+        _ -> B2
+    end.
+
+encode_msg_log_record(Msg, TrUserData) -> encode_msg_log_record(Msg, <<>>, TrUserData).
+
+
+encode_msg_log_record(#{} = M, Bin, TrUserData) ->
+    B1 = case M of
+             #{ts := F1} ->
+                 begin
+                     TrF1 = id(F1, TrUserData),
+                     if TrF1 =:= 0 -> Bin;
+                        true -> e_varint(TrF1, <<Bin/binary, 8>>, TrUserData)
+                     end
+                 end;
+             _ -> Bin
+         end,
+    B2 = case M of
+             #{service := F2} ->
+                 begin
+                     TrF2 = id(F2, TrUserData),
+                     case is_empty_string(TrF2) of
+                         true -> B1;
+                         false -> e_type_string(TrF2, <<B1/binary, 18>>, TrUserData)
+                     end
+                 end;
+             _ -> B1
+         end,
+    B3 = case M of
+             #{region := F3} ->
+                 begin
+                     TrF3 = id(F3, TrUserData),
+                     case is_empty_string(TrF3) of
+                         true -> B2;
+                         false -> e_type_string(TrF3, <<B2/binary, 26>>, TrUserData)
+                     end
+                 end;
+             _ -> B2
+         end,
+    B4 = case M of
+             #{method := F4} ->
+                 begin
+                     TrF4 = id(F4, TrUserData),
+                     case is_empty_string(TrF4) of
+                         true -> B3;
+                         false -> e_type_string(TrF4, <<B3/binary, 34>>, TrUserData)
+                     end
+                 end;
+             _ -> B3
+         end,
+    B5 = case M of
+             #{route := F5} ->
+                 begin
+                     TrF5 = id(F5, TrUserData),
+                     case is_empty_string(TrF5) of
+                         true -> B4;
+                         false -> e_type_string(TrF5, <<B4/binary, 42>>, TrUserData)
+                     end
+                 end;
+             _ -> B4
+         end,
+    B6 = case M of
+             #{status := F6} ->
+                 begin
+                     TrF6 = id(F6, TrUserData),
+                     if TrF6 =:= 0 -> B5;
+                        true -> e_varint(TrF6, <<B5/binary, 48>>, TrUserData)
+                     end
+                 end;
+             _ -> B5
+         end,
+    B7 = case M of
+             #{latency_ms := F7} ->
+                 begin
+                     TrF7 = id(F7, TrUserData),
+                     if TrF7 =:= 0 -> B6;
+                        true -> e_varint(TrF7, <<B6/binary, 56>>, TrUserData)
+                     end
+                 end;
+             _ -> B6
+         end,
+    B8 = case M of
+             #{trace := F8} ->
+                 begin
+                     TrF8 = id(F8, TrUserData),
+                     case is_empty_string(TrF8) of
+                         true -> B7;
+                         false -> e_type_string(TrF8, <<B7/binary, 66>>, TrUserData)
+                     end
+                 end;
+             _ -> B7
+         end,
+    case M of
+        #{user := F9} ->
             begin
-                TrF2 = id(F2, TrUserData),
-                if TrF2 =:= 0 -> B1;
-                   true -> e_varint(TrF2, <<B1/binary, 16>>, TrUserData)
+                TrF9 = id(F9, TrUserData),
+                if TrF9 =:= 0 -> B8;
+                   true -> e_varint(TrF9, <<B8/binary, 72>>, TrUserData)
                 end
             end;
-        _ -> B1
+        _ -> B8
     end.
+
+e_mfield_echo_request_records(Msg, Bin, TrUserData) ->
+    SubBin = encode_msg_log_record(Msg, <<>>, TrUserData),
+    Bin2 = e_varint(byte_size(SubBin), Bin),
+    <<Bin2/binary, SubBin/binary>>.
+
+e_field_echo_request_records([Elem | Rest], Bin, TrUserData) ->
+    Bin2 = <<Bin/binary, 90>>,
+    Bin3 = e_mfield_echo_request_records(id(Elem, TrUserData), Bin2, TrUserData),
+    e_field_echo_request_records(Rest, Bin3, TrUserData);
+e_field_echo_request_records([], Bin, _TrUserData) -> Bin.
+
+e_mfield_echo_response_records(Msg, Bin, TrUserData) ->
+    SubBin = encode_msg_log_record(Msg, <<>>, TrUserData),
+    Bin2 = e_varint(byte_size(SubBin), Bin),
+    <<Bin2/binary, SubBin/binary>>.
+
+e_field_echo_response_records([Elem | Rest], Bin, TrUserData) ->
+    Bin2 = <<Bin/binary, 26>>,
+    Bin3 = e_mfield_echo_response_records(id(Elem, TrUserData), Bin2, TrUserData),
+    e_field_echo_response_records(Rest, Bin3, TrUserData);
+e_field_echo_response_records([], Bin, _TrUserData) -> Bin.
 
 -compile({nowarn_unused_function,e_type_sint/3}).
 e_type_sint(Value, Bin, _TrUserData) when Value >= 0 -> e_varint(Value * 2, Bin);
@@ -354,7 +507,8 @@ decode_msg_1_catch(Bin, MsgName, TrUserData) ->
     end.
 
 decode_msg_2_doit(echo_request, Bin, TrUserData) -> id(decode_msg_echo_request(Bin, TrUserData), TrUserData);
-decode_msg_2_doit(echo_response, Bin, TrUserData) -> id(decode_msg_echo_response(Bin, TrUserData), TrUserData).
+decode_msg_2_doit(echo_response, Bin, TrUserData) -> id(decode_msg_echo_response(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(log_record, Bin, TrUserData) -> id(decode_msg_log_record(Bin, TrUserData), TrUserData).
 
 
 
@@ -373,197 +527,341 @@ decode_msg_echo_request(Bin, TrUserData) ->
                                     id(0, TrUserData),
                                     id(0, TrUserData),
                                     id('$undef', TrUserData),
+                                    id([], TrUserData),
                                     TrUserData).
 
-dfp_read_field_def_echo_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_count(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_fail_code(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_fail_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_supersede(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<48, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_group(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<56, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_layer(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_supersede_before_group(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<72, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_supersede_from_layer(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<80, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    d_field_echo_request_urgency(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dfp_read_field_def_echo_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, _) ->
+dfp_read_field_def_echo_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_count(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_fail_code(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_fail_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_supersede(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<48, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_group(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<56, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_layer(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_supersede_before_group(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<72, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_supersede_from_layer(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<80, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_urgency(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<90, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    d_field_echo_request_records(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dfp_read_field_def_echo_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, R1, TrUserData) ->
     S1 = #{message => F@_1, count => F@_2, fail_code => F@_3, fail_message => F@_4, supersede => F@_5, group => F@_6, layer => F@_7, supersede_before_group => F@_8, supersede_from_layer => F@_9},
-    if F@_10 == '$undef' -> S1;
-       true -> S1#{urgency => F@_10}
+    S2 = if F@_10 == '$undef' -> S1;
+            true -> S1#{urgency => F@_10}
+         end,
+    if R1 == '$undef' -> S2;
+       true -> S2#{records => lists_reverse(R1, TrUserData)}
     end;
-dfp_read_field_def_echo_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) -> dg_read_field_def_echo_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+dfp_read_field_def_echo_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    dg_read_field_def_echo_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-dg_read_field_def_echo_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 32 - 7 ->
-    dg_read_field_def_echo_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-dg_read_field_def_echo_request(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+dg_read_field_def_echo_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 32 - 7 ->
+    dg_read_field_def_echo_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+dg_read_field_def_echo_request(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        10 -> d_field_echo_request_message(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        16 -> d_field_echo_request_count(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        24 -> d_field_echo_request_fail_code(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        34 -> d_field_echo_request_fail_message(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        40 -> d_field_echo_request_supersede(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        48 -> d_field_echo_request_group(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        56 -> d_field_echo_request_layer(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        64 -> d_field_echo_request_supersede_before_group(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        72 -> d_field_echo_request_supersede_from_layer(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-        80 -> d_field_echo_request_urgency(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
+        10 -> d_field_echo_request_message(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        16 -> d_field_echo_request_count(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        24 -> d_field_echo_request_fail_code(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        34 -> d_field_echo_request_fail_message(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        40 -> d_field_echo_request_supersede(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        48 -> d_field_echo_request_group(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        56 -> d_field_echo_request_layer(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        64 -> d_field_echo_request_supersede_before_group(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        72 -> d_field_echo_request_supersede_from_layer(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        80 -> d_field_echo_request_urgency(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+        90 -> d_field_echo_request_records(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> skip_varint_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                1 -> skip_64_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                2 -> skip_length_delimited_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                3 -> skip_group_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-                5 -> skip_32_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData)
+                0 -> skip_varint_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+                1 -> skip_64_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+                2 -> skip_length_delimited_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+                3 -> skip_group_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+                5 -> skip_32_echo_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData)
             end
     end;
-dg_read_field_def_echo_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, _) ->
+dg_read_field_def_echo_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, R1, TrUserData) ->
     S1 = #{message => F@_1, count => F@_2, fail_code => F@_3, fail_message => F@_4, supersede => F@_5, group => F@_6, layer => F@_7, supersede_before_group => F@_8, supersede_from_layer => F@_9},
-    if F@_10 == '$undef' -> S1;
-       true -> S1#{urgency => F@_10}
+    S2 = if F@_10 == '$undef' -> S1;
+            true -> S1#{urgency => F@_10}
+         end,
+    if R1 == '$undef' -> S2;
+       true -> S2#{records => lists_reverse(R1, TrUserData)}
     end.
 
-d_field_echo_request_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_count(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_count(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_count(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_count(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_count(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_count(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_fail_code(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_fail_code(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_fail_code(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_fail_code(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_fail_code(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_fail_code(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_fail_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_fail_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_fail_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_fail_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_fail_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_fail_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_supersede(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_supersede(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_supersede(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_supersede(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_supersede(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_supersede(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id(X bsl N + Acc =/= 0, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_group(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_group(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_group(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, _, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_group(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_group(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_group(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, _, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 18446744073709551615, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, NewFValue, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, NewFValue, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_layer(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_layer(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_layer(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _, F@_8, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_layer(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_layer(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_layer(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, NewFValue, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, NewFValue, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_supersede_before_group(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_supersede_before_group(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_supersede_before_group(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, _, F@_9, F@_10, TrUserData) ->
+d_field_echo_request_supersede_before_group(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_supersede_before_group(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_supersede_before_group(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, _, F@_9, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 18446744073709551615, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, NewFValue, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, NewFValue, F@_9, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_supersede_from_layer(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_supersede_from_layer(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_supersede_from_layer(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, _, F@_10, TrUserData) ->
+d_field_echo_request_supersede_from_layer(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_supersede_from_layer(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_supersede_from_layer(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, _, F@_10, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, NewFValue, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, NewFValue, F@_10, F@_11, TrUserData).
 
-d_field_echo_request_urgency(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    d_field_echo_request_urgency(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-d_field_echo_request_urgency(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, _, TrUserData) ->
+d_field_echo_request_urgency(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_urgency(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_urgency(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, _, F@_11, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, NewFValue, TrUserData).
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, NewFValue, F@_11, TrUserData).
 
-skip_varint_echo_request(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    skip_varint_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-skip_varint_echo_request(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    dfp_read_field_def_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+d_field_echo_request_records(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    d_field_echo_request_records(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+d_field_echo_request_records(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, Prev, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_log_record(Bs, TrUserData), TrUserData), Rest2} end,
+    dfp_read_field_def_echo_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, cons(NewFValue, Prev, TrUserData), TrUserData).
 
-skip_length_delimited_echo_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) when N < 57 ->
-    skip_length_delimited_echo_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData);
-skip_length_delimited_echo_request(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+skip_varint_echo_request(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    skip_varint_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+skip_varint_echo_request(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    dfp_read_field_def_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
+
+skip_length_delimited_echo_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) when N < 57 ->
+    skip_length_delimited_echo_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData);
+skip_length_delimited_echo_request(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    dfp_read_field_def_echo_request(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-skip_group_echo_request(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
+skip_group_echo_request(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    dfp_read_field_def_echo_request(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+    dfp_read_field_def_echo_request(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-skip_32_echo_request(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    dfp_read_field_def_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+skip_32_echo_request(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    dfp_read_field_def_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-skip_64_echo_request(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData) ->
-    dfp_read_field_def_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, TrUserData).
+skip_64_echo_request(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData) ->
+    dfp_read_field_def_echo_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, F@_10, F@_11, TrUserData).
 
-decode_msg_echo_response(Bin, TrUserData) -> dfp_read_field_def_echo_response(Bin, 0, 0, 0, id(<<>>, TrUserData), id(0, TrUserData), TrUserData).
+decode_msg_echo_response(Bin, TrUserData) -> dfp_read_field_def_echo_response(Bin, 0, 0, 0, id(<<>>, TrUserData), id(0, TrUserData), id([], TrUserData), TrUserData).
 
-dfp_read_field_def_echo_response(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_echo_response_message(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
-dfp_read_field_def_echo_response(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_echo_response_index(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
-dfp_read_field_def_echo_response(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{message => F@_1, index => F@_2};
-dfp_read_field_def_echo_response(Other, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dg_read_field_def_echo_response(Other, Z1, Z2, F, F@_1, F@_2, TrUserData).
+dfp_read_field_def_echo_response(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> d_field_echo_response_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+dfp_read_field_def_echo_response(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> d_field_echo_response_index(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+dfp_read_field_def_echo_response(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> d_field_echo_response_records(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+dfp_read_field_def_echo_response(<<>>, 0, 0, _, F@_1, F@_2, R1, TrUserData) ->
+    S1 = #{message => F@_1, index => F@_2},
+    if R1 == '$undef' -> S1;
+       true -> S1#{records => lists_reverse(R1, TrUserData)}
+    end;
+dfp_read_field_def_echo_response(Other, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dg_read_field_def_echo_response(Other, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
 
-dg_read_field_def_echo_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 32 - 7 -> dg_read_field_def_echo_response(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
-dg_read_field_def_echo_response(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, TrUserData) ->
+dg_read_field_def_echo_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 32 - 7 -> dg_read_field_def_echo_response(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+dg_read_field_def_echo_response(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        10 -> d_field_echo_response_message(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
-        16 -> d_field_echo_response_index(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        10 -> d_field_echo_response_message(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
+        16 -> d_field_echo_response_index(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
+        26 -> d_field_echo_response_records(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> skip_varint_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                1 -> skip_64_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                2 -> skip_length_delimited_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                3 -> skip_group_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
-                5 -> skip_32_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData)
+                0 -> skip_varint_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                1 -> skip_64_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                2 -> skip_length_delimited_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                3 -> skip_group_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                5 -> skip_32_echo_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData)
             end
     end;
-dg_read_field_def_echo_response(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{message => F@_1, index => F@_2}.
+dg_read_field_def_echo_response(<<>>, 0, 0, _, F@_1, F@_2, R1, TrUserData) ->
+    S1 = #{message => F@_1, index => F@_2},
+    if R1 == '$undef' -> S1;
+       true -> S1#{records => lists_reverse(R1, TrUserData)}
+    end.
 
-d_field_echo_response_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_echo_response_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
-d_field_echo_response_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, TrUserData) ->
+d_field_echo_response_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 -> d_field_echo_response_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+d_field_echo_response_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_echo_response(RestF, 0, 0, F, NewFValue, F@_2, TrUserData).
+    dfp_read_field_def_echo_response(RestF, 0, 0, F, NewFValue, F@_2, F@_3, TrUserData).
 
-d_field_echo_response_index(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_echo_response_index(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
-d_field_echo_response_index(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, TrUserData) ->
+d_field_echo_response_index(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 -> d_field_echo_response_index(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+d_field_echo_response_index(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, TrUserData) ->
     {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
-    dfp_read_field_def_echo_response(RestF, 0, 0, F, F@_1, NewFValue, TrUserData).
+    dfp_read_field_def_echo_response(RestF, 0, 0, F, F@_1, NewFValue, F@_3, TrUserData).
 
-skip_varint_echo_response(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> skip_varint_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
-skip_varint_echo_response(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+d_field_echo_response_records(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 -> d_field_echo_response_records(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+d_field_echo_response_records(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, Prev, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_log_record(Bs, TrUserData), TrUserData), Rest2} end,
+    dfp_read_field_def_echo_response(RestF, 0, 0, F, F@_1, F@_2, cons(NewFValue, Prev, TrUserData), TrUserData).
 
-skip_length_delimited_echo_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> skip_length_delimited_echo_response(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
-skip_length_delimited_echo_response(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) ->
+skip_varint_echo_response(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> skip_varint_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+skip_varint_echo_response(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dfp_read_field_def_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+
+skip_length_delimited_echo_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 -> skip_length_delimited_echo_response(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+skip_length_delimited_echo_response(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    dfp_read_field_def_echo_response(Rest2, 0, 0, F, F@_1, F@_2, TrUserData).
+    dfp_read_field_def_echo_response(Rest2, 0, 0, F, F@_1, F@_2, F@_3, TrUserData).
 
-skip_group_echo_response(Bin, _, Z2, FNum, F@_1, F@_2, TrUserData) ->
+skip_group_echo_response(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    dfp_read_field_def_echo_response(Rest, 0, Z2, FNum, F@_1, F@_2, TrUserData).
+    dfp_read_field_def_echo_response(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, TrUserData).
 
-skip_32_echo_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+skip_32_echo_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dfp_read_field_def_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
 
-skip_64_echo_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+skip_64_echo_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dfp_read_field_def_echo_response(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+
+decode_msg_log_record(Bin, TrUserData) ->
+    dfp_read_field_def_log_record(Bin, 0, 0, 0, id(0, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(0, TrUserData), id(0, TrUserData), id(<<>>, TrUserData), id(0, TrUserData), TrUserData).
+
+dfp_read_field_def_log_record(<<8, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_ts(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_service(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_region(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_method(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<42, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_route(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<48, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_status(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<56, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_latency_ms(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<66, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_trace(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<72, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_log_record_user(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_log_record(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, _) -> #{ts => F@_1, service => F@_2, region => F@_3, method => F@_4, route => F@_5, status => F@_6, latency_ms => F@_7, trace => F@_8, user => F@_9};
+dfp_read_field_def_log_record(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dg_read_field_def_log_record(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+dg_read_field_def_log_record(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 32 - 7 ->
+    dg_read_field_def_log_record(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dg_read_field_def_log_record(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        8 -> d_field_log_record_ts(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        18 -> d_field_log_record_service(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        26 -> d_field_log_record_region(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        34 -> d_field_log_record_method(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        42 -> d_field_log_record_route(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        48 -> d_field_log_record_status(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        56 -> d_field_log_record_latency_ms(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        66 -> d_field_log_record_trace(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        72 -> d_field_log_record_user(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_log_record(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                1 -> skip_64_log_record(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                2 -> skip_length_delimited_log_record(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                3 -> skip_group_log_record(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                5 -> skip_32_log_record(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData)
+            end
+    end;
+dg_read_field_def_log_record(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, _) -> #{ts => F@_1, service => F@_2, region => F@_3, method => F@_4, route => F@_5, status => F@_6, latency_ms => F@_7, trace => F@_8, user => F@_9}.
+
+d_field_log_record_ts(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_ts(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_ts(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 18446744073709551615, TrUserData), Rest},
+    dfp_read_field_def_log_record(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+d_field_log_record_service(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_service(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_service(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+d_field_log_record_region(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_region(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_region(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+d_field_log_record_method(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_method(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_method(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+d_field_log_record_route(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_route(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_route(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+d_field_log_record_status(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_status(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_status(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, _, F@_7, F@_8, F@_9, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, NewFValue, F@_7, F@_8, F@_9, TrUserData).
+
+d_field_log_record_latency_ms(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_latency_ms(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_latency_ms(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _, F@_8, F@_9, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, NewFValue, F@_8, F@_9, TrUserData).
+
+d_field_log_record_trace(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_trace(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_trace(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, _, F@_9, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, NewFValue, F@_9, TrUserData).
+
+d_field_log_record_user(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_log_record_user(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_log_record_user(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, _, TrUserData) ->
+    {NewFValue, RestF} = {id((X bsl N + Acc) band 4294967295, TrUserData), Rest},
+    dfp_read_field_def_log_record(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, NewFValue, TrUserData).
+
+skip_varint_log_record(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> skip_varint_log_record(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+skip_varint_log_record(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dfp_read_field_def_log_record(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+skip_length_delimited_log_record(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    skip_length_delimited_log_record(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+skip_length_delimited_log_record(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_log_record(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+skip_group_log_record(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_log_record(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+skip_32_log_record(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dfp_read_field_def_log_record(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+skip_64_log_record(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dfp_read_field_def_log_record(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
 read_group(Bin, FieldNum) ->
     {NumBytes, EndTagLen} = read_gr_b(Bin, 0, 0, 0, 0, FieldNum),
@@ -629,7 +927,8 @@ merge_msgs(Prev, New, MsgName, Opts) ->
     TrUserData = proplists:get_value(user_data, Opts),
     case MsgName of
         echo_request -> merge_msg_echo_request(Prev, New, TrUserData);
-        echo_response -> merge_msg_echo_response(Prev, New, TrUserData)
+        echo_response -> merge_msg_echo_response(Prev, New, TrUserData);
+        log_record -> merge_msg_log_record(Prev, New, TrUserData)
     end.
 
 -compile({nowarn_unused_function,merge_msg_echo_request/3}).
@@ -779,10 +1078,16 @@ merge_msg_echo_request(PMsg, NMsg, TrUserData) ->
               {#{supersede_from_layer := PFsupersede_from_layer}, _} -> S9#{supersede_from_layer => PFsupersede_from_layer};
               _ -> S9
           end,
+    S11 = case {PMsg, NMsg} of
+              {_, #{urgency := NFurgency}} -> S10#{urgency => NFurgency};
+              {#{urgency := PFurgency}, _} -> S10#{urgency => PFurgency};
+              _ -> S10
+          end,
     case {PMsg, NMsg} of
-        {_, #{urgency := NFurgency}} -> S10#{urgency => NFurgency};
-        {#{urgency := PFurgency}, _} -> S10#{urgency => PFurgency};
-        _ -> S10
+        {#{records := PFrecords}, #{records := NFrecords}} -> S11#{records => 'erlang_++'(PFrecords, NFrecords, TrUserData)};
+        {_, #{records := NFrecords}} -> S11#{records => NFrecords};
+        {#{records := PFrecords}, _} -> S11#{records => PFrecords};
+        {_, _} -> S11
     end.
 
 -compile({nowarn_unused_function,merge_msg_echo_response/3}).
@@ -804,21 +1109,175 @@ merge_msg_echo_response(PMsg, NMsg, TrUserData) ->
              {#{message := PFmessage}, _} -> S1#{message => PFmessage};
              _ -> S1
          end,
+    S3 = case {PMsg, NMsg} of
+             {#{index := PFindex}, #{index := NFindex}} ->
+                 NFindex@E = id(NFindex, TrUserData),
+                 case NFindex@E =:= 0 of
+                     false -> S2#{index => NFindex};
+                     true -> S2#{index => PFindex}
+                 end;
+             {_, #{index := NFindex}} ->
+                 NFindex@E = id(NFindex, TrUserData),
+                 case NFindex@E =:= 0 of
+                     false -> S2#{index => NFindex};
+                     true -> S2
+                 end;
+             {#{index := PFindex}, _} -> S2#{index => PFindex};
+             _ -> S2
+         end,
     case {PMsg, NMsg} of
-        {#{index := PFindex}, #{index := NFindex}} ->
-            NFindex@E = id(NFindex, TrUserData),
-            case NFindex@E =:= 0 of
-                false -> S2#{index => NFindex};
-                true -> S2#{index => PFindex}
+        {#{records := PFrecords}, #{records := NFrecords}} -> S3#{records => 'erlang_++'(PFrecords, NFrecords, TrUserData)};
+        {_, #{records := NFrecords}} -> S3#{records => NFrecords};
+        {#{records := PFrecords}, _} -> S3#{records => PFrecords};
+        {_, _} -> S3
+    end.
+
+-compile({nowarn_unused_function,merge_msg_log_record/3}).
+merge_msg_log_record(PMsg, NMsg, TrUserData) ->
+    S1 = #{},
+    S2 = case {PMsg, NMsg} of
+             {#{ts := PFts}, #{ts := NFts}} ->
+                 NFts@E = id(NFts, TrUserData),
+                 case NFts@E =:= 0 of
+                     false -> S1#{ts => NFts};
+                     true -> S1#{ts => PFts}
+                 end;
+             {_, #{ts := NFts}} ->
+                 NFts@E = id(NFts, TrUserData),
+                 case NFts@E =:= 0 of
+                     false -> S1#{ts => NFts};
+                     true -> S1
+                 end;
+             {#{ts := PFts}, _} -> S1#{ts => PFts};
+             _ -> S1
+         end,
+    S3 = case {PMsg, NMsg} of
+             {#{service := PFservice}, #{service := NFservice}} ->
+                 NFservice@E = id(NFservice, TrUserData),
+                 case is_empty_string(NFservice@E) of
+                     false -> S2#{service => NFservice};
+                     true -> S2#{service => PFservice}
+                 end;
+             {_, #{service := NFservice}} ->
+                 NFservice@E = id(NFservice, TrUserData),
+                 case is_empty_string(NFservice@E) of
+                     false -> S2#{service => NFservice};
+                     true -> S2
+                 end;
+             {#{service := PFservice}, _} -> S2#{service => PFservice};
+             _ -> S2
+         end,
+    S4 = case {PMsg, NMsg} of
+             {#{region := PFregion}, #{region := NFregion}} ->
+                 NFregion@E = id(NFregion, TrUserData),
+                 case is_empty_string(NFregion@E) of
+                     false -> S3#{region => NFregion};
+                     true -> S3#{region => PFregion}
+                 end;
+             {_, #{region := NFregion}} ->
+                 NFregion@E = id(NFregion, TrUserData),
+                 case is_empty_string(NFregion@E) of
+                     false -> S3#{region => NFregion};
+                     true -> S3
+                 end;
+             {#{region := PFregion}, _} -> S3#{region => PFregion};
+             _ -> S3
+         end,
+    S5 = case {PMsg, NMsg} of
+             {#{method := PFmethod}, #{method := NFmethod}} ->
+                 NFmethod@E = id(NFmethod, TrUserData),
+                 case is_empty_string(NFmethod@E) of
+                     false -> S4#{method => NFmethod};
+                     true -> S4#{method => PFmethod}
+                 end;
+             {_, #{method := NFmethod}} ->
+                 NFmethod@E = id(NFmethod, TrUserData),
+                 case is_empty_string(NFmethod@E) of
+                     false -> S4#{method => NFmethod};
+                     true -> S4
+                 end;
+             {#{method := PFmethod}, _} -> S4#{method => PFmethod};
+             _ -> S4
+         end,
+    S6 = case {PMsg, NMsg} of
+             {#{route := PFroute}, #{route := NFroute}} ->
+                 NFroute@E = id(NFroute, TrUserData),
+                 case is_empty_string(NFroute@E) of
+                     false -> S5#{route => NFroute};
+                     true -> S5#{route => PFroute}
+                 end;
+             {_, #{route := NFroute}} ->
+                 NFroute@E = id(NFroute, TrUserData),
+                 case is_empty_string(NFroute@E) of
+                     false -> S5#{route => NFroute};
+                     true -> S5
+                 end;
+             {#{route := PFroute}, _} -> S5#{route => PFroute};
+             _ -> S5
+         end,
+    S7 = case {PMsg, NMsg} of
+             {#{status := PFstatus}, #{status := NFstatus}} ->
+                 NFstatus@E = id(NFstatus, TrUserData),
+                 case NFstatus@E =:= 0 of
+                     false -> S6#{status => NFstatus};
+                     true -> S6#{status => PFstatus}
+                 end;
+             {_, #{status := NFstatus}} ->
+                 NFstatus@E = id(NFstatus, TrUserData),
+                 case NFstatus@E =:= 0 of
+                     false -> S6#{status => NFstatus};
+                     true -> S6
+                 end;
+             {#{status := PFstatus}, _} -> S6#{status => PFstatus};
+             _ -> S6
+         end,
+    S8 = case {PMsg, NMsg} of
+             {#{latency_ms := PFlatency_ms}, #{latency_ms := NFlatency_ms}} ->
+                 NFlatency_ms@E = id(NFlatency_ms, TrUserData),
+                 case NFlatency_ms@E =:= 0 of
+                     false -> S7#{latency_ms => NFlatency_ms};
+                     true -> S7#{latency_ms => PFlatency_ms}
+                 end;
+             {_, #{latency_ms := NFlatency_ms}} ->
+                 NFlatency_ms@E = id(NFlatency_ms, TrUserData),
+                 case NFlatency_ms@E =:= 0 of
+                     false -> S7#{latency_ms => NFlatency_ms};
+                     true -> S7
+                 end;
+             {#{latency_ms := PFlatency_ms}, _} -> S7#{latency_ms => PFlatency_ms};
+             _ -> S7
+         end,
+    S9 = case {PMsg, NMsg} of
+             {#{trace := PFtrace}, #{trace := NFtrace}} ->
+                 NFtrace@E = id(NFtrace, TrUserData),
+                 case is_empty_string(NFtrace@E) of
+                     false -> S8#{trace => NFtrace};
+                     true -> S8#{trace => PFtrace}
+                 end;
+             {_, #{trace := NFtrace}} ->
+                 NFtrace@E = id(NFtrace, TrUserData),
+                 case is_empty_string(NFtrace@E) of
+                     false -> S8#{trace => NFtrace};
+                     true -> S8
+                 end;
+             {#{trace := PFtrace}, _} -> S8#{trace => PFtrace};
+             _ -> S8
+         end,
+    case {PMsg, NMsg} of
+        {#{user := PFuser}, #{user := NFuser}} ->
+            NFuser@E = id(NFuser, TrUserData),
+            case NFuser@E =:= 0 of
+                false -> S9#{user => NFuser};
+                true -> S9#{user => PFuser}
             end;
-        {_, #{index := NFindex}} ->
-            NFindex@E = id(NFindex, TrUserData),
-            case NFindex@E =:= 0 of
-                false -> S2#{index => NFindex};
-                true -> S2
+        {_, #{user := NFuser}} ->
+            NFuser@E = id(NFuser, TrUserData),
+            case NFuser@E =:= 0 of
+                false -> S9#{user => NFuser};
+                true -> S9
             end;
-        {#{index := PFindex}, _} -> S2#{index => PFindex};
-        _ -> S2
+        {#{user := PFuser}, _} -> S9#{user => PFuser};
+        _ -> S9
     end.
 
 
@@ -829,6 +1288,7 @@ verify_msg(Msg, MsgName, Opts) ->
     case MsgName of
         echo_request -> v_msg_echo_request(Msg, [MsgName], TrUserData);
         echo_response -> v_msg_echo_response(Msg, [MsgName], TrUserData);
+        log_record -> v_msg_log_record(Msg, [MsgName], TrUserData);
         _ -> mk_type_error(not_a_known_message, Msg, [])
     end.
 
@@ -876,6 +1336,15 @@ v_msg_echo_request(#{} = M, Path, TrUserData) ->
         #{urgency := F10} -> v_type_uint32(F10, [urgency | Path], TrUserData);
         _ -> ok
     end,
+    case M of
+        #{records := F11} ->
+            if is_list(F11) ->
+                   _ = [v_submsg_log_record(Elem, [records | Path], TrUserData) || Elem <- F11],
+                   ok;
+               true -> mk_type_error({invalid_list_of, {msg, log_record}}, F11, [records | Path])
+            end;
+        _ -> ok
+    end,
     lists:foreach(fun (message) -> ok;
                       (count) -> ok;
                       (fail_code) -> ok;
@@ -886,6 +1355,7 @@ v_msg_echo_request(#{} = M, Path, TrUserData) ->
                       (supersede_before_group) -> ok;
                       (supersede_from_layer) -> ok;
                       (urgency) -> ok;
+                      (records) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
@@ -904,14 +1374,83 @@ v_msg_echo_response(#{} = M, Path, TrUserData) ->
         #{index := F2} -> v_type_uint32(F2, [index | Path], TrUserData);
         _ -> ok
     end,
+    case M of
+        #{records := F3} ->
+            if is_list(F3) ->
+                   _ = [v_submsg_log_record(Elem, [records | Path], TrUserData) || Elem <- F3],
+                   ok;
+               true -> mk_type_error({invalid_list_of, {msg, log_record}}, F3, [records | Path])
+            end;
+        _ -> ok
+    end,
     lists:foreach(fun (message) -> ok;
                       (index) -> ok;
+                      (records) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
     ok;
 v_msg_echo_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), echo_response}, M, Path);
 v_msg_echo_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, echo_response}, X, Path).
+
+-compile({nowarn_unused_function,v_submsg_log_record/3}).
+-dialyzer({nowarn_function,v_submsg_log_record/3}).
+v_submsg_log_record(Msg, Path, TrUserData) -> v_msg_log_record(Msg, Path, TrUserData).
+
+-compile({nowarn_unused_function,v_msg_log_record/3}).
+-dialyzer({nowarn_function,v_msg_log_record/3}).
+v_msg_log_record(#{} = M, Path, TrUserData) ->
+    case M of
+        #{ts := F1} -> v_type_uint64(F1, [ts | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{service := F2} -> v_type_string(F2, [service | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{region := F3} -> v_type_string(F3, [region | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{method := F4} -> v_type_string(F4, [method | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{route := F5} -> v_type_string(F5, [route | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{status := F6} -> v_type_uint32(F6, [status | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{latency_ms := F7} -> v_type_uint32(F7, [latency_ms | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{trace := F8} -> v_type_string(F8, [trace | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{user := F9} -> v_type_uint32(F9, [user | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (ts) -> ok;
+                      (service) -> ok;
+                      (region) -> ok;
+                      (method) -> ok;
+                      (route) -> ok;
+                      (status) -> ok;
+                      (latency_ms) -> ok;
+                      (trace) -> ok;
+                      (user) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_log_record(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), log_record}, M, Path);
+v_msg_log_record(X, Path, _TrUserData) -> mk_type_error({expected_msg, log_record}, X, Path).
 
 -compile({nowarn_unused_function,v_type_uint32/3}).
 -dialyzer({nowarn_function,v_type_uint32/3}).
@@ -992,17 +1531,31 @@ get_msg_defs() ->
        #{name => layer, fnum => 7, rnum => 8, type => uint32, occurrence => defaulty, opts => []},
        #{name => supersede_before_group, fnum => 8, rnum => 9, type => uint64, occurrence => defaulty, opts => []},
        #{name => supersede_from_layer, fnum => 9, rnum => 10, type => uint32, occurrence => defaulty, opts => []},
-       #{name => urgency, fnum => 10, rnum => 11, type => uint32, occurrence => optional, opts => []}]},
-     {{msg, echo_response}, [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => defaulty, opts => []}, #{name => index, fnum => 2, rnum => 3, type => uint32, occurrence => defaulty, opts => []}]}].
+       #{name => urgency, fnum => 10, rnum => 11, type => uint32, occurrence => optional, opts => []},
+       #{name => records, fnum => 11, rnum => 12, type => {msg, log_record}, occurrence => repeated, opts => []}]},
+     {{msg, echo_response},
+      [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => defaulty, opts => []},
+       #{name => index, fnum => 2, rnum => 3, type => uint32, occurrence => defaulty, opts => []},
+       #{name => records, fnum => 3, rnum => 4, type => {msg, log_record}, occurrence => repeated, opts => []}]},
+     {{msg, log_record},
+      [#{name => ts, fnum => 1, rnum => 2, type => uint64, occurrence => defaulty, opts => []},
+       #{name => service, fnum => 2, rnum => 3, type => string, occurrence => defaulty, opts => []},
+       #{name => region, fnum => 3, rnum => 4, type => string, occurrence => defaulty, opts => []},
+       #{name => method, fnum => 4, rnum => 5, type => string, occurrence => defaulty, opts => []},
+       #{name => route, fnum => 5, rnum => 6, type => string, occurrence => defaulty, opts => []},
+       #{name => status, fnum => 6, rnum => 7, type => uint32, occurrence => defaulty, opts => []},
+       #{name => latency_ms, fnum => 7, rnum => 8, type => uint32, occurrence => defaulty, opts => []},
+       #{name => trace, fnum => 8, rnum => 9, type => string, occurrence => defaulty, opts => []},
+       #{name => user, fnum => 9, rnum => 10, type => uint32, occurrence => defaulty, opts => []}]}].
 
 
-get_msg_names() -> [echo_request, echo_response].
+get_msg_names() -> [echo_request, echo_response, log_record].
 
 
 get_group_names() -> [].
 
 
-get_msg_or_group_names() -> [echo_request, echo_response].
+get_msg_or_group_names() -> [echo_request, echo_response, log_record].
 
 
 get_enum_names() -> [].
@@ -1029,8 +1582,22 @@ find_msg_def(echo_request) ->
      #{name => layer, fnum => 7, rnum => 8, type => uint32, occurrence => defaulty, opts => []},
      #{name => supersede_before_group, fnum => 8, rnum => 9, type => uint64, occurrence => defaulty, opts => []},
      #{name => supersede_from_layer, fnum => 9, rnum => 10, type => uint32, occurrence => defaulty, opts => []},
-     #{name => urgency, fnum => 10, rnum => 11, type => uint32, occurrence => optional, opts => []}];
-find_msg_def(echo_response) -> [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => defaulty, opts => []}, #{name => index, fnum => 2, rnum => 3, type => uint32, occurrence => defaulty, opts => []}];
+     #{name => urgency, fnum => 10, rnum => 11, type => uint32, occurrence => optional, opts => []},
+     #{name => records, fnum => 11, rnum => 12, type => {msg, log_record}, occurrence => repeated, opts => []}];
+find_msg_def(echo_response) ->
+    [#{name => message, fnum => 1, rnum => 2, type => string, occurrence => defaulty, opts => []},
+     #{name => index, fnum => 2, rnum => 3, type => uint32, occurrence => defaulty, opts => []},
+     #{name => records, fnum => 3, rnum => 4, type => {msg, log_record}, occurrence => repeated, opts => []}];
+find_msg_def(log_record) ->
+    [#{name => ts, fnum => 1, rnum => 2, type => uint64, occurrence => defaulty, opts => []},
+     #{name => service, fnum => 2, rnum => 3, type => string, occurrence => defaulty, opts => []},
+     #{name => region, fnum => 3, rnum => 4, type => string, occurrence => defaulty, opts => []},
+     #{name => method, fnum => 4, rnum => 5, type => string, occurrence => defaulty, opts => []},
+     #{name => route, fnum => 5, rnum => 6, type => string, occurrence => defaulty, opts => []},
+     #{name => status, fnum => 6, rnum => 7, type => uint32, occurrence => defaulty, opts => []},
+     #{name => latency_ms, fnum => 7, rnum => 8, type => uint32, occurrence => defaulty, opts => []},
+     #{name => trace, fnum => 8, rnum => 9, type => string, occurrence => defaulty, opts => []},
+     #{name => user, fnum => 9, rnum => 10, type => uint32, occurrence => defaulty, opts => []}];
 find_msg_def(_) -> error.
 
 
@@ -1114,11 +1681,13 @@ service_and_rpc_name_to_fqbins(S, R) -> error({gpb_error, {badservice_or_rpc, {S
 
 fqbin_to_msg_name(<<"trevrpc.interop.v1.EchoRequest">>) -> echo_request;
 fqbin_to_msg_name(<<"trevrpc.interop.v1.EchoResponse">>) -> echo_response;
+fqbin_to_msg_name(<<"trevrpc.interop.v1.LogRecord">>) -> log_record;
 fqbin_to_msg_name(E) -> error({gpb_error, {badmsg, E}}).
 
 
 msg_name_to_fqbin(echo_request) -> <<"trevrpc.interop.v1.EchoRequest">>;
 msg_name_to_fqbin(echo_response) -> <<"trevrpc.interop.v1.EchoResponse">>;
+msg_name_to_fqbin(log_record) -> <<"trevrpc.interop.v1.LogRecord">>;
 msg_name_to_fqbin(E) -> error({gpb_error, {badmsg, E}}).
 
 
@@ -1157,7 +1726,7 @@ get_all_source_basenames() -> ["interop.proto"].
 get_all_proto_names() -> ["interop"].
 
 
-get_msg_containment("interop") -> [echo_request, echo_response];
+get_msg_containment("interop") -> [echo_request, echo_response, log_record];
 get_msg_containment(P) -> error({gpb_error, {badproto, P}}).
 
 
@@ -1179,6 +1748,7 @@ get_enum_containment(P) -> error({gpb_error, {badproto, P}}).
 
 get_proto_by_msg_name_as_fqbin(<<"trevrpc.interop.v1.EchoRequest">>) -> "interop";
 get_proto_by_msg_name_as_fqbin(<<"trevrpc.interop.v1.EchoResponse">>) -> "interop";
+get_proto_by_msg_name_as_fqbin(<<"trevrpc.interop.v1.LogRecord">>) -> "interop";
 get_proto_by_msg_name_as_fqbin(E) -> error({gpb_error, {badmsg, E}}).
 
 

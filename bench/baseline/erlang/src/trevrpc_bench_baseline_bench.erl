@@ -66,7 +66,7 @@ TLS records and HTTP/2 framing included.
     metadata :: non_neg_integer(),
     duration :: float(),
     warmup :: float(),
-    payload :: repeat | records,
+    payload :: trevrpc_bench_baseline_payload:kind(),
     compression :: string(),
     slow_us :: non_neg_integer(),
     timeline_ms :: non_neg_integer()
@@ -167,9 +167,16 @@ config(Flags) ->
         warmup = number(Flags, "warmup", 1.0),
         payload =
             case maps:get("payload", Flags, "repeat") of
-                "repeat" -> repeat;
-                "records" -> records;
-                Other -> throw({usage, "--payload must be repeat or records, not " ++ Other})
+                "repeat" ->
+                    repeat;
+                "records" ->
+                    records;
+                "structured" ->
+                    structured;
+                Other ->
+                    throw(
+                        {usage, "--payload must be repeat, records or structured, not " ++ Other}
+                    )
             end,
         compression = maps:get("compression", Flags, "none"),
         slow_us = integer(Flags, "slow-us", 0),
@@ -540,13 +547,11 @@ close(#{stream := Stream}) -> grpcbox_client:close_send(Stream).
 %% next state; or why it failed and the next state.
 operation(#config{scenario = "unary"}, Ctx, _Window) ->
     fun(#{payload := Payload} = State, _Delivered) ->
-        {Message, Next} = trevrpc_bench_baseline_payload:next(Payload),
+        {Fields, Next} = trevrpc_bench_baseline_payload:request(Payload),
         State1 = State#{payload := Next},
-        case
-            grpcbox_client:unary(Ctx, ?UNARY, #{message => Message}, ?DEF, #{channel => ?CHANNEL})
-        of
+        case grpcbox_client:unary(Ctx, ?UNARY, Fields, ?DEF, #{channel => ?CHANNEL}) of
             {ok, Response, _} ->
-                case check_size(Response, byte_size(Message)) of
+                case check_echo(Response, trevrpc_bench_baseline_payload:shape(Fields)) of
                     ok -> {ok, 1, [], State1};
                     Error -> {error, Error, State1}
                 end;
@@ -557,12 +562,13 @@ operation(#config{scenario = "unary"}, Ctx, _Window) ->
 operation(#config{scenario = "server-stream", messages = Count}, Ctx, #window{deadline = Deadline}) ->
     fun(#{payload := Payload} = State, Delivered) ->
         flush(),
-        {Message, Next} = trevrpc_bench_baseline_payload:next(Payload),
+        {Fields, Next} = trevrpc_bench_baseline_payload:request(Payload),
         State1 = State#{payload := Next},
-        Request = #{message => Message, count => Count},
+        Request = Fields#{count => Count},
         case grpcbox_client:stream(Ctx, ?SERVER_STREAM, Request, ?DEF, #{channel => ?CHANNEL}) of
             {ok, Stream} ->
-                case receive_all(Stream, byte_size(Message), Deadline, Delivered, []) of
+                Shape = trevrpc_bench_baseline_payload:shape(Fields),
+                case receive_all(Stream, Shape, Deadline, Delivered, []) of
                     {ok, Moments} when length(Moments) =:= Count ->
                         {ok, Count, lists:reverse(Moments), State1};
                     {ok, Moments} ->
@@ -579,11 +585,11 @@ operation(#config{scenario = "client-stream", messages = Count}, Ctx, #window{de
         flush(),
         case grpcbox_client:stream(Ctx, ?CLIENT_STREAM, ?DEF, #{channel => ?CHANNEL}) of
             {ok, Stream} ->
-                {Sent, Moments, State1} = send_all(Stream, Count, State, Delivered, 0, []),
+                {Sent, Moments, State1} = send_all(Stream, Count, State, Delivered, {0, 0}, []),
                 grpcbox_client:close_send(Stream),
                 case finish(Stream, Deadline) of
                     {ok, #{index := Count} = Response} ->
-                        case check_size(Response, Sent) of
+                        case check_echo(Response, Sent) of
                             ok -> {ok, Count, lists:reverse(Moments), State1};
                             Error -> {error, Error, State1}
                         end;
@@ -610,13 +616,13 @@ operation(#config{scenario = "bidi"}, Ctx, #window{deadline = Deadline}) ->
 %% One request and its echo on the worker's Bidi stream, which a failure
 %% cancels, for the next operation to open another.
 round_trip(#{payload := Payload, stream := Stream, next := Index} = State, Deadline) ->
-    {Message, Next} = trevrpc_bench_baseline_payload:next(Payload),
+    {Fields, Next} = trevrpc_bench_baseline_payload:request(Payload),
     State1 = State#{payload := Next},
-    ok = grpcbox_client:send(Stream, #{message => Message}),
+    ok = grpcbox_client:send(Stream, Fields),
     Result =
         case grpcbox_client:recv_data(Stream, remaining(Deadline)) of
             {ok, #{index := Index} = Response} ->
-                check_size(Response, byte_size(Message));
+                check_echo(Response, trevrpc_bench_baseline_payload:shape(Fields));
             {ok, Response} ->
                 {echo_index, maps:get(index, Response, 0), want, Index};
             Error ->
@@ -644,16 +650,16 @@ reset(#{channel := Conn, stream_id := Id}) ->
     end,
     ok.
 
-%% Receives a server stream's responses until it ends, noting when each
-%% arrived.
-receive_all(Stream, Size, Deadline, Delivered, Moments) ->
+%% Receives a server stream's responses, which echo what `Shape` says, until
+%% it ends, noting when each arrived.
+receive_all(Stream, Shape, Deadline, Delivered, Moments) ->
     case grpcbox_client:recv_data(Stream, remaining(Deadline)) of
         {ok, Response} ->
-            case check_size(Response, Size) of
+            case check_echo(Response, Shape) of
                 ok ->
                     counters:add(Delivered, 1, 1),
                     At = erlang:monotonic_time(nanosecond),
-                    receive_all(Stream, Size, Deadline, Delivered, [At | Moments]);
+                    receive_all(Stream, Shape, Deadline, Delivered, [At | Moments]);
                 Error ->
                     Error
             end;
@@ -663,18 +669,23 @@ receive_all(Stream, Size, Deadline, Delivered, Moments) ->
             Error
     end.
 
-%% Sends a client stream's requests, noting when each send returned.
+%% Sends a client stream's requests, noting when each send returned, and
+%% returns the shape of what they carried.
 send_all(_Stream, 0, State, _Delivered, Sent, Moments) ->
     {Sent, Moments, State};
-send_all(Stream, Count, #{payload := Payload} = State, Delivered, Sent, Moments) ->
-    {Message, Next} = trevrpc_bench_baseline_payload:next(Payload),
-    ok = grpcbox_client:send(Stream, #{message => Message}),
+send_all(Stream, Count, #{payload := Payload} = State, Delivered, {Bytes, Records}, Moments) ->
+    {Fields, Next} = trevrpc_bench_baseline_payload:request(Payload),
+    ok = grpcbox_client:send(Stream, Fields),
     counters:add(Delivered, 1, 1),
     At = erlang:monotonic_time(nanosecond),
+    {Size, Number} = trevrpc_bench_baseline_payload:shape(Fields),
     send_all(
-        Stream, Count - 1, State#{payload := Next}, Delivered, Sent + byte_size(Message), [
-            At | Moments
-        ]
+        Stream,
+        Count - 1,
+        State#{payload := Next},
+        Delivered,
+        {Bytes + Size, Records + Number},
+        [At | Moments]
     ).
 
 %% A client stream's response, once the call ended with OK.
@@ -709,10 +720,15 @@ flush() ->
 remaining(Deadline) ->
     max(0, (Deadline - erlang:monotonic_time(nanosecond)) div 1000000).
 
-check_size(Response, Want) ->
-    case byte_size(maps:get(message, Response, <<>>)) of
-        Want -> ok;
-        Got -> {response_bytes, Got, want, Want}
+%% `ok` if `Response` echoes what `Shape` says: that many bytes of message
+%% and that many records.
+check_echo(Response, {Bytes, Records} = Shape) ->
+    Got = {
+        byte_size(maps:get(message, Response, <<>>)), length(maps:get(records, Response, []))
+    },
+    case Got of
+        Shape -> ok;
+        {GotBytes, GotRecords} -> {response, GotBytes, GotRecords, want, Bytes, Records}
     end.
 
 %% Prints the first failed call of every worker that had one.
@@ -758,6 +774,10 @@ summarize(Config, Window, {Tallies, Wire}) ->
                 msgs_per_sec => MsgsPerSec,
                 bytes_per_sec => MsgsPerSec * Config#config.size,
                 payload => atom_to_binary(Config#config.payload),
+                payload_bytes =>
+                    trevrpc_bench_baseline_payload:payload_bytes(
+                        Config#config.payload, Config#config.size
+                    ),
                 compression => list_to_binary(Config#config.compression)
             },
             {ok,

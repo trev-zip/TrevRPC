@@ -40,3 +40,24 @@ func TestJSONServerStreamFlushesEachLine(t *testing.T) {
 		t.Fatalf("flushed after lines %v, want after each of %v", recorder.flushedLines, want)
 	}
 }
+
+// TestJSONEchoesStructuredRecords checks that both routes echo the records of
+// the structured payload as JSON objects with the records payload's keys, and
+// leave them out of the other payloads' answers.
+func TestJSONEchoesStructuredRecords(t *testing.T) {
+	mux := http.NewServeMux()
+	mountJSON(mux)
+	record := `{"ts":1790000000011,"service":"gateway","region":"us-east-1","method":"GET","route":"/api/v1/cart","status":201,"latency_ms":368,"trace":"abe53deff85f9dfaed43fdd75acd2693","user":938593}`
+	for _, test := range []struct{ path, body, want string }{
+		{jsonUnaryPath, `{"message":"","records":[` + record + `]}`, `{"message":"","index":0,"records":[` + record + "]}\n"},
+		{jsonServerStreamPath, `{"message":"","count":2,"records":[` + record + `]}`,
+			`{"message":"","index":0,"records":[` + record + "]}\n" + `{"message":"","index":1,"records":[` + record + "]}\n"},
+		{jsonUnaryPath, `{"message":"m"}`, `{"message":"m","index":0}` + "\n"},
+	} {
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, test.path, strings.NewReader(test.body)))
+		if recorder.Code != http.StatusOK || recorder.Body.String() != test.want {
+			t.Errorf("%s %s answered %d %q, want %q", test.path, test.body, recorder.Code, recorder.Body, test.want)
+		}
+	}
+}

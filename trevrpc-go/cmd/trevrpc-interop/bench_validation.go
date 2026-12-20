@@ -69,7 +69,7 @@ func validationUnary[Req trevrpc.ProtoMessage](path string, request func(message
 		call := func(ctx context.Context, request Req, options ...trevrpc.CallOption) (*interoppb.EchoResponse, error) {
 			return trevrpc.Unary(ctx, clients.channel, path, request, newEchoResponse, options...)
 		}
-		return &unaryOperation[Req]{call: call, request: request, options: config.callOptions(), payload: payload}
+		return &unaryOperation[Req]{call: call, request: textRequest(request), options: config.callOptions(), payload: payload}
 	}
 }
 
@@ -79,8 +79,14 @@ func validationClientStream[Req trevrpc.ProtoMessage](path string, request func(
 		open := func(ctx context.Context, options ...trevrpc.CallOption) (trevrpc.ClientStreamingCall[Req, *interoppb.EchoResponse], error) {
 			return trevrpc.ClientStreaming[Req](ctx, clients.channel, path, newEchoResponse, options...)
 		}
-		return &clientStreamOperation[Req]{open: open, request: request, options: config.callOptions(), payload: payload, count: config.messages}
+		return &clientStreamOperation[Req]{open: open, request: textRequest(request), options: config.callOptions(), payload: payload, count: config.messages}
 	}
+}
+
+// textRequest builds a request around the message text of a payload, which is
+// all the validation scenarios' payloads have.
+func textRequest[Req any](request func(message string) Req) func(benchMessage) Req {
+	return func(message benchMessage) Req { return request(message.text) }
 }
 
 // benchRequestFields are the values of the requests the validation scenarios

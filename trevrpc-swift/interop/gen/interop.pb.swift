@@ -65,6 +65,10 @@ nonisolated struct Trevrpc_Interop_V1_EchoRequest: Sendable {
   /// Clears the value of `urgency`. Subsequent reads from it will return its default value.
   mutating func clearUrgency() {self._urgency = nil}
 
+  /// The load benchmark's structured payload (bench/README.md): log records
+  /// as typed fields, which Echo answers as it answers message.
+  var records: [Trevrpc_Interop_V1_LogRecord] = []
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -81,6 +85,40 @@ nonisolated struct Trevrpc_Interop_V1_EchoResponse: Sendable {
 
   var index: UInt32 = 0
 
+  var records: [Trevrpc_Interop_V1_LogRecord] = []
+
+  var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  init() {}
+}
+
+/// One log record of the load benchmark's structured payload, the fields of a
+/// line of its records payload (bench/payload.py).
+nonisolated struct Trevrpc_Interop_V1_LogRecord: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Milliseconds since the Unix epoch.
+  var ts: UInt64 = 0
+
+  var service: String = String()
+
+  var region: String = String()
+
+  var method: String = String()
+
+  var route: String = String()
+
+  var status: UInt32 = 0
+
+  var latencyMs: UInt32 = 0
+
+  /// 32 lowercase hex digits.
+  var trace: String = String()
+
+  var user: UInt32 = 0
+
   var unknownFields = SwiftProtobuf.UnknownStorage()
 
   init() {}
@@ -92,7 +130,7 @@ fileprivate nonisolated let _protobuf_package = "trevrpc.interop.v1"
 
 nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".EchoRequest"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}count\0\u{3}fail_code\0\u{3}fail_message\0\u{1}supersede\0\u{1}group\0\u{1}layer\0\u{3}supersede_before_group\0\u{3}supersede_from_layer\0\u{1}urgency\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}count\0\u{3}fail_code\0\u{3}fail_message\0\u{1}supersede\0\u{1}group\0\u{1}layer\0\u{3}supersede_before_group\0\u{3}supersede_from_layer\0\u{1}urgency\0\u{1}records\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -110,6 +148,7 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
       case 8: try { try decoder.decodeSingularUInt64Field(value: &self.supersedeBeforeGroup) }()
       case 9: try { try decoder.decodeSingularUInt32Field(value: &self.supersedeFromLayer) }()
       case 10: try { try decoder.decodeSingularUInt32Field(value: &self._urgency) }()
+      case 11: try { try decoder.decodeRepeatedMessageField(value: &self.records) }()
       default: break
       }
     }
@@ -150,6 +189,9 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
     try { if let v = self._urgency {
       try visitor.visitSingularUInt32Field(value: v, fieldNumber: 10)
     } }()
+    if !self.records.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.records, fieldNumber: 11)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -164,6 +206,7 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
     if lhs.supersedeBeforeGroup != rhs.supersedeBeforeGroup {return false}
     if lhs.supersedeFromLayer != rhs.supersedeFromLayer {return false}
     if lhs._urgency != rhs._urgency {return false}
+    if lhs.records != rhs.records {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -171,7 +214,7 @@ nonisolated extension Trevrpc_Interop_V1_EchoRequest: SwiftProtobuf.Message, Swi
 
 nonisolated extension Trevrpc_Interop_V1_EchoResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   static let protoMessageName: String = _protobuf_package + ".EchoResponse"
-  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}index\0")
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}message\0\u{1}index\0\u{1}records\0")
 
   mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -181,6 +224,7 @@ nonisolated extension Trevrpc_Interop_V1_EchoResponse: SwiftProtobuf.Message, Sw
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.message) }()
       case 2: try { try decoder.decodeSingularUInt32Field(value: &self.index) }()
+      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.records) }()
       default: break
       }
     }
@@ -193,12 +237,86 @@ nonisolated extension Trevrpc_Interop_V1_EchoResponse: SwiftProtobuf.Message, Sw
     if self.index != 0 {
       try visitor.visitSingularUInt32Field(value: self.index, fieldNumber: 2)
     }
+    if !self.records.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.records, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   static func ==(lhs: Trevrpc_Interop_V1_EchoResponse, rhs: Trevrpc_Interop_V1_EchoResponse) -> Bool {
     if lhs.message != rhs.message {return false}
     if lhs.index != rhs.index {return false}
+    if lhs.records != rhs.records {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Trevrpc_Interop_V1_LogRecord: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  static let protoMessageName: String = _protobuf_package + ".LogRecord"
+  static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ts\0\u{1}service\0\u{1}region\0\u{1}method\0\u{1}route\0\u{1}status\0\u{3}latency_ms\0\u{1}trace\0\u{1}user\0")
+
+  mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.ts) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.service) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.region) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.method) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.route) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self.status) }()
+      case 7: try { try decoder.decodeSingularUInt32Field(value: &self.latencyMs) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.trace) }()
+      case 9: try { try decoder.decodeSingularUInt32Field(value: &self.user) }()
+      default: break
+      }
+    }
+  }
+
+  func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.ts != 0 {
+      try visitor.visitSingularUInt64Field(value: self.ts, fieldNumber: 1)
+    }
+    if !self.service.isEmpty {
+      try visitor.visitSingularStringField(value: self.service, fieldNumber: 2)
+    }
+    if !self.region.isEmpty {
+      try visitor.visitSingularStringField(value: self.region, fieldNumber: 3)
+    }
+    if !self.method.isEmpty {
+      try visitor.visitSingularStringField(value: self.method, fieldNumber: 4)
+    }
+    if !self.route.isEmpty {
+      try visitor.visitSingularStringField(value: self.route, fieldNumber: 5)
+    }
+    if self.status != 0 {
+      try visitor.visitSingularUInt32Field(value: self.status, fieldNumber: 6)
+    }
+    if self.latencyMs != 0 {
+      try visitor.visitSingularUInt32Field(value: self.latencyMs, fieldNumber: 7)
+    }
+    if !self.trace.isEmpty {
+      try visitor.visitSingularStringField(value: self.trace, fieldNumber: 8)
+    }
+    if self.user != 0 {
+      try visitor.visitSingularUInt32Field(value: self.user, fieldNumber: 9)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  static func ==(lhs: Trevrpc_Interop_V1_LogRecord, rhs: Trevrpc_Interop_V1_LogRecord) -> Bool {
+    if lhs.ts != rhs.ts {return false}
+    if lhs.service != rhs.service {return false}
+    if lhs.region != rhs.region {return false}
+    if lhs.method != rhs.method {return false}
+    if lhs.route != rhs.route {return false}
+    if lhs.status != rhs.status {return false}
+    if lhs.latencyMs != rhs.latencyMs {return false}
+    if lhs.trace != rhs.trace {return false}
+    if lhs.user != rhs.user {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

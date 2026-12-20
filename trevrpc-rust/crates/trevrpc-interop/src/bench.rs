@@ -27,10 +27,10 @@ use trevrpc::{Error, Metadata, Priority};
 
 use crate::live::{self, WallWindow};
 use crate::proto::{
-    CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, LiveRequest, LiveShed,
+    CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, LiveRequest, LiveShed, LogRecord,
     UnreliableEchoClient,
 };
-use crate::records::{Records, WORKER_SEED};
+use crate::records::{Record, Records, WORKER_SEED};
 use crate::validation::{ClientValidation, Validation, bench_request};
 use crate::{BoxError, Flags, connect};
 
@@ -240,15 +240,27 @@ impl Scenario {
     const fn validated(self) -> bool {
         matches!(self, Self::ValidationUnary | Self::ValidationClientStream)
     }
+
+    /// Whether the scenario runs the `structured` payload: the four `Echo` calls, whose requests
+    /// and responses carry it.
+    const fn structured(self) -> bool {
+        matches!(
+            self,
+            Self::Unary | Self::ServerStream | Self::ClientStream | Self::Bidi
+        )
+    }
 }
 
-/// What `EchoRequest.message` holds.
+/// What requests carry: `EchoRequest.message`, or for `Structured`, `EchoRequest.records`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Payload {
     /// `size` times the letter `x`, the same in every request.
     Repeat,
     /// A new `records` message for every request.
     Records,
+    /// New log records as typed fields for every request: as many whole records as fit in `size`
+    /// bytes of `records` text.
+    Structured,
 }
 
 impl Payload {
@@ -256,7 +268,11 @@ impl Payload {
         match name {
             "repeat" => Ok(Self::Repeat),
             "records" => Ok(Self::Records),
-            other => Err(format!("unknown --payload {other:?}, want repeat or records").into()),
+            "structured" => Ok(Self::Structured),
+            other => Err(format!(
+                "unknown --payload {other:?}, want repeat, records or structured"
+            )
+            .into()),
         }
     }
 
@@ -264,6 +280,7 @@ impl Payload {
         match self {
             Self::Repeat => "repeat",
             Self::Records => "records",
+            Self::Structured => "structured",
         }
     }
 }
@@ -405,7 +422,9 @@ impl Params {
             )
             .into());
         }
-        if scenario.live() && payload != Payload::Repeat {
+        if (scenario.live() && payload != Payload::Repeat)
+            || (payload == Payload::Structured && !scenario.structured())
+        {
             return Err(format!(
                 "--payload {} does not run --scenario {}",
                 payload.name(),
@@ -980,27 +999,139 @@ enum Messages {
     Repeat(String),
     /// A new `records` message of `size` bytes every time.
     Records { records: Records, size: usize },
+    /// New records that fit in `size` bytes of `records` text every time.
+    Structured { records: Records, size: usize },
+}
+
+/// What one request carries: `EchoRequest.message` for the repeat and `records` payloads, and
+/// `EchoRequest.records` for the structured one.
+struct Message {
+    text: String,
+    records: Vec<LogRecord>,
+}
+
+impl Message {
+    const fn text(text: String) -> Self {
+        Self {
+            text,
+            records: Vec::new(),
+        }
+    }
+
+    fn extent(&self) -> Extent {
+        Extent {
+            bytes: self.text.len(),
+            records: self.records.len(),
+        }
+    }
+
+    /// The request that carries the message and nothing else.
+    fn into_request(self) -> EchoRequest {
+        EchoRequest {
+            message: self.text,
+            records: self.records,
+            ..EchoRequest::default()
+        }
+    }
+}
+
+impl From<&Record> for LogRecord {
+    fn from(record: &Record) -> Self {
+        Self {
+            ts: record.ts,
+            service: record.service.to_owned(),
+            region: record.region.to_owned(),
+            method: record.method.to_owned(),
+            route: record.route.to_owned(),
+            status: record.status,
+            latency_ms: record.latency_ms,
+            trace: record.trace().to_owned(),
+            user: record.user,
+        }
+    }
+}
+
+/// How much a message holds, or its echo or the echoes of several: the bytes of its text and the
+/// number of its records.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Extent {
+    bytes: usize,
+    records: usize,
+}
+
+impl Extent {
+    /// What `response` holds.
+    const fn of(response: &EchoResponse) -> Self {
+        Self {
+            bytes: response.message.len(),
+            records: response.records.len(),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.records = self.records.saturating_add(other.records);
+    }
+
+    /// Fails unless `response` holds as much as this.
+    fn check(self, response: &EchoResponse) -> Result<(), Error> {
+        let got = Extent::of(response);
+        if got == self {
+            Ok(())
+        } else {
+            Err(Error::from(trevrpc::Status::internal(format!(
+                "response has {} bytes and {} records, want {} and {}",
+                got.bytes, got.records, self.bytes, self.records
+            ))))
+        }
+    }
 }
 
 impl Messages {
     fn new(payload: Payload, size: usize, worker: usize) -> Self {
+        let records =
+            || Records::new(WORKER_SEED.wrapping_add(u64::try_from(worker).unwrap_or(u64::MAX)));
         match payload {
             Payload::Repeat => Self::Repeat("x".repeat(size)),
             Payload::Records => Self::Records {
-                records: Records::new(
-                    WORKER_SEED.wrapping_add(u64::try_from(worker).unwrap_or(u64::MAX)),
-                ),
+                records: records(),
+                size,
+            },
+            Payload::Structured => Self::Structured {
+                records: records(),
                 size,
             },
         }
     }
 
-    fn next(&mut self) -> String {
+    fn next(&mut self) -> Message {
         match self {
-            Self::Repeat(message) => message.clone(),
-            Self::Records { records, size } => records.message(*size),
+            Self::Repeat(message) => Message::text(message.clone()),
+            Self::Records { records, size } => Message::text(records.message(*size)),
+            Self::Structured { records, size } => Message {
+                text: String::new(),
+                records: records
+                    .structured(*size)
+                    .iter()
+                    .map(LogRecord::from)
+                    .collect(),
+            },
         }
     }
+}
+
+/// How many messages `payload_bytes` measures.
+const PAYLOAD_SAMPLE_MESSAGES: usize = 100;
+
+/// The report's `payload_bytes`: the mean encoded size of an `EchoRequest` that carries only the
+/// payload, over the first [`PAYLOAD_SAMPLE_MESSAGES`] messages of worker 0. It measures a payload
+/// of its own, outside the measured window.
+fn payload_bytes(payload: Payload, size: usize) -> f64 {
+    let mut messages = Messages::new(payload, size, 0);
+    let total = (0..PAYLOAD_SAMPLE_MESSAGES).fold(0_usize, |total, _| {
+        total.saturating_add(prost::Message::encoded_len(&messages.next().into_request()))
+    });
+    count(count_of(total)) / count(count_of(PAYLOAD_SAMPLE_MESSAGES))
 }
 
 /// One load worker: its clients and, for `bidi`, the stream it keeps open.
@@ -1073,25 +1204,25 @@ where
         }
     }
 
-    /// The next request: a new message, with nothing else set.
-    fn request(&mut self) -> EchoRequest {
-        EchoRequest {
-            message: self.messages_source.next(),
-            ..EchoRequest::default()
-        }
+    /// The next request: a new message, with nothing else set, and how much an echo of it holds.
+    fn request(&mut self) -> (EchoRequest, Extent) {
+        let message = self.messages_source.next();
+        let extent = message.extent();
+        (message.into_request(), extent)
     }
 
     /// Runs one operation of the scenario.
     async fn operation(&mut self) -> Result<Outcome, Error> {
         match self.scenario {
             Scenario::Unary => {
-                let request = self.request();
+                let (request, extent) = self.request();
                 let call = if self.streams {
                     self.compressed.unary(&request)
                 } else {
                     self.client.unary(&request)
                 };
-                call.options(|_| self.options.clone()).await?;
+                let response = call.options(|_| self.options.clone()).await?;
+                extent.check(&response)?;
                 Ok(Outcome::delivered(1))
             }
             Scenario::ServerStream => self.server_stream().await,
@@ -1100,7 +1231,7 @@ where
             Scenario::UnreliableServerStream => self.unreliable_server_stream().await,
             Scenario::UnreliableClientStream => self.unreliable_client_stream().await,
             Scenario::ValidationUnary => {
-                let request = bench_request(self.messages_source.next());
+                let request = bench_request(self.messages_source.next().text);
                 trevrpc::client::unary::<_, _, EchoResponse, _>(
                     &self.transport,
                     self.validation.unary_path(),
@@ -1137,9 +1268,10 @@ where
     async fn server_stream(&mut self) -> Result<Outcome, Error> {
         use futures_util::StreamExt as _;
 
+        let (request, extent) = self.request();
         let request = EchoRequest {
             count: u32::try_from(self.messages).unwrap_or(u32::MAX),
-            ..self.request()
+            ..request
         };
         let mut responses = self
             .client
@@ -1148,7 +1280,7 @@ where
             .await?;
         let mut received = 0_usize;
         while let Some(response) = responses.next().await {
-            response?;
+            extent.check(&response?)?;
             received = received.saturating_add(1);
             self.moments.moved();
         }
@@ -1165,7 +1297,9 @@ where
         }
         .options(|_| self.options.clone())
         .await?;
-        self.send_client_stream(call, Self::request).await
+        let (response, sent) = self.upload(call, Self::request).await?;
+        sent.check(&response)?;
+        Ok(Outcome::delivered(count_of(self.messages)))
     }
 
     // `&mut self`: see `server_stream`.
@@ -1178,22 +1312,32 @@ where
         )
         .request_check(self.request_check.clone())
         .await?;
-        self.send_client_stream(call, |worker| bench_request(worker.messages_source.next()))
-            .await
+        self.upload(call, |worker| {
+            (
+                bench_request(worker.messages_source.next().text),
+                Extent::default(),
+            )
+        })
+        .await?;
+        Ok(Outcome::delivered(count_of(self.messages)))
     }
 
-    /// Sends `messages` requests that `request` builds on a client stream, then checks that the
-    /// response counts them.
-    async fn send_client_stream<Req>(
+    /// Sends `messages` requests that `request` builds on a client stream, each with how much an
+    /// echo of it holds, and checks that the response counts them. Returns the response and how
+    /// much the requests held in all.
+    async fn upload<Req>(
         &mut self,
         call: ClientStreamingCall<Req, EchoResponse>,
-        request: impl Fn(&mut Self) -> Req,
-    ) -> Result<Outcome, Error>
+        request: impl Fn(&mut Self) -> (Req, Extent),
+    ) -> Result<(EchoResponse, Extent), Error>
     where
         Req: prost::Message + Send + 'static,
     {
+        let mut sent = Extent::default();
         for _ in 0..self.messages {
-            call.send(request(self)).await?;
+            let (request, extent) = request(self);
+            sent.add(extent);
+            call.send(request).await?;
             self.moments.moved();
         }
         let response = call.close_and_recv().await?;
@@ -1201,7 +1345,7 @@ where
             usize::try_from(response.index).unwrap_or(usize::MAX),
             self.messages,
         )?;
-        Ok(Outcome::delivered(count_of(self.messages)))
+        Ok((response, sent))
     }
 
     /// One request asks for `messages` responses; the operation ends with the status, and the
@@ -1220,7 +1364,7 @@ where
         sender
             .send(EchoRequest {
                 count: wanted,
-                ..self.request()
+                ..self.request().0
             })
             .await?;
         sender.finish()?;
@@ -1246,7 +1390,7 @@ where
             .await?
             .split();
         for _ in 0..self.messages {
-            let request = self.request();
+            let (request, _) = self.request();
             sender.send(request).await?;
         }
         sender.finish()?;
@@ -1299,7 +1443,7 @@ where
             while let Some(sent_at) = sent.get(*next) {
                 tokio::time::sleep_until(scheduled(base, interval, *next)).await;
                 let request = EchoRequest {
-                    message: paced_message(*next, &messages.next()),
+                    message: paced_message(*next, &messages.next().text),
                     count: 1,
                     ..EchoRequest::default()
                 };
@@ -1335,7 +1479,7 @@ where
     }
 
     async fn bidi(&mut self) -> Result<Outcome, Error> {
-        let request = self.request();
+        let (request, extent) = self.request();
         let call = match &mut self.bidi {
             Some(call) => call,
             empty @ None => {
@@ -1350,9 +1494,10 @@ where
         let sent = call.send(request).await;
         let result = match sent {
             Ok(()) => call.recv().await.and_then(|response| {
-                response.map(drop).ok_or_else(|| {
+                let response = response.ok_or_else(|| {
                     Error::from(trevrpc::Status::unavailable("bidi stream ended early"))
-                })
+                })?;
+                extent.check(&response)
             }),
             Err(error) => Err(error),
         };
@@ -1802,7 +1947,7 @@ where
 /// Sends burst number `index` of its stream, and reads its echoes, each of which must be of
 /// the request, noting when it arrived.
 async fn burst<S: BurstStream>(call: &mut S, run: &mut BurstRun, index: u32) -> Result<(), Error> {
-    let message = run.messages_source.next();
+    let message = run.messages_source.next().text;
     let length = message.len();
     call.send(EchoRequest {
         message,
@@ -2105,6 +2250,9 @@ struct Report {
     /// Messages per second per worker, for the paced and live scenarios.
     rate: Option<f64>,
     payload: Payload,
+    /// The mean encoded size of a request that carries only the payload, for every scenario but
+    /// the live ones, whose frames carry no payload.
+    payload_bytes: Option<f64>,
     compression: CompressionMode,
     /// The rules the requests carried, for the validation scenarios.
     validation: Option<Validation>,
@@ -2238,6 +2386,8 @@ impl Report {
             scenario: params.scenario,
             rate: (paced || params.scenario.live()).then_some(params.rate),
             payload: params.payload,
+            payload_bytes: (!params.scenario.live())
+                .then(|| payload_bytes(params.payload, params.size)),
             compression: params.compression,
             validation: params.scenario.validated().then_some(params.validation),
             client_validation: params
@@ -2295,17 +2445,10 @@ impl Report {
         }
     }
 
-    fn json(&self) -> String {
-        // No operation finished inside the window, though messages moved there: there is no
-        // latency to report.
-        let latency = if self.latencies.is_empty() {
-            String::new()
-        } else {
-            format!(r#","latency_us":{}"#, Self::percentiles(&self.latencies))
-        };
-        // Only the video scenarios have keyframes, and a window may hold none: it reports the
-        // count, 0, without their latencies.
-        let keyframe = if !self.scenario.video() {
+    /// The keyframe fields of the video scenarios, and none for any other. A window may hold no
+    /// keyframe: it then reports the count, 0, without their latencies.
+    fn keyframes_json(&self) -> String {
+        if !self.scenario.video() {
             String::new()
         } else if self.keyframes.is_empty() {
             format!(r#","keyframes":0,"keyframes_lost":{}"#, self.keyframes_lost)
@@ -2316,6 +2459,16 @@ impl Report {
                 self.keyframes.len(),
                 self.keyframes_lost
             )
+        }
+    }
+
+    fn json(&self) -> String {
+        // No operation finished inside the window, though messages moved there: there is no
+        // latency to report.
+        let latency = if self.latencies.is_empty() {
+            String::new()
+        } else {
+            format!(r#","latency_us":{}"#, Self::percentiles(&self.latencies))
         };
         let msgs_per_sec = self.msgs_per_sec();
         // Nothing delivered leaves no message to divide the wire bytes by.
@@ -2328,6 +2481,9 @@ impl Report {
                     count(bytes) / count(wire_msgs)
                 )
             });
+        let payload_bytes = self.payload_bytes.map_or_else(String::new, |bytes| {
+            format!(r#","payload_bytes":{bytes:?}"#)
+        });
         let rate = self
             .rate
             .map_or_else(String::new, |rate| format!(r#","rate":{rate:?}"#));
@@ -2364,7 +2520,7 @@ impl Report {
                 r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
                 r#""bytes_per_sec":{:.1}{}{}{},"lost":{}{}{},"#,
-                r#""payload":"{}","compression":"{}"{}{}{}{}{}{}}}"#,
+                r#""payload":"{}"{},"compression":"{}"{}{}{}{}{}{}}}"#,
             ),
             self.scenario.name(),
             self.transport,
@@ -2385,12 +2541,13 @@ impl Report {
             msgs_per_sec,
             msgs_per_sec * self.mean_frame_size,
             latency,
-            keyframe,
+            self.keyframes_json(),
             wire,
             self.lost,
             rate,
             burst,
             self.payload.name(),
+            payload_bytes,
             self.compression.name(),
             validation,
             client_validation,
@@ -2453,7 +2610,7 @@ mod tests {
     use super::{
         BurstRun, BurstStream, Messages, Moments, Outcome, PACED_DEADLINE, Params, Payload, Report,
         Timeline, Window, WireSample, Worker, WorkerResult, burst_work, drain, error_breakdown,
-        record_echo,
+        payload_bytes, record_echo,
     };
     use crate::live;
     use crate::proto::{EchoRequest, EchoResponse, LiveRequest, LiveShed, validation_bench_paths};
@@ -3000,9 +3157,124 @@ mod tests {
         assert!(!json.contains("slow"), "{json}");
         assert!(!json.contains("timeline"), "{json}");
         assert!(
-            json.ends_with(r#""payload":"repeat","compression":"none"}"#),
+            json.ends_with(r#""payload":"repeat","payload_bytes":66.0,"compression":"none"}"#),
             "{json}"
         );
+    }
+
+    /// `--payload structured` runs the four `Echo` scenarios, and no other.
+    #[test]
+    fn the_structured_payload_runs_the_echo_scenarios_only() {
+        for scenario in ["unary", "server-stream", "client-stream", "bidi"] {
+            let params = params(&[("scenario", scenario), ("payload", "structured")]).unwrap();
+            assert_eq!(params.payload.name(), "structured", "{scenario}");
+        }
+        for scenario in [
+            "unreliable-server-stream",
+            "unreliable-client-stream",
+            "paced",
+            "unreliable-paced",
+            "paced-bulk",
+            "paced-background",
+            "burst-stream",
+            "validation-unary",
+            "validation-client-stream",
+            "live",
+            "live-video",
+            "first-call",
+            "first-call-resumed",
+            "first-call-early",
+        ] {
+            assert!(
+                params(&[("scenario", scenario), ("payload", "structured")]).is_err(),
+                "{scenario}"
+            );
+        }
+    }
+
+    /// The report's `payload_bytes` is the mean encoded `EchoRequest` of the payload alone: the
+    /// message field of a text payload, tag and length included, and the records of a structured
+    /// one, which grow with the size and stay below the records text they stand for.
+    #[test]
+    fn payload_bytes_is_the_encoded_request() {
+        assert!((payload_bytes(Payload::Repeat, 64) - 66.0).abs() < 1e-9);
+        assert!((payload_bytes(Payload::Records, 1024) - 1027.0).abs() < 1e-9);
+        let small = payload_bytes(Payload::Structured, 64);
+        let large = payload_bytes(Payload::Structured, 4096);
+        assert!(
+            0.0 < small && small < large && large < 4096.0,
+            "{small} {large}"
+        );
+    }
+
+    /// Every scenario reports `payload_bytes` but the live ones, whose frames carry no payload.
+    #[test]
+    fn only_the_live_scenarios_have_no_payload_bytes() {
+        for (scenario, reported) in [("unary", true), ("paced", true), ("live", false)] {
+            let params = params(&[("scenario", scenario)]).unwrap();
+            let results = vec![WorkerResult {
+                latencies: vec![Duration::from_millis(1)],
+                messages: 1,
+                ..WorkerResult::default()
+            }];
+            let json = Report::new(&params, "quic", results, None).unwrap().json();
+            assert_eq!(json.contains(r#""payload_bytes":66.0"#), reported, "{json}");
+        }
+    }
+
+    /// A structured message carries only records, which are never fewer than one, and the same
+    /// worker and payload give the same messages again.
+    #[test]
+    fn structured_messages_carry_records_and_no_text() {
+        let mut messages = Messages::new(Payload::Structured, 256, 0);
+        let first = messages.next();
+        assert_eq!(first.text, "");
+        assert_ne!(first.records.len(), 0);
+        let request = first.into_request();
+        assert_eq!(request.message, "");
+        let second = messages.next().into_request();
+        assert_ne!(request.records, second.records);
+        let again = Messages::new(Payload::Structured, 256, 0)
+            .next()
+            .into_request();
+        assert_eq!(request, again);
+        let other = Messages::new(Payload::Structured, 256, 1)
+            .next()
+            .into_request();
+        assert_ne!(request.records, other.records);
+        // A size that no record fits in still has one.
+        assert_eq!(
+            Messages::new(Payload::Structured, 1, 0)
+                .next()
+                .records
+                .len(),
+            1
+        );
+    }
+
+    /// An echo holds as many bytes and as many records as the message it echoes, and a client
+    /// stream's response all of the messages'.
+    #[test]
+    fn an_echo_must_hold_the_bytes_and_records_of_its_message() {
+        let mut messages = Messages::new(Payload::Structured, 512, 0);
+        let (first, second) = (messages.next(), messages.next());
+        let mut sent = first.extent();
+        sent.add(second.extent());
+        let (first, second) = (first.into_request(), second.into_request());
+        let echo = |request: &EchoRequest| EchoResponse {
+            message: request.message.clone(),
+            records: request.records.clone(),
+            ..EchoResponse::default()
+        };
+        let mut joined = echo(&first);
+        joined.records.extend(second.records);
+        assert!(sent.check(&joined).is_ok());
+        let mut fewer = joined.clone();
+        fewer.records.pop();
+        assert!(sent.check(&fewer).is_err());
+        let mut longer = joined;
+        longer.message.push('x');
+        assert!(sent.check(&longer).is_err());
     }
 
     /// The window from `from_ms` to `to_ms` after `base`.
@@ -3176,6 +3448,7 @@ mod tests {
                 self.pending.push_back(EchoResponse {
                     message: request.message.clone(),
                     index: self.requests,
+                    ..EchoResponse::default()
                 });
             }
             self.requests = self.requests.saturating_add(1);

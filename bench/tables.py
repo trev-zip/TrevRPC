@@ -43,7 +43,7 @@ class Cell:
     server: str
     transport: str
     scenario: str
-    # The messages' contents, the same for every cell of a run: repeat or records.
+    # The messages' contents, the same for every cell of a run: repeat, records or structured.
     payload: str
     compression: str
     size: int
@@ -100,6 +100,20 @@ CLIENT_VALIDATION_CLIENTS = (
     "firefox",
 )
 
+# The scenarios that run the structured payload: the four Echo calls, whose requests and responses
+# carry its records. The clients that have it so far; the others refuse it.
+STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
+STRUCTURED_CLIENTS = (
+    "go",
+    "rust",
+    "erlang",
+    "grpc-go",
+    "connect-go",
+    "grpc-rust",
+    "connect-rust",
+    "grpc-erlang",
+)
+
 # The clients that implement field compression, which the stream-zstd mode turns off: for every
 # other client it would be the stream mode again.
 FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang")
@@ -130,8 +144,9 @@ def refused(cell: Cell) -> bool:
     CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
     BASELINE_CLIENTS, each compressing only with its modes, only the clients of
     FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of FIRST_CALL_CLIENTS run the first-call
-    scenarios, and the Android client runs only ANDROID_SCENARIOS, over one connection, with the
-    repeat payload and without compression (see README.md)."""
+    scenarios, only those of STRUCTURED_CLIENTS run the structured payload, and only in
+    STRUCTURED_SCENARIOS, and the Android client runs only ANDROID_SCENARIOS, over one
+    connection, with the repeat payload and without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
         return True
     if baseline(cell.client) is not None and (
@@ -142,6 +157,10 @@ def refused(cell: Cell) -> bool:
     if cell.compression == "stream-zstd" and cell.client not in FIELD_COMPRESSION_CLIENTS:
         return True
     if cell.scenario in FIRST_CALL_SCENARIOS and cell.client not in FIRST_CALL_CLIENTS:
+        return True
+    if cell.payload == "structured" and (
+        cell.scenario not in STRUCTURED_SCENARIOS or cell.client not in STRUCTURED_CLIENTS
+    ):
         return True
     if cell.client == "android":
         return (

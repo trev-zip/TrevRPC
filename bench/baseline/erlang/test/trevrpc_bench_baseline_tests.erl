@@ -26,6 +26,58 @@ records_match_the_reference_test() ->
     ),
     ?assertEqual(?GOLDEN, binary:encode_hex(crypto:hash(sha256, Messages), lowercase)).
 
+%% bench/payload.py's STRUCTURED_GOLDEN_SHA256: the SHA-256 of the structured
+%% messages of the same sizes from worker 0's seed, each written as its
+%% records' lines and an empty line.
+-define(STRUCTURED_GOLDEN,
+    <<"5c1aa5815d5e53e98e6ded378e9e1f037f778077b83c116fa064b0d641c1bd6c">>
+).
+
+structured_matches_the_reference_test() ->
+    Payload = trevrpc_bench_baseline_payload:new(structured, 0, 0),
+    {Messages, _} = lists:mapfoldl(
+        fun(Size, P) ->
+            {#{records := Records} = Fields, Next} = trevrpc_bench_baseline_payload:request(
+                P, Size
+            ),
+            ?assertEqual([records], maps:keys(Fields)),
+            ?assertNotEqual([], Records),
+            {[[line(Record) || Record <- Records], $\n], Next}
+        end,
+        Payload,
+        [64, 256, 1024, 4096]
+    ),
+    ?assertEqual(
+        ?STRUCTURED_GOLDEN, binary:encode_hex(crypto:hash(sha256, Messages), lowercase)
+    ).
+
+%% The record as a line of the records text, written from its fields alone.
+line(#{
+    ts := Ts,
+    service := Service,
+    region := Region,
+    method := Method,
+    route := Route,
+    status := Status,
+    latency_ms := Latency,
+    trace := Trace,
+    user := User
+}) ->
+    io_lib:format(
+        "{\"ts\":~b,\"service\":\"~s\",\"region\":\"~s\","
+        "\"method\":\"~s\",\"route\":\"~s\",\"status\":~b,"
+        "\"latency_ms\":~b,\"trace\":\"~s\",\"user\":~b}\n",
+        [Ts, Service, Region, Method, Route, Status, Latency, Trace, User]
+    ).
+
+%% The mean encoded size of an EchoRequest that carries only the payload,
+%% which every protobuf client reports the same: these are the Go client's.
+payload_bytes_is_the_encoded_request_test() ->
+    ?assertEqual(66.0, trevrpc_bench_baseline_payload:payload_bytes(repeat, 64)),
+    ?assertEqual(1027.0, trevrpc_bench_baseline_payload:payload_bytes(records, 1024)),
+    ?assertEqual(96.93, trevrpc_bench_baseline_payload:payload_bytes(structured, 64)),
+    ?assertEqual(483.07, trevrpc_bench_baseline_payload:payload_bytes(structured, 1024)).
+
 config_refuses_what_grpcbox_lacks_test() ->
     Flags = #{"addr" => "127.0.0.1:1", "ca" => "ca.pem", "scenario" => "unary"},
     ?assertThrow({usage, _}, trevrpc_bench_baseline_bench:config(Flags#{"compression" => "zstd"})),
@@ -36,7 +88,8 @@ config_refuses_what_grpcbox_lacks_test() ->
             "scenario" => "server-stream", "compression" => "gzip"
         })
     ),
-    ?assertThrow({usage, _}, trevrpc_bench_baseline_bench:config(Flags#{"scenario" => "paced"})).
+    ?assertThrow({usage, _}, trevrpc_bench_baseline_bench:config(Flags#{"scenario" => "paced"})),
+    ?assertThrow({usage, _}, trevrpc_bench_baseline_bench:config(Flags#{"payload" => "nope"})).
 
 smoke_test_() ->
     {setup, fun start/0, fun stop/1, fun(Server) ->
@@ -46,6 +99,21 @@ smoke_test_() ->
                 ?_test(scenario(Server, Scenario, []))
              || Scenario <- ["unary", "server-stream", "client-stream", "bidi"]
             ] ++
+                [
+                    ?_test(scenario(Server, Scenario, ["--payload", "structured"]))
+                 || Scenario <- ["unary", "server-stream", "client-stream", "bidi"]
+                ] ++
+                [
+                    ?_test(
+                        scenario(Server, Scenario, [
+                            "--payload",
+                            "structured",
+                            "--compression",
+                            "gzip"
+                        ])
+                    )
+                 || Scenario <- ["unary", "client-stream", "bidi"]
+                ] ++
                 [
                     ?_test(
                         scenario(Server, Scenario, [
@@ -110,6 +178,16 @@ scenario(#{addr := Addr, ca := Ca}, Scenario, Extra) ->
     ?assert(maps:get(<<"ops">>, Result) > 0),
     ?assert(maps:get(<<"msgs">>, Result) >= maps:get(<<"ops">>, Result)),
     ?assert(maps:get(<<"wire_bytes_per_msg">>, Result) > 0),
+    %% The mean encoded size of the payload at --size 256.
+    Kind =
+        case lists:member("structured", Extra) of
+            true -> structured;
+            false -> repeat
+        end,
+    ?assertEqual(
+        trevrpc_bench_baseline_payload:payload_bytes(Kind, 256),
+        maps:get(<<"payload_bytes">>, Result)
+    ),
     case lists:member("--timeline-ms", Extra) of
         true ->
             #{<<"timeline">> := #{<<"bucket_ms">> := 100, <<"msgs">> := Buckets}} = Result,

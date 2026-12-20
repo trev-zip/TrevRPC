@@ -707,6 +707,35 @@ fn bench_rejects_unusable_flags() {
     server.finish();
 }
 
+/// The structured payload runs the four `Echo` scenarios only: not the scenarios of the other
+/// services, nor the ones that build their own requests.
+#[test]
+fn bench_refuses_the_structured_payload_outside_the_echo_scenarios() {
+    let server = Server::start("bench-structured-flags");
+    for scenario in [
+        "unreliable-server-stream",
+        "unreliable-client-stream",
+        "paced",
+        "unreliable-paced",
+        "paced-bulk",
+        "paced-background",
+        "burst-stream",
+        "validation-unary",
+        "validation-client-stream",
+        "live",
+        "live-video",
+        "first-call",
+        "first-call-resumed",
+        "first-call-early",
+    ] {
+        let flags = ["--scenario", scenario, "--payload", "structured"];
+        let output = server.run("bench", &flags);
+        assert!(!output.status.success(), "{flags:?} should fail");
+        assert!(output.stdout.is_empty(), "{flags:?} printed to stdout");
+    }
+    server.finish();
+}
+
 #[test]
 fn bench_validation_scenarios_call_every_request_type() {
     let server = Server::start("bench-validation");
@@ -1169,6 +1198,57 @@ fn bench_reports_slow_operations_and_a_delivery_timeline_on_request() {
         !json.contains("slow") && !json.contains("timeline"),
         "{json}"
     );
+    server.finish();
+}
+
+/// The structured payload runs the four `Echo` scenarios over both transports, with and without
+/// stream compression, and reports the encoded size of its records as `payload_bytes`: more for
+/// larger messages, and below the records text that a message of the size stands for.
+#[test]
+fn bench_runs_the_echo_scenarios_with_the_structured_payload() {
+    let server = Server::start("bench-structured");
+    let mut cells = Vec::new();
+    for transport in ["quic", "tcp"] {
+        for scenario in ["unary", "server-stream", "client-stream", "bidi"] {
+            for compression in ["none", "stream"] {
+                // No compression runs on server-stream.
+                if scenario != "server-stream" || compression == "none" {
+                    cells.push(vec![
+                        "--payload",
+                        "structured",
+                        "--transport",
+                        transport,
+                        "--scenario",
+                        scenario,
+                        "--compression",
+                        compression,
+                    ]);
+                }
+            }
+        }
+    }
+    for json in bench_json_each(&server, &cells) {
+        assert!(json.contains(r#""payload":"structured""#), "{json}");
+        let bytes = number(&json, "payload_bytes");
+        assert!((100.0..512.0).contains(&bytes), "{json}");
+    }
+    let sizes: Vec<f64> = bench_json_each(
+        &server,
+        &["64", "4096"].map(|size| {
+            vec![
+                "--payload",
+                "structured",
+                "--scenario",
+                "unary",
+                "--size",
+                size,
+            ]
+        }),
+    )
+    .iter()
+    .map(|json| number(json, "payload_bytes"))
+    .collect();
+    assert!(0.0 < sizes[0] && sizes[0] < sizes[1], "{sizes:?}");
     server.finish();
 }
 

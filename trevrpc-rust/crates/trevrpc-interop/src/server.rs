@@ -104,6 +104,7 @@ fn report_priority_update(context: RequestContext, target: String) -> BoxStream<
     let first = EchoResponse {
         message: client_priority(&context),
         index: 0,
+        ..EchoResponse::default()
     };
     let second = async move {
         let reached = async {
@@ -115,6 +116,7 @@ fn report_priority_update(context: RequestContext, target: String) -> BoxStream<
         Ok(EchoResponse {
             message: client_priority(&context),
             index: 1,
+            ..EchoResponse::default()
         })
     };
     Box::pin(futures_util::stream::once(ready(Ok(first))).chain(futures_util::stream::once(second)))
@@ -133,6 +135,7 @@ fn report_priorities(
                 request.map(|_| EchoResponse {
                     message: client_priority(&context),
                     index,
+                    ..EchoResponse::default()
                 })
             }),
     )
@@ -177,6 +180,7 @@ impl Echo for EchoService {
         Ok(EchoResponse {
             message: request.message + &suffix,
             index: 0,
+            records: request.records,
         })
     }
 
@@ -201,12 +205,18 @@ impl Echo for EchoService {
             return Ok(report_priority_update(context, target));
         }
         let failure = requested_failure(&request);
-        let EchoRequest { message, count, .. } = request;
+        let EchoRequest {
+            message,
+            count,
+            records,
+            ..
+        } = request;
         let responses = (0..count)
             .map(move |index| {
                 Ok(EchoResponse {
                     message: message.clone(),
                     index,
+                    records: records.clone(),
                 })
             })
             .chain(failure.map(|status| Err(Error::from(status))));
@@ -231,10 +241,11 @@ impl Echo for EchoService {
     }
 }
 
-/// `Echo.ClientStream`: the requests' messages concatenated, with their count as the index, or
-/// the status of the first request that asks to fail.
+/// `Echo.ClientStream`: the requests' messages concatenated and their records joined in order,
+/// with their count as the index, or the status of the first request that asks to fail.
 async fn concatenate(mut requests: BoxStream<EchoRequest>) -> Result<EchoResponse, Status> {
     let mut message = String::new();
+    let mut records = Vec::new();
     let mut count = 0_u32;
     while let Some(request) = requests.next().await {
         let request = request?;
@@ -242,11 +253,13 @@ async fn concatenate(mut requests: BoxStream<EchoRequest>) -> Result<EchoRespons
             return Err(status);
         }
         message.push_str(&request.message);
+        records.extend(request.records);
         count = count.saturating_add(1);
     }
     Ok(EchoResponse {
         message,
         index: count,
+        records,
     })
 }
 
@@ -269,11 +282,17 @@ fn echo_each(
                     if let Some(status) = requested_failure(&request) {
                         (Either::Right(failed(Error::from(status))), true)
                     } else {
-                        let EchoRequest { message, count, .. } = request;
+                        let EchoRequest {
+                            message,
+                            count,
+                            records,
+                            ..
+                        } = request;
                         let echoes = (0..count.max(1)).map(move |_| {
                             Ok(EchoResponse {
                                 message: message.clone(),
                                 index,
+                                records: records.clone(),
                             })
                         });
                         (Either::Left(futures_util::stream::iter(echoes)), false)
@@ -371,7 +390,11 @@ impl ValidationBench for ValidationBenchService {
 
 /// Answers a unary request as `Echo.Unary` does: `{message, index: 0}`.
 const fn echo_message(message: String) -> EchoResponse {
-    EchoResponse { message, index: 0 }
+    EchoResponse {
+        message,
+        index: 0,
+        records: Vec::new(),
+    }
 }
 
 /// Answers a client stream as `Echo.ClientStream` does: the concatenation of every request's
@@ -389,6 +412,7 @@ async fn concatenate_messages<M>(
     Ok(EchoResponse {
         message: concatenated,
         index: count,
+        ..EchoResponse::default()
     })
 }
 
@@ -554,6 +578,7 @@ fn echo_requests(
                         Ok(EchoResponse {
                             message: message.clone(),
                             index,
+                            ..EchoResponse::default()
                         })
                     });
                     Some((
@@ -830,7 +855,8 @@ mod tests {
     use futures_util::StreamExt as _;
     use trevrpc::Code;
 
-    use super::{EchoRequest, echo_each};
+    use super::{EchoRequest, concatenate, echo_each};
+    use crate::proto::LogRecord;
 
     fn request(message: &str, count: u32, fail_code: u32) -> EchoRequest {
         EchoRequest {
@@ -863,5 +889,47 @@ mod tests {
             .collect();
         assert_eq!(echoes, [("a", 0), ("a", 0), ("a", 0), ("b", 1), ("c", 2)]);
         assert_eq!(failure.code(), Code::NotFound);
+    }
+
+    fn record(user: u32) -> LogRecord {
+        LogRecord {
+            user,
+            ..LogRecord::default()
+        }
+    }
+
+    /// `Echo.Bidi` echoes the records of a request as it echoes its message, in every echo.
+    #[tokio::test]
+    async fn bidi_echoes_the_records_of_each_request() {
+        let with_records = |count, users: &[u32]| EchoRequest {
+            count,
+            records: users.iter().copied().map(record).collect(),
+            ..EchoRequest::default()
+        };
+        let requests =
+            trevrpc::stream::from_iter([with_records(2, &[1, 2]), with_records(0, &[3])]);
+        let responses: Vec<_> = echo_each(requests).collect().await;
+        let users: Vec<Vec<u32>> = responses
+            .iter()
+            .map(|response| {
+                let records = &response.as_ref().unwrap().records;
+                records.iter().map(|record| record.user).collect()
+            })
+            .collect();
+        assert_eq!(users, [vec![1, 2], vec![1, 2], vec![3]]);
+    }
+
+    /// `Echo.ClientStream` answers with the records of every request, joined in order.
+    #[tokio::test]
+    async fn client_stream_joins_the_records_of_its_requests() {
+        let requests = trevrpc::stream::from_iter([1_u32, 2, 3].map(|user| EchoRequest {
+            message: "m".to_owned(),
+            records: vec![record(user), record(user + 10)],
+            ..EchoRequest::default()
+        }));
+        let response = concatenate(requests).await.unwrap();
+        let users: Vec<u32> = response.records.iter().map(|record| record.user).collect();
+        assert_eq!((response.message.as_str(), response.index), ("mmm", 3));
+        assert_eq!(users, [1, 11, 2, 12, 3, 13]);
     }
 }

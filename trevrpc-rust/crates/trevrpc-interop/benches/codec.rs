@@ -162,6 +162,7 @@ fn prost_echo(request: proto::EchoRequest) -> proto::EchoResponse {
     proto::EchoResponse {
         message: request.message,
         index: 0,
+        ..Default::default()
     }
 }
 

@@ -47,6 +47,7 @@ impl EarlyDataEcho for EarlyDataEchoService {
         Ok(EchoResponse {
             message: request.message,
             index: 0,
+            ..EchoResponse::default()
         })
     }
 }

@@ -24,7 +24,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
 use crate::BoxError;
 use crate::bench::{Config, Moments};
-use crate::payload::Payload;
+use crate::payload::{Extent, Message, Payload, Record};
 use crate::proto::{connect, grpc};
 use crate::server::every_message;
 use crate::sessions::SignalledTickets;
@@ -286,10 +286,59 @@ fn tls_connector(
     }))
 }
 
-/// A response's message length and index.
+/// A response's message bytes and records, and its index.
 pub struct Echo {
-    pub len: usize,
+    pub extent: Extent,
     pub index: u32,
+}
+
+/// The request that carries `message`, and asks for `count` responses.
+pub fn grpc_echo(message: Message, count: u32) -> grpc::EchoRequest {
+    grpc::EchoRequest {
+        message: message.text,
+        count,
+        records: message.records.iter().map(grpc_record).collect(),
+        ..Default::default()
+    }
+}
+
+/// [`grpc_echo`] for connect-rust's messages.
+pub fn connect_echo(message: Message, count: u32) -> connect::EchoRequest {
+    connect::EchoRequest {
+        message: message.text,
+        count,
+        records: message.records.iter().map(connect_record).collect(),
+        ..Default::default()
+    }
+}
+
+fn grpc_record(record: &Record) -> grpc::LogRecord {
+    grpc::LogRecord {
+        ts: record.ts,
+        service: record.service.to_owned(),
+        region: record.region.to_owned(),
+        method: record.method.to_owned(),
+        route: record.route.to_owned(),
+        status: record.status,
+        latency_ms: record.latency_ms,
+        trace: record.trace().to_owned(),
+        user: record.user,
+    }
+}
+
+fn connect_record(record: &Record) -> connect::LogRecord {
+    connect::LogRecord {
+        ts: record.ts,
+        service: record.service.to_owned(),
+        region: record.region.to_owned(),
+        method: record.method.to_owned(),
+        route: record.route.to_owned(),
+        status: record.status,
+        latency_ms: record.latency_ms,
+        trace: record.trace().to_owned(),
+        user: record.user,
+        ..Default::default()
+    }
 }
 
 impl Client {
@@ -301,47 +350,35 @@ impl Client {
         request
     }
 
-    pub async fn unary(&self, message: String) -> Result<Echo, BoxError> {
+    pub async fn unary(&self, message: Message) -> Result<Echo, BoxError> {
         match self {
             Self::Grpc { client, pad } => {
-                let request = grpc::EchoRequest {
-                    message,
-                    ..Default::default()
-                };
+                let request = grpc_echo(message, 0);
                 let response = client
                     .clone()
                     .unary(Self::grpc_request(pad.as_ref(), request))
                     .await?
                     .into_inner();
                 Ok(Echo {
-                    len: response.message.len(),
+                    extent: Extent::new(response.message.len(), response.records.len()),
                     index: response.index,
                 })
             }
             Self::Connect(client) => {
-                let response = client
-                    .unary(connect::EchoRequest {
-                        message,
-                        ..Default::default()
-                    })
-                    .await?;
+                let response = client.unary(connect_echo(message, 0)).await?;
                 let view = response.view();
                 Ok(Echo {
-                    len: view.message.len(),
+                    extent: Extent::new(view.message.len(), view.records.len()),
                     index: view.index,
                 })
             }
         }
     }
 
-    pub async fn server_stream(&self, message: String, count: u32) -> Result<Responses, BoxError> {
+    pub async fn server_stream(&self, message: Message, count: u32) -> Result<Responses, BoxError> {
         match self {
             Self::Grpc { client, pad } => {
-                let request = grpc::EchoRequest {
-                    message,
-                    count,
-                    ..Default::default()
-                };
+                let request = grpc_echo(message, count);
                 let responses = client
                     .clone()
                     .server_stream(Self::grpc_request(pad.as_ref(), request))
@@ -350,41 +387,33 @@ impl Client {
                 Ok(Responses::Grpc(responses))
             }
             Self::Connect(client) => {
-                let responses = client
-                    .server_stream(connect::EchoRequest {
-                        message,
-                        count,
-                        ..Default::default()
-                    })
-                    .await?;
+                let responses = client.server_stream(connect_echo(message, count)).await?;
                 Ok(Responses::Connect(responses))
             }
         }
     }
 
     /// Sends `messages` requests from `payload` on one call, noting in `moments` when each was
-    /// handed to the library, and returns the response with the bytes sent.
+    /// handed to the library, and returns the response with how much the messages held in all.
     pub async fn client_stream(
         &self,
         messages: usize,
         payload: &mut Payload,
         moments: &mut Moments,
-    ) -> Result<(Echo, usize), BoxError> {
+    ) -> Result<(Echo, Extent), BoxError> {
         match self {
             Self::Grpc { client, pad } => {
                 let (tx, rx) = mpsc::channel(STREAM_BUFFER);
                 let request = Self::grpc_request(pad.as_ref(), ReceiverStream::new(rx));
                 let mut client = client.clone();
                 let call = async move { client.client_stream(request).await };
-                let make = |message| grpc::EchoRequest {
-                    message,
-                    ..Default::default()
-                };
-                let (sent, response) =
-                    tokio::join!(feed(tx, messages, payload, moments, make), call);
+                let (sent, response) = tokio::join!(
+                    feed(tx, messages, payload, moments, |m| grpc_echo(m, 0)),
+                    call
+                );
                 let response = response?.into_inner();
                 let echo = Echo {
-                    len: response.message.len(),
+                    extent: Extent::new(response.message.len(), response.records.len()),
                     index: response.index,
                 };
                 Ok((echo, sent))
@@ -392,16 +421,14 @@ impl Client {
             Self::Connect(client) => {
                 let (tx, rx) = mpsc::channel(STREAM_BUFFER);
                 let call = client.client_stream(ReceiverStream::new(rx));
-                let make = |message| connect::EchoRequest {
-                    message,
-                    ..Default::default()
-                };
-                let (sent, response) =
-                    tokio::join!(feed(tx, messages, payload, moments, make), call);
+                let (sent, response) = tokio::join!(
+                    feed(tx, messages, payload, moments, |m| connect_echo(m, 0)),
+                    call
+                );
                 let response = response?;
                 let view = response.view();
                 let echo = Echo {
-                    len: view.message.len(),
+                    extent: Extent::new(view.message.len(), view.records.len()),
                     index: view.index,
                 };
                 Ok((echo, sent))
@@ -431,18 +458,19 @@ impl Client {
 }
 
 /// Sends `messages` requests made by `make` from `payload` into `tx`, noting each in `moments`,
-/// and returns their message bytes. It stops early if the call ended, whose status then says why.
+/// and returns how much they held in all. It stops early if the call ended, whose status then says
+/// why.
 async fn feed<T>(
     tx: mpsc::Sender<T>,
     messages: usize,
     payload: &mut Payload,
     moments: &mut Moments,
-    make: impl Fn(String) -> T,
-) -> usize {
-    let mut sent = 0;
+    make: impl Fn(Message) -> T,
+) -> Extent {
+    let mut sent = Extent::default();
     for _ in 0..messages {
         let message = payload.next();
-        sent += message.len();
+        sent.add(message.extent());
         if tx.send(make(message)).await.is_err() {
             break;
         }
@@ -463,14 +491,14 @@ impl Responses {
     pub async fn next(&mut self) -> Result<Option<Echo>, BoxError> {
         match self {
             Self::Grpc(responses) => Ok(responses.message().await?.map(|response| Echo {
-                len: response.message.len(),
+                extent: Extent::new(response.message.len(), response.records.len()),
                 index: response.index,
             })),
             Self::Connect(responses) => Ok(responses
                 .message::<connect::EchoResponse>()
                 .await?
                 .map(|response| Echo {
-                    len: response.message().len(),
+                    extent: Extent::new(response.message().len(), response.records().len()),
                     index: response.index(),
                 })),
         }
@@ -489,13 +517,10 @@ pub enum Bidi {
 
 impl Bidi {
     /// Sends one request and waits for its echo.
-    pub async fn round_trip(&mut self, message: String) -> Result<Echo, BoxError> {
+    pub async fn round_trip(&mut self, message: Message) -> Result<Echo, BoxError> {
         match self {
             Self::Grpc { tx, responses } => {
-                let request = grpc::EchoRequest {
-                    message,
-                    ..Default::default()
-                };
+                let request = grpc_echo(message, 0);
                 let sent = match tx {
                     Some(tx) => tx.send(request).await.is_ok(),
                     None => false,
@@ -511,22 +536,18 @@ impl Bidi {
                     .await?
                     .ok_or("the bidi call ended before its echo")?;
                 Ok(Echo {
-                    len: response.message.len(),
+                    extent: Extent::new(response.message.len(), response.records.len()),
                     index: response.index,
                 })
             }
             Self::Connect(call) => {
-                call.send(connect::EchoRequest {
-                    message,
-                    ..Default::default()
-                })
-                .await?;
+                call.send(connect_echo(message, 0)).await?;
                 let response = call
                     .message::<connect::EchoResponse>()
                     .await?
                     .ok_or("the bidi call ended before its echo")?;
                 Ok(Echo {
-                    len: response.message().len(),
+                    extent: Extent::new(response.message().len(), response.records().len()),
                     index: response.index(),
                 })
             }

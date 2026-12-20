@@ -194,9 +194,21 @@ func TestBenchScenarios(t *testing.T) {
 						"--size", "100", "--concurrency", strconv.Itoa(concurrency),
 						"--duration", "0.2", "--warmup", "0.05", "--messages", "10",
 					}
-					checkResult(t, benchLine(t, args...), transport, scenario, concurrency, 0)
+					checkResult(t, benchLine(t, args...), transport, scenario, "repeat", concurrency, 0)
 				})
 			}
+		}
+		for _, scenario := range structuredScenarios {
+			t.Run(transport+"/"+scenario+"/structured", func(t *testing.T) {
+				t.Parallel()
+				args := []string{
+					"bench", "--addr", srv.addrs[transport], "--ca", srv.ca,
+					"--server-name", "localhost", "--transport", transport, "--scenario", scenario,
+					"--size", "100", "--concurrency", "4", "--payload", "structured",
+					"--duration", "0.2", "--warmup", "0.05", "--messages", "10",
+				}
+				checkResult(t, benchLine(t, args...), transport, scenario, "structured", 4, 0)
+			})
 		}
 	}
 }
@@ -356,7 +368,7 @@ func TestBenchLineRunsAStarvedBenchAgain(t *testing.T) {
 	})
 	t.Run("starved once", func(t *testing.T) {
 		addr, ca := startSlowGRPCServer(t, 1, 2*window)
-		checkResult(t, benchLine(t, args(addr, ca)...), "grpc", "unary", 1, 0)
+		checkResult(t, benchLine(t, args(addr, ca)...), "grpc", "unary", "repeat", 1, 0)
 	})
 }
 
@@ -387,7 +399,7 @@ func testPadEntries(t *testing.T, transport, scenario string, size int) {
 		"--size", "100", "--metadata-size", strconv.Itoa(size), "--concurrency", strconv.Itoa(concurrency),
 		"--duration", "0.2", "--warmup", "0.05", "--messages", "10",
 	}
-	checkResult(t, benchLine(t, args...), transport, scenario, concurrency, size)
+	checkResult(t, benchLine(t, args...), transport, scenario, "repeat", concurrency, size)
 	calls, padded := counter.calls.Load(), counter.padded.Load()
 	if calls == 0 {
 		t.Fatal("the server saw no calls")
@@ -412,7 +424,7 @@ func TestBenchRejectsInvalidMetadataSizes(t *testing.T) {
 	}
 }
 
-func checkResult(t *testing.T, line []byte, transport, scenario string, concurrency, metadataSize int) {
+func checkResult(t *testing.T, line []byte, transport, scenario, payload string, concurrency, metadataSize int) {
 	t.Helper()
 	if bytes.Count(line, []byte("\n")) != 1 || !bytes.HasSuffix(line, []byte("\n")) {
 		t.Fatalf("want exactly one JSON line, got %q", line)
@@ -483,11 +495,14 @@ func checkResult(t *testing.T, line []byte, transport, scenario string, concurre
 		if wire, has := r["wire_bytes_per_msg"]; has {
 			t.Errorf("wire_bytes_per_msg = %v, want none in %s", wire, scenario)
 		}
-	} else if wire := num("wire_bytes_per_msg"); wire < 100 {
-		t.Errorf("wire_bytes_per_msg = %v, want at least the 100 payload bytes", wire)
+	} else if wire := num("wire_bytes_per_msg"); wire < num("payload_bytes") {
+		t.Errorf("wire_bytes_per_msg = %v, want at least the %v payload bytes", wire, r["payload_bytes"])
 	}
-	if r["payload"] != "repeat" || r["compression"] != "none" {
-		t.Errorf("payload, compression = %v, %v, want repeat, none", r["payload"], r["compression"])
+	if got, want := num("payload_bytes"), payloadBytes(payload, 100); got != want {
+		t.Errorf("payload_bytes = %v, want %v", got, want)
+	}
+	if r["payload"] != payload || r["compression"] != "none" {
+		t.Errorf("payload, compression = %v, %v, want %s, none", r["payload"], r["compression"], payload)
 	}
 }
 
@@ -664,6 +679,7 @@ func TestBenchCompressionShrinksBothDirections(t *testing.T) {
 func TestBenchRejectsInvalidPayloadsAndCompressions(t *testing.T) {
 	for _, extra := range [][]string{
 		{"--scenario", "unary", "--payload", "bogus"},
+		{"--scenario", "first-call", "--payload", "structured"},
 		{"--scenario", "unary", "--compression", "brotli"},
 		{"--scenario", "unary", "--compression", "stream"},
 		{"--scenario", "server-stream", "--compression", "gzip"},
