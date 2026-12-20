@@ -10,15 +10,17 @@ import { fileURLToPath } from "node:url";
 import { toBinary } from "@bufbuild/protobuf";
 
 import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.js";
-import { Echo, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
+import { Echo, EchoRequestSchema, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
 import { LiveShed } from "../build/interop/gen/live_bench_pb.js";
 import { BenchRequestSchema } from "../build/interop/gen/validation_bench_pb.js";
 import { parseBenchArguments } from "../interop-browser/bench-cli.js";
 import {
   benchRequest,
   echoOperations,
+  fetchOperations,
   measure,
   measureLive,
+  payloadBytes,
   percentile,
   runBench,
   summarize,
@@ -39,7 +41,7 @@ import {
 import { Records, newPayload } from "../interop-browser/records.js";
 import { createClient } from "../src/client.js";
 import { Code, TrevRpcError } from "../src/status.js";
-import { echoHandler } from "./echo-server.js";
+import { createEchoHandler, echoHandler } from "./echo-server.js";
 import { fakeTransport } from "./support.js";
 
 const cli = fileURLToPath(new URL("../interop-browser/cli.js", import.meta.url));
@@ -628,7 +630,7 @@ test("the validation scenarios fail a response that does not answer as Echo does
   const operations = validationOperations(validationClient(transport, "off"), "standard", {});
   await assert.rejects(
     operations["validation-unary"]({ next: () => "x".repeat(8) }).run(() => {}),
-    /response has 5 bytes, want 8/,
+    /response has 5 bytes and 0 records, want 8 and 0/,
   );
   await assert.rejects(
     operations["validation-client-stream"]({ next: () => "x".repeat(8) }, 2).run(() => {}),
@@ -1340,6 +1342,286 @@ test("records messages are bench/payload.py's, byte for byte", () => {
   assert.equal(newPayload("repeat", 3, 0).next(), "xxx");
 });
 
+test("structured messages are bench/payload.py's records, as many whole ones as fit", () => {
+  // STRUCTURED_GOLDEN_SHA256 of bench/payload.py: worker 0's messages of these sizes, in turn, each
+  // written as its records' lines followed by an empty line.
+  const records = new Records(0);
+  const digest = createHash("sha256");
+  const sizes = [64, 256, 1024, 4096];
+  const counts = [];
+  for (const size of sizes) {
+    // With json, a record is the JSON object of its line.
+    const message = records.structured(size, true);
+    counts.push(message.length);
+    let length = 0;
+    for (const record of message) {
+      const line = `${JSON.stringify(record)}\n`;
+      length += line.length;
+      digest.update(line);
+    }
+    digest.update("\n");
+    // Whole records that fit, except that the first is the message however large.
+    assert.ok(message.length === 1 || length <= size, `${length} bytes in ${size}`);
+  }
+  assert.equal(
+    digest.digest("hex"),
+    "5c1aa5815d5e53e98e6ded378e9e1f037f778077b83c116fa064b0d641c1bd6c",
+  );
+  // A record is about 190 bytes of text: 64 and 256 are one record, 1024 five, and 4096 about 21.
+  assert.deepEqual(counts, [1, 1, 5, 21]);
+
+  // protobuf-es spells latency_ms latencyMs; the rest is the same, and ts a number.
+  const protobuf = new Records(0).structured(1024);
+  const json = new Records(0).structured(1024, true);
+  assert.equal(protobuf.length, json.length);
+  for (const [record, expected] of protobuf.map((record, i) => [record, json[i]])) {
+    const { latencyMs, ...rest } = record;
+    assert.deepEqual({ ...rest, latency_ms: latencyMs }, expected);
+    assert.equal(typeof record.ts, "number");
+  }
+  assert.deepEqual(Object.keys(json[0]), [
+    "ts",
+    "service",
+    "region",
+    "method",
+    "route",
+    "status",
+    "latency_ms",
+    "trace",
+    "user",
+  ]);
+
+  // Each worker has its own messages, and each message starts a new record.
+  const first = newPayload("structured", 300, 0);
+  const second = newPayload("structured", 300, 1);
+  const message = first.next();
+  assert.ok(Array.isArray(message) && message.length === 1);
+  assert.notDeepEqual(message, second.next());
+  assert.notDeepEqual(message, first.next());
+  // Even a size smaller than any record holds one.
+  assert.equal(newPayload("structured", 0, 0).next().length, 1);
+  // Structured and records messages draw the same records, so they match record for record.
+  const text = new Records(0).message(5000);
+  const structured = new Records(0).structured(5000, true);
+  assert.ok(text.startsWith(structured.map((record) => `${JSON.stringify(record)}\n`).join("")));
+});
+
+test("payload_bytes is the mean size of a request that carries only the payload", () => {
+  // The Protobuf encoding, which every Protobuf client reports alike: the message field's tag and
+  // length with the message, or about half of size for the structured payload's records.
+  assert.equal(payloadBytes("repeat", 64, false), 66);
+  assert.equal(payloadBytes("records", 1024, false), 1027);
+  assert.equal(payloadBytes("structured", 64, false), 96.93);
+  assert.equal(payloadBytes("structured", 1024, false), 483.07);
+  // A record is one at 64 and 256 bytes.
+  assert.equal(payloadBytes("structured", 256, false), 96.93);
+  // The JSON lanes' is the byte length of the body they post: {"message":...} or {"records":[...]}.
+  assert.equal(payloadBytes("repeat", 64, true), 78);
+  assert.equal(payloadBytes("structured", 64, true), 205.41);
+  assert.equal(payloadBytes("structured", 1024, true), 973.23);
+  const generator = new Records(0);
+  let total = 0;
+  for (let i = 0; i < 100; i++) {
+    total += JSON.stringify({ records: generator.structured(64, true) }).length;
+  }
+  assert.equal(payloadBytes("structured", 64, true), total / 100);
+
+  // The line has it when the run measured it, and leaves it out otherwise, as the live scenarios do.
+  const input = {
+    scenario: "unary",
+    transport: "webtransport",
+    size: 64,
+    metadataSize: 0,
+    concurrency: 1,
+    duration: 1,
+    payload: "structured",
+    compression: "none",
+  };
+  const measured = { latencies: [5], messages: 1, errors: 0 };
+  assert.equal(summarize(input, { ...measured, payloadBytes: 96.93 }).payload_bytes, 96.93);
+  assert.equal("payload_bytes" in summarize(input, measured), false);
+  assert.equal(summarize(input, measured).payload, "structured");
+});
+
+/** The structured payload's records in a message: how many there are. */
+const recordsOf = (count) => Array.from({ length: count }, () => ({}));
+
+test("the Echo scenarios send the structured payload as records and check them echoed", async () => {
+  const requests = [];
+  const handler = createEchoHandler({
+    unary: async (stream, _request, message, done) => {
+      requests.push(message);
+      await stream.writeMessage(EchoResponseSchema, {
+        message: message.message,
+        index: 0,
+        records: message.records,
+      });
+      await done();
+    },
+  });
+  const echo = createClient(Echo, fakeTransport(handler));
+  const operations = echoOperations(echo, {});
+  const payload = newPayload("structured", 1024, 0);
+  const moved = [];
+  for (const [scenario, carried] of [
+    ["unary", 1],
+    ["server-stream", 4],
+    ["client-stream", 3],
+    ["bidi", 1],
+  ]) {
+    const operation = operations[scenario](payload, carried);
+    assert.equal(await operation.run(() => moved.push(scenario)), carried, scenario);
+    operation.close();
+  }
+  assert.deepEqual(moved, [
+    ...Array.from({ length: 4 }, () => "server-stream"),
+    ...Array.from({ length: 3 }, () => "client-stream"),
+  ]);
+  // The request carries the records and no message, as EchoRequest.records.
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].message, "");
+  assert.equal(requests[0].records.length, 5);
+  assert.equal(typeof requests[0].records[0].ts, "bigint");
+  assert.match(requests[0].records[0].trace, /^[0-9a-f]{32}$/);
+});
+
+test("an echo with other records than the request fails the call", async () => {
+  // A server that answers every request with one record fewer, and a client stream with one more
+  // record than it was sent, and that keeps the message.
+  const answering = (records) => async (stream) => {
+    const { method } = await stream.readRequest();
+    let count = 0;
+    let request;
+    let last;
+    while ((request = await stream.readMessage(EchoRequestSchema)) !== null) {
+      last = request;
+      count++;
+      if (!method.endsWith("ClientStream")) {
+        break;
+      }
+    }
+    await stream.writeMessage(EchoResponseSchema, {
+      message: last.message,
+      index: method.endsWith("ClientStream") ? count : 0,
+      records: records(last.records),
+    });
+    await stream.writeStatus();
+    await stream.finish();
+    await stream.stopSending();
+  };
+  const run = async (records, scenario, count, payload) => {
+    const echo = createClient(Echo, fakeTransport(answering(records)));
+    return echoOperations(echo, {})
+      [scenario](newPayload(payload, 1024, 0), count)
+      .run(() => {});
+  };
+  const fewer = (records) => records.slice(1);
+  await assert.rejects(
+    run(fewer, "unary", 1, "structured"),
+    /response has 0 bytes and 4 records, want 0 and 5/,
+  );
+  await assert.rejects(
+    run(fewer, "server-stream", 1, "structured"),
+    /response has 0 bytes and 4 records, want 0 and 5/,
+  );
+  // A client stream answers with every request's records: one request of five here, not 4.
+  await assert.rejects(
+    run(fewer, "client-stream", 1, "structured"),
+    /response has 0 bytes and 4 records, want 0 and 5/,
+  );
+  // Records where the payload has none are as wrong as none where it has some.
+  await assert.rejects(
+    run((records) => recordsOf(2).concat(records), "unary", 1, "records"),
+    /response has 1024 bytes and 2 records, want 1024 and 0/,
+  );
+  // Matching records are fine.
+  assert.equal(await run((records) => records, "unary", 1, "structured"), 1);
+  assert.equal(await run((records) => records, "client-stream", 1, "structured"), 1);
+});
+
+/**
+ * A server of the JSON API (bench/baseline/go/echo_json.go) that records each request's body and
+ * echoes the request's message and records, leaving the records out when it has none, as the Go
+ * baseline's encoding/json does.
+ */
+async function jsonServer(t) {
+  const bodies = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) {
+      body += chunk;
+    }
+    bodies.push({ url: req.url, body });
+    const { message = "", count = 0, records } = JSON.parse(body);
+    const response = (index) =>
+      JSON.stringify({ message, index, ...(records?.length > 0 && { records }) });
+    if (req.url === "/json/unary") {
+      res.end(response(0));
+    } else {
+      for (let index = 0; index < count; index++) {
+        res.write(`${response(index)}\n`);
+      }
+      res.end();
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  return { bodies, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+test("the JSON lanes post the structured payload as an array of plain objects and parse it back", async (t) => {
+  const { bodies, url } = await jsonServer(t);
+  const operations = fetchOperations(createJsonClient(url), {});
+  const payload = newPayload("structured", 1024, 0, true);
+  const moved = [];
+  assert.equal(await operations.unary(payload).run(), 1);
+  assert.equal(await operations["server-stream"](payload, 3).run(() => moved.push(1)), 3);
+  assert.equal(moved.length, 3);
+  assert.deepEqual(
+    bodies.map(({ url }) => url),
+    ["/json/unary", "/json/server-stream"],
+  );
+
+  // The records are the JSON objects of the records payload's lines, which the same generator
+  // makes again from the start: the first message is five records, and none is a string of JSON.
+  const expected = new Records(0);
+  const unary = JSON.parse(bodies[0].body);
+  assert.deepEqual(Object.keys(unary), ["records"]);
+  assert.deepEqual(unary.records, expected.structured(1024, true));
+  assert.equal(typeof unary.records[0].ts, "number");
+  assert.equal(typeof unary.records[0].latency_ms, "number");
+  assert.equal(bodies[0].body.startsWith('{"records":[{"ts":'), true);
+  // The server stream asks for its count beside the records.
+  const stream = JSON.parse(bodies[1].body);
+  assert.deepEqual(Object.keys(stream).sort(), ["count", "records"]);
+  assert.equal(stream.count, 3);
+  assert.deepEqual(stream.records, expected.structured(1024, true));
+
+  // The other payloads post a message and no records.
+  await operations.unary(newPayload("records", 64, 0, true)).run();
+  assert.deepEqual(Object.keys(JSON.parse(bodies[2].body)), ["message"]);
+});
+
+test("the JSON lanes fail an echo that lost records, and accept one that has none to lose", async (t) => {
+  const { url } = await jsonServer(t);
+  const operations = fetchOperations(createJsonClient(url), {});
+  // The server leaves a response's records out when empty, which is the answer to a payload
+  // without records.
+  assert.equal(await operations.unary(newPayload("repeat", 8, 0, true)).run(), 1);
+
+  const lossy = createJsonClient("http://unused", (_, init) => {
+    // As the Go baseline answers, with a message even when the request has none.
+    const { message = "", records } = JSON.parse(init.body);
+    return Promise.resolve(Response.json({ message, index: 0, records: records.slice(1) }));
+  });
+  await assert.rejects(
+    fetchOperations(lossy, {})
+      .unary(newPayload("structured", 1024, 0, true))
+      .run(),
+    /response has 0 bytes and 4 records, want 0 and 5/,
+  );
+});
+
 test("percentiles are nearest-rank", () => {
   assert.equal(percentile(Float64Array.of(7), 0.5), 7);
   assert.equal(percentile(Float64Array.of(1, 2, 3, 4), 0.5), 2);
@@ -1481,6 +1763,33 @@ test("the bench command validates its arguments before launching a browser", asy
   ]);
   assert.equal(explicit.scenario, "unary");
 
+  // The structured payload runs the four Echo scenarios on the TrevRPC lanes, and unary and
+  // server-stream on the fetch lanes, which cannot call the other two.
+  for (const scenario of ["unary", "server-stream", "client-stream", "bidi"]) {
+    for (const lane of [
+      webtransport,
+      webtransport.map((v) => (v === "webtransport" ? "websocket" : v)),
+    ]) {
+      const structured = await parseBenchArguments([
+        ...lane,
+        "--scenario",
+        scenario,
+        "--payload",
+        "structured",
+      ]);
+      assert.equal(structured.payload, "structured");
+      assert.equal(structured.scenario, scenario);
+    }
+  }
+  for (const lane of ["connect-web", "grpc-web", "json"]) {
+    for (const scenario of ["unary", "server-stream"]) {
+      const structured = await parseBenchArguments(
+        connect(lane, "--scenario", scenario, "--payload", "structured"),
+      );
+      assert.equal(structured.payload, "structured");
+    }
+  }
+
   // The message pins the check each case fails; cases with the same message fail different parts
   // of its condition.
   for (const [bad, message] of [
@@ -1507,7 +1816,38 @@ test("the bench command validates its arguments before launching a browser", asy
       [...webtransport, "--compression", "dictionary", "--dictionary", "/nonexistent/records.dict"],
       /^--dictionary: ENOENT/,
     ],
-    [[...webtransport, "--payload", "random"], /^--payload must be/],
+    [
+      [...webtransport, "--payload", "random"],
+      /^--payload must be one of repeat, records, structured/,
+    ],
+    [
+      [...webtransport, "--scenario", "burst-stream", "--payload", "structured"],
+      /^--payload structured runs unary, server-stream, client-stream, bidi$/,
+    ],
+    [
+      [...webtransport, "--scenario", "validation-unary", "--payload", "structured"],
+      /^--payload structured runs unary, server-stream, client-stream, bidi$/,
+    ],
+    [
+      [...webtransport, "--scenario", "validation-client-stream", "--payload", "structured"],
+      /^--payload structured runs unary, server-stream, client-stream, bidi$/,
+    ],
+    [
+      [...webtransport, "--scenario", "live", "--payload", "structured"],
+      /^the live scenario runs --payload repeat only/,
+    ],
+    [
+      [...webtransport, "--scenario", "live-video", "--payload", "structured"],
+      /^the live-video scenario runs --payload repeat only/,
+    ],
+    [
+      connect("json", "--scenario", "client-stream", "--payload", "structured"),
+      /^the json lane runs unary, server-stream$/,
+    ],
+    [
+      connect("grpc-web", "--scenario", "bidi", "--payload", "structured"),
+      /^the grpc-web lane runs unary, server-stream$/,
+    ],
     [
       [...webtransport, "--scenario", "live", "--payload", "records"],
       /^the live scenario runs --payload repeat only/,

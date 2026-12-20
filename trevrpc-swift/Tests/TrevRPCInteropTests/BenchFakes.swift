@@ -240,7 +240,10 @@ final class FakeBidi: BenchBidi {
     static func echo(onReceive: @escaping @Sendable () -> Void = {}) -> FakeBidi {
         FakeBidi(onReceive: onReceive) { request, number in
             let copies = max(Int(request.count), 1)
-            return ((0..<copies).map { _ in response(request.message, index: UInt32(number)) }, false)
+            return (
+                (0..<copies).map { _ in response(request.message, index: UInt32(number), records: request.records) },
+                false
+            )
         }
     }
 
@@ -273,10 +276,11 @@ final class FakeBidi: BenchBidi {
     func cancel() { inbox.cancel() }
 }
 
-func response(_ message: String, index: UInt32 = 0) -> EchoResponse {
+func response(_ message: String, index: UInt32 = 0, records: [LogRecord] = []) -> EchoResponse {
     var response = EchoResponse()
     response.message = message
     response.index = index
+    response.records = records
     return response
 }
 

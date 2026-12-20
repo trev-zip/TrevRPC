@@ -23,7 +23,7 @@ from connectrpc.compression.gzip import GzipCompression
 from connectrpc.compression.zstd import ZstdCompression
 from gen import interop_pb2, interop_pb2_grpc
 from gen.interop_connect import EchoClient
-from gen.interop_pb import EchoRequest, EchoResponse
+from gen.interop_pb import EchoRequest, EchoResponse, LogRecord
 from pyqwest import Client, HTTPTransport
 
 from bench import (
@@ -33,6 +33,7 @@ from bench import (
     ZSTD_LEVEL,
     BenchError,
     Config,
+    Message,
     Response,
     Transport,
     parse_args,
@@ -70,8 +71,15 @@ class GrpcTransport:
         self.stub: interop_pb2_grpc.EchoStub = interop_pb2_grpc.EchoStub(channel)
         self.metadata: tuple[tuple[str, str], ...] | None = metadata
 
-    def request(self, message: str, count: int = 0) -> object:
-        return interop_pb2.EchoRequest(message=message, count=count)
+    def request(self, message: Message, count: int = 0) -> object:
+        return interop_pb2.EchoRequest(
+            message=message.text,
+            count=count,
+            records=message.records_as(interop_pb2.LogRecord),
+        )
+
+    def encoded_size(self, request: object) -> int:
+        return cast(interop_pb2.EchoRequest, request).ByteSize()
 
     async def unary(self, request: object) -> Response:
         return cast(Response, await self.stub.Unary(request, metadata=self.metadata))
@@ -142,8 +150,15 @@ class ConnectTransport:
         self.http: HTTPTransport = http
         self.headers: dict[str, str] | None = headers
 
-    def request(self, message: str, count: int = 0) -> object:
-        return EchoRequest(message=message, count=count)
+    def request(self, message: Message, count: int = 0) -> object:
+        return EchoRequest(
+            message=message.text,
+            count=count,
+            records=message.records_as(LogRecord),
+        )
+
+    def encoded_size(self, request: object) -> int:
+        return len(cast(EchoRequest, request).to_binary())
 
     async def unary(self, request: object) -> Response:
         return await self.client.unary(cast(EchoRequest, request), headers=self.headers)

@@ -89,6 +89,31 @@ class SmokeTest(unittest.TestCase):
                 with self.subTest(transport=transport, scenario=scenario):
                     line = self.bench(transport, "--scenario", scenario)
                     self.assertEqual(line["scenario"], scenario)
+                    # The encoded size of 64 letters in EchoRequest.message, in each library.
+                    self.assertEqual(line["payload_bytes"], 66.0)
+
+    def test_structured_payload(self) -> None:
+        # The payload_bytes every protobuf client reports, in each library's encoding.
+        for transport in COMPRESSIONS:
+            for scenario in SCENARIOS:
+                with self.subTest(transport=transport, scenario=scenario):
+                    line = self.bench(
+                        transport, "--scenario", scenario, "--payload", "structured",
+                        "--size", "1024",
+                    )  # fmt: skip
+                    self.assertEqual(line["payload"], "structured")
+                    self.assertEqual(line["payload_bytes"], 483.07)
+            with self.subTest(transport=transport, size=64):
+                line = self.bench(
+                    transport, "--scenario", "unary", "--payload", "structured", "--size", "64"
+                )
+                self.assertEqual(line["payload_bytes"], 96.93)
+            with self.subTest(transport=transport, compression="gzip"):
+                line = self.bench(
+                    transport, "--scenario", "unary", "--payload", "structured",
+                    "--size", "1024", "--compression", "gzip",
+                )  # fmt: skip
+                self.assertEqual(line["compression"], "gzip")
 
     def test_compression(self) -> None:
         for transport, modes in COMPRESSIONS.items():
@@ -100,6 +125,7 @@ class SmokeTest(unittest.TestCase):
                             "--size", "1024", "--compression", mode,
                         )  # fmt: skip
                         self.assertEqual(line["compression"], mode)
+                        self.assertEqual(line["payload_bytes"], 1027.0)
 
     def test_options(self) -> None:
         for transport in COMPRESSIONS:

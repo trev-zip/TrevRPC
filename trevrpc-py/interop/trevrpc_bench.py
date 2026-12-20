@@ -6,7 +6,8 @@
                              [--duration SECONDS] [--warmup SECONDS] [--messages N] [--rate N]
                              [--pause SECONDS]
                              [--metadata-size BYTES] [--metadata-scope call|connection]
-                             [--payload repeat|records] [--compression MODE] [--dictionary FILE]
+                             [--payload repeat|records|structured] [--compression MODE]
+                             [--dictionary FILE]
                              [--validation none|standard|cel] [--client-validation off|on]
                              [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 
@@ -40,7 +41,7 @@ import trevrpc
 from aioquic import tls
 from gen.compressed_trevrpc import CompressedEchoClient
 from gen.early_data_trevrpc import EarlyDataEchoClient
-from gen.interop_pb import EchoRequest, EchoResponse
+from gen.interop_pb import EchoRequest, EchoResponse, LogRecord
 from gen.interop_trevrpc import EchoClient
 from gen.live_bench_pb import Frame, LiveRequest, LiveShed
 from gen.live_bench_trevrpc import LiveBenchClient
@@ -161,7 +162,7 @@ VALIDATION_METHODS = {
 
 
 def bench_request[R: BenchRequest | StandardBenchRequest | CelBenchRequest](
-    request_type: type[R], message: str
+    request_type: type[R], message: Message
 ) -> R:
     """The request the validation scenarios send, of the rule set's `request_type`: values that
     keep every rule of StandardBenchRequest and CelBenchRequest, as the Go and Rust clients send,
@@ -174,11 +175,11 @@ def bench_request[R: BenchRequest | StandardBenchRequest | CelBenchRequest](
         tags=["checkout", "mobile", "beta"],
         start_ms=1_790_000_000_000,
         end_ms=1_790_000_060_000,
-        message=message,
+        message=message.text,
     )
 
 
-# The records payload, as bench/payload.py generates it byte for byte.
+# The records and structured payloads, as bench/payload.py generates them.
 
 RECORDS_WORKER_SEED = 0x9E3779B97F4A7C15
 _MASK = (1 << 64) - 1
@@ -197,9 +198,87 @@ _STATUSES = (200, 200, 200, 200, 200, 201, 204, 400, 404, 500)
 _HEX = "0123456789abcdef"
 _BASE_TIMESTAMP_MS = 1_790_000_000_000
 
+# The payloads --payload takes, and the scenarios that run the structured one: the four Echo calls,
+# whose requests and responses carry it.
+PAYLOADS = ("repeat", "records", "structured")
+STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
+# How many messages `payload_bytes` measures.
+PAYLOAD_SAMPLE_MESSAGES = 100
+
+# The fields of a record, in LogRecord's order.
+Fields = tuple[int, str, str, str, str, int, int, str, int]
+
+
+def record_line(
+    ts: int,
+    service: str,
+    region: str,
+    method: str,
+    route: str,
+    status: int,
+    latency_ms: int,
+    trace: str,
+    user: int,
+) -> str:
+    """A record as a line of records text: a JSON object and a newline."""
+    return (
+        f'{{"ts":{ts},"service":"{service}","region":"{region}",'
+        f'"method":"{method}","route":"{route}","status":{status},'
+        f'"latency_ms":{latency_ms},"trace":"{trace}","user":{user}}}\n'
+    )
+
+
+def log_record(
+    ts: int,
+    service: str,
+    region: str,
+    method: str,
+    route: str,
+    status: int,
+    latency_ms: int,
+    trace: str,
+    user: int,
+) -> LogRecord:
+    return LogRecord(
+        ts=ts,
+        service=service,
+        region=region,
+        method=method,
+        route=route,
+        status=status,
+        latency_ms=latency_ms,
+        trace=trace,
+        user=user,
+    )
+
+
+@dataclass(slots=True)
+class Message:
+    """The payload of one request: `text` for EchoRequest.message, which the repeat and records
+    payloads fill, and `records` for EchoRequest.records, which the structured one fills."""
+
+    text: str = ""
+    records: list[LogRecord] = field(default_factory=list[LogRecord])
+
+    def echo_request(self) -> EchoRequest:
+        """The EchoRequest that carries the message. Without records it does not set the field, so
+        the records payload costs what it did before there were any."""
+        if self.records:
+            return EchoRequest(message=self.text, records=self.records)
+        return EchoRequest(message=self.text)
+
+    def check_echo(self, response: EchoResponse) -> None:
+        """Raises BenchError unless `response` echoes the message: the same number of bytes of
+        message and of records."""
+        if len(response.message) != len(self.text) or len(response.records) != len(self.records):
+            raise BenchError(
+                f"response has {len(response.message)} bytes and {len(response.records)} records, "
+                f"want {len(self.text)} and {len(self.records)}"
+            )
+
 
 class Payload(Protocol):
-    def next(self) -> str: ...
+    def next(self) -> Message: ...
 
 
 @dataclass
@@ -207,14 +286,20 @@ class RepeatPayload:
     """The letter x, `size` times, in every request."""
 
     message: str
+    # Every request carries the same message, so it is made once.
+    _next: Message = field(init=False, repr=False)
 
-    def next(self) -> str:
-        return self.message
+    def __post_init__(self) -> None:
+        self._next = Message(self.message)
+
+    def next(self) -> Message:
+        return self._next
 
 
 @dataclass
-class RecordsPayload:
-    """New log records for every request, cut to `size` bytes."""
+class RecordGenerator:
+    """The generator of bench/payload.py's records: an xorshift64 state that draws one record's
+    fields at a time."""
 
     state: int
     size: int
@@ -231,37 +316,72 @@ class RecordsPayload:
     def _between(self, low: int, high: int) -> int:
         return low + self._step() % (high - low + 1)
 
-    def _record(self) -> str:
+    def _fields(self) -> Fields:
         timestamp = _BASE_TIMESTAMP_MS + self.count * 13 + self._between(0, 12)
         self.count += 1
-        service = _SERVICES[self._step() % len(_SERVICES)]
-        region = _REGIONS[self._step() % len(_REGIONS)]
-        method = _METHODS[self._step() % len(_METHODS)]
-        route = _ROUTES[self._step() % len(_ROUTES)]
-        status = _STATUSES[self._step() % len(_STATUSES)]
-        latency = self._between(1, 2000)
-        trace = "".join(_HEX[self._step() % 16] for _ in range(32))
-        user = self._between(1, 1_000_000)
         return (
-            f'{{"ts":{timestamp},"service":"{service}","region":"{region}",'
-            f'"method":"{method}","route":"{route}","status":{status},'
-            f'"latency_ms":{latency},"trace":"{trace}","user":{user}}}\n'
+            timestamp,
+            _SERVICES[self._step() % len(_SERVICES)],
+            _REGIONS[self._step() % len(_REGIONS)],
+            _METHODS[self._step() % len(_METHODS)],
+            _ROUTES[self._step() % len(_ROUTES)],
+            _STATUSES[self._step() % len(_STATUSES)],
+            self._between(1, 2000),
+            "".join(_HEX[self._step() % 16] for _ in range(32)),
+            self._between(1, 1_000_000),
         )
 
-    def next(self) -> str:
+
+@dataclass
+class RecordsPayload(RecordGenerator):
+    """New log records for every request, as text cut to `size` bytes."""
+
+    def next(self) -> Message:
         parts: list[str] = []
         length = 0
         while length < self.size:
-            record = self._record()
+            record = record_line(*self._fields())
             parts.append(record)
             length += len(record)
-        return "".join(parts)[: self.size]
+        return Message("".join(parts)[: self.size])
+
+
+@dataclass
+class StructuredPayload(RecordGenerator):
+    """New log records for every request as LogRecords: as many whole records as fit in `size`
+    bytes of records text, and at least one. The first record that does not fit is drawn and
+    discarded, and the next request starts a new record."""
+
+    def next(self) -> Message:
+        fields = self._fields()
+        records = [log_record(*fields)]
+        length = len(record_line(*fields))
+        while True:
+            fields = self._fields()
+            length += len(record_line(*fields))
+            if length > self.size:
+                return Message(records=records)
+            records.append(log_record(*fields))
 
 
 def new_payload(kind: str, size: int, worker: int) -> Payload:
+    seed = (RECORDS_WORKER_SEED + worker) & _MASK
     if kind == "records":
-        return RecordsPayload((RECORDS_WORKER_SEED + worker) & _MASK, size)
+        return RecordsPayload(seed, size)
+    if kind == "structured":
+        return StructuredPayload(seed, size)
     return RepeatPayload("x" * size)
+
+
+def payload_bytes(kind: str, size: int) -> float:
+    """The result's payload_bytes: the mean encoded size of an EchoRequest that carries only the
+    payload, over the first PAYLOAD_SAMPLE_MESSAGES messages of worker 0. It measures a payload of
+    its own, outside the measured window."""
+    payload = new_payload(kind, size, 0)
+    total = sum(
+        len(payload.next().echo_request().to_binary()) for _ in range(PAYLOAD_SAMPLE_MESSAGES)
+    )
+    return total / PAYLOAD_SAMPLE_MESSAGES
 
 
 # Measuring
@@ -493,14 +613,14 @@ def _check_size(message: str, got: str) -> None:
 @dataclass
 class UnaryOperation:
     call: Callable[..., Awaitable[EchoResponse]]
-    request: Callable[[str], Any]
+    request: Callable[[Message], Any]
     options: dict[str, Any]
     payload: Payload
 
     async def run(self, moments: Moments) -> int:
         message = self.payload.next()
         response = await self.call(self.request(message), **self.options)
-        _check_size(message, response.message)
+        message.check_echo(response)
         return 1
 
     async def close(self) -> None:
@@ -516,12 +636,12 @@ class ServerStreamOperation:
 
     async def run(self, moments: Moments) -> int:
         message = self.payload.next()
+        request = message.echo_request()
+        request.count = self.count
         received = 0
-        async with self.echo.server_stream(
-            EchoRequest(message=message, count=self.count), **self.options
-        ) as stream:
+        async with self.echo.server_stream(request, **self.options) as stream:
             async for response in stream:
-                _check_size(message, response.message)
+                message.check_echo(response)
                 received += 1
                 moments.moved()
         if received != self.count:
@@ -535,24 +655,29 @@ class ServerStreamOperation:
 @dataclass
 class ClientStreamOperation:
     start: Callable[..., trevrpc.ClientStreamingCall[Any, EchoResponse]]
-    request: Callable[[str], Any]
+    request: Callable[[Message], Any]
     options: dict[str, Any]
     payload: Payload
     count: int
 
     async def run(self, moments: Moments) -> int:
-        sent = 0
+        sent = records = 0
         async with self.start(**self.options) as call:
             for _ in range(self.count):
                 message = self.payload.next()
-                sent += len(message)
+                sent += len(message.text)
+                records += len(message.records)
                 await call.send(self.request(message))
                 moments.moved()
             response = await call.close_and_recv()
-        if response.index != self.count or len(response.message) != sent:
+        if (
+            response.index != self.count
+            or len(response.message) != sent
+            or len(response.records) != records
+        ):
             raise BenchError(
-                f"response covers {response.index} messages and {len(response.message)} bytes, "
-                f"want {self.count} and {sent}"
+                f"response covers {response.index} messages, {len(response.message)} bytes and "
+                f"{len(response.records)} records, want {self.count}, {sent} and {records}"
             )
         return self.count
 
@@ -574,11 +699,11 @@ class BidiOperation:
             self.call = self.start(**self.options)
         message = self.payload.next()
         try:
-            await self.call.send(EchoRequest(message=message))
+            await self.call.send(message.echo_request())
             response = await self.call.recv()
             if response is None:
                 raise BenchError("the stream ended before the echo")
-            _check_size(message, response.message)
+            message.check_echo(response)
         except BaseException:
             await self.close()
             raise
@@ -708,7 +833,7 @@ class FirstCallOperation:
         session = self.store.take() if self.store is not None else None
         channel = self.channel = self.new_channel(session)
         try:
-            request = EchoRequest(message=message)
+            request = message.echo_request()
             if self.early_data:
                 trailers: list[trevrpc.Metadata] = []
                 response = await EarlyDataEchoClient(channel).unary(
@@ -717,7 +842,7 @@ class FirstCallOperation:
                 self.early = ran_from_early_data(trailers)
             else:
                 response = await EchoClient(channel).unary(request, **self.options)
-            _check_size(message, response.message)
+            message.check_echo(response)
         except BaseException:
             await self.close()
             raise
@@ -932,7 +1057,7 @@ class PacedWorkload:
                     if receiver.done():
                         break
                     request = EchoRequest(
-                        message=paced_message(next_message, self.payload.next()), count=1
+                        message=paced_message(next_message, self.payload.next().text), count=1
                     )
                     now = clock.now()
                     # A sender that wakes behind schedule after the window sends its overdue
@@ -1039,7 +1164,7 @@ class BurstWorkload:
     ) -> None:
         """Sends the request of burst number `index` on `call` and reads its `count` echoes, noting
         when each arrived."""
-        message = self.payload.next()
+        message = self.payload.next().text
         await call.send(EchoRequest(message=message, count=self.count))
         for _ in range(self.count):
             response = await call.recv()
@@ -1344,26 +1469,24 @@ def workload(
     match scenario:
         case "unary":
             call = clients.compressed.unary if compressed else clients.echo.unary
-            operation: Operation = UnaryOperation(
-                call, lambda m: EchoRequest(message=m), options, payload
-            )
+            operation: Operation = UnaryOperation(call, Message.echo_request, options, payload)
         case "server-stream":
             operation = ServerStreamOperation(clients.echo, options, payload, config.messages)
         case "client-stream":
             start = clients.compressed.client_stream if compressed else clients.echo.client_stream
             operation = ClientStreamOperation(
-                start, lambda m: EchoRequest(message=m), options, payload, config.messages
+                start, Message.echo_request, options, payload, config.messages
             )
         case "bidi":
             start_bidi = clients.compressed.bidi if compressed else clients.echo.bidi
             operation = BidiOperation(start_bidi, options, payload)
         case "unreliable-server-stream":
             operation = UnreliableServerStreamOperation(
-                clients.unreliable, options, payload.next(), config.messages
+                clients.unreliable, options, payload.next().text, config.messages
             )
         case "unreliable-client-stream":
             operation = UnreliableClientStreamOperation(
-                clients.unreliable, options, payload.next(), config.messages
+                clients.unreliable, options, payload.next().text, config.messages
             )
         case "paced" | "unreliable-paced" | "paced-bulk" | "paced-background":
             start_paced = (
@@ -1470,6 +1593,8 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
         "payload": config.payload,
         "compression": config.compression,
     }
+    if not config.live:
+        result["payload_bytes"] = payload_bytes(config.payload, config.size)
     if latencies:
         result["latency_us"] = {
             "p50": percentile_us(latencies, 0.50),
@@ -1668,7 +1793,7 @@ def add_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     bench.add_argument("--pause", type=float, default=1.0)
     bench.add_argument("--metadata-size", type=int, default=0)
     bench.add_argument("--metadata-scope", choices=("call", "connection"), default="call")
-    bench.add_argument("--payload", choices=("repeat", "records"), default="repeat")
+    bench.add_argument("--payload", choices=PAYLOADS, default="repeat")
     bench.add_argument("--compression", choices=tuple(COMPRESSIONS), default="none")
     bench.add_argument("--dictionary")
     bench.add_argument("--validation", choices=tuple(VALIDATION_METHODS), default="none")
@@ -1688,7 +1813,9 @@ def check(args: argparse.Namespace) -> str | None:
         return f"--validation {args.validation} runs the validation scenarios only"
     if args.client_validation != "off" and args.scenario not in VALIDATION_SCENARIOS:
         return f"--client-validation {args.client_validation} runs the validation scenarios only"
-    if args.scenario in LIVE_SCENARIOS and args.payload != "repeat":
+    if (args.scenario in LIVE_SCENARIOS and args.payload != "repeat") or (
+        args.payload == "structured" and args.scenario not in STRUCTURED_SCENARIOS
+    ):
         return f"--payload {args.payload} does not run the {args.scenario} scenario"
     if args.size < 0:
         return "--size must not be negative"

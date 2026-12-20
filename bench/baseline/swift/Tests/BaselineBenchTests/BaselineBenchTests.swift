@@ -12,18 +12,87 @@ import Testing
     for size in [64, 256, 1024, 4096] {
         payload.size = size
         let message = payload.next()
-        #expect(message.utf8.count == size)
-        digest.update(data: Data(message.utf8))
+        #expect(message.text.utf8.count == size)
+        #expect(message.records.isEmpty)
+        digest.update(data: Data(message.text.utf8))
     }
     let hex = digest.finalize().map { String(format: "%02x", $0) }.joined()
     #expect(hex == "1414f2e3835a891eecc8579d6736157e456eee7f4f3547b5a326b48f625a8a98")
+}
+
+/// A record as a line of records text, written from the record's fields alone.
+func line(_ record: LogRecord) -> String {
+    #"{"ts":\#(record.ts),"service":"\#(record.service)","region":"\#(record.region)","#
+        + #""method":"\#(record.method)","route":"\#(record.route)","status":\#(record.status),"#
+        + #""latency_ms":\#(record.latencyMs),"trace":"\#(record.trace)","user":\#(record.user)}"# + "\n"
+}
+
+/// bench/payload.py's STRUCTURED_GOLDEN_SHA256: the structured messages of sizes 64, 256, 1024 and
+/// 4096 in order from worker 0's seed, each written as its records' lines followed by an empty
+/// line (bench/baseline/go/payload_test.go checks the same).
+@Test func structuredPayloadMatchesTheReference() {
+    var payload = StructuredPayload(worker: 0, size: 0)
+    var digest = SHA256()
+    for size in [64, 256, 1024, 4096] {
+        payload.size = size
+        let message = payload.next()
+        #expect(message.text.isEmpty)
+        digest.update(data: Data((message.records.map(line).joined() + "\n").utf8))
+    }
+    let hex = digest.finalize().map { String(format: "%02x", $0) }.joined()
+    #expect(hex == "5c1aa5815d5e53e98e6ded378e9e1f037f778077b83c116fa064b0d641c1bd6c")
+}
+
+@Test(arguments: [0, 1, 64, 256, 1024])
+func structuredMessagesHoldAsManyWholeRecordsAsFitAndAtLeastOne(_ size: Int) {
+    var payload = newPayload("structured", size: size, worker: 2)
+    for _ in 0..<20 {
+        let records = payload.next().records
+        let length = records.map { line($0).utf8.count }.reduce(0, +)
+        #expect(!records.isEmpty)
+        #expect(length <= size || records.count == 1)
+    }
+}
+
+/// The values every protobuf client reproduces: the mean encoded size of a request that carries
+/// only the payload.
+@Test func payloadBytesAreTheMeanEncodedSizeOfARequestThatCarriesOnlyThePayload() throws {
+    #expect(try payloadBytes("repeat", size: 64) == 66)
+    #expect(try payloadBytes("records", size: 1024) == 1027)
+    #expect(abs(try payloadBytes("structured", size: 64) - 96.93) < 0.005)
+    #expect(abs(try payloadBytes("structured", size: 1024) - 483.07) < 0.005)
+}
+
+@Test func aMessageChecksThatItsEchoHasTheSameBytesAndRecords() throws {
+    var payload = newPayload("structured", size: 1024, worker: 0)
+    let message = payload.next()
+    var echo = EchoResponse()
+    echo.records = message.records
+    try message.checkEcho(echo)
+    echo.records.removeLast()
+    #expect(throws: BenchFailure.self) { try message.checkEcho(echo) }
+    echo.records = message.records
+    echo.message = "x"
+    #expect(throws: BenchFailure.self) { try message.checkEcho(echo) }
+    var text = EchoResponse()
+    text.message = "xyz"
+    try BenchMessage(text: "abc").checkEcho(text)
+    #expect(throws: BenchFailure.self) { try BenchMessage(text: "ab").checkEcho(text) }
+}
+
+@Test func requestsCarryOnlyThePayloadAndTheCount() {
+    var payload = newPayload("structured", size: 1024, worker: 0)
+    let request = payload.next().echoRequest(count: 7)
+    #expect(request.message.isEmpty)
+    #expect(request.count == 7)
+    #expect(request.records.count > 1)
 }
 
 @Test func parsesFlagsAsTheGoBaselineTakesThem() throws {
     let config = try BenchConfig.parse([
         "--addr", "127.0.0.1:1", "-ca=ca.pem", "--tcp-addr", "ignored", "--scenario", "bidi",
         "--size=1024",
-        "--concurrency", "64", "--duration", "0.3", "--warmup", "0", "--payload", "records",
+        "--concurrency", "64", "--duration", "0.3", "--warmup", "0", "--payload", "structured",
         "--compression", "gzip",
         "--metadata-size", "100", "--slow-us", "40000", "--timeline-ms", "50",
     ])
@@ -36,6 +105,7 @@ import Testing
     #expect(config.duration == 0.3)
     #expect(config.messages == 100)
     #expect(config.compression == "gzip")
+    #expect(config.payload == "structured")
     #expect(config.slowMicros == 40000)
     #expect(config.timelineMillis == 50)
 }
@@ -49,7 +119,7 @@ import Testing
     ),
     (["--metadata-size", "8193"], "--metadata-size must be between 0 and 8192"),
     (["--duration", "0"], "--duration must be > 0"),
-    (["--payload", "random"], "--payload must be repeat or records"),
+    (["--payload", "random"], "--payload must be one of repeat, records, structured, not \"random\""),
     (["--frobnicate", "1"], "unknown flag --frobnicate"),
 ])
 func refusesWhatIsNotACell(_ flags: [String], _ message: String) {
@@ -101,10 +171,10 @@ func refusesWhatIsNotACell(_ flags: [String], _ message: String) {
         fields.map(\.0) == [
             "scenario", "transport", "size", "metadata_size", "concurrency", "duration_s", "ops", "msgs",
             "errors", "ops_per_sec", "msgs_per_sec", "bytes_per_sec", "latency_us", "wire_bytes_per_msg",
-            "payload",
-            "compression", "slow",
+            "payload_bytes", "payload", "compression", "slow",
         ])
     #expect(result["ops_per_sec"] == .double(1.5))
+    #expect(result["payload_bytes"] == .double(66))
     #expect(result["latency_us"]?["p50"] == .double(20))
     // No message in the wire sample: the window's count stands in.
     #expect(result["wire_bytes_per_msg"] == .double(100))

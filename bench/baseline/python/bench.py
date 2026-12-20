@@ -15,11 +15,11 @@ import stat
 import struct
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence, Sized
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from payload import WORKER_SEED, Records
+from payload import WORKER_SEED, Record, Records
 
 PROGRAM = "trevrpc-bench-baseline-python"
 # How long connecting, TLS handshake included, may take.
@@ -41,6 +41,10 @@ COMPRESSIONS = {"grpc": ("none", "gzip"), "connect": ("none", "gzip", "zstd")}
 # klauspost's fastest level; gzip keeps each library's default level.
 ZSTD_LEVEL = 1
 STARVED = "no operation completed inside the measured window"
+# The --payload values.
+PAYLOADS = ("repeat", "records", "structured")
+# How many messages the result's payload_bytes measures.
+PAYLOAD_SAMPLE_MESSAGES = 100
 # struct tcp_info's tcpi_bytes_acked and tcpi_bytes_received (Linux 4.1 and later).
 TCP_INFO_BYTES = 120
 TCP_INFO_SIZE = TCP_INFO_BYTES + 16
@@ -80,13 +84,13 @@ def parse_args(argv: Sequence[str]) -> Config:
     _ = add("--server-name", default="localhost", help="TLS server name")
     _ = add("--transport", default="grpc", choices=TRANSPORTS)
     _ = add("--scenario", required=True, choices=SCENARIOS)
-    _ = add("--size", type=int, default=64, help="EchoRequest.message length in bytes")
+    _ = add("--size", type=int, default=64, help="bytes of the message, or of the records' text")
     _ = add("--concurrency", type=int, default=1, help="number of workers")
     _ = add("--duration", type=float, default=5.0, help="measured seconds")
     _ = add("--warmup", type=float, default=1.0, help="warmup seconds")
     _ = add("--messages", type=int, default=100, help="messages per streaming call")
     _ = add("--metadata-size", type=int, default=0, help="bytes of the bench-pad entry per call")
-    _ = add("--payload", default="repeat", choices=("repeat", "records"))
+    _ = add("--payload", default="repeat", choices=PAYLOADS)
     _ = add("--compression", default="none", choices=("none", "gzip", "zstd"))
     _ = add("--slow-us", type=int, default=0, help="count operations slower than this as slow")
     _ = add("--timeline-ms", type=int, default=0, help="count messages in intervals of this")
@@ -131,8 +135,44 @@ def config_problem(config: Config) -> str | None:
     return None
 
 
+@dataclass(slots=True)
+class Message:
+    """The payload of one request: `text` for EchoRequest.message, which the repeat and records
+    payloads fill, and `records` for EchoRequest.records, which the structured one fills. The
+    transports build each library's messages from it."""
+
+    text: str = ""
+    records: list[Record] = field(default_factory=list[Record])
+
+    def records_as[R](self, record_type: Callable[..., R]) -> list[R]:
+        """The records as messages of `record_type`, a library's LogRecord."""
+        return [
+            record_type(
+                ts=r.ts,
+                service=r.service,
+                region=r.region,
+                method=r.method,
+                route=r.route,
+                status=r.status,
+                latency_ms=r.latency_ms,
+                trace=r.trace,
+                user=r.user,
+            )
+            for r in self.records
+        ]
+
+    def check_echo(self, response: Response) -> None:
+        """Raises BenchError unless `response` echoes the message: the same number of bytes of
+        message and of records."""
+        if len(response.message) != len(self.text) or len(response.records) != len(self.records):
+            raise BenchError(
+                f"response has {len(response.message)} bytes and {len(response.records)} records, "
+                f"want {len(self.text)} and {len(self.records)}"
+            )
+
+
 class Payload(Protocol):
-    def next(self) -> str: ...
+    def next(self) -> Message: ...
 
 
 @dataclass(frozen=True)
@@ -141,8 +181,8 @@ class RepeatPayload:
 
     message: str
 
-    def next(self) -> str:
-        return self.message
+    def next(self) -> Message:
+        return Message(self.message)
 
 
 @dataclass
@@ -152,14 +192,28 @@ class RecordsPayload:
     records: Records
     size: int
 
-    def next(self) -> str:
-        return self.records.message(self.size).decode("ascii")
+    def next(self) -> Message:
+        return Message(self.records.message(self.size).decode("ascii"))
+
+
+@dataclass
+class StructuredPayload:
+    """New log records as typed fields for every request: as many whole records as fit in `size`
+    bytes of records text, and at least one."""
+
+    records: Records
+    size: int
+
+    def next(self) -> Message:
+        return Message(records=self.records.structured(self.size))
 
 
 def new_payload(kind: str, size: int, worker: int) -> Payload:
     """The payload of worker number `worker`, from 0."""
     if kind == "records":
         return RecordsPayload(Records(WORKER_SEED + worker), size)
+    if kind == "structured":
+        return StructuredPayload(Records(WORKER_SEED + worker), size)
     return RepeatPayload("x" * size)
 
 
@@ -171,6 +225,9 @@ class Response(Protocol):
 
     @property
     def index(self) -> int: ...
+
+    @property
+    def records(self) -> Sized: ...
 
 
 class BidiCall(Protocol):
@@ -185,7 +242,11 @@ class Transport(Protocol):
     """The Echo API the scenario workers drive, over grpcio or connect-py. Every call carries the
     bench-pad request metadata when --metadata-size is set."""
 
-    def request(self, message: str, count: int = 0) -> object: ...
+    def request(self, message: Message, count: int = 0) -> object: ...
+
+    def encoded_size(self, request: object) -> int:
+        """The bytes of `request` on the wire, before any compression or framing."""
+        ...
 
     async def unary(self, request: object) -> Response: ...
 
@@ -356,9 +417,16 @@ class Operation(Protocol):
     async def close(self) -> None: ...
 
 
-def check_size(got: int, want: int) -> None:
-    if got != want:
-        raise BenchError(f"response message is {got} bytes, want {want}")
+def payload_bytes(transport: Transport, kind: str, size: int) -> float:
+    """The result's payload_bytes: the mean size, in the transport's library's encoding, of an
+    EchoRequest that carries only the payload, over the first PAYLOAD_SAMPLE_MESSAGES messages of
+    worker 0. It measures a payload of its own, outside the measured window."""
+    payload = new_payload(kind, size, 0)
+    total = sum(
+        transport.encoded_size(transport.request(payload.next()))
+        for _ in range(PAYLOAD_SAMPLE_MESSAGES)
+    )
+    return total / PAYLOAD_SAMPLE_MESSAGES
 
 
 @dataclass
@@ -372,7 +440,7 @@ class UnaryOperation:
     async def run(self, moments: Moments) -> int:
         message = self.payload.next()
         response = await self.transport.unary(self.transport.request(message))
-        check_size(len(response.message), len(message))
+        message.check_echo(response)
         return 1
 
     async def close(self) -> None:
@@ -394,7 +462,7 @@ class ServerStreamOperation:
         async for response in self.transport.server_stream(
             self.transport.request(message, self.messages)
         ):
-            check_size(len(response.message), len(message))
+            message.check_echo(response)
             received += 1
             moments.moved()
         if received != self.messages:
@@ -415,19 +483,24 @@ class ClientStreamOperation:
         pass
 
     async def run(self, moments: Moments) -> int:
-        sent = 0
+        sent = records = 0
 
         async def requests() -> AsyncIterator[object]:
-            nonlocal sent
+            nonlocal sent, records
             for _ in range(self.messages):
                 message = self.payload.next()
-                sent += len(message)
+                sent += len(message.text)
+                records += len(message.records)
                 yield self.transport.request(message)
                 # The library takes the next request once it has sent this one.
                 moments.moved()
 
         response = await self.transport.client_stream(requests())
-        check_size(len(response.message), sent)
+        if len(response.message) != sent or len(response.records) != records:
+            raise BenchError(
+                f"response has {len(response.message)} bytes and {len(response.records)} records, "
+                f"want {sent} and {records}"
+            )
         if response.index != self.messages:
             raise BenchError(f"server counted {response.index} requests, want {self.messages}")
         return self.messages
@@ -476,7 +549,7 @@ class BidiOperation:
             response = await self.call.receive()
             if response is None:
                 raise BenchError("bidi stream ended")
-            check_size(len(response.message), len(message))
+            message.check_echo(response)
             if response.index != self.next:
                 raise BenchError(f"echo index {response.index}, want {self.next}")
         except BaseException:
@@ -570,6 +643,7 @@ def summarize(
     results: list[WorkerResult],
     wire: tuple[int | None, int],
     start_unix_us: int,
+    request_bytes: float,
 ) -> dict[str, object]:
     """The JSON line of the run, from what the workers measured and the wire sample."""
     latencies = sorted(latency for result in results for latency in result.latencies)
@@ -607,6 +681,7 @@ def summarize(
     if wire_bytes is not None and wire_msgs > 0:
         line["wire_bytes_per_msg"] = wire_bytes / wire_msgs
     line["payload"] = config.payload
+    line["payload_bytes"] = request_bytes
     line["compression"] = config.compression
     if config.slow_us > 0:
         line["slow"] = sum(result.slow for result in results)
@@ -638,6 +713,7 @@ async def run_bench(
     transport = await dial(config)
     operations: list[Operation] = []
     try:
+        request_bytes = payload_bytes(transport, config.payload, config.size)
         for index in range(config.concurrency):
             payload = new_payload(config.payload, config.size, index)
             operations.append(new_operation(transport, config, payload))
@@ -680,7 +756,7 @@ async def run_bench(
         if counter is not None and counter.connections > 1:
             print(f"the workers used {counter.connections} connections", file=sys.stderr)
         start_unix_us = round((wall + config.warmup) * 1e6)
-        return summarize(config, results, sampler.sample(), start_unix_us)
+        return summarize(config, results, sampler.sample(), start_unix_us, request_bytes)
     finally:
         for operation in operations:
             with contextlib.suppress(Exception):

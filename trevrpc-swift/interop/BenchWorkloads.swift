@@ -167,19 +167,19 @@ func checkSize(_ message: String, _ got: String) throws(BenchError) {
     }
 }
 
-/// One unary call of a message from the payload, whose echo must be as long.
+/// One unary call of a message from the payload, whose echo must carry as many bytes and records.
 final class UnaryOperation: BenchOperation {
-    let call: (String) async throws -> String
+    let call: (BenchMessage) async throws -> EchoResponse
     var payload: any BenchPayload
 
-    init(payload: any BenchPayload, call: @escaping (String) async throws -> String) {
+    init(payload: any BenchPayload, call: @escaping (BenchMessage) async throws -> EchoResponse) {
         self.payload = payload
         self.call = call
     }
 
     func run(_ moments: inout Moments) async throws -> Int {
         let message = payload.next()
-        try checkSize(message, try await call(message))
+        try message.checkEcho(try await call(message))
         return 1
     }
 }
@@ -200,10 +200,10 @@ final class ServerStreamOperation: BenchOperation {
 
     func run(_ moments: inout Moments) async throws -> Int {
         let message = payload.next()
-        let call = echo.serverStream(request(message, count: UInt32(count)), options: options)
+        let call = echo.serverStream(message.echoRequest(count: UInt32(count)), options: options)
         var received = 0
         while let response = try await call.receive() {
-            try checkSize(message, response.message)
+            try message.checkEcho(response)
             received += 1
             moments.moved()
         }
@@ -215,12 +215,12 @@ final class ServerStreamOperation: BenchOperation {
 /// One client-streaming call of `count` requests, whose response covers them all.
 final class ClientStreamOperation<Request: SwiftProtobuf.Message>: BenchOperation {
     let start: () -> ClientStreamingCall<Request, EchoResponse>
-    let request: (String) -> Request
+    let request: (BenchMessage) -> Request
     var payload: any BenchPayload
     let count: Int
 
     init(
-        payload: any BenchPayload, count: Int, request: @escaping (String) -> Request,
+        payload: any BenchPayload, count: Int, request: @escaping (BenchMessage) -> Request,
         start: @escaping () -> ClientStreamingCall<Request, EchoResponse>
     ) {
         self.start = start
@@ -231,18 +231,19 @@ final class ClientStreamOperation<Request: SwiftProtobuf.Message>: BenchOperatio
 
     func run(_ moments: inout Moments) async throws -> Int {
         let call = start()
-        var sent = 0
+        var (sent, records) = (0, 0)
         for _ in 0..<count {
             let message = payload.next()
-            sent += message.utf8.count
+            sent += message.text.utf8.count
+            records += message.records.count
             try await call.send(request(message))
             moments.moved()
         }
         let response = try await call.closeAndReceive()
-        guard response.index == count, response.message.utf8.count == sent else {
+        guard response.index == count, response.message.utf8.count == sent, response.records.count == records else {
             throw BenchError(
                 description:
-                    "response covers \(response.index) messages and \(response.message.utf8.count) bytes, want \(count) and \(sent)"
+                    "response covers \(response.index) messages, \(response.message.utf8.count) bytes and \(response.records.count) records, want \(count), \(sent) and \(records)"
             )
         }
         return count
@@ -265,11 +266,11 @@ final class BidiOperation: BenchOperation {
         self.call = call
         let message = payload.next()
         do {
-            try await call.send(request(message))
+            try await call.send(message.echoRequest())
             guard let response = try await call.receive() else {
                 throw BenchError(description: "the stream ended before the echo")
             }
-            try checkSize(message, response.message)
+            try message.checkEcho(response)
         } catch {
             close()
             throw error
@@ -460,7 +461,7 @@ struct PacedWorkload: BenchWorkload {
                 if delay > 0 { await clock.sleep(delay) }
                 try Task.checkCancellation()
                 if log.state.withLock({ $0.receiverDone }) { break }
-                let message = request(pacedMessage(next, payload.next()), count: 1)
+                let message = request(pacedMessage(next, payload.next().text), count: 1)
                 let sequence = next
                 log.state.withLock { $0.sent[sequence] = clock.now() }
                 next += 1
@@ -515,7 +516,7 @@ struct BurstWorkload: BenchWorkload {
             moments.times.removeAll(keepingCapacity: true)
             var failed = false
             do {
-                try await burst(stream, index: sent, message: payload.next(), &moments)
+                try await burst(stream, index: sent, message: payload.next().text, &moments)
             } catch {
                 failed = true
             }
@@ -767,11 +768,11 @@ func validationOperation<Request: BenchRequestFields>(
     if config.scenario == "validation-unary" {
         let method = validationMethod(type, methods.unary, .unary)
         return UnaryOperation(payload: payload) { message in
-            try await channel.unary(method, benchRequest(type, message), options: options).message
+            try await channel.unary(method, benchRequest(type, message.text), options: options)
         }
     }
     let method = validationMethod(type, methods.clientStream, .clientStreaming)
-    return ClientStreamOperation(payload: payload, count: config.messages, request: { benchRequest(type, $0) }) {
+    return ClientStreamOperation(payload: payload, count: config.messages, request: { benchRequest(type, $0.text) }) {
         channel.clientStream(method, options: options)
     }
 }
@@ -798,8 +799,8 @@ func workload(
         let (echo, plain) = (clients.compressed, clients.echo)
         operation = UnaryOperation(payload: payload) { message in
             compressed
-                ? try await echo.unary(request(message), options: options).message
-                : try await plain.unary(request(message), options: options).message
+                ? try await echo.unary(message.echoRequest(), options: options)
+                : try await plain.unary(message.echoRequest(), options: options)
         }
     case "server-stream":
         operation = ServerStreamOperation(
@@ -807,7 +808,7 @@ func workload(
     case "client-stream":
         let (echo, plain) = (clients.compressed, clients.echo)
         operation = ClientStreamOperation(
-            payload: payload, count: config.messages, request: { request($0) },
+            payload: payload, count: config.messages, request: { $0.echoRequest() },
             start: { compressed ? echo.clientStream(options: options) : plain.clientStream(options: options) })
     case "bidi":
         let (echo, plain) = (clients.compressed, clients.echo)
@@ -817,11 +818,11 @@ func workload(
     case "unreliable-server-stream":
         var payload = payload
         operation = UnreliableServerStreamOperation(
-            client: clients.unreliable, options: options, message: payload.next(), count: config.messages)
+            client: clients.unreliable, options: options, message: payload.next().text, count: config.messages)
     case "unreliable-client-stream":
         var payload = payload
         operation = UnreliableClientStreamOperation(
-            client: clients.unreliable, options: options, message: payload.next(), count: config.messages)
+            client: clients.unreliable, options: options, message: payload.next().text, count: config.messages)
     case "paced", "unreliable-paced", "paced-bulk", "paced-background":
         let (unreliable, echo) = (clients.unreliable, clients.echo)
         let datagrams = config.scenario == "unreliable-paced"

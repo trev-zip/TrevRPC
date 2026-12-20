@@ -70,8 +70,8 @@ class ValidationCalls<Req : Any>(
         count: Int,
     ): Operation =
         when (scenario) {
-            "validation-unary" -> UnaryOperation(unary, request, message)
-            "validation-client-stream" -> ClientStreamOperation(clientStream, request, message, count)
+            "validation-unary" -> UnaryOperation(unary, fixedPayload(message)) { request }
+            "validation-client-stream" -> ClientStreamOperation(clientStream, fixedPayload(message), count) { request }
             else -> throw IllegalArgumentException("$scenario is not a validation scenario")
         }
 }
@@ -129,8 +129,9 @@ fun benchRequest(message: String): BenchRequest =
         .build()
 
 /**
- * One workload per worker for [config]'s scenario. The payload is `size` times the letter x, the
- * same in every request. A bidi, paced or burst-stream worker keeps its stream open across
+ * One workload per worker for [config]'s scenario. The repeat payload is `size` times the letter
+ * x, the same in every request; the structured payload is new log records in every request, from
+ * a generator of the worker's own. A bidi, paced or burst-stream worker keeps its stream open across
  * operations, under [scope]. The validation scenarios call what [validation] returns for the
  * payload.
  */
@@ -142,11 +143,20 @@ fun workloads(
     validation: ((String) -> ValidationCalls<*>)? = null,
 ): List<Workload> {
     val message = "x".repeat(config.size)
-    return List(config.concurrency) {
+    return List(config.concurrency) { worker ->
         when {
-            config.paced -> PacedWorkload(echo::bidi, message, (1e9 / config.rate).roundToLong(), clock)
-            config.burst -> BurstWorkload(echo::bidi, message, config.messages, (config.pauseSeconds * 1e9).roundToLong(), scope, clock)
-            else -> OperationLoop(operation(config, echo, message, scope, validation), clock)
+            config.paced -> {
+                PacedWorkload(echo::bidi, message, (1e9 / config.rate).roundToLong(), clock)
+            }
+
+            config.burst -> {
+                BurstWorkload(echo::bidi, message, config.messages, (config.pauseSeconds * 1e9).roundToLong(), scope, clock)
+            }
+
+            else -> {
+                val payload = newBenchPayload(config.payload, config.size, worker)
+                OperationLoop(operation(config, echo, payload, message, scope, validation), clock)
+            }
         }
     }
 }
@@ -154,25 +164,26 @@ fun workloads(
 private fun operation(
     config: BenchConfig,
     echo: EchoCalls,
+    payload: BenchPayload,
     message: String,
     scope: CoroutineScope,
     validation: ((String) -> ValidationCalls<*>)?,
 ): Operation =
     when (config.scenario) {
         "unary" -> {
-            UnaryOperation(echo::unary, echoRequest(message), message)
+            UnaryOperation(echo::unary, payload) { it.echoRequest() }
         }
 
         "server-stream" -> {
-            ServerStreamOperation(echo, message, config.messages)
+            ServerStreamOperation(echo, payload, config.messages)
         }
 
         "client-stream" -> {
-            ClientStreamOperation(echo::clientStream, echoRequest(message), message, config.messages)
+            ClientStreamOperation(echo::clientStream, payload, config.messages) { it.echoRequest() }
         }
 
         "bidi" -> {
-            BidiOperation(echo::bidi, message, scope)
+            BidiOperation(echo::bidi, payload, scope)
         }
 
         in VALIDATION_SCENARIOS -> {
@@ -196,39 +207,36 @@ fun echoRequest(
         .setCount(count)
         .build()
 
-private fun expectLength(
-    response: EchoResponse,
-    message: String,
-) {
-    if (response.message.length != message.length) {
-        throw BenchException("response has ${response.message.length} bytes, want ${message.length}")
-    }
-}
-
-/** A unary call sending [request], whose payload is [message], such as `Unary {message}`. */
+/**
+ * A unary call, such as `Unary {message}` or `Unary {records}`, sending the [request] of each
+ * message [payload] supplies, and checking that the response echoes it.
+ */
 class UnaryOperation<Req>(
     private val unary: suspend (Req) -> EchoResponse,
-    private val request: Req,
-    private val message: String,
+    private val payload: BenchPayload,
+    private val request: (BenchMessage) -> Req,
 ) : Operation {
     override suspend fun run(moments: Moments): Int {
-        expectLength(unary(request), message)
+        val message = payload.next()
+        message.checkEcho(unary(request(message)))
         return 1
     }
 }
 
-/** `ServerStream {message, count}`, reading every response, each of which moves when it arrives. */
+/**
+ * `ServerStream {message, count}` or `{records, count}`, reading every response, each of which
+ * moves when it arrives. Each call sends a new message from [payload].
+ */
 class ServerStreamOperation(
     private val echo: EchoCalls,
-    private val message: String,
+    private val payload: BenchPayload,
     private val count: Int,
 ) : Operation {
-    private val request = echoRequest(message, count)
-
     override suspend fun run(moments: Moments): Int {
+        val message = payload.next()
         var received = 0
-        echo.serverStream(request).collect { response ->
-            expectLength(response, message)
+        echo.serverStream(message.echoRequest(count)).collect { response ->
+            message.checkEcho(response)
             received++
             moments.moved()
         }
@@ -238,28 +246,39 @@ class ServerStreamOperation(
 }
 
 /**
- * A client-streaming call, such as `ClientStream`, sending [request], whose payload is [message],
- * [count] times, each of which moves when the call has taken it, then reading the response.
+ * A client-streaming call, such as `ClientStream`, sending [count] requests, the [request] of a
+ * new message from [payload] each, each of which moves when the call has taken it, then reading
+ * the response, which must hold every request's bytes of message and records.
  */
 class ClientStreamOperation<Req>(
     private val clientStream: suspend (Flow<Req>) -> EchoResponse,
-    private val request: Req,
-    private val message: String,
+    private val payload: BenchPayload,
     private val count: Int,
+    private val request: (BenchMessage) -> Req,
 ) : Operation {
     override suspend fun run(moments: Moments): Int {
+        var bytes = 0L
+        var records = 0L
         val requests =
             flow {
+                bytes = 0
+                records = 0
                 repeat(count) {
-                    emit(request)
+                    val message = payload.next()
+                    bytes += message.text.length
+                    records += message.records.size
+                    emit(request(message))
                     moments.moved()
                 }
             }
         val response = clientStream(requests)
-        val bytes = count.toLong() * message.length
-        if (response.index != count || response.message.length.toLong() != bytes) {
+        if (response.index != count ||
+            response.message.length.toLong() != bytes ||
+            response.recordsCount.toLong() != records
+        ) {
             throw BenchException(
-                "response covers ${response.index} messages and ${response.message.length} bytes, want $count and $bytes",
+                "response covers ${response.index} messages, ${response.message.length} bytes and " +
+                    "${response.recordsCount} records, want $count, $bytes and $records",
             )
         }
         return count
@@ -302,17 +321,17 @@ private class OpenBidi(
 /** One round trip on a `Bidi` stream that the worker keeps open, opened again after a failure. */
 class BidiOperation(
     private val bidi: (Flow<EchoRequest>) -> Flow<EchoResponse>,
-    private val message: String,
+    private val payload: BenchPayload,
     private val scope: CoroutineScope,
 ) : Operation {
-    private val request = echoRequest(message)
     private var call: OpenBidi? = null
 
     override suspend fun run(moments: Moments): Int {
         val open = call ?: OpenBidi(scope, bidi).also { call = it }
+        val message = payload.next()
         try {
-            open.requests.send(request)
-            expectLength(open.receive(), message)
+            open.requests.send(message.echoRequest())
+            message.checkEcho(open.receive())
         } catch (error: Throwable) {
             withContext(NonCancellable) { close() }
             throw error

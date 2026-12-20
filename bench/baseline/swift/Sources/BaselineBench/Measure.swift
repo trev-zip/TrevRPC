@@ -264,7 +264,7 @@ func percentile(_ sorted: [Duration], _ p: Double) -> Double {
 /// since the Unix epoch, for the timeline.
 func summarize(
     _ config: BenchConfig, _ results: [WorkerResult], wire: WireSample?, wallStart: Int64
-) throws(Starved) -> JSON {
+) throws -> JSON {
     var latencies: [Duration] = []
     var msgs: UInt64 = 0
     var errors: UInt64 = 0
@@ -319,6 +319,7 @@ func summarize(
             fields.append(("wire_bytes_per_msg", .double(Double(wire.bytes) / Double(wireMsgs))))
         }
     }
+    fields.append(("payload_bytes", .double(try payloadBytes(config.payload, size: config.size))))
     fields.append(("payload", .string(config.payload)))
     fields.append(("compression", .string(config.compression)))
     if config.slowMicros > 0 {

@@ -5,7 +5,9 @@
 /**
  * A client of the JSON API at baseUrl. unary(request, { signal, headers }) resolves with the
  * response; serverStream(request, { signal, headers }) yields each response of the
- * newline-delimited JSON body as it arrives.
+ * newline-delimited JSON body as it arrives. A request is a plain object and so is a response: the
+ * structured payload's records are an array of plain objects in both, stringified and parsed as a
+ * REST app does.
  */
 export function createJsonClient(baseUrl, fetchImpl = globalThis.fetch) {
   const post = async (path, request, { signal, headers }) => {

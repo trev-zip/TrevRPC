@@ -101,18 +101,8 @@ CLIENT_VALIDATION_CLIENTS = (
 )
 
 # The scenarios that run the structured payload: the four Echo calls, whose requests and responses
-# carry its records. The clients that have it so far; the others refuse it.
+# carry its records.
 STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
-STRUCTURED_CLIENTS = (
-    "go",
-    "rust",
-    "erlang",
-    "grpc-go",
-    "connect-go",
-    "grpc-rust",
-    "connect-rust",
-    "grpc-erlang",
-)
 
 # The clients that implement field compression, which the stream-zstd mode turns off: for every
 # other client it would be the stream mode again.
@@ -144,9 +134,9 @@ def refused(cell: Cell) -> bool:
     CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
     BASELINE_CLIENTS, each compressing only with its modes, only the clients of
     FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of FIRST_CALL_CLIENTS run the first-call
-    scenarios, only those of STRUCTURED_CLIENTS run the structured payload, and only in
-    STRUCTURED_SCENARIOS, and the Android client runs only ANDROID_SCENARIOS, over one
-    connection, with the repeat payload and without compression (see README.md)."""
+    scenarios, the structured payload runs only in STRUCTURED_SCENARIOS, and the Android client
+    runs only ANDROID_SCENARIOS, over one connection, with the repeat or structured payload and
+    without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
         return True
     if baseline(cell.client) is not None and (
@@ -158,14 +148,12 @@ def refused(cell: Cell) -> bool:
         return True
     if cell.scenario in FIRST_CALL_SCENARIOS and cell.client not in FIRST_CALL_CLIENTS:
         return True
-    if cell.payload == "structured" and (
-        cell.scenario not in STRUCTURED_SCENARIOS or cell.client not in STRUCTURED_CLIENTS
-    ):
+    if cell.payload == "structured" and cell.scenario not in STRUCTURED_SCENARIOS:
         return True
     if cell.client == "android":
         return (
             cell.scenario not in ANDROID_SCENARIOS
-            or cell.payload != "repeat"
+            or cell.payload == "records"
             or cell.compression != "none"
             or cell.connections != 1
         )

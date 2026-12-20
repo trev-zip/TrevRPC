@@ -9,7 +9,10 @@ struct UsageError: Error, CustomStringConvertible {
 /// The transports this client speaks: gRPC only, as connect-swift does not build on Linux (see
 /// README.md).
 let benchTransports = ["grpc"]
+/// Every scenario is an Echo call whose requests and responses carry the structured payload too.
 let benchScenarios = ["unary", "server-stream", "client-stream", "bidi"]
+/// The --payload values.
+let benchPayloads = ["repeat", "records", "structured"]
 /// The --compression modes grpc-swift has of bench/README.md's: it has gzip and deflate, but no
 /// zstd. Each compresses every message on its own.
 let benchCompressions = ["none", "gzip"]
@@ -49,7 +52,7 @@ struct BenchConfig: Sendable, Equatable {
                                                   [--transport grpc] --scenario unary|server-stream|client-stream|bidi
                                                   [--size BYTES] [--concurrency N] [--duration SECONDS]
                                                   [--warmup SECONDS] [--messages N] [--metadata-size BYTES]
-                                                  [--payload repeat|records] [--compression none|gzip]
+                                                  [--payload repeat|records|structured] [--compression none|gzip]
                                                   [--slow-us N] [--timeline-ms N] [--tcp-addr HOST:PORT]
         """
 
@@ -133,8 +136,8 @@ struct BenchConfig: Sendable, Equatable {
         }
         if duration <= 0 || warmup < 0 { return "--duration must be > 0 and --warmup >= 0" }
         if slowMicros < 0 || timelineMillis < 0 { return "--slow-us and --timeline-ms must be >= 0" }
-        if payload != "repeat" && payload != "records" {
-            return "--payload must be repeat or records, not \"\(payload)\""
+        if !benchPayloads.contains(payload) {
+            return "--payload must be one of \(benchPayloads.joined(separator: ", ")), not \"\(payload)\""
         }
         if !benchCompressions.contains(compression) {
             return "--compression must be one of \(benchCompressions.joined(separator: ", "))"

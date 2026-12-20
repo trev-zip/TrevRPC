@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
+import trevrpc.interop.v1.Interop.LogRecord
 import trevrpc.interop.v1.ValidationBenchOuterClass.BenchRequest
 import trevrpc.interop.v1.ValidationBenchOuterClass.CelBenchRequest
 import zip.trev.trevrpc.Code
@@ -29,7 +30,7 @@ import zip.trev.trevrpc.Status
 import zip.trev.trevrpc.TrevRpcException
 
 /** The test scheduler's virtual time, which `delay` advances. */
-private class VirtualClock(
+internal class VirtualClock(
     private val scheduler: TestCoroutineScheduler,
 ) : BenchClock {
     override fun nanoTime(): Long = scheduler.currentTime * 1_000_000
@@ -37,9 +38,9 @@ private class VirtualClock(
     override fun unixMicros(at: Long): Long = 1_790_000_000_000_000 + at / 1000
 }
 
-private fun TestScope.clock() = VirtualClock(testScheduler)
+internal fun TestScope.clock() = VirtualClock(testScheduler)
 
-private const val MS = 1_000_000L
+internal const val MS = 1_000_000L
 
 private fun echo(
     request: EchoRequest,
@@ -48,13 +49,14 @@ private fun echo(
     EchoResponse
         .newBuilder()
         .setMessage(request.message)
+        .addAllRecords(request.recordsList)
         .setIndex(index)
         .build()
 
 private fun unavailable() = TrevRpcException(Status(Code.UNAVAILABLE, "down"))
 
 /** An operation that takes the time of each of [durations] in turn, failing where it is negative. */
-private class Scripted(
+internal class Scripted(
     private val durations: List<Long>,
     private val messages: Int = 1,
 ) : Operation {
@@ -96,7 +98,7 @@ private class Streamed(
 }
 
 /** Echo calls that answer each request after [latency] milliseconds. */
-private open class FakeEcho(
+internal open class FakeEcho(
     private val latency: Long = 10,
 ) : EchoCalls {
     override suspend fun unary(request: EchoRequest): EchoResponse {
@@ -114,15 +116,18 @@ private open class FakeEcho(
 
     override suspend fun clientStream(requests: Flow<EchoRequest>): EchoResponse {
         val text = StringBuilder()
+        val records = mutableListOf<LogRecord>()
         var count = 0
         requests.collect {
             text.append(it.message)
+            records += it.recordsList
             count++
         }
         delay(latency)
         return EchoResponse
             .newBuilder()
             .setMessage(text.toString())
+            .addAllRecords(records)
             .setIndex(count)
             .build()
     }
@@ -333,7 +338,8 @@ class MeasureTest {
                     """"metadata_scope":"call","concurrency":2,"connections":1,"duration_s":0.1,""" +
                     """"ops":15,"msgs":15,"errors":0,"ops_per_sec":150.0,"msgs_per_sec":150.0,""" +
                     """"bytes_per_sec":153600.0,"latency_us":{"p50":10000.0,"p90":20000.0,""" +
-                    """"p99":20000.0,"p999":20000.0},"lost":0,"payload":"repeat","compression":"none",""" +
+                    """"p99":20000.0,"p999":20000.0},"payload_bytes":1027.0,"lost":0,""" +
+                    """"payload":"repeat","compression":"none",""" +
                     """"slow":5,"timeline":{"start_unix_us":1790000000050000,"bucket_ms":50,""" +
                     """"msgs":[7,8]}}""",
                 json,
@@ -490,7 +496,7 @@ class ScenariosTest {
                 }
             val error =
                 assertThrows<BenchException> {
-                    ServerStreamOperation(short, "x", 3).run(Moments(clock))
+                    ServerStreamOperation(short, fixedPayload("x"), 3).run(Moments(clock))
                 }
             assertEquals("received 2 responses, want 3", error.message)
         }
@@ -512,8 +518,8 @@ class ScenariosTest {
                         )
                 }
             for (operation in listOf(
-                ServerStreamOperation(echo, "x", 3),
-                ClientStreamOperation(echo::clientStream, echoRequest("x"), "x", 3),
+                ServerStreamOperation(echo, fixedPayload("x"), 3),
+                ClientStreamOperation(echo::clientStream, fixedPayload("x"), 3) { it.echoRequest() },
             )) {
                 val start = clock.nanoTime()
                 val moments = Moments(clock)
@@ -544,7 +550,7 @@ class ScenariosTest {
             }
             val moments = Moments(clock())
             coroutineScope {
-                val operation = BidiOperation(bidi, "xyz", this)
+                val operation = BidiOperation(bidi, fixedPayload("xyz"), this)
                 assertEquals(1, operation.run(moments))
                 assertEquals(1, operation.run(moments))
                 assertEquals(1, opened)

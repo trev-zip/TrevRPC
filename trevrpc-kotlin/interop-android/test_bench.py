@@ -82,6 +82,7 @@ class CellTest(unittest.TestCase):
         self.assertEqual("5", pairs["duration"])
         self.assertEqual("68000", pairs["slow-us"])
         self.assertEqual("1.0", pairs["pause"])
+        self.assertEqual("repeat", pairs["payload"])
         self.assertEqual(3 + 5 + bench.INSTRUMENTATION_SLACK, cell.timeout)
 
     def test_burst_stream_passes_its_pause_and_messages(self) -> None:
@@ -132,6 +133,42 @@ class CellTest(unittest.TestCase):
         self.assertEqual("on", arguments[arguments.index("client-validation") + 1])
         plain = bench.cell(bench.parse_args(bench_args("--scenario", "validation-unary")))
         self.assertEqual(("none", "off"), (plain.validation, plain.client_validation))
+
+    def test_runs_the_structured_payload_in_the_echo_scenarios(self) -> None:
+        for scenario in ("unary", "server-stream", "client-stream", "bidi"):
+            args = bench.parse_args(
+                bench_args("--scenario", scenario, "--payload", "structured", "--size", "1024")
+            )
+
+            cell = bench.cell(args)
+            arguments = cell.arguments()
+
+            self.assertEqual("structured", cell.payload, scenario)
+            self.assertEqual("structured", arguments[arguments.index("payload") + 1], scenario)
+            self.assertEqual("1024", arguments[arguments.index("size") + 1], scenario)
+
+    def test_refuses_the_structured_payload_where_requests_do_not_carry_it(self) -> None:
+        for scenario in ("paced", "burst-stream", "validation-unary", "validation-client-stream"):
+            with self.subTest(scenario=scenario), self.assertRaises(bench.Refused):
+                _ = bench.cell(
+                    bench.parse_args(bench_args("--scenario", scenario, "--payload", "structured"))
+                )
+
+    def test_main_refuses_the_records_payload_with_status_2(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = bench.main(bench_args("--payload", "records"))
+
+        self.assertEqual(2, status)
+        self.assertIn("--payload repeat or structured only", stderr.getvalue())
+
+    def test_main_refuses_the_structured_payload_in_paced_with_status_2(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = bench.main(bench_args("--scenario", "paced", "--payload", "structured"))
+
+        self.assertEqual(2, status)
+        self.assertIn("--payload structured in unary", stderr.getvalue())
 
     def test_refuses_cells_it_does_not_run(self) -> None:
         for extra in (

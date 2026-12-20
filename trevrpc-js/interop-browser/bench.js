@@ -1,12 +1,13 @@
 // The load benchmark's browser client: runs one scenario of bench/README.md over one lane for a
 // warmup and a measured window, and summarizes it as the native clients do. It only needs the web
 // platform, so the measuring also runs under Node tests.
+import { create, toBinary } from "@bufbuild/protobuf";
 import { createClient as createConnectClient } from "@connectrpc/connect";
 import { createConnectTransport, createGrpcWebTransport } from "@connectrpc/connect-web";
 
 import { CompressedEcho } from "../build/interop/gen/compressed_pb.js";
 import { CompressedEchoCodecs } from "../build/interop/gen/compressed_trevrpc.js";
-import { Echo } from "../build/interop/gen/interop_pb.js";
+import { Echo, EchoRequestSchema } from "../build/interop/gen/interop_pb.js";
 import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
 import { LiveBench } from "../build/interop/gen/live_bench_pb.js";
 import { LiveBenchCodecs } from "../build/interop/gen/live_bench_trevrpc.js";
@@ -44,12 +45,14 @@ const ErrorBackoffMs = 1;
  */
 const LiveDrainMs = 500;
 const PadKey = "bench-pad";
+/** How many messages payloadBytes measures. */
+const PayloadSampleMessages = 100;
 
 /**
  * Runs the benchmark that input describes: { transport (the lane), url, webSocketUrl, certHash,
  * scenario, size, metadataSize, concurrency, duration, warmup (seconds), messages, rate (the
  * frames per second of the live scenarios), pause (the seconds a burst scenario's worker leaves
- * its stream idle between bursts), payload, compression, dictionary (the trained
+ * its stream idle between bursts), payload (repeat, records or structured), compression, dictionary (the trained
  * dictionary in base64, for the modes that use it), slowUs and timelineMs (0 leaves the result's
  * slow count and timeline out), validation (the rule set of the validation scenarios, none,
  * standard or cel) and clientValidation ("on" checks each of their requests against the rules of
@@ -63,6 +66,13 @@ export async function runBench(
   { now = () => performance.now(), timeOrigin = performance.timeOrigin, onError = () => {} } = {},
 ) {
   const lane = BenchLanes[input.transport];
+  // The JSON lanes post the structured payload's records as JSON objects, whose keys differ from
+  // protobuf-es's in one field.
+  const json = lane.protocol === "json";
+  // Measured before the window, and left out of the live scenarios, whose frames carry no payload.
+  const payloadSize = LiveScenarios.includes(input.scenario)
+    ? undefined
+    : payloadBytes(input.payload, input.size, json);
   const abort = new AbortController();
   const target = lane.transport
     ? await trevrpcTarget(input, abort.signal)
@@ -100,14 +110,14 @@ export async function runBench(
           operations: Array.from({ length: input.concurrency }, (_, worker) =>
             target.operation(
               input.scenario,
-              newPayload(input.payload, input.size, worker),
+              newPayload(input.payload, input.size, worker, json),
               input.messages,
             ),
           ),
           ...(BurstScenarios.includes(input.scenario) && { pauseMs: input.pause * 1000 }),
         });
     clearTimeout(stop);
-    return summarize(input, measured);
+    return summarize(input, { ...measured, payloadBytes: payloadSize });
   } finally {
     abort.abort();
     target.close();
@@ -398,6 +408,7 @@ export async function measureLive({
  * keyframe_us, the percentiles of keyframes, the microseconds from when each was due to when it
  * arrived, or to the end of its call if it never did, if there are any; and keyframes and
  * keyframes_lost, how many keyframes were due in the window and how many of them never arrived.
+ * payloadBytes, if given, is the result's payload_bytes (see payloadBytes).
  */
 export function summarize(
   input,
@@ -412,6 +423,7 @@ export function summarize(
     lost = 0,
     keyframes = [],
     keyframesLost = 0,
+    payloadBytes: payloadSize,
   },
 ) {
   if (latencies.length === 0 && messages === 0) {
@@ -450,6 +462,7 @@ export function summarize(
     lost,
     payload: input.payload,
     compression: input.compression,
+    ...(payloadSize !== undefined && { payload_bytes: payloadSize }),
     ...(slow !== undefined && { slow }),
     ...(timeline !== undefined && { timeline }),
     ...(LiveScenarios.includes(input.scenario) && { rate: input.rate }),
@@ -481,8 +494,35 @@ function padValue(input) {
   return input.metadataSize > 0 ? "x".repeat(input.metadataSize) : undefined;
 }
 
-/** Echo's request around message. */
-const echoRequest = (message) => ({ message });
+/**
+ * The payload's mean request size, the result's payload_bytes: the mean encoded size of an
+ * EchoRequest that carries only the payload, message for the repeat and records payloads and
+ * records for the structured one, over the first PayloadSampleMessages messages of worker 0's
+ * payload, which this makes of its own. For the JSON lanes (json) it is the byte length of the JSON
+ * body they post; for the others the Protobuf encoding, which every Protobuf client reports alike.
+ */
+export function payloadBytes(kind, size, json) {
+  const payload = newPayload(kind, size, 0, json);
+  const encoder = new TextEncoder();
+  let total = 0;
+  for (let i = 0; i < PayloadSampleMessages; i++) {
+    const request = echoRequest(payload.next());
+    total += json
+      ? encoder.encode(JSON.stringify(request)).length
+      : toBinary(EchoRequestSchema, create(EchoRequestSchema, request)).length;
+  }
+  return total / PayloadSampleMessages;
+}
+
+/**
+ * Echo's request around a payload message: the repeat and records payloads' text is its message,
+ * and the structured payload's array its records.
+ */
+const echoRequest = (message) => (typeof message === "string" ? { message } : { records: message });
+
+/** The bytes of message a payload message carries, and the records. */
+const messageBytes = (message) => (typeof message === "string" ? message.length : 0);
+const messageRecords = (message) => (typeof message === "string" ? 0 : message.length);
 
 /**
  * The unary scenario's operation, made for a worker from its payload: it sends the request that
@@ -492,7 +532,7 @@ function unaryOperation(call, requestOf) {
   return (payload) =>
     once(async () => {
       const message = payload.next();
-      expectLength(await call(requestOf(message)), message);
+      expectEcho(await call(requestOf(message)), message);
       return 1;
     });
 }
@@ -507,12 +547,18 @@ function clientStreamOperation(open, requestOf) {
     once(async (moved) => {
       const call = await open();
       try {
+        let bytes = 0;
+        let records = 0;
         for (let i = 0; i < count; i++) {
-          await call.send(requestOf(payload.next()));
+          const message = payload.next();
+          bytes += messageBytes(message);
+          records += messageRecords(message);
+          await call.send(requestOf(message));
           moved();
         }
         const response = await call.closeAndRecv();
         expectCount(response.index, count);
+        expectEchoOf(response, bytes, records);
         return count;
       } catch (error) {
         // A request that the client's validator rejects leaves the call open.
@@ -533,10 +579,10 @@ export function echoOperations(echo, options) {
     "server-stream": (payload, count) =>
       once(async (moved) => {
         const message = payload.next();
-        const stream = await echo.serverStream({ message, count }, options);
+        const stream = await echo.serverStream({ ...echoRequest(message), count }, options);
         let received = 0;
         for await (const response of stream) {
-          expectLength(response, message);
+          expectEcho(response, message);
           received++;
           moved();
         }
@@ -550,12 +596,12 @@ export function echoOperations(echo, options) {
           try {
             const call = await stream.open();
             const message = payload.next();
-            await call.send({ message });
+            await call.send(echoRequest(message));
             const response = await call.recv();
             if (response === undefined) {
               throw new Error("the stream ended");
             }
-            expectLength(response, message);
+            expectEcho(response, message);
             return 1;
           } catch (error) {
             stream.close();
@@ -776,28 +822,40 @@ async function fetchTarget(input, lane, signal) {
   performance.clearResourceTimings();
   performance.setResourceTimingBufferSize(0);
 
-  const operations = {
+  const operations = fetchOperations(client, options);
+  return {
+    operation: (scenario, payload, count) => operations[scenario](payload, count),
+    close: () => {},
+  };
+}
+
+/**
+ * The scenarios' operations on a fetch client of Echo (connect-web, gRPC-Web or JSON), made as
+ * echoOperations' are: only unary and server-stream, which fetch can call. options go to every
+ * call.
+ */
+export function fetchOperations(client, options) {
+  return {
     unary: (payload) =>
       once(async () => {
         const message = payload.next();
-        expectLength(await client.unary({ message }, options), message);
+        expectEcho(await client.unary(echoRequest(message), options), message);
         return 1;
       }),
     "server-stream": (payload, count) =>
       once(async (moved) => {
         const message = payload.next();
         let received = 0;
-        for await (const response of client.serverStream({ message, count }, options)) {
-          expectLength(response, message);
+        for await (const response of client.serverStream(
+          { ...echoRequest(message), count },
+          options,
+        )) {
+          expectEcho(response, message);
           received++;
           moved();
         }
         return expectCount(received, count);
       }),
-  };
-  return {
-    operation: (scenario, payload, count) => operations[scenario](payload, count),
-    close: () => {},
   };
 }
 
@@ -841,6 +899,24 @@ function once(run) {
 function expectLength(response, message) {
   if (response.message.length !== message.length) {
     throw new Error(`response has ${response.message.length} bytes, want ${message.length}`);
+  }
+}
+
+/**
+ * Throws unless response echoes a payload message: the same number of bytes of message and of
+ * records. A JSON response leaves its records out when it has none.
+ */
+function expectEcho(response, message) {
+  expectEchoOf(response, messageBytes(message), messageRecords(message));
+}
+
+/** Throws unless response has bytes bytes of message and records records. */
+function expectEchoOf(response, bytes, records) {
+  const received = response.records?.length ?? 0;
+  if (response.message.length !== bytes || received !== records) {
+    throw new Error(
+      `response has ${response.message.length} bytes and ${received} records, want ${bytes} and ${records}`,
+    );
   }
 }
 

@@ -126,6 +126,43 @@ func frame(_ index: UInt64, due: Int64, size: Int) -> Frame {
     }
 }
 
+@Suite(.timeLimit(.minutes(1))) struct StructuredOperationTests {
+    @Test func aBidiRoundTripSendsTheRecordsAndChecksTheEchoHasThemAll() async throws {
+        let calls = Calls { _ in FakeBidi.echo() }
+        let operation = BidiOperation(payload: StructuredPayload(worker: 0, size: 1024)) { calls.next() }
+        var moments = Moments(now: { 0 })
+        #expect(try await operation.run(&moments) == 1)
+        #expect(try await operation.run(&moments) == 1)
+        #expect(calls.all.count == 1)
+        #expect(calls.all[0].requests == 2)
+    }
+
+    @Test func anEchoWithFewerRecordsFailsTheRoundTrip() async {
+        let calls = Calls { _ in
+            FakeBidi { request, _ in ([response("", records: Array(request.records.dropLast()))], false) }
+        }
+        let operation = BidiOperation(payload: StructuredPayload(worker: 0, size: 1024)) { calls.next() }
+        var moments = Moments(now: { 0 })
+        await #expect(throws: BenchError.self) { try await operation.run(&moments) }
+        #expect(calls.all[0].inbox.isCancelled)
+    }
+
+    @Test func aUnaryCallChecksTheRecordsOfItsEcho() async throws {
+        var moments = Moments(now: { 0 })
+        let sent = Mutex<[EchoRequest]>([])
+        let echoing = UnaryOperation(payload: StructuredPayload(worker: 0, size: 1024)) { message in
+            let request = message.echoRequest()
+            sent.withLock { $0.append(request) }
+            return response(request.message, records: request.records)
+        }
+        #expect(try await echoing.run(&moments) == 1)
+        #expect(sent.withLock { $0[0].records.count } > 1)
+        #expect(sent.withLock { $0[0].message.isEmpty })
+        let dropping = UnaryOperation(payload: StructuredPayload(worker: 0, size: 1024)) { _ in response("") }
+        await #expect(throws: BenchError.self) { try await dropping.run(&moments) }
+    }
+}
+
 @Suite(.timeLimit(.minutes(1))) struct PacedTests {
     /// Virtual time that waits, before it moves, for the receiver to take every echo so far.
     func clock(_ calls: Calls<FakeBidi>) -> FakeClock {

@@ -5,7 +5,8 @@
 //   trevrpc-interop-browser bench --browser chromium|firefox --transport <lane> --url <url>
 //       [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]
 //       [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]
-//       [--rate N] [--pause S] [--payload repeat|records] [--compression MODE] [--dictionary <file>]
+//       [--rate N] [--pause S] [--payload repeat|records|structured] [--compression MODE]
+//       [--dictionary <file>]
 //       [--slow-us N] [--timeline-ms N] [--validation none|standard|cel]
 //       [--client-validation off|on]
 //
@@ -23,6 +24,13 @@
 // --size (so --size is at most 1 MiB) a second, a group of pictures being --rate rounded frames,
 // and count a frame once it and the frames it depends on have arrived; their result also has
 // keyframe_us (bench/README.md, "Video frames").
+//
+// --payload structured sends the records payload's log records as typed fields (bench/README.md,
+// "Structured") in EchoRequest.records, in the four Echo scenarios: protobuf messages on the
+// TrevRPC, connect-web and gRPC-Web lanes, and an array of plain objects in the JSON body on the
+// JSON lanes, which they stringify and parse as a REST app does. The result's payload_bytes is the
+// mean size of a request that carries only the payload: its Protobuf encoding, or on the JSON lanes
+// the byte length of the JSON body the page posts.
 //
 // The burst-stream scenario runs over the TrevRPC lanes with no compression: each worker keeps one
 // Echo.Bidi stream open and, after each burst of --messages echoes, leaves it idle for --pause
@@ -49,6 +57,7 @@ import {
   LiveMaxSize,
   LiveScenarios,
   Payloads,
+  StructuredScenarios,
   ValidationRuleSets,
   ValidationScenarios,
   VideoScenarios,
@@ -67,7 +76,8 @@ export const BenchUsage =
   "usage: trevrpc-interop-browser bench --browser chromium|firefox --transport <lane> --url <url>" +
   " [--ws-url <url>] [--cert-hash <hex>] [--cert <pem>] [--scenario S] [--size N]" +
   " [--metadata-size N] [--concurrency N] [--duration S] [--warmup S] [--messages N]" +
-  " [--rate N] [--pause S] [--payload repeat|records] [--compression MODE] [--dictionary <file>]" +
+  " [--rate N] [--pause S] [--payload repeat|records|structured] [--compression MODE]" +
+  " [--dictionary <file>]" +
   " [--slow-us N] [--timeline-ms N] [--validation none|standard|cel]" +
   " [--client-validation off|on]";
 const BenchBundle = new URL("../build/interop/bench.js", import.meta.url);
@@ -153,6 +163,9 @@ export async function parseBenchArguments(args) {
   }
   if (LiveScenarios.includes(values.scenario) && values.payload !== "repeat") {
     throw new UsageError(`the ${values.scenario} scenario runs --payload repeat only`);
+  }
+  if (values.payload === "structured" && !StructuredScenarios.includes(values.scenario)) {
+    throw new UsageError(`--payload structured runs ${StructuredScenarios.join(", ")}`);
   }
   const size = integer(values, "size", 0);
   if (VideoScenarios.includes(values.scenario) && size * KeyframeScale > LiveMaxSize) {

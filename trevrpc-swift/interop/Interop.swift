@@ -19,6 +19,7 @@ import TrevRPCProtoValidate
 import TrevRPCQMux
 
 typealias EchoRequest = Trevrpc_Interop_V1_EchoRequest
+typealias LogRecord = Trevrpc_Interop_V1_LogRecord
 typealias EchoResponse = Trevrpc_Interop_V1_EchoResponse
 typealias EchoClient = Trevrpc_Interop_V1_EchoClient
 typealias ValidatedRequest = Trevrpc_Interop_V1_ValidatedRequest

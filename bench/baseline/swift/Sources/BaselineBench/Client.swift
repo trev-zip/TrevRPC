@@ -178,23 +178,10 @@ func makeWorker(
     }
 }
 
-func checkSize(_ got: Int, _ want: Int) throws {
-    guard got == want else {
-        throw BenchFailure(description: "response message is \(got) bytes, want \(want)")
-    }
-}
-
-func request(_ message: String, count: Int = 0) -> EchoRequest {
-    var request = EchoRequest()
-    request.message = message
-    request.count = UInt32(count)
-    return request
-}
-
 // The workers are classes that one task uses at a time, and that the closures of their own calls
 // use while that task waits for the call, hence @unchecked Sendable.
 
-/// One unary call of a message from the payload, whose echo must be as long.
+/// One unary call of a message from the payload, whose echo must carry as many bytes and records.
 final class UnaryWorker: BenchWorker, @unchecked Sendable {
     let echo: EchoClient
     let metadata: Metadata
@@ -207,9 +194,9 @@ final class UnaryWorker: BenchWorker, @unchecked Sendable {
     }
 
     func run(_ moments: Moments) async throws -> Int {
-        let req = request(payload.next())
-        let response = try await echo.unary(req, metadata: metadata)
-        try checkSize(response.message.utf8.count, req.message.utf8.count)
+        let message = payload.next()
+        let response = try await echo.unary(message.echoRequest(), metadata: metadata)
+        try message.checkEcho(response)
         return 1
     }
 
@@ -231,12 +218,12 @@ final class ServerStreamWorker: BenchWorker, @unchecked Sendable {
     }
 
     func run(_ moments: Moments) async throws -> Int {
-        let req = request(payload.next(), count: messages)
-        let size = req.message.utf8.count
-        let received = try await echo.serverStream(req, metadata: metadata) { response in
+        let message = payload.next()
+        let received = try await echo.serverStream(message.echoRequest(count: messages), metadata: metadata) {
+            response in
             var received = 0
-            for try await message in response.messages {
-                try checkSize(message.message.utf8.count, size)
+            for try await echoed in response.messages {
+                try message.checkEcho(echoed)
                 received += 1
                 moments.moved()
             }
@@ -257,8 +244,9 @@ final class ClientStreamWorker: BenchWorker, @unchecked Sendable {
     let metadata: Metadata
     var payload: any BenchPayload
     let messages: Int
-    /// The bytes of the running call's requests.
+    /// The bytes of message and the records of the running call's requests.
     private var sent = 0
+    private var records = 0
 
     init(echo: EchoClient, metadata: Metadata, payload: any BenchPayload, messages: Int) {
         self.echo = echo
@@ -268,16 +256,22 @@ final class ClientStreamWorker: BenchWorker, @unchecked Sendable {
     }
 
     func run(_ moments: Moments) async throws -> Int {
-        sent = 0
+        (sent, records) = (0, 0)
         let response = try await echo.clientStream(metadata: metadata) { writer in
             for _ in 0..<self.messages {
-                let req = request(self.payload.next())
-                self.sent += req.message.utf8.count
-                try await writer.write(req)
+                let message = self.payload.next()
+                self.sent += message.text.utf8.count
+                self.records += message.records.count
+                try await writer.write(message.echoRequest())
                 moments.moved()
             }
         }
-        try checkSize(response.message.utf8.count, sent)
+        guard response.message.utf8.count == sent, response.records.count == records else {
+            throw BenchFailure(
+                description:
+                    "response has \(response.message.utf8.count) bytes and \(response.records.count) records, want \(sent) and \(records)"
+            )
+        }
         guard response.index == messages else {
             throw BenchFailure(description: "server counted \(response.index) requests, want \(messages)")
         }
@@ -372,11 +366,11 @@ final class BidiWorker: BenchWorker, @unchecked Sendable {
     func run(_ moments: Moments) async throws -> Int {
         if stream == nil { open() }
         guard let stream else { return 0 }
-        let req = request(payload.next())
+        let message = payload.next()
         do {
-            try stream.send(req)
+            try stream.send(message.echoRequest())
             let response = try await stream.receive()
-            try checkSize(response.message.utf8.count, req.message.utf8.count)
+            try message.checkEcho(response)
             guard response.index == next else {
                 throw BenchFailure(description: "echo index \(response.index), want \(next)")
             }

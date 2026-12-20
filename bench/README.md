@@ -619,9 +619,11 @@ result line. Its lanes, as the `transport` column names them:
   `response.json()`, and the server is a `net/http` handler with
   `encoding/json`. `server-stream` answers with newline-delimited JSON, one
   line per message, which the page parses as the body arrives. The message is a
-  JSON string, so the `records` payload's quotes are escaped on the wire. Browsers run no
+  JSON string, so the `records` payload's quotes are escaped on the wire, and the
+  `structured` payload's records are an array of objects with the keys of a
+  `records` line, which the server decodes into Go structs. Browsers run no
   datagram or paced cells, and send metadata per call only.
-- Both payloads run on every lane. Only the TrevRPC lanes compress, in the
+- Every payload runs on every lane. Only the TrevRPC lanes compress, in the
   `dictionary`, `stream` and `stream-dictionary` [modes](#compression) as the
   native clients do (with `--dictionary`), with the zstd codec trevrpc-js runs
   as WebAssembly on the page's thread.
@@ -693,7 +695,8 @@ for the whole run.
   which must be the host of the address, or on an emulator the runner boots
   (see [Android emulator](#android-emulator)). It runs `unary`, `server-stream`,
   `client-stream`, `bidi`, `paced`, `burst-stream`, `validation-unary` and
-  `validation-client-stream` over one connection with the `repeat` payload and no compression,
+  `validation-client-stream` over one connection with the `repeat` payload, or the four Echo
+  scenarios with the `structured` one, and no compression,
   refuses other cells with exit status 2, and reports no `wire_B/msg`.
 - `--size` (default 64) is the length of `EchoRequest.message` in bytes, or for
   `structured` how much records text its records fit in.
@@ -774,8 +777,7 @@ for the whole run.
   is `size` times the letter `x` in `EchoRequest.message`, the same in every request; `records` is a
   new [records](#payload) message there for every request; `structured` is new
   [structured](#structured) records in `EchoRequest.records` for every request, in
-  `unary`, `server-stream`, `client-stream` and `bidi` only. The Go, Rust and Erlang clients and
-  baselines run `structured` so far; `run.py` skips it for the others.
+  `unary`, `server-stream`, `client-stream` and `bidi` only.
 - `--compression` (default `none`) is one of the [compression modes](#compression)
   the client's transport has; a client exits non-zero for a mode, or a mode and
   scenario, it does not run. The TrevRPC clients run `dictionary` and
@@ -919,7 +921,8 @@ non-zero if it could not connect or measure:
   and for `structured` what its whole records come to in the client's codec:
   in Protobuf, about half of `size` (483 bytes at 1024), since a field is a
   number rather than a quoted key. Every Protobuf client reports the same
-  value for the same payload and size. The live scenarios, whose frames carry
+  value for the same payload and size; the browsers' JSON lanes report the
+  size of the JSON body they post. The live scenarios, whose frames carry
   no payload, omit it, and the summary shows it as `payload_B`.
 - `errors` counts failed operations. Workers carry on after an error.
 - `lost` counts messages sent but not delivered, for the `unreliable-*` and

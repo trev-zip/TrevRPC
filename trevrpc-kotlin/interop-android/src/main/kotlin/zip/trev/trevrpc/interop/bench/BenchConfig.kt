@@ -17,8 +17,8 @@ val BENCH_TRANSPORTS = listOf("http3", "http2")
  * One benchmark cell, from the instrumentation arguments the host's `trevrpc-bench-android` passes
  * (`am instrument -e NAME VALUE`), named as the client contract's flags are without their dashes:
  * `scenario`, `transport`, `size`, `concurrency`, `messages`, `rate`, `pause`, `duration`, `warmup`,
- * `metadata-size`, `metadata-scope`, `slow-us`, `timeline-ms`, `validation` and `client-validation`
- * (`on` or `off`).
+ * `metadata-size`, `metadata-scope`, `payload` (`repeat` or `structured`), `slow-us`,
+ * `timeline-ms`, `validation` and `client-validation` (`on` or `off`).
  */
 data class BenchConfig(
     val scenario: String,
@@ -35,6 +35,8 @@ data class BenchConfig(
     val metadataSize: Int = 0,
     /** Where the `bench-pad` entry goes: `call` or `connection`. */
     val metadataScope: String = "call",
+    /** What each request carries: `repeat` or `structured`, the latter in [STRUCTURED_SCENARIOS] only. */
+    val payload: String = "repeat",
     /** With a positive value, the result counts the operations that took longer. */
     val slowMicros: Long = 0,
     /** With a positive value, the result has a timeline of intervals this long. */
@@ -56,6 +58,10 @@ data class BenchConfig(
         require(warmupSeconds >= 0 && warmupSeconds.isFinite()) { "warmup must not be negative" }
         require(metadataSize in 0..MAX_METADATA_SIZE) { "metadata-size must be between 0 and $MAX_METADATA_SIZE" }
         require(metadataScope in listOf("call", "connection")) { "metadata-scope must be call or connection" }
+        require(payload in BENCH_PAYLOADS) { "payload must be one of ${BENCH_PAYLOADS.joinToString()}, not $payload" }
+        require(payload == "repeat" || scenario in STRUCTURED_SCENARIOS) {
+            "payload $payload runs the ${STRUCTURED_SCENARIOS.joinToString()} scenarios only, not $scenario"
+        }
         require(slowMicros >= 0) { "slow-us must not be negative" }
         require(timelineMillis >= 0) { "timeline-ms must not be negative" }
         require(validation in BENCH_VALIDATIONS) { "validation must be one of ${BENCH_VALIDATIONS.joinToString()}, not $validation" }
@@ -107,6 +113,7 @@ data class BenchConfig(
                 warmupSeconds = value("warmup", String::toDoubleOrNull) ?: defaults.warmupSeconds,
                 metadataSize = value("metadata-size", String::toIntOrNull) ?: defaults.metadataSize,
                 metadataScope = argument("metadata-scope") ?: defaults.metadataScope,
+                payload = argument("payload") ?: defaults.payload,
                 slowMicros = value("slow-us", String::toLongOrNull) ?: defaults.slowMicros,
                 timelineMillis = value("timeline-ms", String::toIntOrNull) ?: defaults.timelineMillis,
                 validation = argument("validation") ?: defaults.validation,

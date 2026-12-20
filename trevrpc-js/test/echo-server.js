@@ -382,12 +382,17 @@ async function echoUnary(stream, request, message, done) {
     return;
   }
   const suffix = text.decode(request.metadata["interop-suffix"] ?? new Uint8Array());
-  await stream.writeMessage(EchoResponseSchema, { message: message.message + suffix, index: 0 });
+  await stream.writeMessage(EchoResponseSchema, {
+    message: message.message + suffix,
+    index: 0,
+    records: message.records,
+  });
   await done();
 }
 
 async function clientStream(stream, done) {
   let message = "";
+  const records = [];
   let count = 0;
   for (let request; (request = await stream.readMessage(EchoRequestSchema)) !== null; count += 1) {
     if (request.failCode !== 0) {
@@ -395,14 +400,19 @@ async function clientStream(stream, done) {
       return;
     }
     message += request.message;
+    records.push(...request.records);
   }
-  await stream.writeMessage(EchoResponseSchema, { message, index: count });
+  await stream.writeMessage(EchoResponseSchema, { message, index: count, records });
   await done();
 }
 
 async function serverStream(stream, request, done) {
   for (let index = 0; index < request.count; index += 1) {
-    await stream.writeMessage(EchoResponseSchema, { message: request.message, index });
+    await stream.writeMessage(EchoResponseSchema, {
+      message: request.message,
+      index,
+      records: request.records,
+    });
   }
   await done(request.failCode, request.failMessage);
 }
@@ -491,7 +501,11 @@ async function bidi(stream, done) {
       return;
     }
     for (let i = 0; i < echoes(request); i += 1) {
-      await stream.writeMessage(EchoResponseSchema, { message: request.message, index });
+      await stream.writeMessage(EchoResponseSchema, {
+        message: request.message,
+        index,
+        records: request.records,
+      });
     }
   }
   await done();

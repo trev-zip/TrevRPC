@@ -82,14 +82,22 @@ in
         bench --scenario "$scenario" --concurrency 4 --messages 10
         jq -e --arg scenario "$scenario" '.scenario == $scenario and .transport == "grpc"
           and .errors == 0 and .ops > 0 and .msgs >= .ops and .wire_bytes_per_msg > 0
-          and .latency_us.p50 > 0 and .payload == "repeat" and .compression == "none"' result.json
+          and .latency_us.p50 > 0 and .payload == "repeat" and .payload_bytes == 66
+          and .compression == "none"' result.json
+
+        # The structured payload, whose echoes the client checks to the record: 1024 bytes of
+        # records text make a request of about 483 bytes.
+        bench --scenario "$scenario" --concurrency 4 --messages 10 --size 1024 --payload structured
+        jq -e --arg scenario "$scenario" '.scenario == $scenario and .errors == 0 and .ops > 0
+          and .msgs >= .ops and .payload == "structured" and .payload_bytes > 400
+          and .payload_bytes < 600' result.json
       done
 
       bench --scenario bidi --concurrency 4 --size 1024 --payload records --compression gzip \
         --metadata-size 100 --slow-us 1000000 --timeline-ms 100
       jq -e '.errors == 0 and .ops > 0 and .compression == "gzip" and .metadata_size == 100
         and .slow == 0 and .timeline.bucket_ms == 100 and (.timeline.msgs | length) == 5
-        and .wire_bytes_per_msg < 1500' result.json
+        and .payload == "records" and .payload_bytes == 1027 and .wire_bytes_per_msg < 1500' result.json
 
       exec 3>&-
       wait

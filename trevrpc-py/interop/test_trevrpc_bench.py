@@ -19,7 +19,7 @@ from unittest import mock
 import trevrpc
 import trevrpc_bench
 from gen.early_data_trevrpc import EARLY_DATA_ECHO_UNARY
-from gen.interop_pb import EchoRequest, EchoResponse
+from gen.interop_pb import EchoRequest, EchoResponse, LogRecord
 from gen.interop_trevrpc import ECHO_UNARY
 from gen.live_bench_pb import Frame, LiveRequest, LiveShed
 from gen.validation_bench_pb import BenchRequest, CelBenchRequest, StandardBenchRequest
@@ -31,11 +31,13 @@ from trevrpc_bench import (
     Config,
     FirstCallOperation,
     LiveCall,
+    Message,
     Moments,
     OperationLoop,
     RecordsPayload,
     RepeatPayload,
     SessionStore,
+    StructuredPayload,
     WireSampler,
     Worker,
     decodable,
@@ -47,8 +49,10 @@ from trevrpc_bench import (
     measure_live,
     paced_message,
     paced_sequence,
+    payload_bytes,
     percentile_us,
     ran_from_early_data,
+    record_line,
     staleness_samples,
     summarize,
 )
@@ -56,6 +60,9 @@ from trevrpc_bench import (
 # bench/payload.py's GOLDEN_SHA256: the SHA-256 of the messages of sizes 64, 256, 1024 and 4096,
 # in that order, from the seed of worker 0.
 GOLDEN_SHA256 = "1414f2e3835a891eecc8579d6736157e456eee7f4f3547b5a326b48f625a8a98"
+# bench/payload.py's STRUCTURED_GOLDEN_SHA256: the SHA-256 of the structured messages of the same
+# sizes from the same seed, each written as its records' lines and an empty line.
+STRUCTURED_GOLDEN_SHA256 = "5c1aa5815d5e53e98e6ded378e9e1f037f778077b83c116fa064b0d641c1bd6c"
 
 
 FIRST_CALL_SCENARIO_NAMES = ("first-call", "first-call-resumed", "first-call-early")
@@ -88,24 +95,114 @@ def config(**fields: object) -> Config:
     return Config(**values)  # pyrefly: ignore[bad-argument-type]
 
 
+def line_of(record: LogRecord) -> str:
+    """The line of records text that a LogRecord is the typed fields of."""
+    return record_line(
+        record.ts,
+        record.service,
+        record.region,
+        record.method,
+        record.route,
+        record.status,
+        record.latency_ms,
+        record.trace,
+        record.user,
+    )
+
+
 class PayloadTest(unittest.TestCase):
     def test_records_match_the_golden_digest(self) -> None:
         payload = RecordsPayload(trevrpc_bench.RECORDS_WORKER_SEED, 0)
         digest = hashlib.sha256()
         for size in (64, 256, 1024, 4096):
             payload.size = size
-            digest.update(payload.next().encode("ascii"))
+            digest.update(payload.next().text.encode("ascii"))
         self.assertEqual(GOLDEN_SHA256, digest.hexdigest())
+
+    def test_structured_matches_the_golden_digest(self) -> None:
+        payload = StructuredPayload(trevrpc_bench.RECORDS_WORKER_SEED, 0)
+        digest = hashlib.sha256()
+        for size in (64, 256, 1024, 4096):
+            payload.size = size
+            for record in payload.next().records:
+                digest.update(line_of(record).encode("ascii"))
+            digest.update(b"\n")
+        self.assertEqual(STRUCTURED_GOLDEN_SHA256, digest.hexdigest())
 
     def test_each_worker_has_its_own_records(self) -> None:
         first = trevrpc_bench.new_payload("records", 256, 0).next()
         second = trevrpc_bench.new_payload("records", 256, 1).next()
-        self.assertEqual(256, len(first))
-        self.assertNotEqual(first, second)
+        self.assertEqual(256, len(first.text))
+        self.assertNotEqual(first.text, second.text)
+        first = trevrpc_bench.new_payload("structured", 256, 0).next()
+        second = trevrpc_bench.new_payload("structured", 256, 1).next()
+        self.assertNotEqual(first.records, second.records)
 
     def test_repeat_is_the_same_letters(self) -> None:
         payload = trevrpc_bench.new_payload("repeat", 5, 3)
-        self.assertEqual(["xxxxx", "xxxxx"], [payload.next(), payload.next()])
+        self.assertEqual(["xxxxx", "xxxxx"], [payload.next().text, payload.next().text])
+        self.assertEqual([], payload.next().records)
+
+    def test_structured_holds_the_whole_records_that_fit_and_at_least_one(self) -> None:
+        for size in (0, 1, 64, 256, 1024, 4096):
+            payload = trevrpc_bench.new_payload("structured", size, 0)
+            for _ in range(20):
+                message = payload.next()
+                self.assertEqual("", message.text)
+                length = sum(len(line_of(record)) for record in message.records)
+                self.assertGreaterEqual(len(message.records), 1)
+                self.assertTrue(length <= size or len(message.records) == 1, (size, length))
+
+    def test_structured_is_the_records_of_the_records_payload(self) -> None:
+        text = RecordsPayload(trevrpc_bench.RECORDS_WORKER_SEED, 1024).next().text
+        records = StructuredPayload(trevrpc_bench.RECORDS_WORKER_SEED, 1024).next().records
+        lines = "".join(line_of(record) for record in records)
+        self.assertEqual(text[: len(lines)], lines)
+
+    def test_structured_discards_the_record_that_does_not_fit(self) -> None:
+        payload = StructuredPayload(trevrpc_bench.RECORDS_WORKER_SEED, 1024)
+        first = payload.next()
+        # The records, and the one that did not fit, were drawn; the next message starts a new
+        # record after them.
+        self.assertEqual(len(first.records) + 1, payload.count)
+        second = payload.next()
+        self.assertEqual(len(first.records) + 1 + len(second.records) + 1, payload.count)
+        due = 1_790_000_000_000 + (len(first.records) + 1) * 13
+        self.assertTrue(due <= second.records[0].ts <= due + 12)
+
+    def test_the_payload_bytes_are_the_mean_size_of_a_request_that_carries_only_the_payload(
+        self,
+    ) -> None:
+        # The values every protobuf client reports.
+        self.assertEqual(66.0, payload_bytes("repeat", 64))
+        self.assertEqual(66.0, payload_bytes("records", 64))
+        self.assertEqual(1027.0, payload_bytes("records", 1024))
+        self.assertEqual(96.93, payload_bytes("structured", 64))
+        self.assertEqual(483.07, payload_bytes("structured", 1024))
+
+
+class MessageTest(unittest.TestCase):
+    def test_the_request_of_a_text_message_sets_no_records(self) -> None:
+        request = Message("abc").echo_request()
+        self.assertEqual("abc", request.message)
+        self.assertFalse(request.has_field("records"))
+
+    def test_the_request_of_a_structured_message_carries_its_records(self) -> None:
+        message = trevrpc_bench.new_payload("structured", 1024, 0).next()
+        request = message.echo_request()
+        self.assertEqual("", request.message)
+        self.assertEqual(message.records, request.records)
+
+    def test_an_echo_must_have_the_bytes_and_the_records_of_the_message(self) -> None:
+        message = Message(records=[LogRecord(ts=ts) for ts in range(2)])
+        message.check_echo(EchoResponse(records=message.records))
+        with self.assertRaisesRegex(BenchError, "0 bytes and 1 records, want 0 and 2"):
+            message.check_echo(EchoResponse(records=message.records[:1]))
+        with self.assertRaisesRegex(BenchError, "2 bytes and 0 records, want 0 and 2"):
+            message.check_echo(EchoResponse(message="ab"))
+        Message("ab").check_echo(EchoResponse(message="cd"))
+        with self.assertRaisesRegex(BenchError, "1 bytes and 0 records, want 2 and 0"):
+            Message("ab").check_echo(EchoResponse(message="c"))
 
 
 class PacedTest(unittest.TestCase):
@@ -138,6 +235,20 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(100.0, result["rate"])
         self.assertNotIn("validation", result)
         self.assertNotIn("client_validation", result)
+
+    def test_the_result_reports_the_payload_bytes_but_not_for_the_live_scenarios(self) -> None:
+        workers = [Worker(latencies=[0.001], messages=1)]
+        for payload, size, want in (
+            ("repeat", 64, 66.0),
+            ("records", 1024, 1027.0),
+            ("structured", 64, 96.93),
+            ("structured", 1024, 483.07),
+        ):
+            result = summarize(config(payload=payload, size=size), "quic", workers)
+            self.assertEqual(want, result["payload_bytes"])
+        for scenario in LIVE_SCENARIO_NAMES:
+            result = summarize(config(scenario=scenario), "quic", workers)
+            self.assertNotIn("payload_bytes", result)
 
     def test_the_validation_scenarios_echo_the_rules_and_the_client_check(self) -> None:
         workers = [Worker(latencies=[0.001], messages=1)]
@@ -926,7 +1037,7 @@ class FakeCall:
         if self.fail_after is not None and len(self.sent) == self.fail_after:
             raise TrevRpcError(Code.UNAVAILABLE, "stream reset")
         self.sent.append(request.message)
-        self.responses.put_nowait(EchoResponse(message=request.message))
+        self.responses.put_nowait(EchoResponse(message=request.message, records=request.records))
 
     async def recv(self) -> EchoResponse | None:
         return await self.responses.get()
@@ -1212,6 +1323,7 @@ class FakeClientStream:
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
         self.sent: list[str] = []
+        self.records: list[LogRecord] = []
 
     async def __aenter__(self) -> FakeClientStream:
         return self
@@ -1222,19 +1334,23 @@ class FakeClientStream:
     async def send(self, request: EchoRequest) -> None:
         await self.clock.sleep(0.01)
         self.sent.append(request.message)
+        self.records.extend(request.records)
 
     async def close_and_recv(self) -> EchoResponse:
         await self.clock.sleep(0.5)
-        return EchoResponse(message="".join(self.sent), index=len(self.sent))
+        return EchoResponse(message="".join(self.sent), index=len(self.sent), records=self.records)
 
 
 class FakeServerStream:
     """A server-streaming call that sends `count` echoes of `message`, 0.01 s apart."""
 
-    def __init__(self, clock: FakeClock, message: str, count: int) -> None:
+    def __init__(
+        self, clock: FakeClock, message: str, count: int, records: list[LogRecord] | None = None
+    ) -> None:
         self.clock = clock
         self.message = message
         self.count = count
+        self.records = records or []
 
     async def __aenter__(self) -> FakeServerStream:
         return self
@@ -1250,7 +1366,7 @@ class FakeServerStream:
             raise StopAsyncIteration
         self.count -= 1
         await self.clock.sleep(0.01)
-        return EchoResponse(message=self.message)
+        return EchoResponse(message=self.message, records=self.records)
 
 
 class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
@@ -1260,7 +1376,7 @@ class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
         moments = Moments(clock.now, worker)
         operation = trevrpc_bench.ClientStreamOperation(
             lambda **_: FakeClientStream(clock),  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
-            lambda m: EchoRequest(message=m),
+            Message.echo_request,
             {},
             trevrpc_bench.new_payload("repeat", 8, 0),
             3,
@@ -1276,7 +1392,7 @@ class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
         moments = Moments(clock.now, worker)
 
         def server_stream(request: EchoRequest, **_: object) -> FakeServerStream:
-            return FakeServerStream(clock, request.message, request.count)
+            return FakeServerStream(clock, request.message, request.count, request.records)
 
         echo = SimpleNamespace(server_stream=server_stream)
         operation = trevrpc_bench.ServerStreamOperation(
@@ -1289,6 +1405,84 @@ class StreamingOperationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(3, await operation.run(moments))
         self.assertEqual([0.01, 0.02, 0.03], [round(at, 9) for at in moments.times])
         self.assertEqual(3, worker.delivered)
+
+    async def test_a_server_stream_checks_the_records_of_every_response(self) -> None:
+        clock = FakeClock()
+        moments = Moments(clock.now, Worker())
+
+        def server_stream(request: EchoRequest, **_: object) -> FakeServerStream:
+            # Echoes one record fewer than it was sent.
+            return FakeServerStream(clock, request.message, request.count, request.records[1:])
+
+        echo = SimpleNamespace(server_stream=server_stream)
+        operation = trevrpc_bench.ServerStreamOperation(
+            echo,  # pyrefly: ignore[bad-argument-type]
+            {},
+            trevrpc_bench.new_payload("structured", 1024, 0),
+            3,
+        )
+        with self.assertRaisesRegex(BenchError, "response has 0 bytes and 4 records, want 0 and 5"):
+            _ = await operation.run(moments)
+
+    async def test_a_client_stream_of_structured_messages_gets_back_the_sum_of_its_records(
+        self,
+    ) -> None:
+        clock = FakeClock()
+        streams: list[FakeClientStream] = []
+
+        def start(**_: object) -> FakeClientStream:
+            streams.append(FakeClientStream(clock))
+            return streams[-1]
+
+        operation = trevrpc_bench.ClientStreamOperation(
+            start,  # pyrefly: ignore[bad-argument-type]
+            Message.echo_request,
+            {},
+            trevrpc_bench.new_payload("structured", 1024, 0),
+            3,
+        )
+        moments = Moments(clock.now, Worker())
+        self.assertEqual(3, await operation.run(moments))
+        (stream,) = streams
+        self.assertEqual(0, sum(len(text) for text in stream.sent))
+        self.assertGreater(len(stream.records), 3)
+
+        # A response that leaves out a record is not the sum of what was sent.
+        class DroppingStream(FakeClientStream):
+            @override
+            async def close_and_recv(self) -> EchoResponse:
+                response = await super().close_and_recv()
+                response.records = response.records[1:]
+                return response
+
+        operation.start = lambda **_: DroppingStream(clock)  # pyrefly: ignore[bad-assignment, implicit-any-lambda]
+        with self.assertRaisesRegex(BenchError, "response covers 3 messages, 0 bytes and"):
+            _ = await operation.run(moments)
+
+    async def test_a_unary_call_checks_the_records_of_its_echo(self) -> None:
+        async def call(request: EchoRequest, **_: object) -> EchoResponse:
+            return EchoResponse(message=request.message, records=request.records)
+
+        async def drops_a_record(request: EchoRequest, **_: object) -> EchoResponse:
+            return EchoResponse(message=request.message, records=request.records[1:])
+
+        payload = trevrpc_bench.new_payload("structured", 1024, 0)
+        operation = trevrpc_bench.UnaryOperation(call, Message.echo_request, {}, payload)
+        self.assertEqual(1, await operation.run(Moments(lambda: 0.0, Worker())))
+        operation = trevrpc_bench.UnaryOperation(drops_a_record, Message.echo_request, {}, payload)
+        with self.assertRaisesRegex(BenchError, "records, want"):
+            _ = await operation.run(Moments(lambda: 0.0, Worker()))
+
+    async def test_a_bidi_round_trip_sends_and_checks_the_records(self) -> None:
+        call = FakeCall()
+        operation = trevrpc_bench.BidiOperation(
+            lambda **_: call,  # pyrefly: ignore[bad-argument-type, implicit-any-lambda]
+            {},
+            trevrpc_bench.new_payload("structured", 1024, 0),
+        )
+        self.assertEqual(1, await operation.run(Moments(lambda: 0.0, Worker())))
+        self.assertEqual([""], call.sent)
+        await operation.close()
 
 
 class FakeBulkStream:
@@ -1423,6 +1617,25 @@ class CheckTest(unittest.TestCase):
             args = self.parse("--scenario", scenario, "--compression", "stream")
             self.assertIn(f"does not run the {scenario} scenario", trevrpc_bench.check(args) or "")
 
+    def test_the_structured_payload_runs_the_four_echo_scenarios_only(self) -> None:
+        for scenario in trevrpc_bench.SCENARIOS:
+            args = self.parse("--scenario", scenario, "--payload", "structured")
+            if scenario in ("unary", "server-stream", "client-stream", "bidi"):
+                self.assertIsNone(trevrpc_bench.check(args), scenario)
+            else:
+                self.assertEqual(
+                    f"--payload structured does not run the {scenario} scenario",
+                    trevrpc_bench.check(args),
+                )
+
+    def test_the_payload_is_one_of_three(self) -> None:
+        for payload in ("repeat", "records", "structured"):
+            self.assertEqual(
+                payload, self.parse("--payload", payload, "--scenario", "unary").payload
+            )
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parse("--scenario", "unary", "--payload", "json")
+
     def test_burst_stream(self) -> None:
         self.assertIsNone(trevrpc_bench.check(self.parse("--scenario", "burst-stream")))
         self.assertIsNone(
@@ -1476,7 +1689,7 @@ class ValidationRequestTest(unittest.IsolatedAsyncioTestCase):
         for rules, request_type in types.items():
             for method in trevrpc_bench.VALIDATION_METHODS[rules]:
                 self.assertIs(request_type, method.request, method.path)
-            request = trevrpc_bench.bench_request(request_type, "hello")
+            request = trevrpc_bench.bench_request(request_type, Message("hello"))
             self.assertIs(request_type, type(request))
             encodings.add(request.to_binary())
         self.assertEqual(1, len(encodings))
@@ -1484,21 +1697,21 @@ class ValidationRequestTest(unittest.IsolatedAsyncioTestCase):
     def test_the_requests_of_the_bench_keep_the_rules_of_every_rule_set(self) -> None:
         checker = MessageValidator(RequestValidator())
         for request_type in (BenchRequest, StandardBenchRequest, CelBenchRequest):
-            checker.validate(trevrpc_bench.bench_request(request_type, "x" * 1024))
+            checker.validate(trevrpc_bench.bench_request(request_type, Message("x" * 1024)))
 
     def test_the_rules_of_each_request_type_are_its_own(self) -> None:
         checker = MessageValidator(RequestValidator())
         # No rules: nothing to break.
         checker.validate(BenchRequest(quantity=0))
         for request_type in (StandardBenchRequest, CelBenchRequest):
-            broken = trevrpc_bench.bench_request(request_type, "x")
+            broken = trevrpc_bench.bench_request(request_type, Message("x"))
             broken.quantity = 0
             with self.assertRaises(TrevRpcError) as caught:
                 checker.validate(broken)
             self.assertEqual(Code.INVALID_ARGUMENT, caught.exception.code)
         # Only the CEL rule set compares the window's ends.
-        standard = trevrpc_bench.bench_request(StandardBenchRequest, "x")
-        cel = trevrpc_bench.bench_request(CelBenchRequest, "x")
+        standard = trevrpc_bench.bench_request(StandardBenchRequest, Message("x"))
+        cel = trevrpc_bench.bench_request(CelBenchRequest, Message("x"))
         standard.end_ms = cel.end_ms = cel.start_ms
         checker.validate(standard)
         with self.assertRaises(TrevRpcError) as caught:
@@ -1513,7 +1726,7 @@ class ValidationRequestTest(unittest.IsolatedAsyncioTestCase):
         try:
             for rules in ("standard", "cel"):
                 unary = trevrpc_bench.VALIDATION_METHODS[rules][0]
-                request = trevrpc_bench.bench_request(unary.request, "x")
+                request = trevrpc_bench.bench_request(unary.request, Message("x"))
                 request.region = "moon-base-1"
                 with self.assertRaises(TrevRpcError) as caught:
                     await channel.unary(unary, request)

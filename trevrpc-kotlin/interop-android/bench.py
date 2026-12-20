@@ -8,6 +8,7 @@
                                 [--size BYTES] [--concurrency N] [--duration SECONDS]
                                 [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS]
                                 [--metadata-size BYTES] [--metadata-scope call|connection]
+                                [--payload repeat|structured]
                                 [--validation none|standard|cel] [--client-validation off|on]
                                 [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 
@@ -25,10 +26,12 @@ client connects to `https://<server-name>:<port>`, so `--addr` must name the sam
 runs the scenarios unary, server-stream, client-stream, bidi, paced, burst-stream,
 validation-unary and validation-client-stream (unreliable-paced would be paced again: Cronet has no
 datagrams; the live scenarios measure message streams, which it has none of), one connection,
-the repeat payload and no compression, and refuses other cells with exit status 2. It reports no
-`wire_bytes_per_msg`: Cronet exposes no connection byte counts. With `--client-validation on`, the
-validation scenarios check each request against its rules with protovalidate-javalite before
-sending it, as an app with client-side validation does.
+and no compression, and refuses other cells with exit status 2. The payload is `repeat`, or
+`structured` (log records as typed fields) in unary, server-stream, client-stream and bidi, whose
+requests and responses carry it; the `records` payload, which is for compression, is refused. It
+reports `payload_bytes`, but no `wire_bytes_per_msg`: Cronet exposes no connection byte counts.
+With `--client-validation on`, the validation scenarios check each request against its rules with
+protovalidate-javalite before sending it, as an app with client-side validation does.
 
 `emulator` boots an emulator for bench/run.py --android-emulator, inside the runner's network
 namespace, so that the client runs over the emulated link: it trusts `--ca` (which takes root and
@@ -113,6 +116,11 @@ SCENARIOS = (
     "validation-unary",
     "validation-client-stream",
 )
+# Every payload of the contract, so that the one the client does not run is refused by name.
+CONTRACT_PAYLOADS = ("repeat", "records", "structured")
+# The payloads the client runs, and the only scenarios that run structured: the four Echo calls.
+PAYLOADS = ("repeat", "structured")
+STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 # The scenarios that call ValidationBench, with the rule set of --validation.
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
 VALIDATIONS = ("none", "standard", "cel")
@@ -166,6 +174,7 @@ class Cell:
     timeline_ms: int
     validation: str = "none"
     client_validation: str = "off"
+    payload: str = "repeat"
 
     def arguments(self) -> list[str]:
         """The `am instrument -e` arguments of BenchTest."""
@@ -184,6 +193,7 @@ class Cell:
             "warmup": f"{self.warmup:g}",
             "metadata-size": str(self.metadata_size),
             "metadata-scope": self.metadata_scope,
+            "payload": self.payload,
             "slow-us": str(self.slow_us),
             "timeline-ms": str(self.timeline_ms),
             "validation": self.validation,
@@ -210,11 +220,15 @@ def cell(args: argparse.Namespace) -> Cell:
         raise Refused(f"the Android client does not run the {args.scenario} scenario")
     for flag, value, supported in (
         ("--connections", args.connections, 1),
-        ("--payload", args.payload, "repeat"),
         ("--compression", args.compression, "none"),
     ):
         if value != supported:
             raise Refused(f"the Android client runs {flag} {supported} only")
+    if args.payload not in PAYLOADS:
+        raise Refused(f"the Android client runs --payload {' or '.join(PAYLOADS)} only")
+    if args.payload == "structured" and args.scenario not in STRUCTURED_SCENARIOS:
+        scenarios = ", ".join(STRUCTURED_SCENARIOS)
+        raise Refused(f"the Android client runs --payload structured in {scenarios} only")
     if args.dictionary is not None:
         raise Refused("the Android client does not compress, so it takes no --dictionary")
     host, port = split_address(
@@ -265,6 +279,7 @@ def cell(args: argparse.Namespace) -> Cell:
         timeline_ms=args.timeline_ms,
         validation=args.validation,
         client_validation=args.client_validation,
+        payload=args.payload,
     )
 
 
@@ -387,7 +402,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     _ = bench.add_argument("--pause", type=float, default=1.0)
     _ = bench.add_argument("--metadata-size", type=int, default=0)
     _ = bench.add_argument("--metadata-scope", choices=("call", "connection"), default="call")
-    _ = bench.add_argument("--payload", choices=("repeat", "records"), default="repeat")
+    _ = bench.add_argument("--payload", choices=CONTRACT_PAYLOADS, default="repeat")
     _ = bench.add_argument("--compression", default="none")
     _ = bench.add_argument("--dictionary")
     _ = bench.add_argument("--validation", choices=VALIDATIONS, default="none")

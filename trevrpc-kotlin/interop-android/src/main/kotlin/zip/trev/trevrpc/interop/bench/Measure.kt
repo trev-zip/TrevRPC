@@ -338,9 +338,11 @@ fun summarize(
                 .put("p999", percentileMicros(latencies, 0.999)),
         )
     }
+    // Measured on a payload of its own, after the window.
     json
+        .put("payload_bytes", payloadBytes(config.payload, config.size))
         .put("lost", tallies.sumOf { it.lost })
-        .put("payload", "repeat")
+        .put("payload", config.payload)
         .put("compression", "none")
     if (config.paced) json.put("rate", config.rate)
     if (config.burst) json.put("pause_s", config.pauseSeconds).put("busy_s", busySeconds)

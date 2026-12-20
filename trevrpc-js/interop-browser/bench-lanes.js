@@ -56,8 +56,13 @@ export const BenchLanes = Object.freeze({
   "json-h3": { scenarios: FetchScenarios, protocol: "json", http: "h3" },
 });
 
-/** The payloads: the same letters in every message, or new log records (bench/payload.py). */
-export const Payloads = Object.freeze(["repeat", "records"]);
+/**
+ * The payloads: the same letters in every message, new log records as text, or new log records as
+ * typed fields (bench/payload.py).
+ */
+export const Payloads = Object.freeze(["repeat", "records", "structured"]);
+/** The scenarios that run the structured payload: the four whose requests and responses carry it. */
+export const StructuredScenarios = EchoScenarios;
 
 /**
  * The compression modes of bench/README.md, which only the TrevRPC lanes have: whether a mode

@@ -1446,7 +1446,7 @@ class AndroidClientTest(unittest.TestCase):
         self.assertEqual(tables.ANDROID_SCENARIOS, self.host_scenarios())
         self.assertEqual(tables.ANDROID_SCENARIOS, self.device_scenarios())
 
-    def test_tables_skip_payloads_compression_and_connections_for_android(self) -> None:
+    def test_tables_skip_records_compression_and_connections_for_android(self) -> None:
         cell = tables.Cell(
             client="android", server="go", transport="quic", scenario="unary", payload="repeat",
             compression="none", size=64, metadata_size=0, metadata_scope="call",
@@ -1456,6 +1456,7 @@ class AndroidClientTest(unittest.TestCase):
         self.assertFalse(tables.refused(cell))
         self.assertTrue(tables.refused(replace(cell, scenario="unreliable-paced")))
         self.assertTrue(tables.refused(replace(cell, payload="records")))
+        self.assertFalse(tables.refused(replace(cell, payload="structured")))
         self.assertTrue(tables.refused(replace(cell, compression="stream")))
         self.assertTrue(tables.refused(replace(cell, connections=2)))
 
@@ -1475,14 +1476,15 @@ class AndroidClientTest(unittest.TestCase):
                 self.assertTrue(tables.refused(replace(cell, client=client)))
         self.assertFalse(tables.refused(replace(cell, client="swift", compression="stream")))
 
-    def test_tables_run_the_structured_payload_on_the_echo_scenarios_of_its_clients(self) -> None:
+    def test_tables_run_the_structured_payload_on_the_echo_scenarios(self) -> None:
         cell = tables.Cell(
             client="go", server="go", transport="quic", scenario="unary", payload="structured",
             compression="none", size=1024, metadata_size=0, metadata_scope="call",
             concurrency=1, connections=1, rate=None, validation=None, netem=None,
         )  # fmt: skip
 
-        for client in tables.STRUCTURED_CLIENTS:
+        clients = ("go", "python", "swift", "android", "chromium", "grpc-python", "connect-go")
+        for client in clients:
             for scenario in tables.STRUCTURED_SCENARIOS:
                 with self.subTest(client=client, scenario=scenario):
                     self.assertFalse(
@@ -1491,10 +1493,6 @@ class AndroidClientTest(unittest.TestCase):
         for scenario in ("paced", "burst-stream", "validation-unary", "first-call"):
             with self.subTest(scenario=scenario):
                 self.assertTrue(tables.refused(replace(cell, scenario=scenario)))
-        for client in ("python", "swift", "chromium", "grpc-python"):
-            with self.subTest(client=client):
-                self.assertTrue(tables.refused(replace(cell, client=client)))
-                self.assertFalse(tables.refused(replace(cell, client=client, payload="records")))
 
     def test_tables_check_requests_on_the_client_only_where_the_client_does(self) -> None:
         cell = tables.Cell(

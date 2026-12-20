@@ -33,7 +33,7 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
         var hash = Crypto.SHA256()
         for size in [64, 256, 1024, 4096] {
             payload.size = size
-            hash.update(data: Data(payload.next().utf8))
+            hash.update(data: Data(payload.next().text.utf8))
         }
         let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
         #expect(digest == "1414f2e3835a891eecc8579d6736157e456eee7f4f3547b5a326b48f625a8a98")
@@ -42,15 +42,79 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
     @Test func eachWorkerHasItsOwnRecords() {
         var first = newPayload("records", size: 256, worker: 0)
         var second = newPayload("records", size: 256, worker: 1)
-        let (a, b) = (first.next(), second.next())
+        let (a, b) = (first.next().text, second.next().text)
         #expect(a.utf8.count == 256)
         #expect(a != b)
     }
 
     @Test func repeatIsTheSameLetters() {
         var payload = newPayload("repeat", size: 5, worker: 3)
-        #expect(payload.next() == "xxxxx")
-        #expect(payload.next() == "xxxxx")
+        #expect(payload.next().text == "xxxxx")
+        #expect(payload.next().text == "xxxxx")
+        #expect(payload.next().records.isEmpty)
+    }
+
+    /// A record as a line of records text, written from the record's fields alone.
+    func line(_ record: LogRecord) -> String {
+        #"{"ts":\#(record.ts),"service":"\#(record.service)","region":"\#(record.region)","#
+            + #""method":"\#(record.method)","route":"\#(record.route)","status":\#(record.status),"#
+            + #""latency_ms":\#(record.latencyMs),"trace":"\#(record.trace)","user":\#(record.user)}"# + "\n"
+    }
+
+    /// bench/payload.py's STRUCTURED_GOLDEN_SHA256: the structured messages of sizes 64, 256, 1024
+    /// and 4096, in that order, from the seed of worker 0, each written as its records' lines
+    /// followed by an empty line.
+    @Test func structuredMatchesTheGoldenDigest() {
+        var payload = StructuredPayload(worker: 0, size: 0)
+        var hash = Crypto.SHA256()
+        for size in [64, 256, 1024, 4096] {
+            payload.size = size
+            let message = payload.next()
+            #expect(message.text.isEmpty)
+            hash.update(data: Data((message.records.map(line).joined() + "\n").utf8))
+        }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        #expect(digest == "5c1aa5815d5e53e98e6ded378e9e1f037f778077b83c116fa064b0d641c1bd6c")
+    }
+
+    @Test func structuredMessagesHoldAsManyWholeRecordsAsFitAndAtLeastOne() {
+        for size in [0, 1, 64, 256, 1024] {
+            var payload = newPayload("structured", size: size, worker: 2)
+            for _ in 0..<20 {
+                let records = payload.next().records
+                let length = records.map { line($0).utf8.count }.reduce(0, +)
+                #expect(!records.isEmpty)
+                #expect(length <= size || records.count == 1, "size \(size)")
+            }
+        }
+    }
+
+    @Test func eachWorkerHasItsOwnStructuredRecords() {
+        var first = newPayload("structured", size: 256, worker: 0)
+        var second = newPayload("structured", size: 256, worker: 1)
+        #expect(first.next().records != second.next().records)
+    }
+
+    /// The values every protobuf client reproduces: the mean encoded size of a request that
+    /// carries only the payload.
+    @Test func payloadBytesAreTheMeanEncodedSizeOfARequestThatCarriesOnlyThePayload() throws {
+        #expect(try payloadBytes("repeat", size: 64) == 66)
+        #expect(try payloadBytes("records", size: 1024) == 1027)
+        #expect(abs(try payloadBytes("structured", size: 64) - 96.93) < 0.005)
+        #expect(abs(try payloadBytes("structured", size: 1024) - 483.07) < 0.005)
+    }
+
+    @Test func aMessageChecksThatItsEchoHasTheSameBytesAndRecords() throws {
+        var payload = newPayload("structured", size: 1024, worker: 0)
+        let message = payload.next()
+        try message.checkEcho(response("", records: message.records))
+        #expect(throws: BenchError.self) { try message.checkEcho(response("")) }
+        #expect(throws: BenchError.self) { try message.checkEcho(response("x", records: message.records)) }
+        #expect(throws: BenchError.self) {
+            try message.checkEcho(response("", records: Array(message.records.dropLast())))
+        }
+        try BenchMessage(text: "abc").checkEcho(response("xyz"))
+        #expect(throws: BenchError.self) { try BenchMessage(text: "abc").checkEcho(response("ab")) }
     }
 
     @Test func pacedMessageCarriesItsNumberInPlaceOfThePayload() {
@@ -94,6 +158,25 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
         #expect(field(result, "validation") == nil)
         #expect(field(result, "client_validation") == nil)
         #expect(field(result, "transport") == .string("quic"))
+    }
+
+    @Test func resultLineReportsPayloadBytesExceptForTheLiveScenarios() throws {
+        let workers = [WorkerResult(latencies: [0.001], messages: 1)]
+        let plain = try summarize(benchConfig { $0.size = 64 }, transport: "quic", workers)
+        #expect(field(plain, "payload_bytes") == .double(66))
+        let structured = try summarize(
+            benchConfig {
+                $0.size = 1024
+                $0.payload = "structured"
+            }, transport: "quic", workers)
+        #expect(field(structured, "payload") == .string("structured"))
+        guard case .double(let bytes)? = field(structured, "payload_bytes") else {
+            Issue.record("no payload_bytes")
+            return
+        }
+        #expect(abs(bytes - 483.07) < 0.005)
+        let live = try summarize(benchConfig { $0.scenario = "live" }, transport: "quic", workers)
+        #expect(field(live, "payload_bytes") == nil)
     }
 
     @Test func rendersOneLineOfJSON() throws {
@@ -613,6 +696,19 @@ func videoCall(_ arrivals: [(UInt64, Int64, Int64)]) -> LiveCall {
             problem(["--scenario", "live", "--payload", "records"])
                 == "--payload records does not run the live scenario")
         #expect(problem(["--scenario", "live-droppable", "--compression", "stream"]) != nil)
+    }
+
+    @Test func structuredRunsOnlyTheEchoScenarios() throws {
+        for scenario in ["unary", "server-stream", "client-stream", "bidi"] {
+            #expect(problem(["--scenario", scenario, "--payload", "structured"]) == nil, "\(scenario)")
+        }
+        for scenario in benchScenarios where !["unary", "server-stream", "client-stream", "bidi"].contains(scenario) {
+            let validation = validationScenarios.contains(scenario) ? ["--validation", "standard"] : []
+            #expect(
+                problem(["--scenario", scenario, "--payload", "structured"] + validation)
+                    == "--payload structured does not run the \(scenario) scenario", "\(scenario)")
+        }
+        #expect(problem(["--payload", "json"]) == "--payload must be one of repeat, records, structured")
     }
 
     @Test func pauseIsBetween0AndADay() {
