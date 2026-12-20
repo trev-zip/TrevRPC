@@ -6,6 +6,9 @@ benchmark runs it, in a VM of its own, against it.
 
 -include_lib("eunit/include/eunit.hrl").
 
+%% How long collect/2 waits for the bench client's next output or its exit.
+-define(CLIENT_TIMEOUT_MS, 60000).
+
 %% bench/payload.py's GOLDEN_SHA256: the SHA-256 of the messages of sizes 64,
 %% 256, 1024 and 4096, in that order, from worker 0's seed.
 -define(GOLDEN, <<"1414f2e3835a891eecc8579d6736157e456eee7f4f3547b5a326b48f625a8a98">>).
@@ -37,7 +40,8 @@ config_refuses_what_grpcbox_lacks_test() ->
 
 smoke_test_() ->
     {setup, fun start/0, fun stop/1, fun(Server) ->
-        {timeout, 120,
+        lists:map(
+            fun client_timeout/1,
             [
                 ?_test(scenario(Server, Scenario, []))
              || Scenario <- ["unary", "server-stream", "client-stream", "bidi"]
@@ -59,8 +63,15 @@ smoke_test_() ->
                     )
                  || Scenario <- ["unary", "client-stream", "bidi"]
                 ] ++
-                [?_test(unconnected(Server))]}
+                [?_test(unconnected(Server))]
+        )
     end}.
+
+%% Each test runs the bench client in a VM of its own, which on a loaded
+%% machine takes longer than eunit's 5 s default, so it gets longer than
+%% collect/2 waits for the client, which then fails it with a clear timeout.
+client_timeout(Test) ->
+    {timeout, ?CLIENT_TIMEOUT_MS div 1000 + 30, Test}.
 
 %% Runs a scenario briefly and checks its JSON line.
 scenario(#{addr := Addr, ca := Ca}, Scenario, Extra) ->
@@ -132,7 +143,7 @@ collect(Port, Acc) ->
     receive
         {Port, {data, Data}} -> collect(Port, [Data | Acc]);
         {Port, {exit_status, Status}} -> {Status, iolist_to_binary(lists:reverse(Acc))}
-    after 60000 -> error(timeout)
+    after ?CLIENT_TIMEOUT_MS -> error(timeout)
     end.
 
 %% A CA and a certificate for localhost it signed, and the server with them.
