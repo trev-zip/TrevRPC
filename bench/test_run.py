@@ -887,13 +887,14 @@ class TableTest(unittest.TestCase):
              ("grpc-go", "grpc"): 12, ("connect-go", "connect"): 12},
             self.cells("comparison"),
         )  # fmt: skip
+        # The TrevRPC lanes run five modes, stream-zstd among them, the baselines theirs.
         self.assertEqual(
-            {("go", "quic"): 12, ("go", "tcp"): 4, ("rust", "quic"): 12, ("rust", "tcp"): 8,
+            {("go", "quic"): 15, ("go", "tcp"): 5, ("rust", "quic"): 15, ("rust", "tcp"): 10,
              ("grpc-go", "grpc"): 15, ("connect-go", "connect"): 9},
             self.cells("compression"),
         )  # fmt: skip
         self.assertEqual(
-            {("rust", "quic"): 12, ("grpc-go", "grpc"): 9, ("connect-go", "connect"): 3},
+            {("rust", "quic"): 15, ("grpc-go", "grpc"): 9, ("connect-go", "connect"): 3},
             self.cells("link"),
         )
         # Six cells per profile for Go over QUIC, five over TCP, four for gRPC.
@@ -1432,6 +1433,22 @@ class AndroidClientTest(unittest.TestCase):
         self.assertTrue(tables.refused(replace(cell, payload="records")))
         self.assertTrue(tables.refused(replace(cell, compression="stream")))
         self.assertTrue(tables.refused(replace(cell, connections=2)))
+
+    def test_tables_run_stream_zstd_only_on_clients_with_field_compression(self) -> None:
+        # For any other client, stream-zstd would run the stream mode again under its label.
+        cell = tables.Cell(
+            client="go", server="go", transport="quic", scenario="bidi", payload="records",
+            compression="stream-zstd", size=1024, metadata_size=0, metadata_scope="call",
+            concurrency=64, connections=1, rate=None, validation=None, netem=None,
+        )  # fmt: skip
+
+        for client in tables.FIELD_COMPRESSION_CLIENTS:
+            with self.subTest(client=client):
+                self.assertFalse(tables.refused(replace(cell, client=client)))
+        for client in ("swift", "android", "chromium", "grpc-go", "connect-go"):
+            with self.subTest(client=client):
+                self.assertTrue(tables.refused(replace(cell, client=client)))
+        self.assertFalse(tables.refused(replace(cell, client="swift", compression="stream")))
 
     def test_tables_check_requests_on_the_client_only_where_the_client_does(self) -> None:
         cell = tables.Cell(

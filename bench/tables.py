@@ -326,7 +326,17 @@ def browser_compression(cell: Cell) -> bool:
     return every_size or cell.size == 1024
 
 
-ALL_COMPRESSIONS = ["none", "gzip", "zstd", "dictionary", "stream", "stream-dictionary"]
+# stream-zstd runs next to stream so that the tables show what field compression adds; only the
+# clients of FIELD_COMPRESSION_CLIENTS run it (see refused).
+ALL_COMPRESSIONS = [
+    "none",
+    "gzip",
+    "zstd",
+    "dictionary",
+    "stream",
+    "stream-zstd",
+    "stream-dictionary",
+]
 
 # Loopback cells settle well inside half a second. Runs of 1 s were noisy; 5 s measured the same as
 # 3 s within the runs' spread. (Before streaming messages counted as they moved, only operations

@@ -12,7 +12,7 @@ benchstat; see the wiki's Benchmarks page.
 nix run .#trevrpc-bench              # every pair, default matrix
 nix run .#trevrpc-bench -- --scenarios unary,bidi --sizes 64,4096 --duration 10
 nix run .#trevrpc-bench -- --netem 'delay 10ms' --netem 'delay 10ms loss 1%'
-nix run .#trevrpc-bench -- --payload records --compressions none,gzip,zstd,dictionary,stream,stream-dictionary \
+nix run .#trevrpc-bench -- --payload records --compressions none,gzip,zstd,dictionary,stream,stream-zstd,stream-dictionary \
   --scenarios unary,client-stream,bidi --sizes 256,1024,4096
 nix run .#trevrpc-bench -- --table comparison --repeat 3 --tolerance 3
 nix run .#trevrpc-bench -- --scenarios unreliable-paced --concurrency 64 --rates 100,1000,10000
