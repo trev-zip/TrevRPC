@@ -26,6 +26,8 @@ protobuf {
 }
 ```
 
+[`trevrpc generate`](https://trev.zip/llc/TrevRPC/src/branch/main/cli#options) runs the plugin itself with `validate = true` beside `lite = true` in `[kotlin]`, at the release of protovalidate-javalite's runtime the project depends on.
+
 Put `buf/validate/validate.proto` on the include path (or a `buf.build/bufbuild/protovalidate` dependency in `buf.yaml`) without generating it: protovalidate-javalite's runtime ships its classes. See [protovalidate-javalite's README](https://trev.zip/llc/protovalidate-javalite#using) for buf and plain protoc. Then pass a `ProtovalidateValidator`, with the rules of every file whose messages the channel sends, to the channel:
 
 ```kotlin

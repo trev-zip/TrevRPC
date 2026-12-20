@@ -63,6 +63,12 @@ pub fn is_well_known(name: &str) -> bool {
     name.starts_with("google/protobuf/")
 }
 
+/// Whether `name` is among the files a runtime ships the code of, by the starts of their names, such
+/// as `buf/validate/`, which a generator then leaves out.
+pub fn is_shipped(name: &str, shipped: &[&str]) -> bool {
+    shipped.iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// The names of the files `scope` generates, each after the files it imports.
 pub fn select(schema: &Schema, scope: Scope) -> Vec<String> {
     let files = &schema.files;

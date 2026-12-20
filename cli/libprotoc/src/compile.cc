@@ -1,7 +1,8 @@
 // libprotoc, the library protoc is built on, compiles the protos as protoc does, and this gives
 // it a C interface for src/ffi.rs. It sets up the descriptor pool and runs the checks after
 // parsing as protoc's command line does, and encodes the files as protoc encodes them for
-// generators and --descriptor_set_out.
+// generators and --descriptor_set_out. It also runs the built-in generators of protoc whose
+// headers protobuf installs, which is only Java's, on compiled files, as protoc runs them.
 //
 // The checks after parsing are protoc's own, from
 // src/google/protobuf/compiler/command_line_interface.cc of protobuf, which leaves them out of its
@@ -17,6 +18,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <string>
@@ -33,7 +35,9 @@
 #include "absl/types/optional.h"
 #include "google/protobuf/compiler/code_generator.h"
 #include "google/protobuf/compiler/importer.h"
+#include "google/protobuf/compiler/java/generator.h"
 #include "google/protobuf/compiler/retention.h"
+#include "google/protobuf/compiler/versions.h"
 #include "google/protobuf/descriptor.h"
 #include "google/protobuf/descriptor.pb.h"
 #include "google/protobuf/descriptor_visitor.h"
@@ -74,7 +78,29 @@ struct libprotoc_shim_diagnostic {
   libprotoc_shim_slice message;
 };
 
+// A file a generator wrote: `insertion_point` is empty for a whole file.
+struct libprotoc_shim_generated_file {
+  libprotoc_shim_slice name;
+  libprotoc_shim_slice insertion_point;
+  libprotoc_shim_slice content;
+};
+
 }  // extern "C"
+
+// The outcome of libprotoc_shim_generate.
+struct libprotoc_shim_generation {
+  struct File {
+    std::string name;
+    std::string insertion_point;
+    std::string content;
+  };
+
+  bool ok = false;
+  std::string error;
+  // A deque, whose elements stay where they are as more are added: the generator writes into each
+  // through a stream that points at its content.
+  std::deque<File> files;
+};
 
 // The outcome of libprotoc_shim_compile.
 struct libprotoc_shim_compilation {
@@ -88,9 +114,12 @@ struct libprotoc_shim_compilation {
 
   bool ok = false;
   // Every file, each after the files it imports, as FileDescriptorSets: with source info, JSON
-  // names and every option, and with the source-retention options stripped.
+  // names and every option, and with the source-retention options stripped; and with source info
+  // and every option, but only the JSON names the files declare, as protoc's built-in generators
+  // see them.
   std::string retained;
   std::string stripped;
+  std::string declared;
   std::vector<Diagnostic> diagnostics;
 };
 
@@ -643,10 +672,13 @@ void Compile(const std::vector<std::string>& inputs, SourceTree& tree,
   }
   gp::FileDescriptorSet retained;
   gp::FileDescriptorSet stripped;
+  gp::FileDescriptorSet declared;
   for (const gp::FileDescriptor* file : order) {
+    gp::FileDescriptorProto* as_declared = declared.add_file();
+    file->CopyTo(as_declared);
+    file->CopySourceCodeInfoTo(as_declared);
     gp::FileDescriptorProto* proto = retained.add_file();
-    file->CopyTo(proto);
-    file->CopySourceCodeInfoTo(proto);
+    *proto = *as_declared;
     file->CopyJsonNameTo(proto);
     gp::FileDescriptorProto* without = stripped.add_file();
     *without = *proto;
@@ -654,11 +686,140 @@ void Compile(const std::vector<std::string>& inputs, SourceTree& tree,
   }
   compilation.retained = Encode(retained);
   compilation.stripped = Encode(stripped);
+  compilation.declared = Encode(declared);
   compilation.ok = !diagnostics.found_errors();
 }
 
 libprotoc_shim_slice Slice(const std::string& value) {
   return libprotoc_shim_slice{value.data(), value.size()};
+}
+
+// ---------------------------------------------------------------------------------------------
+// protoc's built-in generators.
+
+// The ids src/ffi.rs gives the built-in generators.
+constexpr int kJava = 0;
+
+// The built-in generator `id`, or null for an unknown one.
+std::unique_ptr<gp::compiler::CodeGenerator> BuiltinGenerator(int id) {
+  switch (id) {
+    case kJava:
+      return std::make_unique<gp::compiler::java::JavaGenerator>();
+    default:
+      return nullptr;
+  }
+}
+
+// Where a generator writes, which keeps its files in memory, in the order it opens them, as a
+// plugin's response lists them: protoc's plugin.cc GeneratorResponseContext.
+class MemoryContext final : public gp::compiler::GeneratorContext {
+ public:
+  MemoryContext(libprotoc_shim_generation& generation,
+                const std::vector<const gp::FileDescriptor*>& parsed_files)
+      : generation_(generation), parsed_files_(parsed_files) {}
+
+  gp::io::ZeroCopyOutputStream* Open(const std::string& filename) override {
+    return Add(filename, "");
+  }
+
+  gp::io::ZeroCopyOutputStream* OpenForInsert(
+      const std::string& filename,
+      const std::string& insertion_point) override {
+    return Add(filename, insertion_point);
+  }
+
+  gp::io::ZeroCopyOutputStream* OpenForInsertWithGeneratedCodeInfo(
+      const std::string& filename, const std::string& insertion_point,
+      const gp::GeneratedCodeInfo& info) override {
+    return Add(filename, insertion_point);
+  }
+
+  void ListParsedFiles(
+      std::vector<const gp::FileDescriptor*>* output) override {
+    *output = parsed_files_;
+  }
+
+ private:
+  gp::io::ZeroCopyOutputStream* Add(const std::string& filename,
+                                    const std::string& insertion_point) {
+    generation_.files.push_back(
+        libprotoc_shim_generation::File{filename, insertion_point, ""});
+    return new gp::io::StringOutputStream(&generation_.files.back().content);
+  }
+
+  libprotoc_shim_generation& generation_;
+  const std::vector<const gp::FileDescriptor*>& parsed_files_;
+};
+
+// The first error of building a file, for the message.
+class FirstError final : public gp::DescriptorPool::ErrorCollector {
+ public:
+  void RecordError(absl::string_view filename, absl::string_view element_name,
+                   const gp::Message* descriptor, ErrorLocation location,
+                   absl::string_view message) override {
+    if (error_.empty()) {
+      error_ = absl::StrCat(filename, ": ", element_name, ": ", message);
+    }
+  }
+
+  const std::string& error() const { return error_; }
+
+ private:
+  std::string error_;
+};
+
+// Runs `generator` on the files `files` of the FileDescriptorSet `set`, which holds them and every
+// file they import, each after its imports, as they were compiled, as protoc runs a built-in
+// generator on the files it parsed: with the feature defaults of the generator's own features, and
+// as protoc's plugin.cc GenerateCode builds the files.
+void Generate(const gp::compiler::CodeGenerator& generator,
+              const std::string& set, const std::vector<std::string>& files,
+              const std::string& parameter,
+              libprotoc_shim_generation& generation) {
+  gp::FileDescriptorSet decoded;
+  if (!decoded.ParseFromString(set)) {
+    generation.error = "failed to decode the files";
+    return;
+  }
+  gp::DescriptorPool pool;
+  absl::StatusOr<gp::FeatureSetDefaults> defaults =
+      generator.BuildFeatureSetDefaults();
+  if (!defaults.ok()) {
+    generation.error = absl::StrCat("failed to build the feature defaults: ",
+                                    defaults.status().message());
+    return;
+  }
+  absl::Status status = pool.SetFeatureSetDefaults(*std::move(defaults));
+  if (!status.ok()) {
+    generation.error = std::string(status.message());
+    return;
+  }
+  for (const gp::FileDescriptorProto& file : decoded.file()) {
+    FirstError errors;
+    if (pool.BuildFileCollectingErrors(file, &errors) == nullptr) {
+      generation.error = errors.error().empty()
+                             ? absl::StrCat(file.name(), ": failed to build")
+                             : errors.error();
+      return;
+    }
+  }
+  std::vector<const gp::FileDescriptor*> parsed_files;
+  for (const std::string& name : files) {
+    const gp::FileDescriptor* file = pool.FindFileByName(name);
+    if (file == nullptr) {
+      generation.error = absl::StrCat(name, ": not among the files");
+      return;
+    }
+    parsed_files.push_back(file);
+  }
+  MemoryContext context(generation, parsed_files);
+  std::string error;
+  if (!generator.GenerateAll(parsed_files, parameter, &context, &error)) {
+    generation.files.clear();
+    generation.error = error.empty() ? "the generator failed" : error;
+    return;
+  }
+  generation.ok = true;
 }
 
 }  // namespace
@@ -705,6 +866,11 @@ libprotoc_shim_slice libprotoc_shim_compilation_stripped(
   return Slice(compilation->stripped);
 }
 
+libprotoc_shim_slice libprotoc_shim_compilation_declared(
+    const libprotoc_shim_compilation* compilation) {
+  return Slice(compilation->declared);
+}
+
 size_t libprotoc_shim_compilation_diagnostic_count(
     const libprotoc_shim_compilation* compilation) {
   return compilation->diagnostics.size();
@@ -744,6 +910,81 @@ int libprotoc_shim_version(void) { return GOOGLE_PROTOBUF_VERSION; }
 libprotoc_shim_slice libprotoc_shim_version_suffix(void) {
   return libprotoc_shim_slice{GOOGLE_PROTOBUF_VERSION_SUFFIX,
                        sizeof(GOOGLE_PROTOBUF_VERSION_SUFFIX) - 1};
+}
+
+// The version of protobuf-java that the Java generator's code is for, as its files say it.
+libprotoc_shim_slice libprotoc_shim_java_version(void) {
+  return libprotoc_shim_slice{PROTOBUF_JAVA_VERSION_STRING,
+                       sizeof(PROTOBUF_JAVA_VERSION_STRING) - 1};
+}
+
+// What the built-in generator `generator` supports, as a plugin's response declares it: returns 1
+// with it in the out parameters, or 0 for an unknown generator.
+int libprotoc_shim_generator_support(int generator, uint64_t* features,
+                                     int* minimum_edition, int* maximum_edition) {
+  std::unique_ptr<gp::compiler::CodeGenerator> found = BuiltinGenerator(generator);
+  if (found == nullptr) return 0;
+  *features = found->GetSupportedFeatures();
+  *minimum_edition = static_cast<int>(found->GetMinimumEdition());
+  *maximum_edition = static_cast<int>(found->GetMaximumEdition());
+  return 1;
+}
+
+// Runs the built-in generator `generator` on the files `files`, by import name, of the encoded
+// FileDescriptorSet `set`, with `parameter`. Null only when it can't be allocated; free it with
+// libprotoc_shim_generation_free.
+libprotoc_shim_generation* libprotoc_shim_generate(int generator, libprotoc_shim_slice set,
+                                                   const libprotoc_shim_slice* files, size_t count,
+                                                   libprotoc_shim_slice parameter) {
+  auto* generation = new (std::nothrow) libprotoc_shim_generation();
+  if (generation == nullptr) return nullptr;
+  try {
+    std::unique_ptr<gp::compiler::CodeGenerator> found = BuiltinGenerator(generator);
+    if (found == nullptr) {
+      generation->error = "unknown generator";
+      return generation;
+    }
+    std::vector<std::string> names;
+    names.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      names.emplace_back(files[i].data, files[i].len);
+    }
+    Generate(*found, std::string(set.data, set.len), names,
+             std::string(parameter.data, parameter.len), *generation);
+  } catch (const std::exception& error) {
+    generation->ok = false;
+    generation->files.clear();
+    generation->error = absl::StrCat("libprotoc failed: ", error.what());
+  } catch (...) {
+    generation->ok = false;
+    generation->files.clear();
+    generation->error = "libprotoc failed";
+  }
+  return generation;
+}
+
+int libprotoc_shim_generation_ok(const libprotoc_shim_generation* generation) {
+  return generation->ok ? 1 : 0;
+}
+
+libprotoc_shim_slice libprotoc_shim_generation_error(
+    const libprotoc_shim_generation* generation) {
+  return Slice(generation->error);
+}
+
+size_t libprotoc_shim_generation_file_count(const libprotoc_shim_generation* generation) {
+  return generation->files.size();
+}
+
+libprotoc_shim_generated_file libprotoc_shim_generation_file(
+    const libprotoc_shim_generation* generation, size_t index) {
+  const auto& file = generation->files.at(index);
+  return libprotoc_shim_generated_file{Slice(file.name), Slice(file.insertion_point),
+                                       Slice(file.content)};
+}
+
+void libprotoc_shim_generation_free(libprotoc_shim_generation* generation) {
+  delete generation;
 }
 
 }  // extern "C"

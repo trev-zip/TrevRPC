@@ -6,7 +6,9 @@
 //! [`Compiler`] reads the files from include directories, in-memory sources, and the well-known
 //! types of the protobuf the crate links, which it carries. The [`FileSet`] it produces encodes
 //! the files as protoc does: [`FileSet::descriptor_set`] is protoc's `--descriptor_set_out`, and
-//! [`FileSet::code_generator_request`] the request protoc sends a code generator.
+//! [`FileSet::code_generator_request`] the request protoc sends a code generator. protoc's built-in
+//! Java generator, the only one whose headers protobuf installs, runs in-process too, with
+//! [`FileSet::generate`].
 //!
 //! ```no_run
 //! let output = libprotoc::Compiler::new()
@@ -35,7 +37,7 @@ use std::path::{Path, PathBuf};
 
 pub use ffi::{Diagnostic, Opened, can_skip_edition_check, edition_name, version};
 pub use files::{EncodedFileSet, File, FileSet, Imports};
-pub use generator::{PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
+pub use generator::{GeneratedFile, Generator, PROTO3_OPTIONAL, SUPPORTS_EDITIONS, Support};
 
 /// libprotoc's version.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +164,7 @@ pub fn compile_with<S: AsRef<str>>(
         Some(FileSet::decode(
             &compilation.retained,
             &compilation.stripped,
+            &compilation.declared,
         )?)
     } else {
         None
@@ -460,6 +463,7 @@ mod tests {
         let original = files.file("a.proto").unwrap();
         assert!(a.retained.starts_with(&original.retained));
         assert!(a.stripped.starts_with(&original.stripped));
+        assert!(a.declared.starts_with(&original.declared));
         assert_eq!(
             merged.file("b.proto").unwrap().retained,
             files.file("b.proto").unwrap().retained
@@ -528,6 +532,78 @@ mod tests {
                 .unwrap_err()
                 .ends_with("switch back to a maximum of edition 2023.")
         );
+    }
+
+    /// protoc's Java generator runs in-process on the files to generate, with its options, and
+    /// reads their imports and file options.
+    #[test]
+    fn the_java_generator_runs_in_process() {
+        let output = Compiler::new()
+            .source(
+                "lib.proto",
+                "syntax = \"proto3\";\npackage lib;\noption java_package = \"com.lib\";\noption java_multiple_files = true;\nmessage Lib {}\n",
+            )
+            .source(
+                "app.proto",
+                "edition = \"2024\";\npackage app;\nimport \"lib.proto\";\n// An app.\nmessage App { lib.Lib lib = 1; }\n",
+            )
+            .compile(&["app.proto"])
+            .unwrap();
+        let files = output.files().unwrap();
+        let generated = |parameter| {
+            files
+                .generate(Generator::Java, &["lib.proto", "app.proto"], parameter)
+                .unwrap()
+        };
+        let full = generated(None);
+        let names: Vec<&str> = full.iter().map(|file| file.name.as_str()).collect();
+        assert!(names.contains(&"com/lib/Lib.java"), "{names:?}");
+        assert!(names.contains(&"app/App.java"), "{names:?}");
+        let app = full
+            .iter()
+            .find(|file| file.name == "app/App.java")
+            .unwrap();
+        assert_eq!(app.insertion_point, None);
+        let source = String::from_utf8_lossy(&app.content);
+        assert!(source.contains("com.lib.Lib"), "{source}");
+        assert!(source.contains("An app."), "{source}");
+        assert!(
+            source.contains(&format!(
+                "Protobuf Java Version: {}",
+                Generator::Java.runtime_version()
+            )),
+            "{source}"
+        );
+        assert!(source.contains("GeneratedMessage"), "{source}");
+
+        let lite = generated(Some("lite"));
+        let app = lite
+            .iter()
+            .find(|file| file.name == "app/App.java")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&app.content).contains("GeneratedMessageLite"));
+
+        let error = files
+            .generate(Generator::Java, &["app.proto"], Some("nonsense"))
+            .unwrap_err();
+        assert!(error.contains("nonsense"), "{error}");
+    }
+
+    /// The Java generator's code is for the protobuf-java of libprotoc's release, and it supports
+    /// the editions protoc does.
+    #[test]
+    fn the_java_generator_declares_its_runtime_and_editions() {
+        let version = version();
+        assert_eq!(
+            Generator::Java.runtime_version(),
+            format!("4.{}.{}", version.minor, version.patch)
+        );
+        let support = Generator::Java.support();
+        assert_eq!(support.features, PROTO3_OPTIONAL | SUPPORTS_EDITIONS);
+        assert_eq!(support.minimum_edition, descriptor::EDITION_PROTO2);
+        assert!(support.maximum_edition >= descriptor::EDITION_2024);
+        assert_eq!(Generator::from_name("java"), Some(Generator::Java));
+        assert_eq!(Generator::from_name("cpp"), None);
     }
 
     #[test]

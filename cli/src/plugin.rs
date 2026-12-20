@@ -27,7 +27,7 @@ use crate::jar;
 use crate::output::{GeneratedFile, relative_path};
 use crate::process;
 use crate::project;
-use crate::runtime;
+use crate::runtime::{self, Companion};
 use crate::scope::{self, Scope};
 use crate::swiftpm;
 use crate::version::{self, Version};
@@ -115,7 +115,8 @@ pub fn builtin(name: &str) -> Option<&'static Builtin> {
         .find(|builtin| builtin.name == name)
 }
 
-/// The generators built into protoc, which have no `protoc-gen-<name>` executable.
+/// The generators built into protoc, which have no `protoc-gen-<name>` executable. Those that
+/// libprotoc runs in-process ([`libprotoc::Generator`]), which is only `java`, need no protoc.
 const PROTOC_GENERATORS: [&str; 9] = [
     "cpp", "csharp", "java", "kotlin", "objc", "php", "pyi", "python", "ruby",
 ];
@@ -130,7 +131,8 @@ pub fn is_protoc_generator(name: &str) -> bool {
 pub enum Runner {
     /// The `protoc-gen-<name>` executable.
     External,
-    /// protoc's built-in generator, from the compiled descriptors.
+    /// protoc's built-in generator, from the compiled descriptors: in-process with libprotoc for
+    /// those it runs, unless `--protoc` names a protoc, and otherwise with protoc.
     Protoc,
     /// Built into this binary.
     Builtin(Builtin),
@@ -149,9 +151,15 @@ pub struct Invocation {
     pub language: Option<&'static str>,
     /// Whether the generator is one of `TrevRPC`'s, which release at `TrevRPC`'s version.
     pub trevrpc: bool,
-    /// The version `trevrpc.toml` pins, for one of `TrevRPC`'s generators, which is installed and
-    /// found at it.
+    /// The version it is installed and found at: the one `trevrpc.toml` pins, for one of
+    /// `TrevRPC`'s generators, or, for one whose code only its runtime's own release reads, the
+    /// release of the runtime the project depends on.
     pub version: Option<Version>,
+    /// The runtime other than `TrevRPC`'s that reads its code (see [`Companion`]).
+    pub companion: Option<Companion>,
+    /// The files it doesn't generate whatever its scope, by the start of their names, as a runtime
+    /// ships their code.
+    pub shipped: &'static [&'static str],
     /// The options, which the generator gets joined with commas.
     pub options: Vec<String>,
     /// The file options its language's options give the files that don't declare them, which
@@ -407,6 +415,13 @@ impl Locator {
             || self.go_tool(&format!("protoc-gen-{name}"), out).is_some()
     }
 
+    /// The built-in generator of protoc named `name` that libprotoc runs in-process, unless
+    /// `--protoc` (`protoc` in `trevrpc.toml`) names a protoc to run it with instead, such as one
+    /// whose code is for an older runtime.
+    pub fn in_process(&self, name: &str) -> Option<libprotoc::Generator> {
+        libprotoc::Generator::from_name(name).filter(|_| !self.overrides.contains_key("protoc"))
+    }
+
     /// The executable that `--plugin-path` names for `name`, or else the one named `executable`.
     pub fn find(&self, name: &str, executable: &str) -> Option<PathBuf> {
         if let Some(path) = self.overrides.get(name) {
@@ -433,7 +448,7 @@ impl Locator {
 
 /// The version of a generator that trevrpc downloaded or built into the cache: that of the
 /// directory of the version it is in.
-fn cached_version(executable: &Executable) -> Option<Version> {
+pub fn cached_version(executable: &Executable) -> Option<Version> {
     let root = cache::root()?;
     // A JAR runs with java, whose argument it is.
     let path = match executable.args.as_slice() {
@@ -588,17 +603,34 @@ pub fn run(
     locator: &Locator,
 ) -> Result<Vec<GeneratedFile>, String> {
     let name = &invocation.name;
-    let files = scope::select(schema, invocation.scope);
+    let mut files = scope::select(schema, invocation.scope);
+    files.retain(|file| !scope::is_shipped(file, invocation.shipped));
     let parameter = (!invocation.options.is_empty()).then(|| invocation.options.join(","));
     let request = || file_set.code_generator_request(&files, parameter.as_deref());
 
     let response = match invocation.runner {
         Runner::Protoc => {
-            // protoc's own generators read the files with every option, as protoc parsed them.
+            if let Some(generator) = locator.in_process(name) {
+                return file_set
+                    .generate(generator, &files, parameter.as_deref())
+                    .map_err(|error| format!("{name}: {error}"))?
+                    .into_iter()
+                    .map(|file| {
+                        Ok(GeneratedFile {
+                            path: relative_path(&file.name)
+                                .map_err(|error| format!("{name}: {error}"))?,
+                            content: file.content,
+                            insertion_point: file.insertion_point,
+                        })
+                    })
+                    .collect();
+            }
+            // protoc's own generators read the files with every option, as protoc parsed them,
+            // and only the JSON names they declare.
             let proto_file = file_set
                 .closure(&files, Imports::WithOptionImports)
                 .into_iter()
-                .map(|file| file.retained.clone())
+                .map(|file| file.declared.clone())
                 .collect();
             return run_protoc(invocation, &files, proto_file, parameter, locator);
         }

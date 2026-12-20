@@ -542,7 +542,7 @@ fn route(language: &Language, plugins: &[&buf::Plugin]) -> (Vec<String>, Vec<(St
         .enabling
         .iter()
         .filter(|(generator, _)| plugins.iter().any(|plugin| plugin.name == *generator))
-        .map(|(_, option)| (*option).to_owned())
+        .flat_map(|(_, options)| options.iter().map(|option| (*option).to_owned()))
         .collect();
     let in_buf = |name: &str| plugins.iter().any(|plugin| plugin.name == name);
     let mut options = base.clone();
@@ -660,6 +660,27 @@ fn from_tree(
     if language.name == "rust" && editions {
         options.push("codec=buffa".to_owned());
         why.push("Editions files need buffa's messages: prost reads none.".to_owned());
+    }
+    // The generators a language runs only when told to, whose code is there, are run again.
+    let found = generated
+        .iter()
+        .find(|found| found.language == language.name);
+    for (generator, enabling) in language.enabling {
+        if !found.is_some_and(|found| found.generators.contains(generator)) {
+            continue;
+        }
+        for option in *enabling {
+            if !options.iter().any(|known| known == option) {
+                options.push((*option).to_owned());
+            }
+        }
+        let runs = match enabling {
+            [option] => format!("{option} runs"),
+            options => format!("{} run", options.join(" and ")),
+        };
+        why.push(format!(
+            "protoc-gen-{generator}'s code is here, which {runs} again."
+        ));
     }
     Some(LanguageEntry {
         language: language.name,

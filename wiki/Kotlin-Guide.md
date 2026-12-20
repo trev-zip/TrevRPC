@@ -34,6 +34,8 @@ protoc \
   greeter.proto
 ```
 
+[`trevrpc generate --kotlin`](https://trev.zip/llc/TrevRPC/src/branch/main/cli) needs no protoc: it runs protoc's Java generator itself, from the libprotoc it links, and downloads the plugin. `--kotlin-opt lite` (`lite = true` in `trevrpc.toml`) generates the messages for protobuf-javalite. Its Java messages are for the protobuf-java of that libprotoc, such as 4.36.2 for protobuf 36.2, and `trevrpc validate` fails when the project depends on an older protobuf-java or protobuf-javalite, which refuses newer code; `--protoc` runs an older protoc's Java generator instead.
+
 The plugin writes `greeter.trevrpc.kt`, under its Kotlin package's directory like the Java messages, with a `GreeterClient(transport, defaultCallOptions)` class that uses the protobuf Java message classes, `suspend` functions, and `Flow`. See [Getting Started](Getting-Started.md#plugin-options) for options.
 
 `lite:` (`opt: lite` on Buf's `java` plugin) generates the messages for protobuf-javalite, the runtime Android apps use: its code is smaller, it is built to be shrunk with R8 (see protobuf's [lite guide](https://github.com/protocolbuffers/protobuf/blob/main/java/lite.md) for its keep rule), and it does not refer to files that the schema imports only for their options, such as `trevrpc/options.proto` or `buf/validate/validate.proto`. Without `lite:`, protoc generates them for protobuf-java, and the same client works with them unchanged: each codec checks fields' wire types against a table the plugin computes from the schema, not against the message's descriptor, which lite messages lack.
@@ -229,6 +231,8 @@ try {
     for (violation in error.violations()) showError(violation.field, violation.message)
 }
 ```
+
+[`trevrpc generate`](https://trev.zip/llc/TrevRPC/src/branch/main/cli#options) runs `protoc-gen-protovalidate-javalite` itself with `validate = true` beside `lite = true` in `[kotlin]` (`--kotlin-opt lite,validate`), on the files of every Java message, and `allow_compilation_errors = true` passes it that option. It downloads the plugin's JAR at the release of `zip.trev.llc:protovalidate-javalite-runtime` that the project's Gradle lockfile, version catalog or build script names (a lockfile names it even when the project depends only on `zip.trev.trevrpc:protovalidate-javalite`), and generates neither the messages nor the rules of `buf/validate/validate.proto`.
 
 On protobuf-java, `implementation("zip.trev.trevrpc:protovalidate:<version>")` and `ProtovalidateValidator()` need nothing generated beyond the messages. Either way, put `buf/validate/validate.proto` on the include path without generating it: both protovalidate runtimes ship its Java classes.
 

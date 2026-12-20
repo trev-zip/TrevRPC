@@ -35,6 +35,9 @@ pub struct File {
     /// The same without its source-retention options, as protoc gives generators the files they
     /// generate and writes `--descriptor_set_out`.
     pub stripped: Vec<u8>,
+    /// The same with every option, but only the JSON names it declares, as protoc's built-in
+    /// generators see it: they print and embed the JSON names a file declares.
+    pub declared: Vec<u8>,
     /// What [`descriptor::File`] reads of it.
     pub descriptor: descriptor::File,
 }
@@ -49,29 +52,40 @@ pub enum Imports {
 }
 
 impl FileSet {
-    /// The files of two encoded `FileDescriptorSet`s of the same files in the same order, with and
-    /// without their source-retention options.
-    pub(crate) fn decode(retained: &[u8], stripped: &[u8]) -> Result<Self, String> {
+    /// The files of three encoded `FileDescriptorSet`s of the same files in the same order: with
+    /// and without their source-retention options, and as declared (see [`File`]).
+    pub(crate) fn decode(
+        retained: &[u8],
+        stripped: &[u8],
+        declared: &[u8],
+    ) -> Result<Self, String> {
         let decode = |bytes: &[u8]| {
             EncodedFileSet::decode(bytes)
                 .map(|set| set.file)
                 .map_err(|error| format!("failed to decode the compiled descriptors: {error}"))
         };
-        let (retained, stripped) = (decode(retained)?, decode(stripped)?);
-        if retained.len() != stripped.len() {
+        let (retained, stripped, declared) =
+            (decode(retained)?, decode(stripped)?, decode(declared)?);
+        if retained.len() != stripped.len() || retained.len() != declared.len() {
             return Err("libprotoc encoded the files differently".to_owned());
         }
-        Self::from_encoded(retained.into_iter().zip(stripped))
+        Self::from_encoded(
+            retained
+                .into_iter()
+                .zip(stripped)
+                .zip(declared)
+                .map(|((retained, stripped), declared)| (retained, stripped, declared)),
+        )
     }
 
-    /// The files of each `(retained, stripped)` encoding, in order.
+    /// The files of each `(retained, stripped, declared)` encoding, in order.
     fn from_encoded(
-        encoded: impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>)>,
+        encoded: impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>, Vec<u8>)>,
     ) -> Result<Self, String> {
         let mut files = Vec::with_capacity(encoded.len());
         let mut index = HashMap::with_capacity(encoded.len());
         let mut types = HashMap::new();
-        for (retained, stripped) in encoded {
+        for (retained, stripped, declared) in encoded {
             let descriptor = descriptor::File::decode(retained.as_slice())
                 .map_err(|error| format!("failed to decode a compiled descriptor: {error}"))?;
             let name = descriptor.name().to_owned();
@@ -83,6 +97,7 @@ impl FileSet {
                 name,
                 retained,
                 stripped,
+                declared,
                 descriptor,
             });
         }
@@ -95,8 +110,8 @@ impl FileSet {
 
     /// A copy of the files with the encoded `FileDescriptorProto` fields that `fields` gives each
     /// merged into it, both with and without its source-retention options, as a parser merges a
-    /// field that comes again: a later scalar replaces the earlier one, and a later message merges
-    /// into it. Fields that set an option, such as `go_package`, give the file that option as
+    /// field that comes again, in each of its encodings: a later scalar replaces the earlier one,
+    /// and a later message merges into it. Fields that set an option, such as `go_package`, give the file that option as
     /// though it declared it, for generators that should see one it doesn't declare.
     ///
     /// # Errors
@@ -105,10 +120,15 @@ impl FileSet {
     pub fn merged(&self, mut fields: impl FnMut(&File) -> Vec<u8>) -> Result<Self, String> {
         let set = Self::from_encoded(self.files.iter().map(|file| {
             let more = fields(file);
-            let (mut retained, mut stripped) = (file.retained.clone(), file.stripped.clone());
+            let (mut retained, mut stripped, mut declared) = (
+                file.retained.clone(),
+                file.stripped.clone(),
+                file.declared.clone(),
+            );
             retained.extend_from_slice(&more);
             stripped.extend_from_slice(&more);
-            (retained, stripped)
+            declared.extend_from_slice(&more);
+            (retained, stripped, declared)
         }))?;
         if set.index.len() != set.files.len() {
             return Err("two files have the same name".to_owned());

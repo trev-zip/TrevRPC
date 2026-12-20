@@ -112,6 +112,8 @@ impl Settings {
     /// plugins, with the options for single generators after their language's.
     pub fn invocations(&self, locator: &Locator) -> Result<Vec<Invocation>, String> {
         let mut invocations = Vec::new();
+        // Where the runtimes are looked for when the output's project doesn't name them.
+        let current = std::env::current_dir().ok();
         for language in &LANGUAGES {
             let Some(settings) = self.languages.get(language.name) else {
                 continue;
@@ -143,6 +145,16 @@ impl Settings {
                 }
             };
             for (plugin, options) in &plan {
+                // TrevRPC's generators are at the pinned version, and one whose code only its
+                // runtime's own release reads at the release the project depends on.
+                let version = if plugin.trevrpc {
+                    self.version.clone()
+                } else {
+                    plugin
+                        .companion
+                        .zip(current.as_deref())
+                        .and_then(|(companion, current)| companion.release(out, current))
+                };
                 invocations.push(Invocation {
                     name: plugin.name.to_owned(),
                     runner: runner(plugin),
@@ -150,7 +162,9 @@ impl Settings {
                     install: plugin.install,
                     language: Some(language.name),
                     trevrpc: plugin.trevrpc,
-                    version: self.version.clone().filter(|_| plugin.trevrpc),
+                    version,
+                    companion: plugin.companion,
+                    shipped: plugin.shipped,
                     options: options.clone(),
                     file_options: file_options.clone(),
                     out: out.clone(),
@@ -177,6 +191,8 @@ impl Settings {
                 language: None,
                 trevrpc: false,
                 version: None,
+                companion: None,
+                shipped: &[],
                 options: extra.options.clone(),
                 file_options: Defaults::default(),
                 out: extra.out.clone(),

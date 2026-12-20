@@ -1,7 +1,8 @@
-//! The `TrevRPC` runtime that generated code runs on, and the version a project depends on: read
-//! from the lockfile, or else the manifest, of the project the code is generated into, the
-//! nearest in the output directory or above it, or else in the current directory or above it,
-//! within its repository (see [`project::nearest`]).
+//! The runtimes that generated code runs on, `TrevRPC`'s and the others' that some generators'
+//! code is for, and the version a project depends on: read from the lockfile, or else the
+//! manifest, of the project the code is generated into, the nearest in the output directory or
+//! above it, or else in the current directory or above it, within its repository (see
+//! [`project::nearest`]).
 
 use std::fmt;
 use std::fs;
@@ -31,6 +32,80 @@ pub enum Runtime {
     Swift(&'static str),
     /// A Hex package, which `rebar.lock`, `mix.lock` or Gleam's `manifest.toml` locks.
     Hex(&'static str),
+}
+
+/// The runtime, other than `TrevRPC`'s, that reads the code of a generator, which works only with
+/// some of its versions. `trevrpc validate` checks them against each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Companion {
+    /// The runtimes that read the code: the first the project depends on is the one checked.
+    pub runtimes: &'static [Runtime],
+    pub rule: Rule,
+}
+
+/// Which versions of a [`Companion`]'s runtime read a generator's code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// The runtime's release alone, as protovalidate-javalite's runtime reads only the rules its
+    /// own release compiled: the generator is installed and found at the runtime's version.
+    Same,
+    /// The runtime's release and those after it, as protobuf-java refuses code newer than itself.
+    NotNewer,
+}
+
+impl Rule {
+    /// Whether a generator at `generator` and a runtime at `runtime` go together.
+    pub fn holds(self, generator: &Version, runtime: &Version) -> bool {
+        match self {
+            Self::Same => generator == runtime,
+            Self::NotNewer => generator.key() <= runtime.key(),
+        }
+    }
+}
+
+/// protobuf-java, which the code of protoc's Java generator runs on.
+pub const PROTOBUF_JAVA: Runtime = Runtime::Maven {
+    group: "com.google.protobuf",
+    artifact: "protobuf-java",
+};
+/// protobuf-javalite, which its code with the `lite` option runs on, as protobuf-java can.
+pub const PROTOBUF_JAVALITE: Runtime = Runtime::Maven {
+    group: "com.google.protobuf",
+    artifact: "protobuf-javalite",
+};
+/// protovalidate-javalite's runtime, which reads the rules `protoc-gen-protovalidate-javalite`
+/// compiles.
+pub const PROTOVALIDATE_JAVALITE: Runtime = Runtime::Maven {
+    group: "zip.trev.llc",
+    artifact: "protovalidate-javalite-runtime",
+};
+
+impl Companion {
+    /// The versions of the first of its runtimes the project of `out`, or else of `current`,
+    /// depends on, with the runtime.
+    pub fn find(self, out: &Path, current: &Path) -> Option<(Runtime, Vec<Found>)> {
+        self.runtimes.iter().find_map(|runtime| {
+            let found = runtime.find(out, current);
+            (!found.is_empty()).then_some((*runtime, found))
+        })
+    }
+
+    /// The release a generator that follows the runtime ([`Rule::Same`]) is installed and found at:
+    /// the one the project depends on, when it depends on one release.
+    pub fn release(self, out: &Path, current: &Path) -> Option<Version> {
+        if self.rule != Rule::Same {
+            return None;
+        }
+        match self.find(out, current)?.1.as_slice() {
+            [
+                Found {
+                    version: Locked::Release(version),
+                    ..
+                },
+            ] => Some(version.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// A version that a lockfile or manifest names.

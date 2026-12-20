@@ -46,6 +46,19 @@ struct RawCompilation {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct RawGeneratedFile {
+    name: Slice,
+    insertion_point: Slice,
+    content: Slice,
+}
+
+/// A `libprotoc_shim_generation`, which only the C++ side looks into.
+#[repr(C)]
+struct RawGeneration {
+    _private: [u8; 0],
+}
+
 type OpenFn = unsafe extern "C" fn(*mut c_void, Slice, *mut Slice) -> c_int;
 
 unsafe extern "C" {
@@ -58,6 +71,7 @@ unsafe extern "C" {
     fn libprotoc_shim_compilation_ok(compilation: *const RawCompilation) -> c_int;
     fn libprotoc_shim_compilation_retained(compilation: *const RawCompilation) -> Slice;
     fn libprotoc_shim_compilation_stripped(compilation: *const RawCompilation) -> Slice;
+    fn libprotoc_shim_compilation_declared(compilation: *const RawCompilation) -> Slice;
     fn libprotoc_shim_compilation_diagnostic_count(compilation: *const RawCompilation) -> usize;
     fn libprotoc_shim_compilation_diagnostic(
         compilation: *const RawCompilation,
@@ -68,6 +82,28 @@ unsafe extern "C" {
     fn libprotoc_shim_edition_name(edition: c_int, out: *mut c_char, capacity: usize) -> usize;
     fn libprotoc_shim_version() -> c_int;
     fn libprotoc_shim_version_suffix() -> Slice;
+    fn libprotoc_shim_java_version() -> Slice;
+    fn libprotoc_shim_generator_support(
+        generator: c_int,
+        features: *mut u64,
+        minimum_edition: *mut c_int,
+        maximum_edition: *mut c_int,
+    ) -> c_int;
+    fn libprotoc_shim_generate(
+        generator: c_int,
+        set: Slice,
+        files: *const Slice,
+        count: usize,
+        parameter: Slice,
+    ) -> *mut RawGeneration;
+    fn libprotoc_shim_generation_ok(generation: *const RawGeneration) -> c_int;
+    fn libprotoc_shim_generation_error(generation: *const RawGeneration) -> Slice;
+    fn libprotoc_shim_generation_file_count(generation: *const RawGeneration) -> usize;
+    fn libprotoc_shim_generation_file(
+        generation: *const RawGeneration,
+        index: usize,
+    ) -> RawGeneratedFile;
+    fn libprotoc_shim_generation_free(generation: *mut RawGeneration);
 }
 
 /// What opening a file found.
@@ -99,6 +135,9 @@ pub(crate) struct Compilation {
     /// The same files without their source-retention options, as protoc gives generators the files
     /// they generate and writes `--descriptor_set_out`.
     pub stripped: Vec<u8>,
+    /// The same files with only the JSON names they declare, as protoc's built-in generators see
+    /// them.
+    pub declared: Vec<u8>,
     /// In the order libprotoc reported them.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -178,6 +217,7 @@ pub(crate) fn compile(
             ok: libprotoc_shim_compilation_ok(raw) != 0,
             retained: libprotoc_shim_compilation_retained(raw).bytes().to_vec(),
             stripped: libprotoc_shim_compilation_stripped(raw).bytes().to_vec(),
+            declared: libprotoc_shim_compilation_declared(raw).bytes().to_vec(),
             diagnostics,
         };
         libprotoc_shim_compilation_free(raw);
@@ -201,6 +241,81 @@ pub fn edition_name(edition: i32) -> String {
     let length =
         unsafe { libprotoc_shim_edition_name(edition, buffer.as_mut_ptr().cast(), buffer.len()) };
     String::from_utf8_lossy(buffer.get(..length).unwrap_or_default()).into_owned()
+}
+
+/// The version of protobuf-java that the code of libprotoc's Java generator is for.
+pub(crate) fn java_version() -> String {
+    // SAFETY: it takes no arguments, and the version is a static string.
+    String::from_utf8_lossy(unsafe { libprotoc_shim_java_version().bytes() }).into_owned()
+}
+
+/// What the built-in generator `generator` supports, or `None` for one the shim doesn't know.
+pub(crate) fn generator_support(generator: c_int) -> Option<crate::Support> {
+    let (mut features, mut minimum_edition, mut maximum_edition) = (0_u64, 0, 0);
+    // SAFETY: the pointers are to live locals, which it only writes.
+    let known = unsafe {
+        libprotoc_shim_generator_support(
+            generator,
+            &raw mut features,
+            &raw mut minimum_edition,
+            &raw mut maximum_edition,
+        )
+    };
+    (known != 0).then_some(crate::Support {
+        features,
+        minimum_edition,
+        maximum_edition,
+    })
+}
+
+/// Runs the built-in generator `generator` on the files `files` of the encoded `FileDescriptorSet`
+/// `set`, which holds them and every file they import, each after its imports, with `parameter`.
+pub(crate) fn generate(
+    generator: c_int,
+    set: &[u8],
+    files: &[&str],
+    parameter: &str,
+) -> Result<Vec<crate::GeneratedFile>, String> {
+    let names: Vec<Slice> = files
+        .iter()
+        .map(|name| Slice::of(name.as_bytes()))
+        .collect();
+    // SAFETY: `set`, `names` and `parameter` outlive the call, which copies them.
+    let raw = unsafe {
+        libprotoc_shim_generate(
+            generator,
+            Slice::of(set),
+            names.as_ptr(),
+            names.len(),
+            Slice::of(parameter.as_bytes()),
+        )
+    };
+    if raw.is_null() {
+        return Err("libprotoc ran out of memory".to_owned());
+    }
+    // SAFETY: `raw` is a live generation until it is freed below, and the slices it returns point
+    // into it.
+    unsafe {
+        let result = if libprotoc_shim_generation_ok(raw) == 0 {
+            Err(String::from_utf8_lossy(libprotoc_shim_generation_error(raw).bytes()).into_owned())
+        } else {
+            let count = libprotoc_shim_generation_file_count(raw);
+            Ok((0..count)
+                .map(|index| {
+                    let file = libprotoc_shim_generation_file(raw, index);
+                    let insertion_point =
+                        String::from_utf8_lossy(file.insertion_point.bytes()).into_owned();
+                    crate::GeneratedFile {
+                        name: String::from_utf8_lossy(file.name.bytes()).into_owned(),
+                        insertion_point: (!insertion_point.is_empty()).then_some(insertion_point),
+                        content: file.content.bytes().to_vec(),
+                    }
+                })
+                .collect())
+        };
+        libprotoc_shim_generation_free(raw);
+        result
+    }
 }
 
 /// libprotoc's version, which protoc gives generators as its own.

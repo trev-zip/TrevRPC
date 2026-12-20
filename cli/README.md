@@ -20,7 +20,7 @@ version = "1.14.1" # optional: the TrevRPC release, see Versions
 inputs = ["proto"]
 includes = ["vendor"]
 descriptor_set_out = "gen/schema.binpb" # optional
-protoc = "bin/protoc" # optional: --protoc, for protoc's built-in generators
+protoc = "bin/protoc" # optional: --protoc, for protoc's built-in generators, see Other generators
 
 [go] # --go DIR and --go-opt
 out = "gen/go"
@@ -89,7 +89,10 @@ TrevRPC's runtimes and its generators (`protoc-gen-trevrpc-<language>`) release 
 - a TrevRPC generator found at another version, or at one that can't be told, is installed at the pinned one, as a missing one is: on a terminal after asking, with `--install` without asking, and otherwise not, with a warning;
 - the Rust services' generator is built into `trevrpc`, at the version of the trevrpc-rust it is built with. A pin of another version builds that version of the `protoc-gen-trevrpc-rust` crate with `cargo install --locked` into the cache (`cargo/protoc-gen-trevrpc-rust/<version>`), where it runs from, as other installs do; the messages, from prost or buffa, are still built in.
 
-The other generators, such as `protoc-gen-go` and `protoc-gen-es`, release with their own protobuf runtimes, at versions of their own, and aren't pinned.
+The other generators, such as `protoc-gen-go` and `protoc-gen-es`, release with their own protobuf runtimes, at versions of their own, and aren't pinned. The code of two of them goes only with some versions of the runtime that reads it:
+
+- protoc's Java generator, built in, writes code for the protobuf-java of the protobuf whose libprotoc `trevrpc` links (such as 4.36.2 for protobuf 36.2), and protobuf-java and protobuf-javalite refuse code newer than themselves, or lack what it uses. A project on an older one can run an older protoc's Java generator instead, with `--protoc` (see [Other generators](#other-generators));
+- protovalidate-javalite's runtime, `zip.trev.llc:protovalidate-javalite-runtime`, reads only the rules its own release of `protoc-gen-protovalidate-javalite` compiled, so that generator is installed and found at the release of the runtime the project depends on, read as the Kotlin runtime is (see below), or, when it depends on none or on several, at the newest.
 
 `trevrpc validate` checks that TrevRPC's generators and runtimes are at one version. For each language that `trevrpc generate` would generate, with the same `trevrpc.toml` and options, it lists the version of TrevRPC's generator that would run and the version of the TrevRPC runtime that the project the code goes into depends on, and fails when any is at another version than the pinned one, or without a pin, than most of them:
 
@@ -102,6 +105,20 @@ TrevRPC 1.14.1, as pinned
   rust  trevrpc                          1.14.1    ok  /app/Cargo.lock
 trevrpc: 1 generator or runtime is out of sync
 ```
+
+Then it lists the generators whose code other runtimes read, each with the runtime of the project the code goes into, the first that it depends on of those that read the code (protobuf-javalite, then protobuf-java, for `lite`), and fails when one is older than the code, or for protovalidate-javalite, at another release:
+
+```console
+$ trevrpc validate
+...
+Code for other runtimes, at the versions of the code and of the runtimes
+  kotlin  protoc's java generator                      4.36.2    ok  built in
+  kotlin  com.google.protobuf:protobuf-javalite        4.33.0    older than the code, for 4.36.2  /app/gradle/libs.versions.toml
+  kotlin  protoc-gen-protovalidate-javalite            0.1.6     ok  ~/.cache/trevrpc/maven/zip.trev.llc/protovalidate-javalite-protoc-plugin/0.1.6/protovalidate-javalite-protoc-plugin-0.1.6-jdk17.jar
+  kotlin  zip.trev.llc:protovalidate-javalite-runtime  0.1.6     ok  /app/gradle/libs.versions.toml
+```
+
+The version of protoc's Java generator run with `--protoc`, and of a `protoc-gen-protovalidate-javalite` found anywhere but in the cache, can't be told, and is listed as unknown.
 
 A generator's version is the one its `--version` prints, or for a release from before it took `--version`, the one its package's metadata gives: the version `go.mod` requires of a Go tool's module, the `package.json` of an npm package, the `.dist-info` of a Python package in its virtual environment, the Gleam project's `manifest.toml`, or the cache's directory of a JAR or a build. Mix's escripts from before `--version` have none, and are listed as unknown.
 
@@ -181,17 +198,17 @@ Building it needs protobuf 36 or later, found with pkg-config (`protobuf.pc`), w
 
 ## Languages
 
-| Flag       | Generators                                                                      | Files generated                                                                                                          |
-| ---------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `--go`     | `protoc-gen-go`, `protoc-gen-trevrpc-go`                                        | the given files                                                                                                          |
-| `--rust`   | prost (or buffa with `codec=buffa`) and `protoc-gen-trevrpc-rust`, all built in | the services of the given files; the messages of those and of the files whose messages they use                          |
-| `--js`     | `protoc-gen-es`, and `protoc-gen-trevrpc-js` with `codecs`                      | the given files and every file they import, but the well-known types                                                     |
-| `--kotlin` | protoc's built-in Java generator, `protoc-gen-trevrpc-kotlin`                   | the Java messages of the given files and every file they import, but the well-known types; the client of the given files |
-| `--python` | `protoc-gen-py`, `protoc-gen-trevrpc-py`                                        | the messages of the given files and of the files whose messages they use; the client of the given files                  |
-| `--swift`  | `protoc-gen-swift`, `protoc-gen-trevrpc-swift`                                  | the messages of the given files and of the files whose messages they use; the client of the given files                  |
-| `--erlang` | `protoc-gen-trevrpc-erlang`                                                     | the given files                                                                                                          |
-| `--gleam`  | `protoc-gen-trevrpc-gleam`                                                      | the given files and every file they import, the well-known types included                                                |
-| `--elixir` | `protoc-gen-trevrpc-elixir`                                                     | the given files                                                                                                          |
+| Flag       | Generators                                                                                                              | Files generated                                                                                                                                                                               |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--go`     | `protoc-gen-go`, `protoc-gen-trevrpc-go`                                                                                | the given files                                                                                                                                                                               |
+| `--rust`   | prost (or buffa with `codec=buffa`) and `protoc-gen-trevrpc-rust`, all built in                                         | the services of the given files; the messages of those and of the files whose messages they use                                                                                               |
+| `--js`     | `protoc-gen-es`, and `protoc-gen-trevrpc-js` with `codecs`                                                              | the given files and every file they import, but the well-known types                                                                                                                          |
+| `--kotlin` | protoc's Java generator, built in, `protoc-gen-trevrpc-kotlin`, and `protoc-gen-protovalidate-javalite` with `validate` | the Java messages of the given files and every file they import, but the well-known types, and with `validate` their protovalidate rules, but `buf/validate`'s; the client of the given files |
+| `--python` | `protoc-gen-py`, `protoc-gen-trevrpc-py`                                                                                | the messages of the given files and of the files whose messages they use; the client of the given files                                                                                       |
+| `--swift`  | `protoc-gen-swift`, `protoc-gen-trevrpc-swift`                                                                          | the messages of the given files and of the files whose messages they use; the client of the given files                                                                                       |
+| `--erlang` | `protoc-gen-trevrpc-erlang`                                                                                             | the given files                                                                                                                                                                               |
+| `--gleam`  | `protoc-gen-trevrpc-gleam`                                                                                              | the given files and every file they import, the well-known types included                                                                                                                     |
+| `--elixir` | `protoc-gen-trevrpc-elixir`                                                                                             | the given files                                                                                                                                                                               |
 
 The files each language generates are the ones buf's `include_imports` would need in that language's `buf.gen.yaml` (see [Getting Started](https://trev.zip/llc/TrevRPC/wiki/Getting-Started#with-buf)): files imported only for their options, such as `trevrpc/options.proto`, are generated only where the generated code imports them.
 
@@ -199,53 +216,56 @@ The files each language generates are the ones buf's `include_imports` would nee
 
 `--<language>-opt KEY[=VALUE]` passes an option to the language's generators; it can be repeated or take a comma-separated list. Most generators refuse options they don't know, so each option goes only to the generators that take it. In `trevrpc.toml`, each of the options below is a key of the language's table, which takes the value shown and gives the option, and `opt` holds the others, which go to the generator that takes the rest:
 
-| Language | Key                          | Value                                               | Option                           | Goes to                                       |
-| -------- | ---------------------------- | --------------------------------------------------- | -------------------------------- | --------------------------------------------- |
-| Go       | `module`                     | string                                              | `module`                         | both generators                               |
-| Go       | `paths`                      | `"source_relative"` or `"import"`                   | `paths`                          | both generators                               |
-| Go       | `import_paths`               | table of proto file to Go import path               | `M<file>`                        | both generators                               |
-| Go       | `go_package_prefix`          | string                                              |                                  | `trevrpc` (see [File options](#file-options)) |
-| Go       | `runtime_import`             | string                                              | `runtime_import`                 | protoc-gen-trevrpc-go                         |
-| Go       | `file_suffix`                | string                                              | `file_suffix`                    | protoc-gen-trevrpc-go                         |
-| Go       | `service_prefix`             | string                                              | `service_prefix`                 | protoc-gen-trevrpc-go                         |
-| Go       | `opt`                        |                                                     | the others                       | protoc-gen-go                                 |
-| Rust     | `codec`                      | `"prost"` or `"buffa"`                              | `codec`                          | the services, and picks the messages' library |
-| Rust     | `extern_paths`               | table of protobuf package to Rust path              | `extern_path=<pkg>=<path>`       | both generators                               |
-| Rust     | `runtime_path`               | string                                              | `runtime_path`                   | the services                                  |
-| Rust     | `file_suffix`                | string                                              | `file_suffix`                    | the services                                  |
-| Rust     | `package_root`               | string                                              | `package_root`                   | the services                                  |
-| Rust     | `validate`                   | boolean                                             | `validate`                       | the services                                  |
-| Rust     | `views`                      | boolean                                             | `views`                          | the services                                  |
-| Rust     | `opt`                        |                                                     | the others                       | the services                                  |
-| JS       | `codecs`                     | boolean                                             |                                  | `trevrpc`: also runs protoc-gen-trevrpc-js    |
-| JS       | `json_types`                 | boolean                                             | `json_types`                     | protoc-gen-es                                 |
-| JS       | `valid_types`                | string                                              | `valid_types`                    | protoc-gen-es                                 |
-| JS       | `erasable_syntax`            | boolean                                             | `erasable_syntax`                | protoc-gen-es                                 |
-| JS       | `opt`                        |                                                     | the others, such as `target`     | both generators, which must agree             |
-| Kotlin   | `java_package_prefix`        | string                                              |                                  | `trevrpc` (see [File options](#file-options)) |
-| Kotlin   | `java_multiple_files`        | boolean                                             |                                  | `trevrpc` (see [File options](#file-options)) |
-| Kotlin   | `runtime_package`            | string                                              | `runtime_package`                | protoc-gen-trevrpc-kotlin                     |
-| Kotlin   | `file_suffix`                | string                                              | `file_suffix`                    | protoc-gen-trevrpc-kotlin                     |
-| Kotlin   | `paths`                      | `"source_relative"` or `"import"`                   | `paths`                          | protoc-gen-trevrpc-kotlin                     |
-| Kotlin   | `opt`                        |                                                     | the others, such as `lite`       | protoc's Java generator                       |
-| Python   | `no_fmt_off`                 | boolean                                             | `no_fmt_off`                     | both generators                               |
-| Python   | `escape_module_with_hash`    | boolean                                             | `escape_module_with_hash`        | both generators                               |
-| Python   | `map_imports`                | strings, `<glob>:<module>`, the first match wins    | `map_imports`                    | both generators                               |
-| Python   | `opt`                        |                                                     | the others, such as `init_files` | protoc-gen-py                                 |
-| Swift    | `visibility`                 | `"Internal"`, `"Public"` or `"Package"`             | `Visibility`                     | both generators                               |
-| Swift    | `proto_path_module_mappings` | path                                                | `ProtoPathModuleMappings`        | both generators                               |
-| Swift    | `file_naming`                | `"FullPath"`, `"PathToUnderscores"` or `"DropPath"` | `FileNaming`                     | both generators                               |
-| Swift    | `empty_files`                | boolean                                             | `EmptyFiles`                     | protoc-gen-trevrpc-swift                      |
-| Swift    | `opt`                        |                                                     | the others                       | protoc-gen-swift                              |
-| Erlang   | `msg_format`                 | `"maps"` or `"records"`                             | `msg_format`                     | protoc-gen-trevrpc-erlang                     |
-| Erlang   | `module_prefix`              | string                                              | `module_prefix`                  | protoc-gen-trevrpc-erlang                     |
-| Erlang   | `pb_suffix`                  | string                                              | `pb_suffix`                      | protoc-gen-trevrpc-erlang                     |
-| Erlang   | `service_suffix`             | string                                              | `service_suffix`                 | protoc-gen-trevrpc-erlang                     |
-| Elixir   | `module_prefix`              | string                                              | `module_prefix`                  | protoc-gen-trevrpc-elixir                     |
-| Elixir   | `pb_prefix`                  | string                                              | `pb_prefix`                      | protoc-gen-trevrpc-elixir                     |
-| Elixir   | `pb_suffix`                  | string                                              | `pb_suffix`                      | protoc-gen-trevrpc-elixir                     |
+| Language | Key                          | Value                                               | Option                              | Goes to                                                |
+| -------- | ---------------------------- | --------------------------------------------------- | ----------------------------------- | ------------------------------------------------------ |
+| Go       | `module`                     | string                                              | `module`                            | both generators                                        |
+| Go       | `paths`                      | `"source_relative"` or `"import"`                   | `paths`                             | both generators                                        |
+| Go       | `import_paths`               | table of proto file to Go import path               | `M<file>`                           | both generators                                        |
+| Go       | `go_package_prefix`          | string                                              |                                     | `trevrpc` (see [File options](#file-options))          |
+| Go       | `runtime_import`             | string                                              | `runtime_import`                    | protoc-gen-trevrpc-go                                  |
+| Go       | `file_suffix`                | string                                              | `file_suffix`                       | protoc-gen-trevrpc-go                                  |
+| Go       | `service_prefix`             | string                                              | `service_prefix`                    | protoc-gen-trevrpc-go                                  |
+| Go       | `opt`                        |                                                     | the others                          | protoc-gen-go                                          |
+| Rust     | `codec`                      | `"prost"` or `"buffa"`                              | `codec`                             | the services, and picks the messages' library          |
+| Rust     | `extern_paths`               | table of protobuf package to Rust path              | `extern_path=<pkg>=<path>`          | both generators                                        |
+| Rust     | `runtime_path`               | string                                              | `runtime_path`                      | the services                                           |
+| Rust     | `file_suffix`                | string                                              | `file_suffix`                       | the services                                           |
+| Rust     | `package_root`               | string                                              | `package_root`                      | the services                                           |
+| Rust     | `validate`                   | boolean                                             | `validate`                          | the services                                           |
+| Rust     | `views`                      | boolean                                             | `views`                             | the services                                           |
+| Rust     | `opt`                        |                                                     | the others                          | the services                                           |
+| JS       | `codecs`                     | boolean                                             |                                     | `trevrpc`: also runs protoc-gen-trevrpc-js             |
+| JS       | `json_types`                 | boolean                                             | `json_types`                        | protoc-gen-es                                          |
+| JS       | `valid_types`                | string                                              | `valid_types`                       | protoc-gen-es                                          |
+| JS       | `erasable_syntax`            | boolean                                             | `erasable_syntax`                   | protoc-gen-es                                          |
+| JS       | `opt`                        |                                                     | the others, such as `target`        | both generators, which must agree                      |
+| Kotlin   | `java_package_prefix`        | string                                              |                                     | `trevrpc` (see [File options](#file-options))          |
+| Kotlin   | `java_multiple_files`        | boolean                                             |                                     | `trevrpc` (see [File options](#file-options))          |
+| Kotlin   | `runtime_package`            | string                                              | `runtime_package`                   | protoc-gen-trevrpc-kotlin                              |
+| Kotlin   | `file_suffix`                | string                                              | `file_suffix`                       | protoc-gen-trevrpc-kotlin                              |
+| Kotlin   | `paths`                      | `"source_relative"` or `"import"`                   | `paths`                             | protoc-gen-trevrpc-kotlin                              |
+| Kotlin   | `lite`                       | boolean                                             | `lite`                              | protoc's Java generator                                |
+| Kotlin   | `validate`                   | boolean                                             |                                     | `trevrpc`: also runs protoc-gen-protovalidate-javalite |
+| Kotlin   | `allow_compilation_errors`   | boolean                                             | `allow_compilation_errors`          | protoc-gen-protovalidate-javalite                      |
+| Kotlin   | `opt`                        |                                                     | the others, such as `annotate_code` | protoc's Java generator                                |
+| Python   | `no_fmt_off`                 | boolean                                             | `no_fmt_off`                        | both generators                                        |
+| Python   | `escape_module_with_hash`    | boolean                                             | `escape_module_with_hash`           | both generators                                        |
+| Python   | `map_imports`                | strings, `<glob>:<module>`, the first match wins    | `map_imports`                       | both generators                                        |
+| Python   | `opt`                        |                                                     | the others, such as `init_files`    | protoc-gen-py                                          |
+| Swift    | `visibility`                 | `"Internal"`, `"Public"` or `"Package"`             | `Visibility`                        | both generators                                        |
+| Swift    | `proto_path_module_mappings` | path                                                | `ProtoPathModuleMappings`           | both generators                                        |
+| Swift    | `file_naming`                | `"FullPath"`, `"PathToUnderscores"` or `"DropPath"` | `FileNaming`                        | both generators                                        |
+| Swift    | `empty_files`                | boolean                                             | `EmptyFiles`                        | protoc-gen-trevrpc-swift                               |
+| Swift    | `opt`                        |                                                     | the others                          | protoc-gen-swift                                       |
+| Erlang   | `msg_format`                 | `"maps"` or `"records"`                             | `msg_format`                        | protoc-gen-trevrpc-erlang                              |
+| Erlang   | `module_prefix`              | string                                              | `module_prefix`                     | protoc-gen-trevrpc-erlang                              |
+| Erlang   | `pb_suffix`                  | string                                              | `pb_suffix`                         | protoc-gen-trevrpc-erlang                              |
+| Erlang   | `service_suffix`             | string                                              | `service_suffix`                    | protoc-gen-trevrpc-erlang                              |
+| Elixir   | `module_prefix`              | string                                              | `module_prefix`                     | protoc-gen-trevrpc-elixir                              |
+| Elixir   | `pb_prefix`                  | string                                              | `pb_prefix`                         | protoc-gen-trevrpc-elixir                              |
+| Elixir   | `pb_suffix`                  | string                                              | `pb_suffix`                         | protoc-gen-trevrpc-elixir                              |
 
-An option of `opt` that a key gives, such as `opt = ["paths=import"]`, is an error, as is a value of the wrong type, one that isn't among those listed, or one with a comma, which separates options. A path is relative to `trevrpc.toml`. A table key, such as `import_paths`, is written as its own table, `[go.import_paths]`, or inline. Without `paths` or `module`, both Go generators get `paths=source_relative`, protoc-gen-trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. Both Python generators build on protobuf-py's plugin framework, whose options they share: `escape_module_with_hash` and `map_imports` name the messages' modules, which the client imports. `codecs` also runs `protoc-gen-trevrpc-js`, the message codecs. Both Swift generators take `ProtoPathModuleMappings`, which names the modules of the messages the client imports, and `FileNaming`, so that each client lands beside its messages; `empty_files` gives a proto without services a client file too, with no code, for build systems that name their outputs before they run. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`, which `[go.go] opt = ["annotate_code"]` is in `trevrpc.toml`.
+An option of `opt` that a key gives, such as `opt = ["paths=import"]`, is an error, as is a value of the wrong type, one that isn't among those listed, or one with a comma, which separates options. A path is relative to `trevrpc.toml`. A table key, such as `import_paths`, is written as its own table, `[go.import_paths]`, or inline. Without `paths` or `module`, both Go generators get `paths=source_relative`, protoc-gen-trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. Both Python generators build on protobuf-py's plugin framework, whose options they share: `escape_module_with_hash` and `map_imports` name the messages' modules, which the client imports. `codecs` also runs `protoc-gen-trevrpc-js`, the message codecs. Both Swift generators take `ProtoPathModuleMappings`, which names the modules of the messages the client imports, and `FileNaming`, so that each client lands beside its messages; `empty_files` gives a proto without services a client file too, with no code, for build systems that name their outputs before they run. `lite` makes protoc's Java generator write protobuf-javalite's messages, which Android apps use, rather than protobuf-java's. `validate`, which needs `lite`, also runs `protoc-gen-protovalidate-javalite` on the files of the Java messages, which compiles their [protovalidate](https://github.com/bufbuild/protovalidate) rules into a class beside each file's messages, for [`zip.trev.trevrpc:protovalidate-javalite`](../trevrpc-kotlin/protovalidate-javalite); neither generates `buf/validate`'s protos, whose classes protovalidate-javalite's runtime ships. protobuf-java's messages need nothing more for validation: `zip.trev.trevrpc:protovalidate` reads their descriptors. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`, which `[go.go] opt = ["annotate_code"]` is in `trevrpc.toml`.
 
 ### File options
 
@@ -278,7 +298,9 @@ A plugin gets every file the given files import, as every generator does, but ge
 | `imports` | those, and every file they import, but not the well-known types, as `include_imports` does                                     |
 | `all`     | those, and every file they import, the well-known types included, as `include_imports` with `include_wkt` does                 |
 
-Files imported with `import option`, only for their options, are generated by none: generated code doesn't import them. The languages pick their generators' scopes themselves (see [Languages](#languages)). protoc's built-in generators, which Kotlin's messages also come from, need protoc on `PATH`, or `--protoc PATH`; they read the compiled descriptors, not the `.proto` files.
+Files imported with `import option`, only for their options, are generated by none: generated code doesn't import them. The languages pick their generators' scopes themselves (see [Languages](#languages)).
+
+protoc's built-in Java generator, which Kotlin's messages come from, runs in `trevrpc`, from libprotoc, which holds it: protobuf installs the headers of no other built-in generator. The others, such as `cpp` and `python`, need protoc on `PATH`, or `--protoc PATH` (`protoc` in `trevrpc.toml`), which then runs the Java generator too, as for code that an older protobuf-java reads (see [Versions](#versions)); protoc reads the compiled descriptors, not the `.proto` files.
 
 ### Finding generators
 
@@ -290,7 +312,7 @@ The Rust generators are built in. Others are found in this order:
 4. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
 5. `PATH`;
 6. the escripts `mix escript.install` installed, in `escripts` of Mix's home: `MIX_HOME`, or with `MIX_XDG` set, `mix` in `XDG_DATA_HOME` (or `~/.local/share`), or else `~/.mix`;
-7. for `protoc-gen-trevrpc-kotlin`, the JAR of the pinned version (see [Versions](#versions)), or else the newest, of `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin` in the cache (`TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory), which runs with `java -jar`, with `JAVA_HOME`'s java or else the one on `PATH`. A JAR whose checksum no longer matches the one written beside it is passed over;
+7. for `protoc-gen-trevrpc-kotlin`, the JAR of the pinned version (see [Versions](#versions)), or else the newest, of `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin` in the cache (`TREVRPC_CACHE_DIR`, or `trevrpc` in the platform's cache directory), and for `protoc-gen-protovalidate-javalite`, the JAR of the release of protovalidate-javalite's runtime the project depends on, or else the newest, of `zip.trev.llc:protovalidate-javalite-protoc-plugin`, which run with `java -jar`, with `JAVA_HOME`'s java or else the one on `PATH`. A JAR whose checksum no longer matches the one written beside it is passed over;
 8. for `protoc-gen-trevrpc-swift`, the build of the pinned version, or else the newest, in the cache, in `swift/protoc-gen-trevrpc-swift/<version>`;
 9. for `protoc-gen-trevrpc-rust` at a pinned version other than the built-in one's, its build in the cache, in `cargo/protoc-gen-trevrpc-rust/<version>`.
 
@@ -305,7 +327,7 @@ A generator that isn't found can be installed for the run:
 - a Python generator with `uv add --dev` into the uv project of the current directory (the nearest `uv.lock`, found as `package.json` is), into `.venv/bin`; outside one, with `uv tool install`, or `pipx install` without uv;
 - the Erlang and Elixir generators with `mix escript.install hex protoc_gen_trevrpc_erlang` (or `_elixir`), which builds the escript from its Hex package and puts it in Mix's escripts, so it needs Elixir on Erlang/OTP 29 or later. Mix resolves gpb within the generator's requirement without a lock, so it may build a newer gpb release than the repository's builds lock;
 - the Gleam generator with `gleam add --dev protoc_gen_trevrpc_gleam` into the Gleam project the files are generated into, or else that of the current directory; outside one, it isn't installed;
-- the Kotlin generator by downloading the newest release of its JAR from Maven Central into the cache, checked against the SHA-1 checksum Maven Central publishes beside it, if java is found to run it. The checksum comes from the same server as the JAR, so it guards against a corrupted download, not a changed one: HTTPS is what vouches for the server. `TREVRPC_MAVEN_URL` replaces `https://repo1.maven.org/maven2`, for a mirror, and trevrpc warns when it isn't `https://`;
+- the Kotlin generators by downloading their JARs from Maven Central into the cache, the newest release of TrevRPC's and the release of `protoc-gen-protovalidate-javalite` that its runtime needs (see [Versions](#versions)), checked against the SHA-1 checksum Maven Central publishes beside it, if java is found to run it. The checksum comes from the same server as the JAR, so it guards against a corrupted download, not a changed one: HTTPS is what vouches for the server. `TREVRPC_MAVEN_URL` replaces `https://repo1.maven.org/maven2`, for a mirror, and trevrpc warns when it isn't `https://`;
 - the Swift generator, which no package manager installs, by building it from source into the cache, if git and swift are found: trevrpc clones the newest release tag of trevrpc-swift's mirror, `https://github.com/trev-zip/trevrpc-swift`, and builds its `protoc-gen-trevrpc-swift` product with `swift build -c release`, which fetches its dependencies with SwiftPM. On a Mac that needs macOS 27, as trevrpc-swift does. `TREVRPC_SWIFT_GIT_URL` replaces the mirror's URL. A build runs in a `.trevrpc-*` directory beside the versions, and one that an interrupted build left there is removed by the next build once it is a day old. A Swift package or Xcode project needs neither: trevrpc-swift's `TrevRPCGenerator` build plugin generates its client as it builds.
 
 With a version pinned (see [Versions](#versions)), TrevRPC's generators are installed at it: `go get -tool <package>@v<version>`, `npm install --save-dev <package>@<version>` (or the project's package manager's), `uv add --dev <package>==<version>`, `mix escript.install hex <package> <version>`, `gleam add --dev <package>@<version>`, the JAR of that release, and the Swift build of its tag, `v<version>` or `<version>`. Without a pin, only the Go generators are installed at the version the project already uses: the others are installed at their latest release, which may be newer than the runtime the project depends on, such as an older `@trevrpc/trevrpc-js`, `trevrpc` (Python) or `trevrpc` (Hex), which `trevrpc validate` shows. A Kotlin JAR, or a Swift or Cargo build, stays in the cache until it is removed from it, and the one of the pinned version, or else the newest, runs.
@@ -318,7 +340,7 @@ Run under the name `protoc-gen-trevrpc-rust` (a symbolic link or a copy), the bi
 
 ## Compared with protoc
 
-libprotoc compiles the files as protoc does, through the [`libprotoc` crate](libprotoc) beside the binary, also on [crates.io](https://crates.io/crates/libprotoc), which sets up the compiler and makes the checks after parsing as protoc's command line does. The binary sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, and the Rust services with those of protoc running the same generator. TrevRPC's own plugins are tested through the binary on the protos of `tests/<language>`, with each set of options `tests/<language>_generator.rs` lists, against the files and errors of `tests/<language>/expected` (see [CONTRIBUTING](../CONTRIBUTING.md#check)). Errors and warnings are printed as protoc prints them, with the path each file was read from.
+libprotoc compiles the files as protoc does, through the [`libprotoc` crate](libprotoc) beside the binary, also on [crates.io](https://crates.io/crates/libprotoc), which sets up the compiler and makes the checks after parsing as protoc's command line does. The binary sends generators the requests protoc sends, and writes `--descriptor-set-out` as protoc writes `--descriptor_set_out`. The tests compare both byte for byte with protoc's, for the interop protos and an editions schema, as they do the Java messages, which protoc's Java generator writes in-process from the files as protoc parsed them, with and without `lite`, and the Rust services with those of protoc running the same generator. TrevRPC's own plugins are tested through the binary on the protos of `tests/<language>`, with each set of options `tests/<language>_generator.rs` lists, against the files and errors of `tests/<language>/expected` (see [CONTRIBUTING](../CONTRIBUTING.md#check)). Errors and warnings are printed as protoc prints them, with the path each file was read from.
 
 Editions files go only to the generators that declare their edition, as protoc checks: of the built-in generators, buffa and `protoc-gen-trevrpc-rust` do (up to 2024), and prost doesn't. `protoc-gen-trevrpc-rust` supports the editions as the messages it carries do: with `codec=prost`, the default, it refuses an editions file itself, saying to use `codec=buffa`, which `--rust-opt codec=buffa` passes to it and chooses buffa for the messages. protoc-gen-go's header gives libprotoc's version, as it gives protoc's.
 

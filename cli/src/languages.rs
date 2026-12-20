@@ -7,7 +7,7 @@ use crate::gleamtool;
 use crate::install::{Install, Package};
 use crate::jar::Jar;
 use crate::plugin::{self, Runner};
-use crate::runtime::Runtime;
+use crate::runtime::{self, Companion, Rule, Runtime};
 use crate::scope::Scope;
 use crate::swiftpm;
 
@@ -23,6 +23,11 @@ pub struct Plugin {
     /// Whether it is one of `TrevRPC`'s, which release with the runtimes at `TrevRPC`'s version, which
     /// `version` in `trevrpc.toml` pins.
     pub trevrpc: bool,
+    /// The runtime other than `TrevRPC`'s that reads its code, at the versions its rule says.
+    pub companion: Option<Companion>,
+    /// The files, by the start of their import names, that it doesn't generate whatever its scope,
+    /// as a runtime its code runs with ships their code.
+    pub shipped: &'static [&'static str],
 }
 
 const fn external(name: &'static str, scope: Scope, install: Install) -> Plugin {
@@ -32,6 +37,8 @@ const fn external(name: &'static str, scope: Scope, install: Install) -> Plugin 
         scope,
         install: Some(install),
         trevrpc: false,
+        companion: None,
+        shipped: &[],
     }
 }
 
@@ -50,6 +57,8 @@ const fn builtin(builtin: plugin::Builtin, scope: Scope) -> Plugin {
         scope,
         install: None,
         trevrpc: false,
+        companion: None,
+        shipped: &[],
     }
 }
 
@@ -90,13 +99,54 @@ const TREVRPC_JS: Plugin = trevrpc(
     Scope::Imports,
     Install::Package(Package::Npm("@trevrpc/protoc-gen-trevrpc-js")),
 );
-// Kotlin: protobuf-java code refers to the descriptors of every import.
+// Kotlin: protobuf-java code refers to the descriptors of every import. libprotoc runs protoc's
+// Java generator in-process, unless --protoc names a protoc to run it with.
 const JAVA: Plugin = Plugin {
     name: "java",
     runner: Runner::Protoc,
     scope: Scope::Imports,
     install: None,
     trevrpc: false,
+    companion: Some(Companion {
+        runtimes: &[runtime::PROTOBUF_JAVA],
+        rule: Rule::NotNewer,
+    }),
+    shipped: &[],
+};
+// With lite, its messages run on protobuf-javalite, or on protobuf-java, which holds it.
+const JAVA_LITE: Plugin = Plugin {
+    companion: Some(Companion {
+        runtimes: &[runtime::PROTOBUF_JAVALITE, runtime::PROTOBUF_JAVA],
+        rule: Rule::NotNewer,
+    }),
+    ..JAVA
+};
+// protovalidate-javalite's runtime ships the classes of buf/validate's protos, for protobuf-javalite,
+// so neither generator writes them again.
+const SHIPPED_BY_PROTOVALIDATE: &[&str] = &["buf/validate/"];
+const JAVA_LITE_VALIDATED: Plugin = Plugin {
+    shipped: SHIPPED_BY_PROTOVALIDATE,
+    ..JAVA_LITE
+};
+// The compiled protovalidate rules of the messages of every file protoc's Java generator writes, as
+// an executable JAR on Maven Central, which runs on JDK 17 or later. Its runtime reads only the rules
+// of its own release, which the plugin is installed and found at.
+const PROTOVALIDATE_JAVALITE: Plugin = Plugin {
+    companion: Some(Companion {
+        runtimes: &[runtime::PROTOVALIDATE_JAVALITE],
+        rule: Rule::Same,
+    }),
+    shipped: SHIPPED_BY_PROTOVALIDATE,
+    ..external(
+        "protovalidate-javalite",
+        Scope::Imports,
+        Install::Jar(Jar {
+            group: "zip.trev.llc",
+            artifact: "protovalidate-javalite-protoc-plugin",
+            classifier: "jdk17",
+            otherwise: "`nix shell git+https://trev.zip/llc/protovalidate-javalite.git`",
+        }),
+    )
 };
 // An executable JAR on Maven Central, which runs on JDK 21 or later.
 const TREVRPC_KOTLIN: Plugin = trevrpc(
@@ -367,6 +417,28 @@ const KOTLIN_KEYS: &[Key] = &[
         "Where protoc-gen-trevrpc-kotlin writes each file: under its Kotlin package (import, the \
          default) or beside its proto",
     ),
+    typed(
+        "lite",
+        "lite",
+        Value::Flag,
+        "Whether the Java messages are protobuf-javalite's, as Android apps use, rather than \
+         protobuf-java's",
+    ),
+    typed(
+        "validate",
+        "validate",
+        Value::Flag,
+        "Whether to also compile the messages' protovalidate rules with \
+         protoc-gen-protovalidate-javalite, which protobuf-javalite messages need to be validated; \
+         it needs lite",
+    ),
+    typed(
+        "allow_compilation_errors",
+        "allow_compilation_errors",
+        Value::Flag,
+        "With validate, whether rules that can't be compiled fail the messages they check when \
+         validated rather than failing generation",
+    ),
 ];
 const PYTHON_KEYS: &[Key] = &[
     typed(
@@ -475,8 +547,9 @@ pub struct Language {
     /// Every generator that the language can run, whichever its options pick.
     pub generators: &'static [Plugin],
     /// The options that make the language run a generator it doesn't run by default, by the
-    /// generator's name: `codecs` for `trevrpc-js`, `codec=buffa` for `buffa`.
-    pub enabling: &'static [(&'static str, &'static str)],
+    /// generator's name: `codecs` for `trevrpc-js`, `codec=buffa` for `buffa`, `lite` and
+    /// `validate` for `protovalidate-javalite`.
+    pub enabling: &'static [(&'static str, &'static [&'static str])],
     /// The file options its options set (see [`crate::fileoptions`]), which `trevrpc` takes
     /// rather than passing them to the generators.
     pub file_options: &'static [FileOption],
@@ -519,7 +592,7 @@ pub const LANGUAGES: [Language; 9] = [
                    others, such as runtime_path, to the services'",
         runtime: Runtime::Cargo("trevrpc"),
         generators: &[PROST, BUFFA, TREVRPC_RUST],
-        enabling: &[("buffa", "codec=buffa")],
+        enabling: &[("buffa", &["codec=buffa"])],
         file_options: &[],
         keys: RUST_KEYS,
         plan: plan_rust,
@@ -534,7 +607,7 @@ pub const LANGUAGES: [Language; 9] = [
                    also generates TrevRPC's message codecs with protoc-gen-trevrpc-js",
         runtime: Runtime::Npm("@trevrpc/trevrpc-js"),
         generators: &[ES, TREVRPC_JS],
-        enabling: &[("trevrpc-js", "codecs")],
+        enabling: &[("trevrpc-js", &["codecs"])],
         file_options: &[],
         keys: JS_KEYS,
         plan: plan_js,
@@ -543,21 +616,23 @@ pub const LANGUAGES: [Language; 9] = [
         name: "kotlin",
         alias: None,
         opt_flag: "kotlin-opt",
-        help: "Kotlin: messages with protoc's Java generator and a client with \
+        help: "Kotlin: messages with protoc's Java generator, built in, and a client with \
                protoc-gen-trevrpc-kotlin",
         opt_help: "Kotlin option: java_package_prefix and java_multiple_files give the protos \
                    without those options them, runtime_package, file_suffix and paths go to \
-                   protoc-gen-trevrpc-kotlin, and the others, such as lite, to protoc's Java \
+                   protoc-gen-trevrpc-kotlin, lite to protoc's Java generator, validate with lite \
+                   also compiles the protovalidate rules with protoc-gen-protovalidate-javalite, \
+                   which allow_compilation_errors goes to, and the others go to protoc's Java \
                    generator",
         runtime: Runtime::Maven {
             group: "zip.trev.trevrpc",
             artifact: "core",
         },
-        generators: &[JAVA, TREVRPC_KOTLIN],
-        enabling: &[],
+        generators: &[JAVA, TREVRPC_KOTLIN, PROTOVALIDATE_JAVALITE],
+        enabling: &[("protovalidate-javalite", &["lite", "validate"])],
         file_options: &[FileOption::JavaPackagePrefix, FileOption::JavaMultipleFiles],
         keys: KOTLIN_KEYS,
-        plan: |options| Ok(plan_kotlin(options)),
+        plan: plan_kotlin,
     },
     Language {
         name: "python",
@@ -696,20 +771,26 @@ fn plan_rust(options: &[String]) -> Result<Plan, String> {
     Ok(vec![(messages_plugin, messages), (TREVRPC_RUST, services)])
 }
 
+/// The value of the flag `option` of `language`, `key`, `key=true` or `key=false`, which `trevrpc`
+/// reads itself.
+fn flag(language: &str, option: &str) -> Result<bool, String> {
+    let key = key(option);
+    match option.strip_prefix(key) {
+        Some("" | "=true") => Ok(true),
+        Some("=false") => Ok(false),
+        _ => Err(format!(
+            "unknown {language} option {option:?}: expected {key}, {key}=true or {key}=false"
+        )),
+    }
+}
+
 fn plan_js(options: &[String]) -> Result<Plan, String> {
     let mut codecs = false;
     let mut messages = Vec::new();
     let mut shared = Vec::new();
     for option in options {
         match option.as_str() {
-            "codecs" | "codecs=true" => codecs = true,
-            "codecs=false" => codecs = false,
-            _ if key(option) == "codecs" => {
-                return Err(format!(
-                    "unknown JavaScript option {option:?}: expected codecs, codecs=true or \
-                     codecs=false"
-                ));
-            }
+            _ if key(option) == "codecs" => codecs = flag("JavaScript", option)?,
             // protoc-gen-es's own options, which trevrpc-js refuses.
             _ if matches!(
                 key(option),
@@ -733,13 +814,53 @@ fn plan_js(options: &[String]) -> Result<Plan, String> {
     Ok(plan)
 }
 
-fn plan_kotlin(options: &[String]) -> Plan {
-    let (messages, client) = split(
-        options,
+fn plan_kotlin(options: &[String]) -> Result<Plan, String> {
+    let (mut lite, mut validate, mut allow_compilation_errors) = (false, false, false);
+    let mut others = Vec::new();
+    for option in options {
+        match key(option) {
+            "lite" => lite = flag("Kotlin", option)?,
+            "validate" => validate = flag("Kotlin", option)?,
+            "allow_compilation_errors" => allow_compilation_errors = flag("Kotlin", option)?,
+            _ => others.push(option.clone()),
+        }
+    }
+    let (mut messages, client) = split(
+        &others,
         |_| false,
         |key| matches!(key, "runtime_package" | "file_suffix" | "paths"),
     );
-    vec![(JAVA, messages), (TREVRPC_KOTLIN, client)]
+    // protoc's Java generator takes lite without a value, and lite=false as lite.
+    if lite {
+        messages.insert(0, "lite".to_owned());
+    }
+    match (lite, validate) {
+        (_, false) if allow_compilation_errors => Err(
+            "the Kotlin option allow_compilation_errors goes to protoc-gen-protovalidate-javalite, \
+             which only validate runs"
+                .to_owned(),
+        ),
+        (false, false) => Ok(vec![(JAVA, messages), (TREVRPC_KOTLIN, client)]),
+        (true, false) => Ok(vec![(JAVA_LITE, messages), (TREVRPC_KOTLIN, client)]),
+        (false, true) => Err(
+            "the Kotlin option validate compiles the protovalidate rules of protobuf-javalite \
+             messages, so it needs lite: protobuf-java messages are validated from their \
+             descriptors, by zip.trev.trevrpc:protovalidate, with nothing more generated"
+                .to_owned(),
+        ),
+        (true, true) => {
+            let rules = if allow_compilation_errors {
+                vec!["allow_compilation_errors".to_owned()]
+            } else {
+                Vec::new()
+            };
+            Ok(vec![
+                (JAVA_LITE_VALIDATED, messages),
+                (TREVRPC_KOTLIN, client),
+                (PROTOVALIDATE_JAVALITE, rules),
+            ])
+        }
+    }
 }
 
 fn plan_python(options: &[String]) -> Plan {
@@ -969,6 +1090,113 @@ mod tests {
                 ("trevrpc-kotlin", strings(&["paths=source_relative"]))
             ]
         );
+        // As trevrpc.toml's lite key gives it: protoc's Java generator would take lite=false for
+        // lite.
+        assert_eq!(
+            plan("kotlin", &["lite=true", "annotate_code"]),
+            [
+                ("java", strings(&["lite", "annotate_code"])),
+                ("trevrpc-kotlin", Vec::new())
+            ]
+        );
+        assert_eq!(
+            plan("kotlin", &["lite=false"]),
+            [("java", Vec::new()), ("trevrpc-kotlin", Vec::new())]
+        );
+    }
+
+    /// protobuf-javalite's messages run on protobuf-javalite, or on protobuf-java, and
+    /// protobuf-java's on protobuf-java alone.
+    #[test]
+    fn kotlin_messages_name_the_runtimes_that_run_them() {
+        let runtimes = |options: &[&str]| {
+            let language = LANGUAGES.iter().find(|l| l.name == "kotlin").unwrap();
+            let plan = language.plan(&strings(options)).unwrap();
+            let (java, _) = plan.first().unwrap();
+            let companion = java.companion.unwrap();
+            assert_eq!(companion.rule, Rule::NotNewer);
+            companion
+                .runtimes
+                .iter()
+                .map(|runtime| runtime.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(runtimes(&[]), ["com.google.protobuf:protobuf-java"]);
+        assert_eq!(
+            runtimes(&["lite"]),
+            [
+                "com.google.protobuf:protobuf-javalite",
+                "com.google.protobuf:protobuf-java"
+            ]
+        );
+    }
+
+    /// `validate` runs protoc-gen-protovalidate-javalite, with `allow_compilation_errors` alone,
+    /// on the files of the Java messages but buf/validate's, whose classes its runtime ships.
+    #[test]
+    fn kotlin_validate_compiles_the_rules_of_lite_messages() {
+        let language = LANGUAGES.iter().find(|l| l.name == "kotlin").unwrap();
+        let kotlin = |options: &[&str]| language.plan(&strings(options));
+        let plan = kotlin(&[
+            "lite",
+            "validate",
+            "allow_compilation_errors",
+            "paths=import",
+        ])
+        .unwrap();
+        let summary: Vec<(&str, Vec<String>, &[&str])> = plan
+            .iter()
+            .map(|(plugin, options)| (plugin.name, options.clone(), plugin.shipped))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("java", strings(&["lite"]), &["buf/validate/"][..]),
+                ("trevrpc-kotlin", strings(&["paths=import"]), &[][..]),
+                (
+                    "protovalidate-javalite",
+                    strings(&["allow_compilation_errors"]),
+                    &["buf/validate/"][..]
+                ),
+            ]
+        );
+        let (rules, _) = plan.last().unwrap();
+        assert_eq!(rules.scope, Scope::Imports);
+        assert_eq!(rules.companion.unwrap().rule, Rule::Same);
+        assert_eq!(
+            plan.first().unwrap().0.scope,
+            rules.scope,
+            "the rules of every message the Java generator writes"
+        );
+        assert!(
+            kotlin(&["validate"])
+                .err()
+                .unwrap()
+                .contains("validate compiles the protovalidate rules of protobuf-javalite")
+        );
+        assert!(
+            kotlin(&["lite", "allow_compilation_errors"])
+                .err()
+                .unwrap()
+                .contains("only validate runs")
+        );
+        // Off, as trevrpc.toml writes it, it is as though it weren't given.
+        assert_eq!(
+            kotlin(&[
+                "lite=true",
+                "validate=false",
+                "allow_compilation_errors=false"
+            ])
+            .unwrap()
+            .len(),
+            2
+        );
+        assert!(
+            kotlin(&["lite=yes"])
+                .err()
+                .unwrap()
+                .contains("expected lite, lite=true or lite=false")
+        );
     }
 
     #[test]
@@ -1018,13 +1246,13 @@ mod tests {
                 .map(|plugin| plugin.name)
                 .collect();
             let mut variants = vec![Vec::new()];
-            for (generator, option) in language.enabling {
-                let plan = language.plan(&strings(&[option])).unwrap();
+            for (generator, options) in language.enabling {
+                let plan = language.plan(&strings(options)).unwrap();
                 assert!(
                     plan.iter().any(|(plugin, _)| plugin.name == *generator),
-                    "{option} runs {generator}"
+                    "{options:?} runs {generator}"
                 );
-                variants.push(strings(&[option]));
+                variants.push(strings(options));
             }
             for options in variants {
                 for (plugin, _) in language.plan(&options).unwrap() {

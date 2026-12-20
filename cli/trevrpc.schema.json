@@ -271,8 +271,12 @@
     },
     "kotlin": {
       "additionalProperties": false,
-      "description": "Kotlin: messages with protoc's Java generator and a client with protoc-gen-trevrpc-kotlin",
+      "description": "Kotlin: messages with protoc's Java generator, built in, and a client with protoc-gen-trevrpc-kotlin",
       "properties": {
+        "allow_compilation_errors": {
+          "description": "With validate, whether rules that can't be compiled fail the messages they check when validated rather than failing generation",
+          "type": "boolean"
+        },
         "file_suffix": {
           "description": "The suffix of protoc-gen-trevrpc-kotlin's files",
           "pattern": "^[^,]*$",
@@ -295,11 +299,15 @@
           "pattern": "^[^,]*$",
           "type": "string"
         },
+        "lite": {
+          "description": "Whether the Java messages are protobuf-javalite's, as Android apps use, rather than protobuf-java's",
+          "type": "boolean"
+        },
         "opt": {
           "description": "--kotlin-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
           "items": {
             "not": {
-              "pattern": "(^|,)java_package_prefix(=|,|$)|(^|,)java_multiple_files(=|,|$)|(^|,)runtime_package(=|,|$)|(^|,)file_suffix(=|,|$)|(^|,)paths(=|,|$)"
+              "pattern": "(^|,)java_package_prefix(=|,|$)|(^|,)java_multiple_files(=|,|$)|(^|,)runtime_package(=|,|$)|(^|,)file_suffix(=|,|$)|(^|,)paths(=|,|$)|(^|,)lite(=|,|$)|(^|,)validate(=|,|$)|(^|,)allow_compilation_errors(=|,|$)"
             },
             "type": "string"
           },
@@ -313,6 +321,14 @@
           "description": "Where protoc-gen-trevrpc-kotlin writes each file: under its Kotlin package (import, the default) or beside its proto",
           "enum": ["source_relative", "import"]
         },
+        "protovalidate-javalite": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-protovalidate-javalite, one of the language's generators: options of its own and its executable"
+        },
         "runtime_package": {
           "description": "The Kotlin package of the TrevRPC runtime the client uses",
           "pattern": "^[^,]*$",
@@ -325,6 +341,10 @@
             }
           ],
           "description": "protoc-gen-trevrpc-kotlin, one of the language's generators: options of its own and its executable"
+        },
+        "validate": {
+          "description": "Whether to also compile the messages' protovalidate rules with protoc-gen-protovalidate-javalite, which protobuf-javalite messages need to be validated; it needs lite",
+          "type": "boolean"
         }
       },
       "type": "object"

@@ -3,7 +3,9 @@
 //! Central, for a Swift package's, by building it with `SwiftPM`, or for a crate's, with `cargo
 //! install`: `trevrpc generate` offers to on a terminal, and `--install` does without asking.
 //! Generators that none of these installs keep their hint. `TrevRPC`'s generators are installed at
-//! the pinned version; the others, and `TrevRPC`'s without a pin, as each package manager chooses.
+//! the pinned version, one whose code only its runtime's own release reads at the release the
+//! project depends on, and the others, and `TrevRPC`'s without a pin, as each package manager
+//! chooses.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -486,6 +488,10 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
             // Without a pin, any version will do, and the generator, which may not be one of
             // TrevRPC's, isn't asked for it.
             (Some(_), None) => continue,
+            // Another that follows its runtime's release is found as that release's JAR in the
+            // cache, or else is the one the user put on PATH or named, which can't be asked its
+            // version: either will do.
+            (Some(_), Some(_)) if !invocation.trevrpc => continue,
             // With one, a generator at another version, or at one that can't be told, is installed
             // at it.
             (Some(executable), Some(pinned)) => {

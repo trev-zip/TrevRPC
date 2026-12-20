@@ -1804,8 +1804,8 @@ fn the_gleam_generator_is_installed_only_into_a_gleam_project() {
 }
 
 /// A Maven repository with the Kotlin generator's version metadata, a JAR of `RELEASE`, and its
-/// checksum, served one request per connection at its `TREVRPC_MAVEN_URL`, which counts the
-/// requests it gets.
+/// checksum, or another artifact's, served one request per connection at its `TREVRPC_MAVEN_URL`,
+/// which counts the requests it gets.
 #[cfg(unix)]
 mod maven {
     use std::collections::BTreeMap;
@@ -1830,20 +1830,50 @@ mod maven {
         pub requests: Arc<AtomicUsize>,
     }
 
-    /// Starts the repository, which sends `checksum` as the JAR's, or its own.
+    /// Starts the repository of the Kotlin generator, which sends `checksum` as the JAR's, or its
+    /// own.
     pub fn start(checksum: Option<&str>) -> Repository {
-        let sha1 = Sha1::digest(JAR)
+        serve(&Artifact {
+            dir: DIR,
+            classifier: "jdk21",
+            release: RELEASE,
+            jar: JAR,
+            checksum,
+        })
+    }
+
+    /// An artifact of the repository, under `dir`, whose last part is its name: its version
+    /// metadata, and its `jar` of `release` with `classifier`, with `checksum`, or its own.
+    pub struct Artifact<'a> {
+        pub dir: &'a str,
+        pub classifier: &'a str,
+        pub release: &'a str,
+        pub jar: &'a [u8],
+        pub checksum: Option<&'a str>,
+    }
+
+    /// Starts the repository of `artifact`.
+    pub fn serve(artifact: &Artifact<'_>) -> Repository {
+        let Artifact {
+            dir,
+            classifier,
+            release,
+            jar: content,
+            checksum,
+        } = *artifact;
+        let sha1 = Sha1::digest(content)
             .iter()
             .fold(String::new(), |mut hex, byte| {
                 let _ = write!(hex, "{byte:02x}");
                 hex
             });
-        let jar = format!("{DIR}/{RELEASE}/protoc-gen-trevrpc-kotlin-{RELEASE}-jdk21.jar");
+        let name = dir.rsplit('/').next().unwrap();
+        let jar = format!("{dir}/{release}/{name}-{release}-{classifier}.jar");
         let files: BTreeMap<String, Vec<u8>> = [
             (
-                format!("{DIR}/maven-metadata.xml"),
+                format!("{dir}/maven-metadata.xml"),
                 format!(
-                    "<metadata><versioning><latest>{RELEASE}</latest><release>{RELEASE}</release>\
+                    "<metadata><versioning><latest>{release}</latest><release>{release}</release>\
                      </versioning></metadata>"
                 )
                 .into_bytes(),
@@ -1852,7 +1882,7 @@ mod maven {
                 format!("{jar}.sha1"),
                 checksum.unwrap_or(&sha1).as_bytes().to_vec(),
             ),
-            (jar, JAR.to_vec()),
+            (jar, content.to_vec()),
         ]
         .into_iter()
         .collect();
@@ -2131,9 +2161,9 @@ fn install_of_the_swift_generator_needs_git_and_swift() {
     assert!(!swift.cache.exists());
 }
 
-/// A project that generates Kotlin with `bin` as all of `PATH`, which holds a protoc that
-/// generates nothing, so that only the Kotlin generator writes, `cat`, and, with `java`, a java
-/// that runs its JAR with sh and records how it was run in `runs`.
+/// A project that generates Kotlin with `bin` as all of `PATH`, which holds `cat`, and, with
+/// `java`, a java that runs its JAR with sh and records how it was run in `runs`. The Java messages
+/// need no protoc: libprotoc's Java generator writes them.
 #[cfg(unix)]
 struct Kotlin {
     temp: tempfile::TempDir,
@@ -2151,7 +2181,7 @@ impl Kotlin {
         let bin = temp.path().join("bin");
         link_tools(&bin, &["cat"]);
         let runs = temp.path().join("runs");
-        let mut scripts = vec![("protoc", "#!/bin/sh\nexit 0\n".to_owned())];
+        let mut scripts = Vec::new();
         if java {
             scripts.push((
                 "java",
@@ -2443,6 +2473,321 @@ fn protocs_built_in_generators_run_from_the_compiled_descriptors() {
             .any(|path| path.ends_with("trevrpc/interop/v1/Interop.java")),
         "{:?}",
         generated.keys().collect::<Vec<_>>()
+    );
+}
+
+/// protoc's Java generator, which libprotoc runs in-process, writes what protoc's does, with the
+/// same files and options: the interop protos, `buf/validate/validate.proto` among them, and an
+/// editions schema, for protobuf-java and protobuf-javalite. So does protoc's, which `--protoc`
+/// runs it with instead, from the compiled descriptors.
+#[test]
+fn the_built_in_java_generator_writes_what_protocs_does() {
+    let temp = tempfile::tempdir().unwrap();
+    let editions = editions_schema(temp.path());
+    let schemas = [
+        (
+            interop_protos(),
+            proto_names_under(&interop_protos()),
+            vec![repo().join("proto")],
+        ),
+        (editions.clone(), proto_names_under(&editions), Vec::new()),
+    ];
+    for (index, (protos, names, includes)) in schemas.iter().enumerate() {
+        for lite in [false, true] {
+            let out = temp.path().join(format!("{index}-{lite}"));
+            let (by_protoc, by_trevrpc) = (out.join("protoc"), out.join("trevrpc"));
+            fs::create_dir_all(&by_protoc).unwrap();
+            let mut protoc = Command::new("protoc");
+            protoc.current_dir(protos).arg("-I.");
+            for include in includes {
+                protoc.arg(format!("-I{}", include.display()));
+            }
+            protoc.arg(format!("--java_out={}", by_protoc.display()));
+            let mut command = trevrpc();
+            command
+                .arg("generate")
+                .arg("--plugin")
+                .arg(format!("java={}", by_trevrpc.display()));
+            if lite {
+                protoc.arg("--java_opt=lite");
+                command.args(["--plugin-opt", "java:lite"]);
+            }
+            run(protoc.args(names));
+            let expected = read_tree(&by_protoc);
+            assert!(!expected.is_empty());
+            run(command.arg(protos));
+            assert!(
+                read_tree(&by_trevrpc) == expected,
+                "the Java messages of {} (lite: {lite}) differ from protoc's",
+                protos.display()
+            );
+            fs::remove_dir_all(&by_trevrpc).unwrap();
+            run(command.args(["--protoc", "protoc"]));
+            assert!(
+                read_tree(&by_trevrpc) == expected,
+                "the Java messages of {} (lite: {lite}) that --protoc generates differ from \
+                 protoc's",
+                protos.display()
+            );
+        }
+    }
+}
+
+/// `--protoc` names the protoc that runs protoc's Java generator, rather than libprotoc, as for code
+/// that an older protobuf-java reads.
+#[cfg(unix)]
+#[test]
+fn protoc_names_the_protoc_that_runs_the_java_generator() {
+    let temp = tempfile::tempdir().unwrap();
+    let protoc = temp.path().join("protoc");
+    write_executable(
+        &protoc,
+        "#!/bin/sh\nfor arg; do case \"$arg\" in --java_out=*) out=${arg#--java_out=} ;; \
+         esac; done\necho \"$*\" > \"$out/args.txt\"\n",
+    );
+    let out = temp.path().join("java");
+    run(trevrpc()
+        .arg("generate")
+        .arg("--plugin")
+        .arg(format!("java={}", out.display()))
+        .args(["--plugin-opt", "java:lite", "--protoc"])
+        .arg(&protoc)
+        .arg(interop_protos()));
+    let generated = read_tree(&out);
+    assert_eq!(
+        generated.keys().collect::<Vec<_>>(),
+        [Path::new("args.txt")],
+        "{generated:?}"
+    );
+    let args = String::from_utf8_lossy(&generated[Path::new("args.txt")]).into_owned();
+    assert!(args.contains("--java_opt=lite"), "{args}");
+}
+
+/// A Kotlin project with protobuf-javalite messages whose rules protoc-gen-protovalidate-javalite
+/// compiles: `bin` as all of `PATH`, with `cat` and a java that runs its JAR with sh, no protoc, a
+/// stub client generator, and a Maven repository with release 0.1.6 of the rules plugin, whose JAR
+/// writes the request it gets to `requests` and answers with `rules.txt`, holding `rules`.
+#[cfg(unix)]
+struct Rules {
+    temp: tempfile::TempDir,
+    bin: PathBuf,
+    client: PathBuf,
+    requests: PathBuf,
+    repository: maven::Repository,
+}
+
+#[cfg(unix)]
+impl Rules {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("repo");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::create_dir_all(project.join("proto/acme")).unwrap();
+        fs::write(
+            project.join("proto/acme/users.proto"),
+            "syntax = \"proto3\";\npackage acme;\nimport \"buf/validate/validate.proto\";\n\
+             option java_package = \"com.acme\";\n\
+             message User { string name = 1 [(buf.validate.field).string.min_len = 1]; }\n\
+             service Users { rpc Get(User) returns (User); }\n",
+        )
+        .unwrap();
+        let bin = temp.path().join("bin");
+        link_tools(&bin, &["cat"]);
+        write_executable(
+            &bin.join("java"),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = -jar ] || exit 9\nexec \"{}\" \"$2\"\n",
+                which("sh").display()
+            ),
+        );
+        let client = stub_plugin(
+            &temp.path().join("client"),
+            &temp.path().join("client.binpb"),
+            PROTO3_OPTIONAL_RESPONSE,
+        );
+        // It supports proto3 optional fields and the editions from proto2 to 2024.
+        let requests = temp.path().join("rules.binpb");
+        let jar = format!(
+            "cat > \"{}\"\nprintf '\\020\\003\\030\\346\\007\\040\\351\\007\\172\\022\\012\\011rules.txt\\172\\005rules'\n",
+            requests.display()
+        );
+        let repository = maven::serve(&maven::Artifact {
+            dir: "/zip/trev/llc/protovalidate-javalite-protoc-plugin",
+            classifier: "jdk17",
+            release: "0.1.6",
+            jar: jar.as_bytes(),
+            checksum: None,
+        });
+        Self {
+            temp,
+            bin,
+            client,
+            requests,
+            repository,
+        }
+    }
+
+    fn project(&self) -> PathBuf {
+        self.temp.path().join("repo")
+    }
+
+    /// The directory of the rules plugin's releases in the cache.
+    fn plugin(&self) -> PathBuf {
+        self.temp
+            .path()
+            .join("cache/maven/zip.trev.llc/protovalidate-javalite-protoc-plugin")
+    }
+
+    /// Writes the version catalog, which depends on protobuf-javalite at `javalite` and on
+    /// protovalidate-javalite's runtime at `rules`.
+    fn catalog(&self, javalite: &str, rules: &str) {
+        let gradle = self.project().join("gradle");
+        fs::create_dir_all(&gradle).unwrap();
+        fs::write(
+            gradle.join("libs.versions.toml"),
+            format!(
+                "[versions]\nprotobuf = \"{javalite}\"\nrules = \"{rules}\"\n\n[libraries]\n\
+                 protobuf-javalite = {{ module = \"com.google.protobuf:protobuf-javalite\", \
+                 version.ref = \"protobuf\" }}\n\
+                 rules = {{ module = \"zip.trev.llc:protovalidate-javalite-runtime\", \
+                 version.ref = \"rules\" }}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// `trevrpc <command> --kotlin gen --kotlin-opt lite,validate` with `args`.
+    fn run(&self, command: &str, args: &[&str]) -> Output {
+        trevrpc()
+            .current_dir(self.project())
+            .env("PATH", &self.bin)
+            .env("TREVRPC_CACHE_DIR", self.temp.path().join("cache"))
+            .env("TREVRPC_MAVEN_URL", &self.repository.url)
+            .env_remove("JAVA_HOME")
+            .args([command, "--kotlin", "gen", "--kotlin-opt", "lite,validate"])
+            .arg("--plugin-path")
+            .arg(format!("trevrpc-kotlin={}", self.client.display()))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+/// Kotlin's validate runs protoc-gen-protovalidate-javalite, downloaded at the release of the
+/// runtime the project depends on, on the files of the Java messages but buf/validate's, which its
+/// runtime ships and neither generates.
+#[cfg(unix)]
+#[test]
+fn kotlin_validate_compiles_the_rules_at_the_runtimes_release() {
+    use prost_types::compiler::CodeGeneratorRequest;
+
+    let rules = Rules::new();
+    rules.catalog("4.0.0", "0.1.6");
+    let output = rules.run("generate", &["--install", "proto"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: installing protoc-gen-protovalidate-javalite by downloading release 0.1.6 of \
+             zip.trev.llc:protovalidate-javalite-protoc-plugin (jdk17 JAR) from Maven Central into \
+             {}\n",
+            rules.plugin().display()
+        )),
+        "{stderr}"
+    );
+    // The Java messages need protobuf-javalite as new as their code.
+    assert!(
+        stderr.contains(&format!(
+            "trevrpc: warning: com.google.protobuf:protobuf-javalite ({}) is 4.0.0, but protoc's \
+             java generator (built in) writes code for 4.",
+            rules.project().join("gradle/libs.versions.toml").display()
+        )),
+        "{stderr}"
+    );
+    let generated = read_tree(&rules.project().join("gen"));
+    assert_eq!(generated[Path::new("rules.txt")], b"rules");
+    let java: Vec<&PathBuf> = generated
+        .keys()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "java")
+        })
+        .collect();
+    assert_ne!(java.len(), 0);
+    assert!(
+        java.iter().all(|path| path.starts_with("com/acme")),
+        "buf/validate's classes, which the runtime ships, aren't generated: {java:?}"
+    );
+    assert!(
+        java.iter()
+            .any(|path| String::from_utf8_lossy(&generated[*path]).contains("GeneratedMessageLite"))
+    );
+    let request =
+        CodeGeneratorRequest::decode(fs::read(&rules.requests).unwrap().as_slice()).unwrap();
+    assert_eq!(request.file_to_generate, ["acme/users.proto"]);
+    assert_eq!(request.parameter(), "");
+
+    // Another release of the runtime needs the plugin's release, which isn't installed.
+    rules.catalog("4.99.0", "0.1.5");
+    let output = rules.run("generate", &["proto"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "trevrpc: protoc-gen-protovalidate-javalite was not found; run again with --install \
+             to download the zip.trev.llc:protovalidate-javalite-protoc-plugin:0.1.5:jdk17 JAR \
+             from Maven Central"
+        ),
+        "{stderr}"
+    );
+}
+
+/// `trevrpc validate` checks protoc-gen-protovalidate-javalite and the Java messages against the
+/// runtimes that read their code.
+#[cfg(unix)]
+#[test]
+fn validate_checks_the_code_for_other_runtimes() {
+    let rules = Rules::new();
+    rules.catalog("4.0.0", "0.1.6");
+    let output = rules.run("generate", &["--install", "proto"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = rules.run("validate", &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("1 generator or runtime is out of sync"),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .contains("Code for other runtimes, at the versions of the code and of the runtimes\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("4.0.0     older than the code, for 4."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "protoc-gen-protovalidate-javalite            0.1.6     ok  {}",
+            rules
+                .plugin()
+                .join("0.1.6/protovalidate-javalite-protoc-plugin-0.1.6-jdk17.jar")
+                .display()
+        )),
+        "{stdout}"
+    );
+    rules.catalog("4.99.0", "0.1.6");
+    let output = rules.run("validate", &[]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

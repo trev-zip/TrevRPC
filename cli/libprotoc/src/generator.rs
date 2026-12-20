@@ -1,11 +1,76 @@
 //! What protoc does around a code generator: the request it sends, and its checks of what the
-//! generator declares it supports.
+//! generator declares it supports; and protoc's built-in generators that libprotoc runs in-process.
 
 use prost::Message;
 
 use crate::descriptor::{EDITION_2023, EDITION_PROTO3};
-use crate::files::{FileSet, Imports};
-use crate::{Version, can_skip_edition_check, edition_name, version};
+use crate::files::{FileSet, Imports, encode};
+use crate::{Version, can_skip_edition_check, edition_name, ffi, version};
+
+/// One of protoc's built-in generators, which libprotoc runs in-process, as protoc runs it.
+/// protobuf installs the headers of Java's alone: the others need protoc itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Generator {
+    /// protoc's `java`, which `--java_out` runs: protobuf-java's messages, and with the `lite`
+    /// option protobuf-javalite's.
+    Java,
+}
+
+impl Generator {
+    /// Every built-in generator libprotoc runs.
+    pub const ALL: [Self; 1] = [Self::Java];
+
+    /// Its name, as protoc's `--<name>_out` takes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Java => "java",
+        }
+    }
+
+    /// The built-in generator named `name`, such as `java`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|generator| generator.name() == name)
+    }
+
+    /// The version of the runtime that the code it generates is for, as the code says it: for Java,
+    /// protobuf-java's (and protobuf-javalite's), such as `4.36.2`. A runtime older than it may
+    /// refuse the code or lack what it uses.
+    #[must_use]
+    pub fn runtime_version(self) -> String {
+        match self {
+            Self::Java => ffi::java_version(),
+        }
+    }
+
+    /// What it supports, as a plugin's response would declare it.
+    #[must_use]
+    pub fn support(self) -> Support {
+        ffi::generator_support(self.id()).unwrap_or_default()
+    }
+
+    /// Its id in `src/compile.cc`.
+    const fn id(self) -> std::ffi::c_int {
+        match self {
+            Self::Java => 0,
+        }
+    }
+}
+
+/// A file that a built-in generator wrote, as a plugin's response lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedFile {
+    /// Its path, relative to the output directory.
+    pub name: String,
+    /// The insertion point it goes into, in a file of that name a generator before it wrote, or
+    /// `None` for a whole file.
+    pub insertion_point: Option<String>,
+    pub content: Vec<u8>,
+}
 
 /// `CodeGeneratorResponse.Feature.FEATURE_PROTO3_OPTIONAL`.
 pub const PROTO3_OPTIONAL: u64 = 1;
@@ -94,6 +159,32 @@ impl FileSet {
                 .collect(),
         }
         .encode_to_vec()
+    }
+
+    /// Runs the built-in `generator` on `files`, with `parameter`, as protoc runs it on the files
+    /// it parsed: they and the files they import, for options too, as declared (see [`File`]),
+    /// with the feature defaults of the generator's own features. The files it doesn't support
+    /// fail it first, as protoc checks them.
+    ///
+    /// [`File`]: crate::File
+    ///
+    /// # Errors
+    ///
+    /// protoc's message for a file the generator doesn't support, or the generator's error.
+    pub fn generate<S: AsRef<str>>(
+        &self,
+        generator: Generator,
+        files: &[S],
+        parameter: Option<&str>,
+    ) -> Result<Vec<GeneratedFile>, String> {
+        self.check_support(generator.name(), generator.support(), files)?;
+        let set = encode(
+            self.closure(files, Imports::WithOptionImports)
+                .into_iter()
+                .map(|file| &file.declared),
+        );
+        let names: Vec<&str> = files.iter().map(AsRef::as_ref).collect();
+        ffi::generate(generator.id(), &set, &names, parameter.unwrap_or_default())
     }
 
     /// Fails as protoc fails a generator, named `generator` in the error, whose response declares

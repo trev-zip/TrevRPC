@@ -48,7 +48,7 @@ Generators that are not built in are found by --plugin-path, then as tools that 
 output's module pins, which run with go tool, then in node_modules/.bin and \
 .venv/bin of the current directory or a directory above it up to the root of its Git repository, \
 then on PATH. A generator that isn't found is installed with its package manager, the Kotlin \
-generator by downloading its JAR and the Swift generator by building it with swift build, \
+generators by downloading their JARs and the Swift generator by building it with swift build, \
 after asking on a terminal, or without asking with --install. Every generator \
 runs before anything is written, and the files are written to \
 temporary files first, which replace theirs once all are written. Files whose content is \
@@ -73,7 +73,12 @@ Package.resolved, and Gleam's manifest.toml, mix.lock or rebar.lock.
 It fails when any is at another version than the one pinned by version in trevrpc.toml or \
 --trevrpc-version, or, without a pin, than most of them, when a runtime is at a version no release \
 is at, such as a prerelease, and, with a pin, when a generator's version can't be told. Generators \
-that aren't installed, and runtimes that aren't found, are listed but don't fail it.";
+that aren't installed, and runtimes that aren't found, are listed but don't fail it.
+
+It also lists the generators whose code runtimes other than TrevRPC's read, with the runtimes the \
+projects depend on, and fails when one is older than the code, as protobuf-java older than the \
+code of protoc's Java generator, or at another release, as protovalidate-javalite's runtime and \
+protoc-gen-protovalidate-javalite.";
 
 const WATCH_LONG_ABOUT: &str =
     "Generate code from protobuf files, then again each time they change.
@@ -258,7 +263,7 @@ fn generate_args(command: Command) -> Command {
                 .help(
                     "Install the generators that aren't found without asking, with go get -tool \
                  or go install, the project's npm, pnpm, yarn or bun, uv or pipx, mix or \
-                 gleam, by downloading the Kotlin JAR, or by building the Swift generator \
+                 gleam, by downloading the Kotlin JARs, or by building the Swift generator \
                  with swift build. Without it, trevrpc asks first on a terminal, and doesn't \
                      install otherwise",
                 ),
@@ -371,8 +376,8 @@ fn plugin_args(generate: Command) -> Command {
                 .value_parser(value_parser!(PathBuf))
                 .help_heading("Plugins")
                 .help(
-                    "The protoc that runs protoc's built-in generators, such as Kotlin's Java \
-                     messages, rather than the one on PATH",
+                    "The protoc that runs protoc's built-in generators, rather than the one on \
+                     PATH, and Java's, for Kotlin's messages, rather than the one built in",
                 ),
         )
 }
@@ -466,7 +471,7 @@ fn validate(matches: &ArgMatches) -> Result<(), String> {
     }
     let report = Report::collect(&settings, &invocations, &locator, &current_dir()?)?;
     print!("{}", report.render());
-    match report.out_of_sync().len() {
+    match report.problems() {
         0 => Ok(()),
         1 => Err("1 generator or runtime is out of sync".to_owned()),
         count => Err(format!("{count} generators and runtimes are out of sync")),
