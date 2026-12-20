@@ -1,0 +1,8 @@
+service Photos {
+  rpc Backup(stream Chunk) returns (BackupResult) {
+    option (trevrpc.method) = {
+      priority: {urgency: 7}
+    };
+  }
+  rpc Save(Edit) returns (Photo);
+}

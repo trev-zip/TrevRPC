@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { comparisons, compression, datagrams, liveFrames } from "./benchmarks";
+import { comparisons, compression, datagrams, firstCall, liveFrames, priority } from "./benchmarks";
 import { wiki } from "./links";
 
 /** A page of the wiki, from wiki/ in the repository. */
@@ -46,6 +46,34 @@ function section(source: string): string {
 function mentions(text: string, figure: string): boolean {
   const escaped = figure.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\d.,])${escaped}(?![\\d]|[.,]\\d)`).test(text);
+}
+
+/**
+ * The Markdown tables in `text`, each as its rows, and each row as its cells by the heading of
+ * their column.
+ */
+function tables(text: string): Record<string, string>[][] {
+  const cells = (line: string) =>
+    line
+      .split("|")
+      .slice(1, -1)
+      .map((cell) => cell.trim());
+  const found: Record<string, string>[][] = [];
+  let heading: string[] | null = null;
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("|")) {
+      heading = null;
+      continue;
+    }
+    if (heading === null) {
+      heading = cells(line);
+      found.push([]);
+    } else if (!/^\|[\s:|-]+\|$/.test(line)) {
+      const row = cells(line);
+      found.at(-1)!.push(Object.fromEntries(heading.map((name, i) => [name, row[i] ?? ""])));
+    }
+  }
+  return found;
 }
 
 /** A figure as the wiki writes it: with thousands separators, and `digits` decimals. */
@@ -92,6 +120,28 @@ describe("benchmark figures", () => {
         true,
       );
     }
+  });
+
+  it("match the wiki for first calls", () => {
+    const rows = tables(section(firstCall.source)).flat();
+    for (const lane of firstCall.lanes) {
+      const cells = rows.filter((row) => Object.values(row)[0] === lane.row);
+      expect(
+        cells.map((row) => row[lane.column]),
+        `${lane.name}: ${lane.value} ms in ${lane.row}, ${lane.column}`,
+      ).toContain(figure(lane.value, 1));
+    }
+  });
+
+  it("match the wiki for call priority", () => {
+    // The table's cells are p50 / p99, and every lane's median is in the same row of one table.
+    const medians = tables(section(priority.source))
+      .flatMap((table) => table.filter((row) => Object.values(row)[0] === priority.row))
+      .map((row) => priority.lanes.map((lane) => row[lane.column]?.split(" / ")[0]));
+    const expected = priority.lanes.map((lane) => figure(lane.value));
+    expect(medians, `a ${priority.row} row with medians ${expected.join(", ")}`).toContainEqual(
+      expected,
+    );
   });
 
   it("match the wiki for live frames", () => {

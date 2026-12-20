@@ -5,6 +5,7 @@ import {
   drawPipe,
   drawRowLabel,
   drawText,
+  handshake,
   isCompact,
   layoutRows,
   type BallStyle,
@@ -112,11 +113,8 @@ export function createFallbackScene(): Scene {
         half: (rowHeight) => Math.min(rowHeight * 0.2, 24),
       });
       const radius = layout.half * 0.38;
-      // The handshake is no protobuf message: it is drawn hollow.
       const style = (message: Message<Packet>, base: BallStyle): BallStyle =>
-        message.data.handshake
-          ? { ...base, fill: palette.surface, edge: palette.foreground }
-          : base;
+        message.data.handshake ? handshake(view, base) : base;
 
       [attempt.quic, attempt.tcp].forEach((transport, index) => {
         const y = layout.rows[index]!;

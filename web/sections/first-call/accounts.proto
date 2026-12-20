@@ -1,0 +1,7 @@
+service Accounts {
+  rpc GetUser(GetUserRequest) returns (User) {
+    option (trevrpc.method) = {
+      early_data: true
+    };
+  }
+}

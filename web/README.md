@@ -17,9 +17,11 @@ the page.
 | `calls`       | unary, server-streaming, client-streaming and bidirectional calls                                     |
 | `loss`        | the same losses over TCP, which holds up every call, and over QUIC, which holds up one stream         |
 | `fallback`    | a client racing QUIC and the TCP fallback, on an open network and behind a firewall that drops UDP    |
+| `first-call`  | the handshakes before a first call over gRPC, Connect, TrevRPC, and TrevRPC with 0-RTT early data     |
 | `compression` | pipes packed with log records, each as big as it is on the wire, so smaller ones fit more of them     |
 | `droppable`   | live frames over a link that congests: a stream's send queue grows, a droppable call drops stale ones |
 | `datagrams`   | the same losses on a stream, which holds up what follows, and as datagrams, which just lose the one   |
+| `priority`    | a call sharing a connection with a backup: taking turns at the same urgency, going first ahead of 7   |
 | `validation`  | requests that break their rules, turned back at the server's check, or failed at the client's own one |
 | `speed`       | races between gRPC, Connect and TrevRPC at their measured rates, for three benchmarks                 |
 | `start`       | how to start, and links to the guides                                                                 |
@@ -88,8 +90,9 @@ site is built, in Catppuccin Latte and Mocha to match the theme, so the page get
 and none of the highlighter. The language comes from the file's extension: `.proto`, `.go`, `.rs`,
 `.ts`, `.js`, `.kt`, `.py`, `.swift`, `.erl`, `.ex`, `.gleam`, `.toml`, and `.shell` for commands
 to type (`.sh` files are shellchecked as scripts). Add others to `languages` there. Snippets are
-formatted with the rest of the repository by `nix fmt`, and lines too long for the box wrap under
-themselves.
+formatted with the rest of the repository by `nix fmt`, but for the `.proto` ones, which put each
+option on its own line to fit a phone, where `buf format` would join them. Lines too long for the
+box wrap under themselves.
 
 ## development
 

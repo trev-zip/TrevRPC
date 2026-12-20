@@ -116,6 +116,11 @@ export type BallStyle = {
   text?: string;
 };
 
+/** A handshake packet, which is no protobuf message, so it is drawn hollow. */
+export function handshake(view: View, base: BallStyle): BallStyle {
+  return { ...base, fill: view.palette.surface, edge: view.palette.foreground };
+}
+
 export function drawBall(view: View, x: number, y: number, r: number, style: BallStyle) {
   if (r <= 0.2 || style.alpha <= 0) return;
   const { ctx } = view;

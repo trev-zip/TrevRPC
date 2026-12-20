@@ -27,8 +27,13 @@ excludes = ["cli/tests/kotlin/expected/**"]
 command = "buf"
 options = ["format", "--write"]
 includes = ["*.proto"]
-# buf parses "#" in a path as input options, and validate.proto is a vendored copy kept as published.
-excludes = ["**/trailing_hash#.proto", "interop/proto/buf/validate/validate.proto"]
+# buf parses "#" in a path as input options, validate.proto is a vendored copy kept as published, and
+# the website's snippets put each option on its own line, which buf joins, so they fit a phone.
+excludes = [
+  "**/trailing_hash#.proto",
+  "interop/proto/buf/validate/validate.proto",
+  "web/sections/**/*.proto",
+]
 no-positional-arg-support = true
 
 [formatter.erlfmt]

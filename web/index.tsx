@@ -9,8 +9,10 @@ import { Compression } from "./sections/compression";
 import { Datagrams } from "./sections/datagrams";
 import { Droppable } from "./sections/droppable";
 import { Fallback } from "./sections/fallback";
+import { FirstCall } from "./sections/first-call";
 import { Hero } from "./sections/hero";
 import { Loss } from "./sections/loss";
+import { Priority } from "./sections/priority";
 import { Speed } from "./sections/speed";
 import { Start } from "./sections/start";
 import { Validation } from "./sections/validation";
@@ -24,9 +26,11 @@ function App() {
         <Calls />
         <Loss />
         <Fallback />
+        <FirstCall />
         <Compression />
         <Droppable />
         <Datagrams />
+        <Priority />
         <Validation />
         <Speed />
         <Start />

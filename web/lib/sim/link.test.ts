@@ -82,6 +82,22 @@ describe("Link", () => {
     expect(link.dropped).toBe(2);
   });
 
+  it("sends the queue in the order it ranks messages, and those that rank alike as sent", () => {
+    const { link, deliveries } = recordingLink<{ urgency: number }>({
+      latency: 1,
+      bandwidth: 1,
+      order: (a, b) => a.urgency - b.urgency,
+    });
+    for (const urgency of [3, 7, 3, 7]) link.send({ data: { urgency } });
+
+    // Message 0 is on the link already, so only the queue behind it is reordered.
+    link.advance(0.5);
+    link.send({ data: { urgency: 0 } });
+    link.advance(10);
+
+    expect(deliveries.map(([id]) => id)).toEqual([0, 4, 2, 1, 3]);
+  });
+
   it("forgets effects after they linger", () => {
     const link = new Link({ latency: 1, linger: 0.5 });
     link.send({ data: undefined });

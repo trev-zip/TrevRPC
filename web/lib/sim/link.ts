@@ -39,6 +39,12 @@ export type LinkOptions<T> = {
    * through, as every message does by default. A lost message is gone.
    */
   lossAt?: (message: Message<T>) => number | null;
+  /**
+   * How a sender that schedules by priority ranks two messages' data: negative when `a` goes
+   * first. The queue stays in that order, and a new message queues behind those that rank with it
+   * or ahead of it. Unset, messages go in the order they were sent.
+   */
+  order?: (a: T, b: T) => number;
   /** Seconds an effect stays in `effects` to be animated. */
   linger?: number;
   /** Called when a message is delivered to the receiver, at the time it is delivered. */
@@ -63,6 +69,7 @@ export class Link<T = undefined> {
   bandwidth: number;
   readonly linger: number;
   private readonly lossAt: ((message: Message<T>) => number | null) | undefined;
+  private readonly order: ((a: T, b: T) => number) | undefined;
   private readonly onDeliver: ((message: Message<T>, link: Link<T>) => void) | undefined;
   private readonly onLose: ((message: Message<T>, link: Link<T>) => void) | undefined;
 
@@ -86,12 +93,16 @@ export class Link<T = undefined> {
     this.latency = options.latency;
     this.bandwidth = options.bandwidth ?? Infinity;
     this.lossAt = options.lossAt;
+    this.order = options.order;
     this.linger = options.linger ?? 0.6;
     this.onDeliver = options.onDeliver;
     this.onLose = options.onLose;
   }
 
-  /** Queues a message, which enters the link as soon as the link is free. */
+  /**
+   * Queues a message, which enters the link as soon as the link is free and the messages ahead of
+   * it in the queue have entered.
+   */
   send(options: SendOptions<T>): Message<T> {
     const message: Message<T> = {
       id: this.nextId++,
@@ -102,7 +113,12 @@ export class Link<T = undefined> {
       departedAt: 0,
       lossAt: null,
     };
-    this.queue.push(message);
+    const order = this.order;
+    const behind = order
+      ? this.queue.findIndex((queued) => order(message.data, queued.data) < 0)
+      : -1;
+    if (behind === -1) this.queue.push(message);
+    else this.queue.splice(behind, 0, message);
     return message;
   }
 

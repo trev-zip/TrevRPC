@@ -9,6 +9,7 @@ export {
   drawPipe,
   drawRowLabel,
   drawText,
+  handshake,
   inset,
   isCompact,
   layoutRows,

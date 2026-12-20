@@ -124,6 +124,48 @@ export const datagrams = {
   source: wikiPage("Benchmarks", "with-datagrams-real-time-state-over-a-lossy-link"),
 };
 
+/** A lane copied from one cell of a table in the wiki: its row, by its first cell, and column. */
+export type TableLane = Lane & { row: string; column: string };
+
+/**
+ * The first call on a new connection over a 100 ms round trip, from the start of the dial to the
+ * response, as the median in milliseconds: grpc-go, connect-go and TrevRPC's Go runtime, each
+ * against its own server, TrevRPC with a full handshake and with 0-RTT on a resumed connection.
+ */
+export const firstCall = {
+  lanes: [
+    { name: "gRPC", value: 403.8, row: "grpc-go", column: "100 ms: new" },
+    { name: "Connect", value: 302.9, row: "connect-go", column: "100 ms: new" },
+    { name: "TrevRPC", value: 203.1, trevrpc: true, row: "TrevRPC Go", column: "100 ms: new" },
+    {
+      name: "TrevRPC, 0-RTT",
+      value: 102.0,
+      trevrpc: true,
+      row: "TrevRPC Go",
+      column: "100 ms: 0-RTT",
+    },
+  ] satisfies TableLane[],
+  unit: "ms",
+  source: wikiPage("Benchmarks", "first-calls"),
+};
+
+/**
+ * A 64 KiB echo ten times a second on a connection with a bulk call, over a 20 ms round trip at
+ * 50 Mbit/s, as the median in milliseconds: alone, next to the bulk call at the same priority, and
+ * next to it at urgency 7. `row` is the table row the figures come from, Go over QUIC, and each
+ * lane's `column` the column its median is in.
+ */
+export const priority = {
+  row: "Go, QUIC",
+  lanes: [
+    { name: "Alone", value: 42, column: "Alone" },
+    { name: "Next to a bulk call", value: 61, column: "Bulk, same priority" },
+    { name: "Bulk call at urgency 7", value: 51, trevrpc: true, column: "Bulk at urgency 7" },
+  ] satisfies (Lane & { column: string })[],
+  unit: "ms",
+  source: wikiPage("Benchmarks", "call-priority"),
+};
+
 /** Live frames over a link losing about 3% of its packets in bursts, 16 KiB frames at 60 a second. */
 export const liveFrames = {
   droppableAge: "30-49 ms",
