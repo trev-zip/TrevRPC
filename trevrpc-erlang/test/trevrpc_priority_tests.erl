@@ -304,17 +304,12 @@ call_priority_test(#{channel := Channel}) ->
     ?assertEqual({#{urgency => 6, incremental => false}, {6, false}}, ask(Call, <<"report">>)),
     finish(Call).
 
-%% The client's stream, given no priority, keeps its transport's default:
-%% erlang_quic's urgency 3, not incremental, or qmux's urgency 3,
-%% incremental.
-route_default_test(#{channel := Channel, transport := Transport}) ->
+%% The client's stream, given no priority, keeps its transport's default,
+%% urgency 3, incremental, as a call without a priority ranks: qmux's, and
+%% erlang_quic's with the incremental_streams option TrevRPC sets (#1239).
+route_default_test(#{channel := Channel}) ->
     {ok, Call} = trevrpc_client:bidi(Channel, ?DEFAULTED, #{}),
-    Default =
-        case Transport of
-            quic -> {3, false};
-            tcp -> {3, true}
-        end,
-    ?assertEqual(Default, client_priority(Call)),
+    ?assertEqual({3, true}, client_priority(Call)),
     ?assertEqual({undefined, {5, true}}, ask(Call, <<"report">>)),
     finish(Call).
 

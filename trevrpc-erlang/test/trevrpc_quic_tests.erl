@@ -21,6 +21,8 @@
 %%   of 16 s, so a connection that burst loss keeps from getting a probe and
 %%   its acknowledgement through gets as long to recover as with quic-go and
 %%   quinn (#837).
+%% - Their streams are incremental unless given a priority, which a call
+%%   without one ranks as (#1239).
 transport_opts_test_() ->
     %% Longer than the handshake waits below, so a slow handshake fails with
     %% their errors rather than eunit's default 5 s timeout.
@@ -63,7 +65,20 @@ transport_opts() ->
             ?assert(min_bin_vheap_size(Client) >= Words),
             ?assert(min_bin_vheap_size(Server) >= Words),
             ?assertEqual(30000, disconnect_timeout(Client)),
-            ?assertEqual(30000, disconnect_timeout(Server))
+            ?assertEqual(30000, disconnect_timeout(Server)),
+            %% A stream nobody gave a priority is incremental on both ends,
+            %% where erlang_quic's default would be non-incremental: those
+            %% are sent one at a time, lowest stream ID first, so on a
+            %% lossy link the calls with the lowest IDs of 64 on one
+            %% connection held the others back for seconds (#1239).
+            {ok, Id} = quic:open_stream(Client),
+            ?assertEqual({ok, {3, true}}, quic:get_stream_priority(Client, Id)),
+            ok = quic:send_data(Client, Id, <<"x">>, false),
+            receive
+                {quic, Server, {stream_data, Id, _, _}} -> ok
+            after 10000 -> error(no_stream_data)
+            end,
+            ?assertEqual({ok, {3, true}}, quic:get_stream_priority(Server, Id))
         after
             quic:close(Client, 0)
         end

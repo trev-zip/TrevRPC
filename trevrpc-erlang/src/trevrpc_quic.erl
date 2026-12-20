@@ -335,7 +335,8 @@ open, and the only bound on how long a connection waits for its peer),
 how many concurrent streams of each kind the peer may open
 (bidirectional streams carry calls, unidirectional ones the message
 streams of droppable directions), a congestion controller that leaves recovery after a round trip, its UDP
-socket backend, and a binary heap minimum that fits its send queue.
+socket backend, a binary heap minimum that fits its send queue, and
+incremental streams, which a call without a priority is.
 """.
 -spec transport_opts(pos_integer(), pos_integer(), pos_integer() | infinity) -> map().
 transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
@@ -386,6 +387,14 @@ transport_opts(MaxFrameSize, Streams, IdleTimeout) ->
         max_data => ConnectionWindow,
         max_receive_window => ConnectionWindow,
         notify_streams_available => true,
+        %% A call without a priority ranks as urgency 3, incremental, which
+        %% erlang_quic leaves to this option: its streams otherwise start
+        %% non-incremental, which it sends one at a time, lowest stream ID
+        %% first, so the calls with the lowest IDs of a loaded connection
+        %% hold back the others for as long as its congestion window is the
+        %% limit, seconds on a lossy link (#1239). Costs the connection no
+        %% message per call, unlike setting each stream's priority.
+        incremental_streams => true,
         %% Datagram messages: a DATAGRAM frame of any size the path carries.
         max_datagram_frame_size => ?MAX_DATAGRAM_FRAME_SIZE,
         %% erlang_quic keeps the window from growing for 100 ms after a
