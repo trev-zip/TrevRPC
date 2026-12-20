@@ -32,6 +32,7 @@ from collections import deque
 from typing import TYPE_CHECKING, Any, Literal, cast, override
 
 from aioquic import tls
+from aioquic.asyncio.fragmentation import prevent_fragmentation
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import (
@@ -60,7 +61,7 @@ from ._wire import RpcPriority
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from aioquic._buffer import Buffer
+    from aioquic.buffer import Buffer
     from aioquic.quic.connection import QuicNetworkPath, QuicReceiveContext
     from aioquic.quic.packet_builder import QuicPacketBuilder
     from aioquic.quic.recovery import QuicPacketSpace
@@ -133,11 +134,12 @@ class _CreditConnection(QuicConnection):
     back, and a stream's window stays at its initial size, which `stream_window` sets to one frame
     and its header, the most a call buffers. The connection's credit is aioquic's own.
 
-    aioquic 1.9 walks every stream twice for every packet it builds, once for credit and once for
-    data, which costs O(streams) per packet. `_write_application` replaces its packet loop, so
-    that only a stream that released bytes or lost a MAX_STREAM_DATA frame is looked at for
-    credit, and only the streams with something to send are walked for data, until the packet is
-    full.
+    aioquic 1.10 walks every queued stream (`_streams_queue`, the ones that may have something to
+    send) twice for every packet it builds, once for credit and once for data, and each walk goes
+    on after the packet is full. `_write_application` replaces its packet loop, so that only a
+    stream that released bytes or lost a MAX_STREAM_DATA frame is looked at for credit, and the
+    streams with something to send are found once per call and walked for data until the packet
+    is full.
 
     aioquic has no stream priorities either: its walk serves every stream in turn. The streams
     given a priority (`prioritize`) send by their `SendRank`, as over QMux: a more urgent stream
@@ -145,9 +147,10 @@ class _CreditConnection(QuicConnection):
     which take turns of a frame each, as in aioquic. Streams without a priority rank as urgency 3,
     incremental, so that without any priorities the order is aioquic's.
 
-    This relies on aioquic 1.9's private methods and state (`_write_application` and what it
-    calls, `_write_stream_limits`, `_on_max_stream_data_delivery`, `_streams_queue` and the
-    recovery's `_pacer`), which the version bounds in pyproject.toml pin, and `test_quic` checks.
+    This relies on aioquic 1.10's private methods and state (`_write_application` and what it
+    calls, `_write_stream_limits`, `_on_max_stream_data_delivery`, `_streams_queue`,
+    `_queue_stream` and the recovery's `_pacer`), which the version bounds in pyproject.toml pin,
+    and `test_quic` checks.
     """
 
     def __init__(
@@ -204,6 +207,11 @@ class _CreditConnection(QuicConnection):
     def unpin(self, stream_id: int) -> None:
         """Lets aioquic return the credit for the stream when it has ended."""
         self._pinned.discard(stream_id)
+        stream = self._streams.get(stream_id)
+        if stream is not None:
+            # `_ready_streams` takes an ended stream out of the queue while it is pinned: back in
+            # the queue, the next walk discards it.
+            self._queue_stream(stream)
 
     def consumed(self, stream_id: int) -> None:
         """Counts the data delivered on a stream so far as consumed: aioquic would, on delivery,
@@ -313,38 +321,36 @@ class _CreditConnection(QuicConnection):
             self._credit_due.add(stream.stream_id)
 
     def _ready_streams(self) -> deque[QuicStream]:
-        """Discards the finished streams, as aioquic does on its walk, and returns the ones with
-        something to send, in aioquic's service order. `_streams_queue` keeps the rest of its
-        order."""
+        """Walks aioquic's queue as its own walk does: discards the finished streams and takes out
+        the ones with nothing to send, which aioquic queues again (`_queue_stream`) once they have.
+        Returns the ones with something to send, in the queue's service order.
+
+        A stream that may not open yet (`is_blocked`) stays queued, as aioquic does not queue it
+        again when the peer lets it open. A finished stream that is pinned leaves the queue until
+        `unpin`."""
         ready: deque[QuicStream] = deque()
-        discarded: set[QuicStream] = set()
         queue = self._streams_queue
-        for stream in queue:
+        for stream_id, stream in tuple(queue.items()):
             sender = stream.sender
             receiver = stream.receiver
             # `stream.is_finished`, without the property calls.
-            if receiver.is_finished and sender.is_finished and stream.stream_id not in self._pinned:
-                self._logger.debug("Stream %d discarded", stream.stream_id)
-                stream_id = cast("int", stream.stream_id)
-                self._streams.pop(stream_id)
+            if receiver.is_finished and sender.is_finished:
+                del queue[stream_id]
+                if stream_id in self._pinned:
+                    continue
+                self._logger.debug("Stream %d discarded", stream_id)
+                del self._streams[stream_id]
                 if stream_is_client_initiated(stream_id) != self._is_client:
                     # Let the peer open a new stream for each one that closes (RFC 9000 section
                     # 4.6).
                     self._stream_limit(stream_id).value += 1
                 self._ranks.pop(stream_id, None)
-                discarded.add(stream)
+            elif stream.is_blocked:
                 continue
-            if not (
-                stream.is_blocked
-                or (
-                    sender.buffer_is_empty
-                    and not sender.reset_pending
-                    and not receiver.stop_pending
-                )
-            ):
+            elif sender.buffer_is_empty and not sender.reset_pending and not receiver.stop_pending:
+                del queue[stream_id]
+            else:
                 ready.append(stream)
-        if discarded:
-            self._streams_queue = [stream for stream in queue if stream not in discarded]
         return ready
 
     def _levels(self, ready: deque[QuicStream]) -> deque[tuple[deque[QuicStream], bool]]:
@@ -449,7 +455,7 @@ class _CreditConnection(QuicConnection):
     def _write_application(
         self, builder: QuicPacketBuilder, network_path: QuicNetworkPath, now: float
     ) -> None:
-        # aioquic 1.9's, except for the streams: see `_write_credit` and `_write_streams`.
+        # aioquic 1.10's, except for the streams: see `_write_credit` and `_write_streams`.
         crypto_stream: QuicStream | None = None
         if self._cryptos[tls.Epoch.ONE_RTT].send.is_valid():
             crypto = self._cryptos[tls.Epoch.ONE_RTT]
@@ -525,16 +531,18 @@ class _CreditConnection(QuicConnection):
                     break
                 pacer.update_after_send(now=now)
         finally:
-            # The order aioquic's walk over every stream gives: the streams that sent no new data
-            # keep their places, including one held back by flow control, and the ones that did
-            # follow them, in the order they were last served. Most calls on a receiving client
-            # send none.
+            # The order aioquic's walk gives: the streams that sent no new data keep their places,
+            # including one held back by flow control, and the ones that did follow them, in the
+            # order they were last served, unless they have nothing left to send. Most calls on a
+            # receiving client send none.
             if served:
+                queue = self._streams_queue
                 # The streams served, the most recently served first, once each.
                 latest = dict.fromkeys(reversed(served))
-                queue = [stream for stream in self._streams_queue if stream not in latest]
-                queue.extend(reversed(latest))
-                self._streams_queue = queue
+                for stream in reversed(latest):
+                    stream_id = cast("int", stream.stream_id)
+                    if queue.pop(stream_id, None) is not None and stream.is_pending:
+                        queue[stream_id] = stream
 
     def _write_control_frames(
         self,
@@ -543,7 +551,7 @@ class _CreditConnection(QuicConnection):
         space: QuicPacketSpace,
         now: float,
     ) -> None:
-        """aioquic 1.9's connection-level frames, which follow the ACK in each 1-RTT packet once
+        """aioquic 1.10's connection-level frames, which follow the ACK in each 1-RTT packet once
         the handshake completed."""
         # PATH_CHALLENGE, while the active path is not validated, which only happens on a server
         # whose client migrated (RFC 9000 section 9.3).
@@ -736,6 +744,12 @@ class QuicTransport:
                 max_frame_size=max_frame_size,
                 session_ticket_handler=session_ticket_handler,
             )
+            # Datagrams larger than 1200 bytes, once the handshake is confirmed, where the path
+            # carries them, as aioquic's own asyncio connections send: fewer packets for the same
+            # data, and each one costs the same to handle in Python. Only on a socket that never
+            # fragments them, which aioquic's helper sets up from the socket of a transport.
+            if prevent_fragmentation(asyncio.BaseTransport({"socket": sock})):
+                protocol._quic.enable_path_mtu_discovery()
         except BaseException:
             sock.close()
             raise
@@ -839,7 +853,8 @@ class QuicTransport:
             self._send_queue.append(data)
             self._loop.add_writer(sock.fileno(), self._write_ready)
         except OSError:
-            # Like a lost packet, which QUIC recovers from.
+            # Like a lost packet, which QUIC recovers from. That includes an MTU probe too large
+            # for the interface (EMSGSIZE), which path MTU discovery counts as one the path drops.
             pass
 
     def _write_ready(self) -> None:
@@ -901,7 +916,8 @@ class QuicTransport:
         as early data (`early`): aioquic sends whatever is written before the handshake completes
         as 0-RTT, which anyone on the path can replay, so every other call waits for the
         handshake. When the server rejects 0-RTT, aioquic sends the early data again on the same
-        streams once the handshake completes, so a call goes out once either way."""
+        streams as soon as the handshake completes, within the limits the server then gives, so a
+        call goes out once either way."""
         if self.error is not None:
             raise self.error
         if not early and not self._handshake.done():
@@ -1097,9 +1113,7 @@ class QuicTransport:
                         receiver = self._flows.get(decoded[0])
                         if receiver is not None:
                             receiver.on_datagram(data[decoded[1] :])
-                case events.HandshakeCompleted(early_data_accepted=accepted):
-                    if self.early and not accepted:
-                        self._resend_early_data()
+                case events.HandshakeCompleted():
                     if not self._handshake.done():
                         self._handshake.set_result(None)
                 case events.ConnectionTerminated(error_code=code, reason_phrase=reason):
@@ -1113,27 +1127,6 @@ class QuicTransport:
                     self._terminated(error)
                 case _:
                     pass
-
-    def _resend_early_data(self) -> None:
-        """Sends the stream data of the 0-RTT packets again at once, now that the server rejected
-        them. aioquic would too, but only once loss detection declared them lost, about a probe
-        timeout after the handshake is confirmed, and as a loss that cuts the congestion window:
-        the server never processed them, which is no sign of congestion.
-
-        The server may have lowered the limits the session ticket remembered, such as how many
-        streams this side may open, since it issued the ticket: aioquic sends the data again
-        regardless, and a server that enforces the lower limits closes the connection."""
-        quic = self._quic
-        space = quic._spaces[tls.Epoch.ONE_RTT]
-        early = tuple(
-            packet
-            for packet in space.sent_packets.values()
-            if packet.packet_type == QuicPacketType.ZERO_RTT
-        )
-        if early:
-            quic._loss._on_packets_lost(
-                congestion_event=False, now=self._loop.time(), packets=early, space=space
-            )
 
     def _terminated(self, error: TrevRpcError) -> None:
         if self.error is not None:

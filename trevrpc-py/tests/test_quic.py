@@ -15,7 +15,7 @@ from typing import Unpack, override
 from unittest import mock
 
 import trevrpc
-from aioquic._buffer import Buffer
+from aioquic.buffer import Buffer, BufferWriter
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
@@ -406,6 +406,47 @@ class ByteCountTest(QuicTest):
         self.assertGreater(connection.bytes_received - received, len(large))
 
 
+class PathMtuTest(QuicTest):
+    """Path MTU discovery: datagrams grow past 1200 bytes on a path that carries them, here
+    loopback, and only from a socket that does not fragment them."""
+
+    LARGE = s("x" * 20_000)
+
+    async def call(self) -> int:
+        """Makes a call that sends and receives 20 kB, and returns the connection's datagram
+        size after it."""
+        self.assertEqual((await self.channel.unary(UNARY, self.LARGE)).value, self.LARGE.value)
+        connection = self.channel._connection
+        assert isinstance(connection, QuicTransport)
+        return connection._quic._max_datagram_size
+
+    async def test_datagrams_grow_to_what_the_path_carries(self) -> None:
+        # aioquic probes for larger datagrams once the handshake is confirmed.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WAIT
+        while (size := await self.call()) == 1200 and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        # aioquic searches up to 1452 bytes, a 1500-byte IPv6 packet, without a configured limit.
+        self.assertGreater(size, 1200)
+        self.assertLessEqual(size, 1452)
+        connection = self.channel._connection
+        assert isinstance(connection, QuicTransport) and connection._sock is not None
+        if hasattr(socket, "IP_MTU_DISCOVER"):
+            # IP_PMTUDISC_PROBE: the Don't Fragment bit, without the kernel's cached path MTU.
+            mode = connection._sock.getsockopt(socket.IPPROTO_IP, socket.IP_MTU_DISCOVER)
+            self.assertEqual(mode, 3)
+
+    async def test_a_socket_that_may_fragment_stays_at_1200_bytes(self) -> None:
+        with mock.patch("trevrpc._quic.prevent_fragmentation", return_value=False):
+            await self.channel.connect()
+        # Several times as long as a socket that does not fragment takes to grow its datagrams.
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 0.5
+        while loop.time() < end:
+            self.assertEqual(await self.call(), 1200)
+            await asyncio.sleep(0.01)
+
+
 class QMuxCallTest(CallTest):
     transport = "tcp"
 
@@ -485,21 +526,21 @@ class _FakeBuilder:
     def __init__(self) -> None:
         self.frames: list[tuple[int, int, int]] = []
         self.quic_logger_frames: list[object] = []
-        self._buffers: list[tuple[int, Buffer]] = []
+        self._buffers: list[tuple[int, BufferWriter]] = []
 
     def start_frame(
         self, frame_type: int, capacity: int, handler: object, handler_args: object
-    ) -> Buffer:
-        del handler, handler_args
-        buffer = Buffer(capacity=capacity)
+    ) -> BufferWriter:
+        del capacity, handler, handler_args
+        buffer = BufferWriter()
         self._buffers.append((frame_type, buffer))
         return buffer
 
     def take(self) -> list[tuple[int, int, int]]:
         """Each frame's type, stream ID and limit, since the last call."""
         frames: list[tuple[int, int, int]] = []
-        for frame_type, buffer in self._buffers:
-            buffer.seek(0)
+        for frame_type, written in self._buffers:
+            buffer = Buffer(data=bytes(written))
             frames.append((frame_type, buffer.pull_uint_var(), buffer.pull_uint_var()))
         self._buffers.clear()
         return frames
@@ -656,13 +697,16 @@ class PacketWalkTest(unittest.TestCase):
         self.open_idle_streams(32)
         stream_id = self.client.get_next_available_stream_id()
         self.client.send_stream_data(stream_id, b"x" * 100_000, end_stream=True)
-        self.assertEqual(len(self.client._streams_queue), 33)
+        # The idle streams left aioquic's queue once their data went out.
+        self.assertEqual(list(self.client._streams_queue), [stream_id])
         visits = 0
+        calls = 0
         original = _CreditConnection._ready_streams
 
         def ready_streams(connection: _CreditConnection) -> deque[QuicStream]:
-            nonlocal visits
+            nonlocal visits, calls
             visits += len(connection._streams_queue)
+            calls += 1
             return original(connection)
 
         self.sent = 0
@@ -672,9 +716,9 @@ class PacketWalkTest(unittest.TestCase):
         ):
             self.exchange(lambda: stream_id in self.ended)
         self.assertEqual(bytes(self.received[stream_id]), b"x" * 100_000)
-        # aioquic looks at all 33 streams for every packet it builds, here 3,465 times for 89
-        # datagrams. Once per stream and call is 561, and no stream held bytes for credit.
-        self.assertLess(visits, 10 * self.sent)
+        # Each call looks at the one stream with data, here 7 times for 89 datagrams, and at no
+        # idle stream, and no stream held bytes for credit.
+        self.assertLessEqual(visits, calls)
         limits.assert_not_called()
 
     def test_a_reset_of_a_stream_with_nothing_to_send_is_sent(self) -> None:

@@ -7,8 +7,9 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.14"
 dependencies = [
-  # The receive backpressure in _quic.py relies on 1.9's flow-control internals.
-  "aioquic>=1.9,<1.10",
+  # The receive backpressure and stream walk in _quic.py rely on 1.10's private send and
+  # flow-control internals.
+  "aioquic>=1.10,<1.11",
   # Pre-1.0: code protoc-gen-py generates must match the runtime's minor version.
   "protobuf-py>=0.7,<0.8",
 ]

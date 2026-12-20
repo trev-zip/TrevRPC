@@ -1326,6 +1326,9 @@ class TestServer:
     bad_streams: list[object] = field(default_factory=list[object])
     """The client's message streams that were not a complete message of a known flow."""
     changed: Signal = field(default_factory=Signal)
+    quic_configuration: QuicConfiguration | None = None
+    """The configuration of the server's QUIC connections, which each new connection reads, so a
+    test can lower the limits that the next connection gives."""
     close: Callable[[], None] = lambda: None
 
     def stop_client_stream(self, stream_id: int, code: int = 1) -> None:
@@ -1411,6 +1414,7 @@ async def start_server(
         is_client=False, alpn_protocols=["trevrpc/1"], max_datagram_frame_size=65535
     )
     configuration.load_cert_chain(str(cert), str(key))
+    test_server.quic_configuration = configuration
 
     def create_protocol(*args: object, **kwargs: object) -> _QuicProtocol:
         protocol = _QuicProtocol(*args, **kwargs)

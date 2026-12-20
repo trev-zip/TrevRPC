@@ -279,6 +279,32 @@ class EarlyDataTest(unittest.IsolatedAsyncioTestCase):
         # Sent again as soon as the server rejected them, and not as a loss that cut the window.
         self.assertIsNone(quic._loss._cc.ssthresh)
 
+    async def test_calls_rejected_by_a_server_that_lowered_its_limits_are_sent_again(self) -> None:
+        await self.start()
+        ticket = await self.session()
+        # The server's stream window is now below what the calls send early, which the ticket
+        # allowed: aioquic's server rejects 0-RTT for it (RFC 9000 section 7.4.1), and the client
+        # must send the calls again within the new window.
+        configuration = self.server.quic_configuration
+        assert configuration is not None
+        configuration.max_stream_data = 1000
+        relay = await Relay.start(self.server.port)
+        self.addCleanup(relay.close)
+        channel = self.resumed(relay.port, ticket)
+        await channel.connect()
+        transport = channel._connection
+        assert isinstance(transport, QuicTransport)
+        self.assertTrue(transport.early, "the resumed connection sends no early data")
+
+        large = "x" * 4000
+        calls = asyncio.gather(*(channel.unary(EARLY, s(large)) for _ in range(2)))
+        await asyncio.wait_for(relay.zero_rtt.wait(), WAIT)
+        relay.release()
+        replies = await asyncio.wait_for(calls, WAIT)
+        self.assertEqual([reply.value for reply in replies], [large, large])
+        self.assertFalse(transport._quic.tls.early_data_accepted)
+        self.assertTrue(transport.is_open)
+
     async def test_a_handshake_that_does_not_complete_fails_the_connection(self) -> None:
         await self.start()
         ticket = await self.session()

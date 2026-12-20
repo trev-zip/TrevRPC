@@ -46,7 +46,7 @@ See [TCP Fallback](TCP-Fallback.md) for the design.
 The Python client ([Python Guide](Python-Guide.md)) is a client only, for asyncio, on Python 3.14 or newer:
 
 - **Throughput:** aioquic processes every packet in Python, so the Python client trails the other native clients in throughput and latency. It is not in the load benchmarks.
-- **aioquic internals:** the receive backpressure that holds a slow reader's peer at its stream window relies on aioquic 1.9's private flow-control state, and the client ranks its streams by priority in a packet builder of its own that replaces aioquic's, which has no stream priorities, so the client requires `aioquic>=1.9,<1.10` until aioquic offers an API for them ([aiortc/aioquic#875](https://github.com/aiortc/aioquic/issues/875), [aiortc/aioquic#897](https://github.com/aiortc/aioquic/issues/897)).
+- **aioquic internals:** the receive backpressure that holds a slow reader's peer at its stream window relies on aioquic 1.10's private flow-control state, and the client ranks its streams by priority in a packet builder of its own that replaces aioquic's, which has no stream priorities, so the client requires `aioquic>=1.10,<1.11` until aioquic offers an API for them ([aiortc/aioquic#875](https://github.com/aiortc/aioquic/issues/875), [aiortc/aioquic#897](https://github.com/aiortc/aioquic/issues/897)).
 - **Leaving a stream early:** breaking out of an `async for` over responses does not cancel the call, since Python gives the iterator no signal; use the call as an `async with` block or call `aclose()`. A call that is dropped is cancelled when it is garbage-collected.
 
 ## Message Delivery

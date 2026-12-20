@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import override
 from unittest import mock
 
-from aioquic._buffer import Buffer
+from aioquic.buffer import Buffer, encode_uint_var
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.packet import QuicStreamFrame
 from trevrpc import Code, TrevRpcError
@@ -757,9 +757,11 @@ class CreditConnectionTest(unittest.TestCase):
         )
 
     def end_stream(self, stream_id: int) -> None:
-        """Delivers a whole one-byte stream of the server's."""
+        """Delivers a whole one-byte stream of the server's, and queues it as aioquic's handler of
+        STREAM frames does."""
         stream = self.quic._get_or_create_stream(0, stream_id)
         stream.receiver.handle_frame(QuicStreamFrame(data=b"x", offset=0, fin=True))
+        self.quic._queue_stream(stream)
 
     def test_a_pinned_stream_that_ended_keeps_its_credit_until_unpinned(self) -> None:
         limit = self.quic._local_max_streams_uni
@@ -791,9 +793,7 @@ class CreditConnectionTest(unittest.TestCase):
         self.assertFalse(self.quic.has_uni_credit())
 
         def grant(limit: int) -> None:
-            buffer = Buffer(capacity=8)
-            buffer.push_uint_var(limit)
-            buffer.seek(0)
+            buffer = Buffer(data=encode_uint_var(limit))
             self.quic._handle_max_streams_uni_frame(mock.Mock(), 0x13, buffer)
 
         grant(2)
@@ -1004,10 +1004,7 @@ class UniStreamWriteTest(unittest.IsolatedAsyncioTestCase):
 
     def stop_sending(self, stream_id: int, code: int = 1) -> None:
         """The server's STOP_SENDING frame reaching aioquic."""
-        buffer = Buffer(capacity=16)
-        buffer.push_uint_var(stream_id)
-        buffer.push_uint_var(code)
-        buffer.seek(0)
+        buffer = Buffer(data=encode_uint_var(stream_id) + encode_uint_var(code))
         self.quic._handle_stop_sending_frame(mock.Mock(), 0x05, buffer)
 
     def test_a_stream_sends_by_its_priority_until_its_end_went_out(self) -> None:

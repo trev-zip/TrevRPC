@@ -127,8 +127,8 @@ class ChannelOptions(TypedDict, total=False):
     as ready once it can send early, so it skips the race with QMux over TLS; when its handshake
     does not complete within `connect_timeout`, it fails with its calls, and the next connection
     starts afresh, without the session, racing QMux. When the server rejects early data, aioquic
-    sends it again
-    once the handshake completes: the server never saw it. Early data is not forward secret, and
+    sends it again as soon as the handshake completes: the server never saw it. Early data is not
+    forward secret, and
     that includes the connection metadata. QMux over TLS never sends early data."""
     session: tls.SessionTicket | None
     """A TLS session for the channel's first QUIC connection to resume, an opaque ticket from
