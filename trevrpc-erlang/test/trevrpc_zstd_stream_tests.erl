@@ -204,6 +204,26 @@ senders_end_frames_before_the_window_wraps_test() ->
     ),
     ?assertEqual([1, 0, 0, 1], lists:reverse(Starts)).
 
+%% A call that finds no room compresses per message instead, which sends a
+%% third more bytes, so the default budgets hold what a busy channel's or
+%% server's calls reserve when they compress both directions with zstd and
+%% field compression: a decoder and its field state, and an encoder and its
+%% first field step.
+default_budgets_hold_busy_calls_test_() ->
+    Call =
+        trevrpc_zstd_stream:decoder_cost() + trevrpc_fields:decoder_memory() +
+            trevrpc_zstd_stream:encoder_cost() + trevrpc_zstd_stream:field_step(),
+    [
+        {atom_to_list(Owner), fun() ->
+            Budget = trevrpc_zstd_stream:budget(trevrpc_zstd_stream:default_memory(Owner)),
+            [
+                ?assertEqual({N, true}, {N, trevrpc_zstd_stream:reserve(Budget, Call)})
+             || N <- lists:seq(1, Calls)
+            ]
+        end}
+     || {Owner, Calls} <- [{channel, 64}, {server, 4 * 64}]
+    ].
+
 budgets_reserve_and_release_test() ->
     ?assertEqual(undefined, trevrpc_zstd_stream:budget(0)),
     ?assertNot(trevrpc_zstd_stream:reserve(undefined, 1)),

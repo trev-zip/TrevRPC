@@ -412,7 +412,7 @@ cooperates.
     graceful_shutdown_timeout => non_neg_integer(),
     compression => trevrpc_zstd:settings(),
     %% What stream compression contexts and field compression state may hold
-    %% on the whole server, in bytes (256 MiB by default); zero turns both off.
+    %% on the whole server, in bytes (384 MiB by default); zero turns both off.
     stream_compression_memory => non_neg_integer(),
     %% Whether the server takes part in field compression (on by default):
     %% it decodes field-compressed requests and field-compresses responses
@@ -527,7 +527,6 @@ cooperates.
 -define(CONNECTIONS, 1).
 -define(STOPPING, 2).
 -define(TLS_HANDSHAKE_TIMEOUT, 10000).
--define(STREAM_COMPRESSION_MEMORY, 268435456).
 -define(HTTP_PATH, <<"/trevrpc">>).
 -define(H3, <<"h3">>).
 %% How long a stopping server waits at most for its QUIC connections to
@@ -1133,7 +1132,7 @@ config(Opts, Compression, Validators) ->
         validators => Validators,
         compression => Compression,
         stream_budget => trevrpc_zstd_stream:budget(
-            maps:get(stream_compression_memory, Opts, ?STREAM_COMPRESSION_MEMORY)
+            maps:get(stream_compression_memory, Opts, trevrpc_zstd_stream:default_memory(server))
         ),
         field_compression => maps:get(field_compression, Opts, true),
         early_data => maps:get(early_data, Opts, false),

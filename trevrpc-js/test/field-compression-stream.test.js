@@ -436,6 +436,27 @@ test("a call's field state returns its memory to the budget when it ends", () =>
   assert.equal(available(budget), total);
 });
 
+test("the default budget holds 64 busy calls", () => {
+  // A call that finds no room compresses per message instead, which sends a third more bytes, so
+  // the default budget holds 64 bidirectional calls with both zstd contexts and the field state.
+  const both = { requests: true, responses: true };
+  const budget = new StreamBudget();
+  const bodies = Array.from({ length: 4 }, (_, i) => field(1, text(`message ${i}`)));
+  const calls = [];
+  for (let call = 1; call <= 64; call += 1) {
+    const { streams, request } = streamsOf(both, { budget, compression: plain });
+    calls.push(streams);
+    assert.equal(request.streamCompression, StreamCompression.Enabled, `call ${call}`);
+    assert.equal(request.fieldCompression, true, `call ${call}`);
+    const types = sendAll(streams, bodies).map(({ type }) => type);
+    assert.ok(types.every(isField), `call ${call}: ${types}`);
+    assert.ok(types.includes(ZstdFieldMessage), `call ${call}: ${types}`);
+  }
+  for (const streams of calls) {
+    streams.close();
+  }
+});
+
 /** Field-compresses `bodies` as a call's requests, the server's ANSWER being in, and returns the frames. */
 function sendAll(streams, bodies) {
   streams.accept();

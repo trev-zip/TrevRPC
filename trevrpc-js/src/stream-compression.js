@@ -28,8 +28,11 @@ const StreamWindowLog = 16;
 /** A direction's context starts with this message; earlier ones are compressed per message. */
 const StreamCompressionStart = 3;
 
-/** The default memory budget of one channel's stream contexts, in bytes. */
-export const DefaultStreamCompressionMemory = 64 * 1024 * 1024;
+/**
+ * The default memory budget of one channel's stream contexts, in bytes: room for 64 bidirectional
+ * calls that compress both directions with zstd and field compression, about 1.2 MiB each.
+ */
+export const DefaultStreamCompressionMemory = 96 * 1024 * 1024;
 
 /** The steps in which a field sender reserves memory for what its state holds. */
 const FieldReservationStep = 32 * 1024;

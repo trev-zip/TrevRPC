@@ -106,10 +106,13 @@ pub const STREAM_WINDOW_LOG: u32 = 16;
 /// A sender starts a direction's context at this message; earlier ones go per message, so short
 /// streams cost nothing.
 const FIRST_STREAMED_MESSAGE: usize = 3;
-/// What stream compression may hold by default on a server, in bytes.
-pub const DEFAULT_SERVER_MEMORY: usize = 256 << 20;
-/// What stream compression may hold by default on a client channel, in bytes.
-pub const DEFAULT_CLIENT_MEMORY: usize = 64 << 20;
+/// What stream compression may hold by default on a server, in bytes. A call that compresses both
+/// directions with zstd and field compression holds about 1.2 MiB, or 1.4 MiB when its contexts
+/// start from a dictionary, so this is room for 256 of them, four times a client's.
+pub const DEFAULT_SERVER_MEMORY: usize = 384 << 20;
+/// What stream compression may hold by default on a client channel, in bytes: room for 64 calls
+/// that compress both directions with zstd and field compression.
+pub const DEFAULT_CLIENT_MEMORY: usize = 96 << 20;
 
 // ---------------------------------------------------------------------------------------------
 // Memory
@@ -1670,5 +1673,85 @@ mod tests {
             false,
         );
         assert_eq!(request.stream_compression(), Offer::None);
+    }
+
+    /// Whether `encoder` sends zstd-compressed field messages: its first four messages are all
+    /// field messages, some with zstd behind them. A direction the budget has no room for sends
+    /// per-message frames instead.
+    fn sends_zstd_fields(mut encoder: MessageEncoder) -> (MessageEncoder, bool) {
+        // The message is a protobuf StringValue, which field compression takes: JSON on its own
+        // is not a message.
+        let types: Vec<u64> = (0..4)
+            .map(|i| {
+                let json = message(i);
+                let mut body = vec![0x0a, u8::try_from(json.len()).unwrap()];
+                body.extend_from_slice(&json);
+                encoder.encode(Bytes::from(body), usize::MAX).0
+            })
+            .collect();
+        let sends = types.iter().all(|frame_type| {
+            [frame_type::FIELD_MESSAGE, frame_type::ZSTD_FIELD_MESSAGE].contains(frame_type)
+        }) && types.contains(&frame_type::ZSTD_FIELD_MESSAGE);
+        (encoder, sends)
+    }
+
+    /// The default budgets keep a busy channel's calls on stream compression with field
+    /// compression on: 64 bidirectional calls on a client, four times as many on a server, each
+    /// holding both zstd contexts and the field state. A call without room compresses per message
+    /// instead, which sends a third more bytes.
+    #[test]
+    fn default_budgets_hold_busy_channels() {
+        // Clients: every call offers and decodes zstd and field responses, and its requests start
+        // their zstd context once the server's answer enables both. The calls stay in flight.
+        let budget = StreamBudget::new(DEFAULT_CLIENT_MEMORY, true);
+        let mut client_calls = Vec::new();
+        for call in 1..=64 {
+            let mut request = RpcRequest::new("/svc/m");
+            let mut stream = offer_stream(
+                &mut request,
+                CompressStream::BOTH,
+                budget.as_ref(),
+                &Accept::None,
+                1,
+                false,
+            );
+            assert!(
+                request.stream_compression() == Offer::Enabled && request.field_compression,
+                "client call {call} offers neither or one"
+            );
+            let responses = stream.responses.take();
+            assert!(
+                responses
+                    .as_ref()
+                    .is_some_and(|r| r.zstd && r.fields.is_some()),
+                "client call {call} does not decode zstd and field responses"
+            );
+            stream.enable_requests.as_ref().unwrap().enable(true);
+            stream.enable_fields.as_ref().unwrap().enable(true);
+            let (encoder, sends) = sends_zstd_fields(stream.encoder(None));
+            assert!(sends, "client call {call} does not compress its requests");
+            client_calls.push((responses, encoder));
+        }
+
+        // Servers: every call answers zstd and field requests, and compresses its responses.
+        let budget = StreamBudget::new(DEFAULT_SERVER_MEMORY, true);
+        let mut server_calls = Vec::new();
+        for call in 1..=256 {
+            let mut request = RpcRequest::new("/svc/m");
+            request.set_stream_compression(Offer::Enabled);
+            request.field_compression = true;
+            let mut stream =
+                negotiate_stream(&request, CompressStream::BOTH, budget.as_ref(), None);
+            assert!(
+                stream.answer && stream.answer_fields,
+                "server call {call} does not answer both"
+            );
+            let encoder = MessageEncoder::new(None)
+                .with_stream(stream.responses.take())
+                .with_fields(stream.response_fields.take());
+            let (encoder, sends) = sends_zstd_fields(encoder);
+            assert!(sends, "server call {call} does not compress its responses");
+            server_calls.push((stream.requests.take(), encoder));
+        }
     }
 }

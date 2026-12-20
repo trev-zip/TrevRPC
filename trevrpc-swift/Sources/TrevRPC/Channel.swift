@@ -21,7 +21,7 @@ public struct ChannelOptions: Sendable {
     /// The memory, in bytes, that stream compression may hold for the channel's calls: about 350
     /// KiB for a direction it decodes and 585 KiB for one it compresses, and the requests an
     /// optimistic call keeps until the server answers, up to 1 MiB per call. Calls beyond it
-    /// compress per message. 64 MiB by default; a negative value turns stream compression and field
+    /// compress per message. 96 MiB by default; a negative value turns stream compression and field
     /// compression off.
     public var streamCompressionMemory: Int
     /// Whether calls to `COMPRESSION_STREAM` methods also offer field compression, which encodes each

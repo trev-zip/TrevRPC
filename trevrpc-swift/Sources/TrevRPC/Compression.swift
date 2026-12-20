@@ -39,8 +39,9 @@ let fieldDecoderCost = fieldDecoderMemory
 /// The most request bytes an optimistic call keeps until the server's answer.
 let maxOptimisticCopies = 1024 * 1024
 
-/// The default memory budget of a channel's stream compression.
-public let defaultStreamCompressionMemory = 64 * 1024 * 1024
+/// The default memory budget of a channel's stream compression: room for 64 bidirectional calls that
+/// compress both directions with zstd and field compression, about 1.2 MiB each.
+public let defaultStreamCompressionMemory = 96 * 1024 * 1024
 
 /// A zstd dictionary, as `zstd --train` writes them, and the protobuf message types it compresses,
 /// by full name. One without message types is offered and accepted, but this client compresses

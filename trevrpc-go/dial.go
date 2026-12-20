@@ -55,7 +55,7 @@ type DialOptions struct {
 	// 585 KiB for one it compresses. It also holds the requests an optimistic
 	// call keeps until the server accepts it, up to 1 MiB per call; a send
 	// without room waits for the server's answer. Calls beyond it are
-	// compressed per message. Zero means 64 MiB, and a negative value turns
+	// compressed per message. Zero means 96 MiB, and a negative value turns
 	// stream compression off.
 	StreamCompressionMemory int64
 	// DisableFieldCompression keeps the channel's calls that stream-compress

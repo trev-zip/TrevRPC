@@ -89,10 +89,13 @@ func RouteStreamCompression(s StreamCompression) RouteOption {
 }
 
 // Default stream compression memory budgets; see ServerOptions and
-// DialOptions.
+// DialOptions. A call that stream-compresses both directions with field
+// compression holds about 1.2 MiB (two zstd contexts and the field state), so
+// the client's budget holds 64 such calls, with room to spare, and the
+// server's four times as many. Every runtime has the same defaults.
 const (
-	defaultServerStreamCompressionMemory = 256 << 20
-	defaultClientStreamCompressionMemory = 64 << 20
+	defaultServerStreamCompressionMemory = 384 << 20
+	defaultClientStreamCompressionMemory = 96 << 20
 )
 
 // streamCompressionStart is the message of a direction from which it is

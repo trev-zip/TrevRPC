@@ -324,6 +324,29 @@ class FieldCompressionStreamTest {
     }
 
     @Test
+    fun `the default budget holds 64 busy calls`() {
+        // A call that finds no room compresses per message instead, which sends a third more bytes, so the default budget holds 64
+        // bidirectional calls with both zstd contexts and the field state.
+        val budget = StreamCompressionBudget()
+        val zstd = Compression(emptyList())
+        val calls =
+            (1..64).map { call ->
+                val streams =
+                    checkNotNull(CallStreams.open(zstd, budget, CompressStream.BOTH, null, optimistic = false, streamsResponses = true)) {
+                        "call $call offers nothing"
+                    }
+                assertTrue(streams.fieldOffer, "call $call offers field compression")
+                streams.learn(accepted = true, fieldsAccepted = true)
+                val types = (0 until 4).map { streams.encodeRequest(sample(it))?.type }
+                assertTrue(types.all { it == FrameType.FIELD_MESSAGE || it == FrameType.ZSTD_FIELD_MESSAGE }, "call $call: $types")
+                assertTrue(FrameType.ZSTD_FIELD_MESSAGE in types, "call $call: $types")
+                streams
+            }
+        calls.forEach { it.close() }
+        assertNotNull(budget.reserve(budget.bytes), "every reservation is released when the calls end")
+    }
+
+    @Test
     fun `a call without zstd offers nothing when field compression is off or has no budget`() {
         assertNull(CallStreams.open(null, StreamCompressionBudget(fieldCompression = false), CompressStream.BOTH, null))
         assertNull(CallStreams.open(null, null, CompressStream.BOTH, null))

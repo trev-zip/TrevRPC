@@ -66,7 +66,9 @@ FIELD_RESERVATION_STEP = 32 * 1024
 FIELD_PROBE_EVERY = 32
 """A gated direction tries zstd again after this many messages without it."""
 
-DEFAULT_STREAM_COMPRESSION_MEMORY = 64 * 1024 * 1024
+DEFAULT_STREAM_COMPRESSION_MEMORY = 96 * 1024 * 1024
+"""A channel's default budget: room for 64 bidirectional calls that compress both directions
+with zstd and field compression, about 1.2 MiB each."""
 
 
 @dataclass(frozen=True, slots=True)

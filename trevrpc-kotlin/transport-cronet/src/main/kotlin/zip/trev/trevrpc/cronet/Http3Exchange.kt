@@ -60,7 +60,7 @@ internal const val RESPONSE_READ_AHEAD_CHUNKS = 4
 /**
  * Cronet transport options. [compression] enables compressed messages on the channel's calls, and
  * [streamCompressionMemory] bounds the memory stream compression and field compression hold on the
- * channel's calls (64 MiB by default; 0 turns both off). [fieldCompression] lets calls to methods
+ * channel's calls (96 MiB by default; 0 turns both off). [fieldCompression] lets calls to methods
  * that allow stream compression also encode their messages field by field against the call's
  * earlier ones, which is on by default and needs no zstd, so a channel without [compression]
  * offers it too; false leaves zstd stream compression alone. [connectionMetadata] is request metadata sent

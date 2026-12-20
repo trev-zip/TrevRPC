@@ -130,7 +130,7 @@ only: a server takes each ticket once.
     tcp_user_timeout => pos_integer() | infinity,
     compression => trevrpc_zstd:settings(),
     %% What stream compression contexts and field compression state may hold
-    %% for the channel's calls, in bytes (64 MiB by default); zero turns both
+    %% for the channel's calls, in bytes (96 MiB by default); zero turns both
     %% off.
     stream_compression_memory => non_neg_integer(),
     %% Whether the channel's calls offer field compression (on by default),
@@ -244,7 +244,6 @@ only: a server takes each ticket once.
 -define(EARLY_TEST_GATE(Channel), ok).
 -endif.
 -define(CANCELLED, 1).
--define(STREAM_COMPRESSION_MEMORY, 67108864).
 -define(CALL_RATE, 5000).
 %% A fifth of what one erlang_quic connection carried on 4 KiB bidirectional
 %% streams, and more than a 100 Mbit/s link can.
@@ -873,7 +872,7 @@ init(Opts, Compression) ->
         connect_timeout = maps:get(connect_timeout, Opts, 10000),
         compression = Compression,
         stream_budget = trevrpc_zstd_stream:budget(
-            maps:get(stream_compression_memory, Opts, ?STREAM_COMPRESSION_MEMORY)
+            maps:get(stream_compression_memory, Opts, trevrpc_zstd_stream:default_memory(channel))
         ),
         field_compression = maps:get(field_compression, Opts, true),
         early_data = maps:get(early_data, Opts, false),

@@ -25,6 +25,7 @@ from trevrpc import Code, Method, MethodCompression, MethodKind, TrevRpcError
 from trevrpc import _compression as compression_module
 from trevrpc._compression import (
     DECODER_COST,
+    DEFAULT_STREAM_COMPRESSION_MEMORY,
     ENCODER_COST,
     FIELD_PROBE_EVERY,
     FIELD_RESERVATION_STEP,
@@ -995,6 +996,28 @@ class OfferTest(unittest.TestCase):
             zstd_responses=False,
             zstd_requests=False,
         )
+        self.assertEqual(budget.used, 0)
+
+    def test_the_default_budget_holds_64_busy_calls(self) -> None:
+        # A call that finds no room compresses per message instead, which sends a third more
+        # bytes, so the default budget holds 64 bidirectional calls with both zstd contexts and
+        # the field state each.
+        budget = StreamBudget(DEFAULT_STREAM_COMPRESSION_MEMORY)
+        messages = [StringValue(value=record(i)).to_binary() for i in range(4)]
+        calls = []
+        for n in range(1, 65):
+            call = call_compression(STREAM_BIDI, budget=budget)
+            calls.append(call)
+            call.learn(ANSWER_BOTH)
+            types = [call.encode(m)[0] for m in messages]
+            with self.subTest(call=n):
+                self.assertTrue(call.field_compression)
+                self.assertTrue(call._response_fields)
+                self.assertTrue(call._response_stream)
+                self.assertEqual(set(types), {F, ZF})
+                self.assertIn(ZF, types)
+        for call in calls:
+            call.close()
         self.assertEqual(budget.used, 0)
 
     def test_the_budget_is_given_back(self) -> None:

@@ -202,7 +202,7 @@ impl ChannelConfig {
 
     /// Sets how much memory the zstd contexts of stream compression ([`crate::CompressStream`])
     /// may hold at once across the channel's calls, in bytes. Calls that would exceed it fall
-    /// back to per-message compression. The default is 64 MiB; zero disables stream compression.
+    /// back to per-message compression. The default is 96 MiB; zero disables stream compression.
     #[must_use]
     pub const fn with_stream_compression_memory(mut self, bytes: usize) -> Self {
         self.stream_compression_memory = bytes;

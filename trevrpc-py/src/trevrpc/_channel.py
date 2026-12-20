@@ -112,7 +112,7 @@ class ChannelOptions(TypedDict, total=False):
     KiB for a direction it decodes and 585 KiB for one it compresses, and the requests an
     optimistic call keeps until the server answers, up to 1 MiB per call; field compression holds
     about 246 KiB for a direction it decodes and, for one it encodes, what its state holds, in
-    steps of 32 KiB. Calls beyond it compress per message. 64 MiB by default; a negative value
+    steps of 32 KiB. Calls beyond it compress per message. 96 MiB by default; a negative value
     turns stream compression and field compression off."""
     field_compression: bool
     """Whether calls may also encode the messages of a stream-compressed direction field by field

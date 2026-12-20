@@ -149,7 +149,7 @@ type Server struct {
 // that stream compression holds for the server's calls (see
 // StreamCompression): about 350 KiB for a direction the server decodes and
 // 585 KiB for one it compresses. Calls beyond it are compressed per message.
-// Zero means 256 MiB, and a negative value turns stream compression off.
+// Zero means 384 MiB, and a negative value turns stream compression off.
 // Calls that stream-compress also encode their messages field by field
 // against the call's earlier ones (FIELD_MESSAGE frames) with clients that
 // offer it, which costs about 250 KiB for a direction the server decodes; one

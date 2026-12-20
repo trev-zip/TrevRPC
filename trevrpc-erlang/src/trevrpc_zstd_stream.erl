@@ -36,6 +36,7 @@ when the budget has no room for the next step.
 
 -export([
     budget/1,
+    default_memory/1,
     reserve/2,
     has_room/2,
     release/2,
@@ -163,6 +164,16 @@ budget(Bytes) when is_integer(Bytes), Bytes > 0 ->
     Budget = atomics:new(1, [{signed, true}]),
     atomics:put(Budget, 1, Bytes),
     Budget.
+
+-doc """
+The default memory of a channel's or a server's budget, in bytes: room for 64
+calls on a channel, and for four times as many on a server, that compress both
+directions with zstd and field compression, which hold about 1.2 MiB each.
+Every runtime has the same defaults.
+""".
+-spec default_memory(channel | server) -> pos_integer().
+default_memory(channel) -> 96 * 1024 * 1024;
+default_memory(server) -> 384 * 1024 * 1024.
 
 -doc "Takes `Cost` bytes from `Budget`, if it has that many left.".
 -spec reserve(budget() | undefined, non_neg_integer()) -> boolean().

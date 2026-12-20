@@ -33,8 +33,11 @@ data class CompressStream(
     }
 }
 
-/** The default [StreamCompressionBudget] of a channel. */
-const val DEFAULT_STREAM_COMPRESSION_MEMORY: Long = 64L * 1024 * 1024
+/**
+ * The default [StreamCompressionBudget] of a channel: room for 64 bidirectional calls that compress
+ * both directions with zstd and field compression, about 1.2 MiB each.
+ */
+const val DEFAULT_STREAM_COMPRESSION_MEMORY: Long = 96L * 1024 * 1024
 
 /**
  * The memory a channel's stream-compressed calls may hold in zstd contexts and field compression

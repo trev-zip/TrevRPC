@@ -1186,7 +1186,7 @@ impl ServerOptions {
 
     /// Sets how much memory the zstd contexts of stream compression ([`CompressStream`]) may hold
     /// at once, in bytes. Calls that would exceed it fall back to per-message compression. The
-    /// default is 256 MiB; zero disables stream compression.
+    /// default is 384 MiB; zero disables stream compression.
     #[must_use]
     pub const fn with_stream_compression_memory(mut self, bytes: usize) -> Self {
         self.stream_compression_memory = bytes;

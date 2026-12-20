@@ -173,6 +173,27 @@ private let aField = encoded("a field-compressed message")
 }
 
 @Suite struct FieldRequestTests {
+    /// A call that finds no room compresses per message instead, which sends a third more bytes, so
+    /// the default budget holds 64 bidirectional calls with both zstd contexts and the field state.
+    @Test func theDefaultBudgetHolds64BusyCalls() throws {
+        let budget = StreamBudget(limit: defaultStreamCompressionMemory)
+        var calls: [CallCompression] = []
+        for n in 1...64 {
+            let compression = makeCompression(streamTraits(.bidiStreaming), budget: budget, flow: true)
+            calls.append(compression)
+            compression.learn(RpcAnswer(streamCompression: true, fieldCompression: true))
+            let types = try (0..<4).map { i in
+                try frame(compression.prepare(encoded("message \(i)"), generation: 0)).type
+            }
+            #expect(types.allSatisfy { $0 == .fieldMessage || $0 == .zstdFieldMessage }, "call \(n): \(types)")
+            #expect(types.contains(.zstdFieldMessage), "call \(n): \(types)")
+        }
+        // Each call holds a decoder and its field state, and an encoder.
+        #expect(budget.inUse >= 64 * (decoderCost + fieldDecoderCost + encoderCost))
+        for call in calls { call.close() }
+        #expect(budget.inUse == 0)
+    }
+
     @Test func requestsAreFieldCompressedOnlyOnceTheAnswerSaysSo() throws {
         let budget = StreamBudget(limit: defaultStreamCompressionMemory)
         // With a flow, the call is not optimistic.

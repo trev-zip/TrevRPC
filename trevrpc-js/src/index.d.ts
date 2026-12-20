@@ -941,7 +941,7 @@ export interface ConnectOptions {
   compression?: Compression | PromiseLike<Compression>;
   /**
    * The memory, in bytes, the stream compression contexts and the field compression state of this
-   * channel's calls may hold. Defaults to 64 MiB; 0 turns stream compression and field compression
+   * channel's calls may hold. Defaults to 96 MiB; 0 turns stream compression and field compression
    * off. Calls beyond it compress per message.
    */
   streamCompressionMemory?: number;

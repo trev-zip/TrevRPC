@@ -1125,3 +1125,69 @@ func TestStreamCompressorConvertsAMessageOnlyWhenItNeedsTo(t *testing.T) {
 		t.Fatalf("a direction that compresses nothing allocates %v times per message, a per-message compressor %v", got, base)
 	}
 }
+
+// TestDefaultBudgetsHoldBusyChannels checks that the default budgets keep a
+// busy channel's calls on stream compression with field compression on: 64
+// bidirectional calls on a client channel, four times as many on a server,
+// each with both zstd contexts and the field state reserved. A call that finds
+// no room compresses per message instead, which sends a third more bytes.
+func TestDefaultBudgetsHoldBusyChannels(t *testing.T) {
+	both := StreamCompression{Requests: true, Responses: true}
+	const clientCalls, serverCalls = 64, 4 * 64
+	// compressed starts the direction's zstd context, which a sender takes
+	// when it sends its third message.
+	compressed := func(compressor *streamCompressor) bool {
+		for i := range streamCompressionStart + 1 {
+			if _, err := compressor.encode(compressionSample(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return compressor.encoder != nil && compressor.fields != nil && !compressor.fields.stopped
+	}
+
+	t.Run("client", func(t *testing.T) {
+		budget := newStreamBudget(0, defaultClientStreamCompressionMemory, nil)
+		client := &streamClient{streams: budget, maxFrameSize: DefaultMaxFrameSize}
+		for i := range clientCalls {
+			request := requestFor("Chat", RPCKindBidirectionalStreaming)
+			request.streamCompression = both
+			streams := client.prepareStreams(request, nil)
+			if streams == nil {
+				t.Fatalf("call %d offers nothing, with %d of %d bytes held", i+1, budget.used.Load(), budget.limit)
+			}
+			defer streams.close()
+			streams.learn(wireAnswer{StreamCompression: true, FieldCompression: true})
+			if inflater := streams.responseInflater(); inflater == nil || !inflater.zstd || inflater.fields == nil {
+				t.Fatalf("call %d does not decode zstd and field responses", i+1)
+			}
+			if !compressed(streams.requestCompressor()) {
+				t.Fatalf("call %d does not compress its requests with zstd and fields, with %d of %d bytes held", i+1, budget.used.Load(), budget.limit)
+			}
+		}
+	})
+
+	t.Run("server", func(t *testing.T) {
+		server := NewServer()
+		echo := func(_ context.Context, requests MessageStream[*wrapperspb.StringValue]) (MessageStream[*wrapperspb.StringValue], error) {
+			return requests, nil
+		}
+		RegisterBidirectionalStreaming(server, testPath("Both"), newStringValue, echo, RouteStreamCompression(both))
+		runtime := server.freeze()
+		budget := runtime.streams
+		for i := range serverCalls {
+			request := requestFor("Both", RPCKindBidirectionalStreaming)
+			request.StreamCompression, request.FieldCompression = streamCompressionEnabled, true
+			streams, refused := runtime.negotiateStreams(request)
+			if refused || streams == nil {
+				t.Fatalf("call %d is not stream-compressed, with %d of %d bytes held", i+1, budget.used.Load(), budget.limit)
+			}
+			defer streams.close()
+			if !streams.decodesRequests() || !streams.decodesFieldRequests() {
+				t.Fatalf("call %d does not decode zstd and field requests", i+1)
+			}
+			if !compressed(streams.responseCompressor()) {
+				t.Fatalf("call %d does not compress its responses with zstd and fields, with %d of %d bytes held", i+1, budget.used.Load(), budget.limit)
+			}
+		}
+	})
+}
