@@ -3,7 +3,7 @@ module trev.zip/llc/trevrpc/trevrpc-go/oteltrevrpc
 go 1.26.0
 
 require (
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/metric v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0

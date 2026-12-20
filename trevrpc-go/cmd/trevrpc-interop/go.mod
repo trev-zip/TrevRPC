@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20261204210525-474a40234d2e.2
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 	google.golang.org/protobuf v1.36.12
 	trev.zip/llc/trevrpc/trevrpc-go v1.14.1
 	trev.zip/llc/trevrpc/trevrpc-go/protovalidatetrevrpc v1.13.2

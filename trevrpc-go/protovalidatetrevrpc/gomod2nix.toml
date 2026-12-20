@@ -129,8 +129,8 @@ cachePackages = [
     hash = 'sha256-xaxHnTKIZt1cHK5ZqTuSTOt5RNSjQB37GlrIgEGBskM='
 
   [mod.'github.com/quic-go/quic-go']
-    version = 'v0.66.0'
-    hash = 'sha256-WzAvasnCbPzIJSToutLtl8ZEYC2UFX/vawXZqmb8Kw0='
+    version = 'v0.67.0'
+    hash = 'sha256-2+TPd9QVN1eiibQEdu+PBBaC1L6ssoVHUtiP6UnHfR4='
 
   [mod.'github.com/quic-go/webtransport-go']
     version = 'v0.14.0'
