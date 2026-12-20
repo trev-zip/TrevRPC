@@ -10,7 +10,7 @@ concurrency:
 jobs:
   label:
     # zizmor: ignore[excessive-permissions]
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-slim
     # Labeling takes seconds, so fail a hung job well before Forgejo's 3-hour
     # limit.
     timeout-minutes: 15

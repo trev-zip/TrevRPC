@@ -36,6 +36,7 @@
 
   // repository
   "extends": ["config:recommended"],
+  "semanticCommits": "enabled",
   // the prost and opentelemetry-rust groups below replace these monorepo groups. Presets come
   // after this file's packageRules, so they'd otherwise take those packages back
   "ignorePresets": ["group:tokio-prostMonorepo", "group:opentelemetry-rustMonorepo"],

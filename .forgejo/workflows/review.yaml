@@ -17,7 +17,7 @@ jobs:
   review:
     # zizmor: ignore[excessive-permissions]
     if: github.event.requested_reviewer.login == 'pi'
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-slim
     # Fail a hung review well before Forgejo's 3-hour limit. Reviews take
     # minutes.
     timeout-minutes: 45

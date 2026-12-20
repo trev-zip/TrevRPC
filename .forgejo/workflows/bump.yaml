@@ -24,7 +24,7 @@ enable-openid-connect: true
 jobs:
   bump:
     # zizmor: ignore[excessive-permissions]
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-slim
     steps:
       - name: Initialize
         uses: spotdemo4/nix-init@c9570b75a15fdea8a25391b0ba71b22283b75128 # v1.88.0
