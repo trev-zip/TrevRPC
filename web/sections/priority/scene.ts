@@ -17,7 +17,10 @@ const latency = 1.4;
 const capacity = 4;
 /** Pieces of the backup the client keeps queued, so that it always has one ready to send. */
 const backlog = 6;
-/** The pieces the call's request goes in, and how often the app makes the call, in seconds. */
+/**
+ * The pieces the call's request goes in, and how often the app makes the call, in seconds, on a
+ * stage that doesn't stretch: a stretch adds the time it adds to the call's round trip.
+ */
 const callPieces = 4;
 const callEvery = 6.5;
 
@@ -64,6 +67,7 @@ type Lane = {
  */
 export function createPriorityScene(): Scene {
   const world = new World();
+  let stretch = 1;
   const lanes: Lane[] = rows.map((row) => {
     let backupTurn = 0;
     const lane: Lane = {
@@ -74,7 +78,9 @@ export function createPriorityScene(): Scene {
       response: world.link<Piece>({
         latency,
         onDeliver: () => {
-          lane.answeredIn = world.now - lane.calledAt;
+          // Less what a stretch adds to the call's round trip, so that it reads as on any stage.
+          const stretched = 2 * (lane.request.latency - latency);
+          lane.answeredIn = world.now - lane.calledAt - stretched;
         },
       }),
       request: world.link<Piece>({
@@ -99,23 +105,21 @@ export function createPriorityScene(): Scene {
         });
       }
     });
-    world.every(
-      callEvery,
-      () => {
-        lane.call++;
-        lane.calledAt = world.now;
-        lane.arrived = 0;
-        lane.answeredIn = null;
-        // The call's first piece takes the next turn, and the rest every other turn after it.
-        const next = queued(true)[0]?.data.turn ?? backupTurn;
-        for (let index = 1; index <= callPieces; index++) {
-          lane.request.send({
-            data: { call: lane.call, index, urgency: 3, turn: next - 1.5 + index },
-          });
-        }
-      },
-      latency + 0.6,
-    );
+    const call = () => {
+      lane.call++;
+      lane.calledAt = world.now;
+      lane.arrived = 0;
+      lane.answeredIn = null;
+      // The call's first piece takes the next turn, and the rest every other turn after it.
+      const next = queued(true)[0]?.data.turn ?? backupTurn;
+      for (let index = 1; index <= callPieces; index++) {
+        lane.request.send({
+          data: { call: lane.call, index, urgency: 3, turn: next - 1.5 + index },
+        });
+      }
+      world.after(callEvery + 2 * latency * (stretch - 1), call);
+    };
+    world.after(latency + 0.6, call);
     return lane;
   });
   // The backup has been running a while, so its pieces fill the pipe from the start, and the first
@@ -124,6 +128,10 @@ export function createPriorityScene(): Scene {
 
   return {
     step: (dt) => world.advance(dt),
+    stretch: (factor) => {
+      stretch = factor;
+      world.stretch(factor);
+    },
     draw(view) {
       const { palette } = view;
       const compact = isCompact(view);
@@ -137,7 +145,7 @@ export function createPriorityScene(): Scene {
       const toClient = across(view, "client");
       // Pieces leave up to `capacity` a second, so they must be small enough to fit that far apart
       // at the speed they cross.
-      const spacing = (view.width + 80) / latency / capacity;
+      const spacing = (view.width + 80) / lanes[0]!.request.latency / capacity;
       const radius = Math.max(4, Math.min(layout.half * 0.36, (spacing - 6) / 2));
       // The call's request pieces are numbered, and they and its answer ringed; the backup is plain.
       const style = (message: Message<Piece>, base: BallStyle): BallStyle =>

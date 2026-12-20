@@ -175,6 +175,17 @@ export class Link<T = undefined> {
     }
   }
 
+  /**
+   * Changes how long a message takes to cross, keeping each message on the link where it is, to go
+   * on from there at the new pace.
+   */
+  setLatency(latency: number): void {
+    for (const message of this.flying) {
+      message.departedAt = this.now - this.progress(message) * latency;
+    }
+    this.latency = latency;
+  }
+
   /** How far a flying message is across the link, from 0 to 1. */
   progress(message: Message<T>): number {
     return Math.min(1, Math.max(0, (this.now - message.departedAt) / this.latency));

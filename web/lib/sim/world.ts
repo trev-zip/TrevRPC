@@ -10,15 +10,33 @@ type Task = { at: number; order: number; run: () => void };
 export class World {
   now = 0;
   private readonly links: Link<never>[] = [];
+  /** Each link's latency as it was made, before any stretch. */
+  private readonly latencies: number[] = [];
   private tasks: Task[] = [];
   private order = 0;
 
+  /**
+   * @param factor How many times longer than they are made the links' latencies are, as for
+   *   `stretch`.
+   */
+  constructor(private factor = 1) {}
+
   /** Makes a link that runs on this world's clock. */
   link<T = undefined>(options: LinkOptions<T>): Link<T> {
-    const link = new Link<T>(options);
+    const link = new Link<T>({ ...options, latency: options.latency * this.factor });
     link.now = this.now;
     this.links.push(link as unknown as Link<never>);
+    this.latencies.push(options.latency);
     return link;
+  }
+
+  /**
+   * Makes every link's latency `factor` times what it was made with, as a stage wider than its
+   * scene was timed for does, keeping the messages on them where they are.
+   */
+  stretch(factor: number): void {
+    this.factor = factor;
+    this.links.forEach((link, index) => link.setLatency(this.latencies[index]! * factor));
   }
 
   /**

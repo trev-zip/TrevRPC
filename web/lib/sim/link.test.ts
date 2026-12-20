@@ -98,6 +98,19 @@ describe("Link", () => {
     expect(deliveries.map(([id]) => id)).toEqual([0, 4, 2, 1, 3]);
   });
 
+  it("keeps a crossing message where it is when its latency changes", () => {
+    const { link, deliveries } = recordingLink({ latency: 2 });
+    link.send({ data: undefined });
+
+    link.advance(1);
+    const [message] = link.flying;
+    link.setLatency(4);
+    expect(link.progress(message!)).toBe(0.5);
+    // The other half takes half of the new latency.
+    link.advance(10);
+    expect(deliveries).toEqual([[0, 3]]);
+  });
+
   it("forgets effects after they linger", () => {
     const link = new Link({ latency: 1, linger: 0.5 });
     link.send({ data: undefined });
@@ -142,5 +155,15 @@ describe("World", () => {
     world.advance(5);
 
     expect(answered).toEqual([2]);
+  });
+
+  it("stretches every link's latency from the one it was made with", () => {
+    const world = new World(2);
+    const link = world.link({ latency: 1 });
+    expect(link.latency).toBe(2);
+
+    world.stretch(3);
+    expect(link.latency).toBe(3);
+    expect(world.link({ latency: 0.5 }).latency).toBe(1.5);
   });
 });

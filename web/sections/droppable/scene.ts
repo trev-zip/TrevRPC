@@ -102,6 +102,7 @@ export function createDroppableScene(): Scene {
 
   return {
     step: (dt) => world.advance(dt),
+    stretch: (factor) => world.stretch(factor),
     draw(view) {
       const { palette } = view;
       const compact = isCompact(view);

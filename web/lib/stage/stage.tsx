@@ -12,12 +12,26 @@ export type Scene = {
   step(dt: number): void;
   /** Draws the scene as it is now. */
   draw(view: View): void;
+  /**
+   * Makes the time messages take to cross the stage `factor` times what the scene was timed for,
+   * from 1 up, which a stage wider than `timedWidth` asks for. What else the scene times, such as
+   * how often it sends, stays as it is.
+   */
+  stretch?(factor: number): void;
 };
 
 /** How far ahead a scene runs before it is first drawn, so it never starts empty. */
 const prewarmSeconds = 4;
 /** The longest step a frame takes, so that a stalled tab does not jump the scene ahead. */
 const maxStep = 1 / 15;
+/**
+ * The widest stage a scene is timed for. A message crosses the stage in a set time, so on a wider
+ * one it would move faster, too fast to follow on a desktop screen, and the messages sent in that
+ * time would spread out over it. A wider stage stretches its scene's crossings instead, in
+ * proportion to its width: messages move no more pixels a second than on a stage this wide, and as
+ * many fill each pixel of the way.
+ */
+const timedWidth = 640;
 /** The most canvas pixels a stage draws per CSS pixel, which more would cost without showing. */
 const maxRatio = 2;
 
@@ -69,6 +83,7 @@ export function Stage(props: StageProps) {
       const ratio = pixelRatio();
       canvas.width = Math.round(width * ratio);
       canvas.height = Math.round(height * ratio);
+      scene.stretch?.(Math.max(1, width / timedWidth));
       if (!warm) {
         // A scene learns the stage's size as it draws, and may need it to run, as the places of its
         // checks and walls depend on it, so it draws once before it runs ahead.

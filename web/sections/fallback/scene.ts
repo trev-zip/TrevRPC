@@ -16,10 +16,14 @@ import {
 const latency = 1.1;
 /**
  * Seconds after starting QUIC that the client starts the fallback too, standing for its 300 ms. It
- * is longer than a handshake takes to cross, so that on an open network QUIC is ready first.
+ * is longer than a handshake takes to cross, so that on an open network QUIC is ready first, and it
+ * stretches with the crossing.
  */
 const fallbackDelay = 1.4;
-/** Seconds each attempt lasts, after which the client starts over on the other kind of network. */
+/**
+ * Seconds each attempt lasts, after which the client starts over on the other kind of network. An
+ * attempt is mostly crossings, so it stretches with them.
+ */
 const cycle = 6.5;
 /** Seconds between the calls the client makes once connected. */
 const callInterval = 0.28;
@@ -44,6 +48,11 @@ type Attempt = {
   connected: Transport | null;
   /** Whether the client has started the fallback. */
   fallback: boolean;
+  /**
+   * Starts the fallback if it is due by the stretch there is now, or checks again when it will be,
+   * so that a stretch after the attempt started still counts.
+   */
+  checkFallback: () => void;
 };
 
 /**
@@ -55,9 +64,10 @@ export function createFallbackScene(): Scene {
   let width = 1000;
   let attempts = 0;
   let attempt: Attempt;
+  let stretch = 1;
 
   const start = () => {
-    const world = new World();
+    const world = new World(stretch);
     const blocked = attempts++ % 2 === 1;
     const transport = (name: string, short: string, udp: boolean): Transport => {
       const response = world.link<Packet>({ latency });
@@ -86,13 +96,19 @@ export function createFallbackScene(): Scene {
       tcp: transport("QMux over TLS over TCP, the fallback", "QMux over TCP", false),
       connected: null,
       fallback: false,
+      checkFallback: () => {
+        if (current.connected || current.fallback) return;
+        const due = fallbackDelay * stretch;
+        if (world.now < due) {
+          world.at(due, current.checkFallback);
+          return;
+        }
+        current.fallback = true;
+        current.tcp.request.send({ data: { handshake: true } });
+      },
     };
     current.quic.request.send({ data: { handshake: true } });
-    world.after(fallbackDelay, () => {
-      if (current.connected) return;
-      current.fallback = true;
-      current.tcp.request.send({ data: { handshake: true } });
-    });
+    world.after(fallbackDelay * stretch, current.checkFallback);
     attempt = current;
   };
   start();
@@ -100,7 +116,13 @@ export function createFallbackScene(): Scene {
   return {
     step(dt) {
       attempt.world.advance(dt);
-      if (attempt.world.now > cycle) start();
+      if (attempt.world.now > cycle * stretch) start();
+    },
+    stretch: (factor) => {
+      stretch = factor;
+      attempt.world.stretch(factor);
+      // The fallback may be due sooner, or later, than it was set for.
+      attempt.world.after(0, attempt.checkFallback);
     },
     draw(view) {
       width = view.width;

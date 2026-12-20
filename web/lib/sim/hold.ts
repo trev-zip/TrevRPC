@@ -9,7 +9,7 @@
 export type HoldScope = "connection" | "stream" | "none";
 
 export type HoldLineOptions = {
-  /** Seconds a message takes to cross, from 0 to 1. */
+  /** Seconds a message takes to cross, from 0 to 1, which `latency` can change later. */
   latency: number;
   /** How many streams messages are spread over, in turn. */
   streams: number;
@@ -18,7 +18,10 @@ export type HoldLineOptions = {
   scope: HoldScope;
   /** Where along the line, from 0 to 1, a message is lost, or null when it gets through. */
   lossAt: (id: number) => number | null;
-  /** Seconds between a loss and the message's resend reaching where it was lost. */
+  /**
+   * Seconds between a loss and the message's resend reaching where it was lost, which
+   * `resendDelay` can change later.
+   */
   resendDelay: number;
 };
 
@@ -52,6 +55,10 @@ export type Loss = { readonly stream: number; readonly at: number; readonly time
  */
 export class HoldLine {
   now = 0;
+  /** Seconds a message takes to cross. Changing it keeps every message where it is. */
+  latency: number;
+  /** Seconds between a loss and its resend, which a change applies to the holes there are. */
+  resendDelay: number;
   readonly balls: HeldBall[] = [];
   readonly holes: Hole[] = [];
   /** Recent losses, for a drawing to flash. */
@@ -63,6 +70,8 @@ export class HoldLine {
   private readonly sending: number[];
 
   constructor(private readonly options: HoldLineOptions) {
+    this.latency = options.latency;
+    this.resendDelay = options.resendDelay;
     // The streams take turns, evenly spaced.
     this.sending = Array.from({ length: options.streams }, (_, stream) => -stream / options.rate);
   }
@@ -86,7 +95,8 @@ export class HoldLine {
 
   /** Moves the line on by `dt` seconds. */
   advance(dt: number): void {
-    const { latency, streams, rate, resendDelay } = this.options;
+    const { streams, rate } = this.options;
+    const { latency, resendDelay } = this;
     this.now += dt;
     const interval = streams / rate;
 

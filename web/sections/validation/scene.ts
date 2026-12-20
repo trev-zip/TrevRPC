@@ -81,7 +81,7 @@ export function createValidationScene(): Scene {
   // Where along a link that crosses the stage a point on it is, from 0 to 1.
   const at = (x: number) => (x + offstage) / (width + 2 * offstage);
   // Pixels a second that messages cross at.
-  const speed = () => (width + 2 * offstage) / latency;
+  const speed = () => (width + 2 * offstage) / lanes[0]!.request.latency;
 
   const lanes: Lane[] = rows.map((row) => {
     const response = world.link<Request>({ latency });
@@ -110,6 +110,7 @@ export function createValidationScene(): Scene {
 
   return {
     step: (dt) => world.advance(dt),
+    stretch: (factor) => world.stretch(factor),
     draw(view) {
       width = view.width;
       checks = checkpoints(view);

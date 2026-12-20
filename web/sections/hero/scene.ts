@@ -33,6 +33,7 @@ export function createHeroScene(): Scene {
 
   return {
     step: (dt) => world.advance(dt),
+    stretch: (factor) => world.stretch(factor),
     draw(view) {
       const layout = layoutRows(view, {
         rows: 1,

@@ -31,9 +31,10 @@ export function createSpeedScene(comparison: Comparison): Scene {
   let world: World;
   let links: Link[];
   let finishedAt: number | null;
+  let stretch = 1;
 
   const start = () => {
-    world = new World();
+    world = new World(stretch);
     finishedAt = null;
     const fastest = Math.max(...comparison.lanes.map((lane) => lane.value));
     links = comparison.lanes.map((lane) =>
@@ -56,6 +57,10 @@ export function createSpeedScene(comparison: Comparison): Scene {
     step(dt) {
       world.advance(dt);
       if (finishedAt !== null && world.now - finishedAt > pause) start();
+    },
+    stretch: (factor) => {
+      stretch = factor;
+      world.stretch(factor);
     },
     draw(view) {
       const { palette } = view;

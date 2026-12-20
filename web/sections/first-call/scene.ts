@@ -103,9 +103,10 @@ export function createFirstCallScene(): Scene {
   let world: World;
   let lanes: Lane[];
   let end = Infinity;
+  let stretch = 1;
 
   const start = () => {
-    world = new World();
+    world = new World(stretch);
     end = Infinity;
     lanes = rows.map((row) => {
       const send = (index: number) => {
@@ -140,6 +141,10 @@ export function createFirstCallScene(): Scene {
       world.advance(dt);
       if (world.now > end) start();
     },
+    stretch: (factor) => {
+      stretch = factor;
+      world.stretch(factor);
+    },
     draw(view) {
       const { palette } = view;
       const compact = isCompact(view);
@@ -166,8 +171,9 @@ export function createFirstCallScene(): Scene {
 
         // The clock runs from the dial to the answer, in the benchmark's round trips.
         const waited = Math.max(0, (lane.answeredAt ?? world.now) - before);
-        const ms = Math.round((waited / (2 * latency)) * roundTripMs);
-        const trips = Math.round(waited / (2 * latency));
+        const roundTrip = 2 * lane.request.latency;
+        const ms = Math.round((waited / roundTrip) * roundTripMs);
+        const trips = Math.round(waited / roundTrip);
         drawRowLabel(
           view,
           layout,

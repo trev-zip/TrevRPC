@@ -13,7 +13,10 @@ import {
 
 /** Seconds a message takes to cross the stage. */
 const latency = 2.4;
-/** Seconds a loss holds things up before the resend fills its place: about a round trip. */
+/**
+ * Seconds a loss holds things up before the resend fills its place: about a round trip, so it
+ * stretches with the crossing.
+ */
 const resendDelay = 1.4;
 /** Far more loss than a real link has, so that the animation shows it often. */
 export const lossRate = 0.07;
@@ -59,6 +62,12 @@ export function createLossyScene(options: LossyOptions): Scene {
   return {
     step: (dt) => {
       for (const line of lines) line.advance(dt);
+    },
+    stretch: (factor) => {
+      for (const line of lines) {
+        line.latency = latency * factor;
+        line.resendDelay = resendDelay * factor;
+      }
     },
     draw(view) {
       const { palette } = view;
