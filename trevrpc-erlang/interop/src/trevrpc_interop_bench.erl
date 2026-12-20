@@ -1967,6 +1967,9 @@ summarize(Config, Window, Transport, Tallies) ->
                 connections => Config#config.connections,
                 concurrency => Config#config.concurrency,
                 duration_s => Seconds,
+                %% The runner measures what the client and the server used in
+                %% the window from when it started by the wall clock.
+                window_start_unix_us => Window#window.start_unix_us,
                 ops => Ops,
                 msgs => Messages,
                 errors => Errors,
@@ -2062,7 +2065,7 @@ summarize(Config, Window, Transport, Tallies) ->
             Slow =
                 case Window#window.slow_ns of
                     0 -> Early;
-                    _ -> Validated#{slow => lists:sum([T#tally.slow || T <- Tallies])}
+                    _ -> Early#{slow => lists:sum([T#tally.slow || T <- Tallies])}
                 end,
             {ok,
                 case Window#window.bucket_ns of

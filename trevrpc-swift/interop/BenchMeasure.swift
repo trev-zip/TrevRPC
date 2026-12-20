@@ -853,10 +853,11 @@ indirect enum JSON: Equatable {
 }
 
 /// The result line of a cell from its workers' tallies, without the timeline, which needs the
-/// wall clock; throws when no operation finished inside the window and no message moved there.
-func summarize(_ config: BenchConfig, transport: String, _ workers: [WorkerResult]) throws(BenchError) -> [(
-    String, JSON
-)] {
+/// wall clock, but with `windowStartUnixMicros`, when the window started by it, if given; throws
+/// when no operation finished inside the window and no message moved there.
+func summarize(
+    _ config: BenchConfig, transport: String, _ workers: [WorkerResult], windowStartUnixMicros: Int? = nil
+) throws(BenchError) -> [(String, JSON)] {
     let latencies = workers.flatMap(\.latencies).sorted()
     let keyframes = workers.flatMap(\.keyframes).sorted()
     let errors = workers.reduce(0) { $0 + $1.errors }
@@ -885,6 +886,12 @@ func summarize(_ config: BenchConfig, transport: String, _ workers: [WorkerResul
         ("connections", .int(config.connections)),
         ("concurrency", .int(config.concurrency)),
         ("duration_s", .double(config.duration)),
+    ]
+    // The runner measures what the client and the server used in the window from its start.
+    if let windowStartUnixMicros {
+        result.append(("window_start_unix_us", .int(windowStartUnixMicros)))
+    }
+    result += [
         ("ops", .int(ops)),
         ("msgs", .int(messages)),
         ("errors", .int(errors)),

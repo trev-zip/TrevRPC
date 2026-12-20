@@ -375,6 +375,14 @@ test("the result line has the native clients' fields", () => {
     { ...result, slow: 7, timeline },
   );
   assert.equal("slow" in result || "timeline" in result, false);
+  // As is when the window started, right after its length.
+  const started = summarize(
+    { ...input, concurrency: 4, duration: 2 },
+    { latencies, messages: 1000, errors: 0, windowStartUs: 1_700_000_000_500_000 },
+  );
+  assert.equal(started.window_start_unix_us, 1_700_000_000_500_000);
+  assert.deepEqual(Object.keys(started).slice(7, 9), ["duration_s", "window_start_unix_us"]);
+  assert.equal("window_start_unix_us" in result, false);
   // Messages without a finished operation are a result, without latencies.
   const moved = summarize(
     { ...input, concurrency: 4, duration: 2 },

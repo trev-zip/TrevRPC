@@ -178,6 +178,10 @@ scenario(#{addr := Addr, ca := Ca}, Scenario, Extra) ->
     ?assert(maps:get(<<"ops">>, Result) > 0),
     ?assert(maps:get(<<"msgs">>, Result) >= maps:get(<<"ops">>, Result)),
     ?assert(maps:get(<<"wire_bytes_per_msg">>, Result) > 0),
+    %% The window started after the warmup, a moment ago by the wall clock.
+    WindowStart = maps:get(<<"window_start_unix_us">>, Result),
+    ?assert(WindowStart < erlang:system_time(microsecond)),
+    ?assert(WindowStart > erlang:system_time(microsecond) - 600000000),
     %% The mean encoded size of the payload at --size 256.
     Kind =
         case lists:member("structured", Extra) of
@@ -190,7 +194,13 @@ scenario(#{addr := Addr, ca := Ca}, Scenario, Extra) ->
     ),
     case lists:member("--timeline-ms", Extra) of
         true ->
-            #{<<"timeline">> := #{<<"bucket_ms">> := 100, <<"msgs">> := Buckets}} = Result,
+            #{
+                <<"timeline">> := #{
+                    <<"start_unix_us">> := WindowStart,
+                    <<"bucket_ms">> := 100,
+                    <<"msgs">> := Buckets
+                }
+            } = Result,
             ?assertEqual(5, length(Buckets)),
             ?assertEqual(maps:get(<<"msgs">>, Result), lists:sum(Buckets)),
             ?assertEqual(maps:get(<<"ops">>, Result), maps:get(<<"slow">>, Result));

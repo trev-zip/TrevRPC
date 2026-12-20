@@ -98,9 +98,11 @@ enum Bench {
         _ config: BenchConfig, transport: String, clients: [BenchClients], clock: BenchClock = .system,
         wall: @Sendable () -> Double = { Date().timeIntervalSince1970 }
     ) async throws(BenchError) -> [(String, JSON)] {
-        // The wall clock at the window's start, for the timeline: the runner times outages by it.
+        // The wall clock at the window's start, for the result and the timeline: the runner times
+        // outages and what the client and the server used in the window by it.
         let wallOffset = wall() - clock.now()
         let start = clock.now() + config.warmup
+        let windowStartUnixMicros = Int(((start + wallOffset) * 1e6).rounded())
         let end = start + config.duration
         let timeline =
             config.timelineMillis > 0
@@ -130,7 +132,8 @@ enum Bench {
         for task in bulk { task.cancel() }
         for task in bulk { await task.value }
 
-        var result = try summarize(config, transport: transport, workers)
+        var result = try summarize(
+            config, transport: transport, workers, windowStartUnixMicros: windowStartUnixMicros)
         if var timeline {
             for worker in workers {
                 if let counts = worker.timeline { timeline.merge(counts) }
@@ -139,7 +142,7 @@ enum Bench {
                 (
                     "timeline",
                     .object([
-                        ("start_unix_us", .int(Int(((start + wallOffset) * 1e6).rounded()))),
+                        ("start_unix_us", .int(windowStartUnixMicros)),
                         ("bucket_ms", .int(config.timelineMillis)),
                         ("msgs", .array(timeline.msgs.map { .int($0) })),
                     ])

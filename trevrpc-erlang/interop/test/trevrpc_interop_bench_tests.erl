@@ -689,7 +689,8 @@ bidi_counts(#{flags := Flags}) ->
         trevrpc_channel:close(Channel)
     end.
 
-%% Without --slow-us and --timeline-ms the result has neither field.
+%% Without --slow-us and --timeline-ms the result has neither field, but
+%% still says when its window started.
 extras_off(#{flags := Flags}) ->
     [
         begin
@@ -700,7 +701,8 @@ extras_off(#{flags := Flags}) ->
                 "timeline-ms" => "0"
             }),
             ?assertNot(is_map_key(slow, Result)),
-            ?assertNot(is_map_key(timeline, Result))
+            ?assertNot(is_map_key(timeline, Result)),
+            ?assert(is_integer(maps:get(window_start_unix_us, Result)))
         end
      || Scenario <- ["unary", "paced"]
     ].
@@ -743,6 +745,8 @@ timeline_buckets(#{flags := Flags}) ->
             %% The warmup is 0.1 s; the connection takes some time more.
             ?assert(Start >= Before + round(?WARMUP * 1000000)),
             ?assert(Start =< After - round(?DURATION * 1000000)),
+            %% The window starts with the timeline.
+            ?assertEqual(Start, maps:get(window_start_unix_us, Result)),
             ?assertNot(is_map_key(slow, Result))
         end,
         [{100, 5}, {300, 2}, {500, 1}, {1000, 1}, {7, 72}]
@@ -946,6 +950,19 @@ operations_that_end_before_they_return_are_measured_to_their_end_test() ->
     ?assertEqual([20 * ?MS, 20 * ?MS], lists:reverse(Tally#tally.latencies)),
     ?assertEqual(1, Tally#tally.early),
     ?assertEqual(2, Tally#tally.messages).
+
+%% The result says when the window started by the wall clock, and keeps the
+%% calls that went early next to the slow ones.
+summary_keeps_the_window_start_and_the_early_calls_with_slow_test() ->
+    Window = (window(0, 300))#window{start_unix_us = 1700000000500000, slow_ns = 1},
+    Tally = #tally{latencies = [2000000], messages = 1, slow = 1, early = 1},
+    Config = trevrpc_interop_bench:config(#{
+        "scenario" => "first-call-early", "duration" => "0.3", "slow-us" => "1"
+    }),
+    {ok, Result} = trevrpc_interop_bench:summarize(Config, Window, quic, [Tally]),
+    ?assertMatch(
+        #{window_start_unix_us := 1700000000500000, early_ops := 1, slow := 1}, Result
+    ).
 
 %% Each operation moves 100 messages over a second, more than the window
 %% [255, 555) ms holds, so none finishes inside it, but the 30 messages that

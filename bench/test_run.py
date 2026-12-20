@@ -4,17 +4,21 @@ import ast
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import ssl
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from types import SimpleNamespace
+from typing import cast, override
 
 import run
 import tables
+import usage
 from harness import NamedCommand
 
 RESULT = {
@@ -167,10 +171,11 @@ class SummaryTest(unittest.TestCase):
         row = run.summary([result]).splitlines()[1].split()
 
         self.assertEqual(["live-droppable", "102400", "0", "1", "1", "60"], row[:6])
-        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, payload_B, lost%,
-        # late%
+        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, payload_B,
+        # client_us/msg, server_us/msg, lost%, late%
         self.assertEqual(
-            ["14", "14", "1.48", "35000", "240000", "-", "-", "-", "-", "3.33", "-"], row[11:22]
+            ["14", "14", "1.48", "35000", "240000", "-", "-", "-", "-", "-", "-", "3.33", "-"],
+            row[11:24],
         )
         self.assertIsNone(result.wire_bytes_per_msg)
         self.assertIsNone(result.late_percent)
@@ -198,14 +203,15 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(
             ["bidi", "64", "0", "4", "1", "-", "-", "quic", "none", "go", "go"], bidi[:11]
         )
-        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, payload_B, lost%,
-        # late%, early%, recov_ms, spread%
+        # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, payload_B,
+        # client_us/msg, server_us/msg, lost%, late%, early%, recov_ms, spread%
         self.assertEqual(
-            ["1234", "1234", "12.34", "10", "30", "-", "-", "-", "-", "0", "-", "-", "-", "-"],
+            ["1234", "1234", "12.34", "10", "30", "-", "-", "-", "-", "-", "-", "0", "-", "-",
+             "-", "-"],
             bidi[11:],
-        )
+        )  # fmt: skip
         self.assertEqual(["unary", "rust", "go"], [unary[0], unary[9], unary[10]])
-        self.assertEqual(["80", "-", "33.33", "-", "-", "-", "-"], unary[18:])
+        self.assertEqual(["80", "-", "-", "-", "33.33", "-", "-", "-", "-"], unary[18:])
 
     def test_shows_the_encoded_payload_size(self) -> None:
         record = {**RESULT, "payload": "structured", "payload_bytes": 812.4}
@@ -219,7 +225,7 @@ class SummaryTest(unittest.TestCase):
         record = {**RESULT, "scenario": "first-call-early", "early_ops": 75}
         row = run.summary([run.parse_result("go", "go", json.dumps(record))]).splitlines()[1]
         # lost%, late%, early%
-        self.assertEqual(["0", "-", "75"], row.split()[20:23])
+        self.assertEqual(["0", "-", "75"], row.split()[22:25])
 
     def test_shows_the_rate_of_paced_runs_in_rate_order(self) -> None:
         paced = {**RESULT, "scenario": "unreliable-paced"}
@@ -1596,6 +1602,117 @@ class TailTest(unittest.TestCase):
         self.assertIs(result, run.with_outages(result, []))
 
 
+class WindowSampler(usage.Sampler):
+    """A sampler that reports the same usage for any window, and keeps the windows asked for."""
+
+    def __init__(self, client: usage.Usage | None, server: usage.Usage | None) -> None:
+        super().__init__(server=None)
+        self.usages: tuple[usage.Usage | None, usage.Usage | None] = (client, server)
+        self.windows: list[tuple[float, float]] = []
+
+    @override
+    def window(self, start: float, end: float) -> tuple[usage.Usage | None, usage.Usage | None]:
+        self.windows.append((start, end))
+        return self.usages
+
+
+# A client that spins for its warmup and its window, then reports when its window started, as
+# every bench client does.
+BUSY_CLIENT = """\
+import json, sys, time
+argv = sys.argv[1:]
+flag = lambda name: float(argv[argv.index(name) + 1])
+start = time.time() + flag("--warmup")
+while time.time() < start + flag("--duration"):
+    pass
+print(json.dumps({**{RESULT}, "window_start_unix_us": round(start * 1e6)}))
+"""
+
+
+CLIENT_USAGE = usage.Usage(user=0.3, system=0.1, seconds=2, rss=1 << 20, peak_rss=2 << 20)
+SERVER_USAGE = usage.Usage(user=0.05, system=0.15, seconds=2, rss=4 << 20, peak_rss=5 << 20)
+# A window that starts half a second into a second.
+WINDOW_START = {"window_start_unix_us": 1_700_000_000_500_000}
+
+
+class UsageTest(unittest.TestCase):
+    def test_the_record_and_the_summary_get_what_the_window_used(self) -> None:
+        sampler = WindowSampler(CLIENT_USAGE, SERVER_USAGE)
+        result = run.parse_result("go", "go", json.dumps({**RESULT, **WINDOW_START}))
+
+        measured = run.with_usage(result, sampler, 2)
+
+        self.assertEqual([(1_700_000_000.5, 1_700_000_002.5)], sampler.windows)
+        self.assertEqual(
+            {"user_s": 0.3, "system_s": 0.1, "cores": 0.2, "cpu_us_per_msg": 4000.0,
+             "rss_bytes": 1 << 20, "peak_rss_bytes": 2 << 20},
+            measured.record["client_usage"],
+        )  # fmt: skip
+        self.assertEqual(
+            {"user_s": 0.05, "system_s": 0.15, "cores": 0.1, "cpu_us_per_msg": 2000.0,
+             "rss_bytes": 4 << 20, "peak_rss_bytes": 5 << 20},
+            measured.record["server_usage"],
+        )  # fmt: skip
+        # wire_B/msg, payload_B, client_us/msg, server_us/msg
+        row = run.summary([measured]).splitlines()[1].split()
+        self.assertEqual(["-", "-", "4000", "2000"], row[18:22])
+
+    def test_nothing_is_measured_without_a_window_start_a_sampler_or_a_tree(self) -> None:
+        plain = run.parse_result("go", "go", json.dumps(RESULT))
+        timed = run.parse_result("go", "go", json.dumps({**RESULT, **WINDOW_START}))
+
+        self.assertIs(plain, run.with_usage(plain, WindowSampler(CLIENT_USAGE, SERVER_USAGE), 2))
+        self.assertIs(timed, run.with_usage(timed, None, 2))
+        # A remote server, or a client the runner does not measure.
+        client_only = run.with_usage(timed, WindowSampler(CLIENT_USAGE, None), 2)
+        self.assertIn("client_usage", client_only.record)
+        self.assertNotIn("server_usage", client_only.record)
+        self.assertIsNone(client_only.server_us_per_msg)
+
+    def test_a_window_without_messages_has_no_cpu_time_per_message(self) -> None:
+        record = {**RESULT, "ops": 0, "msgs": 0, "ops_per_sec": 0, "msgs_per_sec": 0,
+                  **WINDOW_START}  # fmt: skip
+        del record["latency_us"]
+        result = run.parse_result("go", "go", json.dumps(record))
+
+        measured = run.with_usage(result, WindowSampler(CLIENT_USAGE, SERVER_USAGE), 2)
+
+        self.assertNotIn("cpu_us_per_msg", cast(dict[str, object], measured.record["client_usage"]))
+        self.assertIsNone(measured.client_us_per_msg)
+
+    def test_a_run_measures_its_client_and_its_server(self) -> None:
+        if not usage.Proc().available():
+            self.skipTest("no /proc")
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            client = out / "client.py"
+            _ = client.write_text(BUSY_CLIENT.replace("{RESULT}", repr(RESULT)), encoding="utf-8")
+            runner = run.Runner(run.Matrix(["unary"], [64], [0], [1], 0.3, 0.1, 10), out)
+            runner.server = FakeServer(out / "server-go.log")
+            command = [shutil.which("python3") or "python3", "-I", str(client), "bench",
+                       "--warmup", "0.1", "--duration", "0.3"]  # fmt: skip
+
+            results = [
+                runner.run_once(name, name, "go", None, command) for name in ("go", "android")
+            ]
+
+        self.assertEqual([], runner.failures)
+        go, android = (cast(run.Result, result).record for result in results)
+        client_usage = cast(dict[str, object], go["client_usage"])
+        self.assertEqual(
+            {"user_s", "system_s", "cores", "cpu_us_per_msg", "rss_bytes", "peak_rss_bytes"},
+            set(client_usage),
+        )
+        # The client spins for its whole window, which on a busy machine still takes some CPU
+        # time, and no more than a core.
+        self.assertGreater(cast(float, client_usage["cores"]), 0)
+        self.assertLessEqual(cast(float, client_usage["cores"]), 1.2)
+        self.assertIn("server_usage", go)
+        # The Android client runs in its emulator: only its server is measured.
+        self.assertNotIn("client_usage", android)
+        self.assertIn("server_usage", android)
+
+
 class RepeatTest(unittest.TestCase):
     def results(self, *rates: float) -> list[run.Result]:
         return [
@@ -1820,11 +1937,13 @@ class RetryTest(unittest.TestCase):
 
 
 class FakeServer(run.Server):
-    """A Server with only a log, which a cell's command appends to."""
+    """A Server with only a log, which a cell's command appends to, whose process is the test's,
+    for the runner to measure."""
 
     def __init__(self, log: Path) -> None:
         self.name = "go"
         self.log = log
+        self.process = cast("subprocess.Popen[str]", SimpleNamespace(pid=os.getpid()))
 
 
 if __name__ == "__main__":

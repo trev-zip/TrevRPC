@@ -48,7 +48,8 @@ lane is skipped against a server that does not serve its transport.
 for every combination of scenario, size, metadata size and scope, and concurrency, and
 runs the paced scenarios (`paced`, `unreliable-paced`, `paced-bulk` and `paced-background`) and the [live](#live-frames) ones once per rate in `--rates` (default 1000), `burst-stream` with the pause of `--pause` (default 1 second), and the
 [validation scenarios](#validation) once per rule set in `--validations` (default `none`) and per value of `--client-validations` (default `off`). It prints a summary
-table and writes one JSON object per run to `DIR/results.jsonl`; without
+table and writes one JSON object per run to `DIR/results.jsonl`, to which it adds what the run's
+client and server used in CPU time and memory ([CPU and memory](#cpu-and-memory)); without
 `--out`, `DIR` is a new `trevrpc-bench.*` directory under `$TMPDIR`. A run fails
 when its client exits non-zero or reports errors. A run in which no operation completed and no message moved inside
 the measured window, whether its calls failed or stalled, or whose client could not
@@ -333,6 +334,60 @@ connection has nothing to resume, so it falls in the warmup.
 The `first-call` table runs the three with one worker at 64 bytes, each TrevRPC client that sends
 early data against its own server (Python's against Go's) and the Go and Rust baselines, over a
 20 ms and a 100 ms round trip; see the wiki's Benchmarks page for what they show.
+
+## CPU and memory
+
+The runner measures what each run costs its client and its server in CPU time and memory, from
+outside their processes, so that no client and no baseline has to measure itself
+([`usage.py`](usage.py)). It reads `/proc`, so only on Linux: elsewhere the records have none of it.
+
+- A thread of the runner reads the client's and the server's process trees every 0.1 s while the
+  client runs: the process the runner started and every process descended from it, even one whose
+  parent exited since. It reads each process's user and system CPU time and its resident set
+  from `/proc/PID/stat`, and for the client its peak resident set (`VmHWM`) from
+  `/proc/PID/status`. A process that exits keeps counting the CPU time it had used when last
+  read, so what it used in its last tenth of a second is missed.
+- Every client reports `window_start_unix_us`, when its measured window started by the wall
+  clock (see [Client](#client)), and the window ends `--duration` later. The CPU time each tree
+  had used at either end is interpolated between the samples around it, so starting the process,
+  connecting, the warmup and draining after the window are left out of the client's figures, and
+  what the server did for other cells out of the server's. A result without it gets no figures.
+  The clients could report the start in a `timeline`, but counting each message into one costs a
+  client on one thread, as Python's is, 3 to 5% of its messages per second in `server-stream`.
+- Each record gets `client_usage` and `server_usage`, with:
+  - `user_s` and `system_s`, the CPU time the tree used in the window, in user space and in the
+    kernel for it, in seconds;
+  - `cores`, that CPU time over the window's length: the share of one core it kept busy, which
+    is more than 1 for a tree that used several at once;
+  - `cpu_us_per_msg`, that CPU time over the messages the window counts (`msgs`), in
+    microseconds, which a window without any leaves out;
+  - `rss_bytes`, the tree's resident set in the last sample before the end of the window;
+  - `peak_rss_bytes`: for the client, the sum of its processes' peak resident sets over the
+    run, warmup and draining included; for the server, the largest resident set a sample saw
+    while the client ran, since its own peak, over its lifetime, would only say which of the
+    cells so far took the most.
+
+  The summary shows `cpu_us_per_msg` as `client_us/msg` and `server_us/msg`. With `--repeat`,
+  the record and the summary hold the median run's figures.
+
+- The trees count everything their processes do, on any core: the runtime's own threads, such as
+  garbage collection, TLS, and the system calls that send and receive. Some of the network
+  stack's work runs in softirqs, which the kernel may count against whichever process they
+  interrupted, or against none, so `system_s` is approximate on both sides.
+- `/proc` counts CPU time in clock ticks, 10 ms at the usual `USER_HZ` of 100. In the tables'
+  windows of 10 to 20 s that is well under 1%; the flake check's windows of 0.2 s give coarse
+  figures only. Each sample costs the runner about 0.4 ms of CPU time, so it keeps less than
+  half a percent of a core busy.
+- The browser lanes' client is `trevrpc-interop-browser`'s whole tree: Node, which runs
+  Playwright and serves the page, and the Chromium it launches for each cell, with its browser,
+  renderer, network service and GPU processes. So their client figures are what the browser
+  costs, not only the page's JavaScript.
+- The Android client's records have no `client_usage`: it runs in its emulator, whose CPU time
+  holds the guest system's and QEMU's too. Its `server_usage` is measured as any other.
+- With `--remote`, the server runs elsewhere, so the records have no `server_usage`. The
+  early-data relay of `--early-hold` runs in the runner, and counts for neither.
+- The Python and Swift baselines call the Go baseline's server, so their `server_usage` is that
+  server's.
 
 ## Network emulation
 
@@ -858,6 +913,7 @@ non-zero if it could not connect or measure:
   "concurrency": 1,
   "connections": 1,
   "duration_s": 5.0,
+  "window_start_unix_us": 1700000000500000,
   "ops": 81234,
   "msgs": 81234,
   "errors": 0,
@@ -882,6 +938,10 @@ non-zero if it could not connect or measure:
   which `run.py` does not retry, and one that already lost its connection
   makes it say `could not connect`, which `run.py` retries.
 - `connections` echoes `--connections`; a result without it counts as 1.
+- `window_start_unix_us` is when the measured window started, in microseconds since the Unix
+  epoch by the wall clock, from which `run.py` measures what the client and the server used in
+  the window (see [CPU and memory](#cpu-and-memory)). The Android client reports it by the
+  device's clock, so its cells' `server_usage` is only as right as that clock is to the host's.
 - `payload` and `compression` echo `--payload` and `--compression`, and
   `metadata_scope` echoes `--metadata-scope`; a result without it counts as
   `call`.
@@ -940,7 +1000,7 @@ non-zero if it could not connect or measure:
 - `timeline`, with `--timeline-ms`, is
   `{"start_unix_us": START, "bucket_ms": N, "msgs": [COUNT, ...]}`: `START` is
   when the measured window started, in microseconds since the Unix epoch by
-  the wall clock (the runner times outages by the same clock), and `msgs`
+  the wall clock (the runner times outages by the same clock), as `window_start_unix_us`, and `msgs`
   holds `ceil(duration × 1000 / N)` counts, the messages delivered in each
   N-millisecond interval of the window, as `--timeline-ms` describes. Without
   it the field is omitted.

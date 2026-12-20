@@ -302,7 +302,14 @@ class MeasureTest(unittest.TestCase):
 class SummaryTest(unittest.TestCase):
     def test_line(self) -> None:
         result = WorkerResult(latencies=[0.001, 0.002], msgs=2, slow=1)
-        line = summarize(replace(BASE, duration=2.0, slow_us=1500), [result], (1000, 4), 0, 66.0)
+        line = summarize(
+            replace(BASE, duration=2.0, slow_us=1500),
+            [result],
+            (1000, 4),
+            1_700_000_000_500_000,
+            66.0,
+        )
+        self.assertEqual(line["window_start_unix_us"], 1_700_000_000_500_000)
         self.assertEqual(line["ops"], 2)
         self.assertEqual(line["ops_per_sec"], 1.0)
         self.assertEqual(line["bytes_per_sec"], 64.0)

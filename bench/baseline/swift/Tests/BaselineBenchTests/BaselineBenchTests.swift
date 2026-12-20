@@ -162,17 +162,20 @@ func refusesWhatIsNotACell(_ flags: [String], _ message: String) {
     worker.msgs = 3
     worker.errors = 1
     worker.slow = 3
-    let result = try summarize(config, [worker], wire: WireSample(bytes: 300, msgs: 0), wallStart: 0)
+    let result = try summarize(
+        config, [worker], wire: WireSample(bytes: 300, msgs: 0), wallStart: 1_700_000_000_500_000)
     guard case .object(let fields) = result else {
         Issue.record("not an object")
         return
     }
     #expect(
         fields.map(\.0) == [
-            "scenario", "transport", "size", "metadata_size", "concurrency", "duration_s", "ops", "msgs",
+            "scenario", "transport", "size", "metadata_size", "concurrency", "duration_s",
+            "window_start_unix_us", "ops", "msgs",
             "errors", "ops_per_sec", "msgs_per_sec", "bytes_per_sec", "latency_us", "wire_bytes_per_msg",
             "payload_bytes", "payload", "compression", "slow",
         ])
+    #expect(result["window_start_unix_us"] == .int(1_700_000_000_500_000))
     #expect(result["ops_per_sec"] == .double(1.5))
     #expect(result["payload_bytes"] == .double(66))
     #expect(result["latency_us"]?["p50"] == .double(20))

@@ -43,14 +43,15 @@ pub(super) fn check_transport(flags: &Flags, scenario: Scenario) -> Result<(), B
 
 /// Runs the workers of a first-call scenario against `--addr` from the start of the warmup to the
 /// end of the window, and returns what each measured with, for `first-call-early`, how many of the
-/// counted calls the server ran from early data.
+/// counted calls the server ran from early data, and when the window started by the wall clock, in
+/// microseconds since the Unix epoch.
 pub(super) async fn measure(
     flags: &Flags,
     params: &Params,
-) -> Result<(Vec<WorkerResult>, Option<u64>), BoxError> {
+) -> Result<(Vec<WorkerResult>, Option<u64>, u64), BoxError> {
     let addr = connect::resolve(flags, "addr").await?;
     let server_name = connect::server_name(flags).to_owned();
-    let (window, start_unix_us) = measured_window(params, params.timeline.is_some())?;
+    let (window, start_unix_us) = measured_window(params)?;
     let tls = {
         // The default session store of a configuration is shared by every clone of it, so a
         // scenario that resumes nothing has to turn it off, not just not use it.
@@ -97,7 +98,7 @@ pub(super) async fn measure(
             .iter()
             .fold(0_u64, |total, result| total.saturating_add(result.early))
     });
-    Ok((results, early_ops))
+    Ok((results, early_ops, start_unix_us))
 }
 
 /// A worker's session store, which its connections share.

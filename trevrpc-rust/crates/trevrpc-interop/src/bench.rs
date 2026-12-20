@@ -1985,9 +1985,9 @@ async fn within_straggler_deadline<R>(
     }
 }
 
-/// The window of a run that starts now, after `--warmup` and for `--duration`, and with `wall`, when
-/// it starts by the wall clock, in microseconds since the Unix epoch.
-fn measured_window(params: &Params, wall: bool) -> Result<(Window, Option<u64>), BoxError> {
+/// The window of a run that starts now, after `--warmup` and for `--duration`, and when it starts by
+/// the wall clock, in microseconds since the Unix epoch.
+fn measured_window(params: &Params) -> Result<(Window, u64), BoxError> {
     let now = Instant::now();
     let wall_now = SystemTime::now();
     let start = now
@@ -1999,42 +1999,33 @@ fn measured_window(params: &Params, wall: bool) -> Result<(Window, Option<u64>),
             .checked_add(params.duration)
             .ok_or("--duration is too long")?,
     };
-    let start_unix_us = wall
-        .then(|| {
-            wall_now
-                .checked_add(params.warmup)
-                .ok_or_else(|| BoxError::from("--warmup is too long"))
-                .and_then(unix_micros)
-        })
-        .transpose()?;
+    let start_unix_us = wall_now
+        .checked_add(params.warmup)
+        .ok_or_else(|| BoxError::from("--warmup is too long"))
+        .and_then(unix_micros)?;
     Ok((window, start_unix_us))
 }
 
 /// The delivery timeline of one worker, with `--timeline-ms`.
-fn worker_timeline(
-    params: &Params,
-    window: Window,
-    start_unix_us: Option<u64>,
-) -> Option<Timeline> {
+fn worker_timeline(params: &Params, window: Window, start_unix_us: u64) -> Option<Timeline> {
     params
         .timeline
-        .zip(start_unix_us)
-        .map(|(bucket, unix_us)| Timeline::new(window, unix_us, bucket))
+        .map(|bucket| Timeline::new(window, start_unix_us, bucket))
 }
 
 /// Runs the workers and the wire-byte sampling over `transport`, and returns with them the
-/// responses the bulk calls received, for the scenarios that run them.
+/// responses the bulk calls received, for the scenarios that run them, and when the window started
+/// by the wall clock, in microseconds since the Unix epoch.
 #[allow(clippy::too_many_lines)]
 async fn measure<T>(
     transports: Vec<T>,
     params: &Params,
     link: &Link,
-) -> Result<(Vec<WorkerResult>, Option<WireSample>, Option<u64>), BoxError>
+) -> Result<(Vec<WorkerResult>, Option<WireSample>, Option<u64>, u64), BoxError>
 where
     T: StreamingRpcTransport + Clone,
 {
-    let (window, start_unix_us) =
-        measured_window(params, params.timeline.is_some() || params.scenario.live())?;
+    let (window, start_unix_us) = measured_window(params)?;
     let delivered: Vec<Arc<AtomicU64>> = (0..params.concurrency)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
@@ -2045,16 +2036,14 @@ where
         }
         BulkCalls::spawn(&transports, &options)
     });
-    let wall_window = start_unix_us
-        .map(|start_us| -> Result<WallWindow, BoxError> {
-            let window_us = i64::try_from(params.duration.as_micros())?;
-            let start_us = i64::try_from(start_us)?;
-            Ok(WallWindow {
-                start_us,
-                end_us: start_us.saturating_add(window_us),
-            })
-        })
-        .transpose()?;
+    let wall_window = {
+        let window_us = i64::try_from(params.duration.as_micros())?;
+        let start_us = i64::try_from(start_unix_us)?;
+        WallWindow {
+            start_us,
+            end_us: start_us.saturating_add(window_us),
+        }
+    };
     // The workers share the compiled rules.
     let request_check = params
         .client_validation
@@ -2066,7 +2055,7 @@ where
         .zip(&delivered)
         .map(|((index, transport), delivered)| {
             let timeline = worker_timeline(params, window, start_unix_us);
-            if let Some(wall_window) = wall_window.filter(|_| params.scenario.live()) {
+            if params.scenario.live() {
                 return tokio::spawn(live_work(
                     transport.clone(),
                     LiveRun {
@@ -2123,7 +2112,7 @@ where
         results.push(worker.await?);
     }
     let bulk_msgs = bulk.as_ref().map(BulkCalls::received);
-    Ok((results, wire, bulk_msgs))
+    Ok((results, wire, bulk_msgs, start_unix_us))
 }
 
 /// The bulk calls of `paced-bulk` and `paced-background`, one per transport, and the responses
@@ -2216,19 +2205,21 @@ where
 pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     let params = Params::parse(flags)?;
     if params.scenario.first_call() {
-        let (results, early_ops) = first_call::measure(flags, &params).await?;
+        let (results, early_ops, start_unix_us) = first_call::measure(flags, &params).await?;
         let mut report = Report::new(&params, TransportKind::Quic.as_str(), results, None)?;
         report.early_ops = early_ops;
+        report.window_start_unix_us = Some(start_unix_us);
         println!("{}", report.json());
         return Ok(());
     }
     let link = Link::connect(flags, &params).await?;
     let measured = measure(link.transports(), &params, &link).await;
     link.close().await;
-    let (results, wire, bulk_msgs) = measured?;
+    let (results, wire, bulk_msgs, start_unix_us) = measured?;
 
     let mut report = Report::new(&params, link.name(), results, wire)?;
     report.bulk_msgs = bulk_msgs;
+    report.window_start_unix_us = Some(start_unix_us);
     println!("{}", report.json());
     Ok(())
 }
@@ -2291,6 +2282,9 @@ struct Report {
     bulk_msgs: Option<u64>,
     /// The counted calls of `first-call-early` that ran from early data.
     early_ops: Option<u64>,
+    /// When the window started by the wall clock, in microseconds since the Unix epoch, from which
+    /// the runner measures what the client and the server used in it.
+    window_start_unix_us: Option<u64>,
     /// The pause between bursts, and the time the workers spent in bursts inside the window summed
     /// over them, for `burst-stream`.
     burst: Option<BurstReport>,
@@ -2341,7 +2335,7 @@ impl Report {
                 .iter()
                 .fold(0_u64, |total, result| total.saturating_add(result.slow))
         });
-        let timeline = if params.timeline.is_some() {
+        let timeline = params.timeline.and_then(|_| {
             results
                 .iter()
                 .filter_map(|result| result.timeline.clone())
@@ -2349,9 +2343,7 @@ impl Report {
                     total.absorb(&timeline);
                     total
                 })
-        } else {
-            None
-        };
+        });
         let burst = params.scenario.burst().then(|| BurstReport {
             pause: params.pause,
             busy: results.iter().fold(Duration::ZERO, |total, result| {
@@ -2414,6 +2406,7 @@ impl Report {
             timeline,
             bulk_msgs: None,
             early_ops: None,
+            window_start_unix_us: None,
             burst,
         })
     }
@@ -2495,18 +2488,13 @@ impl Report {
             .map_or_else(String::new, |client_validation| {
                 format!(r#","client_validation":"{}""#, client_validation.name())
             });
-        let slow = self
-            .slow
-            .map_or_else(String::new, |slow| format!(r#","slow":{slow}"#));
+        let slow = count_field("slow", self.slow);
         let timeline = self.timeline.as_ref().map_or_else(String::new, |timeline| {
             format!(r#","timeline":{}"#, timeline.json())
         });
-        let bulk_msgs = self
-            .bulk_msgs
-            .map_or_else(String::new, |bulk| format!(r#","bulk_msgs":{bulk}"#));
-        let early_ops = self
-            .early_ops
-            .map_or_else(String::new, |early| format!(r#","early_ops":{early}"#));
+        let bulk_msgs = count_field("bulk_msgs", self.bulk_msgs);
+        let early_ops = count_field("early_ops", self.early_ops);
+        let window_start = count_field("window_start_unix_us", self.window_start_unix_us);
         let burst = self.burst.as_ref().map_or_else(String::new, |burst| {
             format!(
                 r#","pause_s":{:?},"busy_s":{:?}"#,
@@ -2517,7 +2505,7 @@ impl Report {
         format!(
             concat!(
                 r#"{{"scenario":"{}","transport":"{}","size":{},"metadata_size":{},"metadata_scope":"{}","#,
-                r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
+                r#""concurrency":{},"connections":{},"duration_s":{:?}{},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
                 r#""bytes_per_sec":{:.1}{}{}{},"lost":{}{}{},"#,
                 r#""payload":"{}"{},"compression":"{}"{}{}{}{}{}{}}}"#,
@@ -2534,6 +2522,7 @@ impl Report {
             self.concurrency,
             self.connections,
             self.duration,
+            window_start,
             self.ops,
             self.msgs,
             self.errors,
@@ -2557,6 +2546,11 @@ impl Report {
             early_ops,
         )
     }
+}
+
+/// `,"name":value` for a field the report has, and nothing for one it leaves out.
+fn count_field(name: &str, value: Option<u64>) -> String {
+    value.map_or_else(String::new, |value| format!(r#","{name}":{value}"#))
 }
 
 /// The keyframe latencies of every worker of a video `scenario`, sorted ascending, and how many of
@@ -2598,7 +2592,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use tokio::time::Instant;
 
@@ -2610,7 +2604,7 @@ mod tests {
     use super::{
         BurstRun, BurstStream, Messages, Moments, Outcome, PACED_DEADLINE, Params, Payload, Report,
         Timeline, Window, WireSample, Worker, WorkerResult, burst_work, drain, error_breakdown,
-        payload_bytes, record_echo,
+        measured_window, payload_bytes, record_echo, unix_micros,
     };
     use crate::live;
     use crate::proto::{EchoRequest, EchoResponse, LiveRequest, LiveShed, validation_bench_paths};
@@ -2873,6 +2867,36 @@ mod tests {
                 "{value:?}"
             );
         }
+    }
+
+    /// The report says when the window started, right after its length.
+    #[test]
+    fn the_report_carries_the_start_of_the_window() {
+        let results = vec![WorkerResult {
+            latencies: vec![Duration::from_millis(1)],
+            messages: 1,
+            ..WorkerResult::default()
+        }];
+        let mut report = Report::new(&params(&[]).unwrap(), "quic", results, None).unwrap();
+        assert!(!report.json().contains("window_start_unix_us"));
+        report.window_start_unix_us = Some(1_700_000_000_500_000);
+        let json = report.json();
+        assert!(
+            json.contains(r#","duration_s":5.0,"window_start_unix_us":1700000000500000,"ops":"#),
+            "{json}"
+        );
+    }
+
+    /// The window of a run starts `--warmup` from now by the wall clock too.
+    #[test]
+    fn the_measured_window_starts_after_the_warmup_by_the_wall_clock() {
+        let before = unix_micros(SystemTime::now()).unwrap();
+        let (_, start) = measured_window(&params(&[("warmup", "2")]).unwrap()).unwrap();
+        let after = unix_micros(SystemTime::now()).unwrap();
+        assert!(
+            (before + 2_000_000..=after + 2_000_000).contains(&start),
+            "{before} {start} {after}"
+        );
     }
 
     /// Only the validation scenarios echo `client_validation`, next to `validation`.

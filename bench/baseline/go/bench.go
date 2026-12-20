@@ -124,12 +124,16 @@ type benchResult struct {
 	MetadataSize int     `json:"metadata_size"`
 	Concurrency  int     `json:"concurrency"`
 	DurationS    float64 `json:"duration_s"`
-	Ops          uint64  `json:"ops"`
-	Msgs         uint64  `json:"msgs"`
-	Errors       uint64  `json:"errors"`
-	OpsPerSec    float64 `json:"ops_per_sec"`
-	MsgsPerSec   float64 `json:"msgs_per_sec"`
-	BytesPerSec  float64 `json:"bytes_per_sec"`
+	// WindowStartUnixUS is when the measured window started, in microseconds
+	// since the Unix epoch by the wall clock, from which the runner measures
+	// what the client and the server used in the window.
+	WindowStartUnixUS int64   `json:"window_start_unix_us"`
+	Ops               uint64  `json:"ops"`
+	Msgs              uint64  `json:"msgs"`
+	Errors            uint64  `json:"errors"`
+	OpsPerSec         float64 `json:"ops_per_sec"`
+	MsgsPerSec        float64 `json:"msgs_per_sec"`
+	BytesPerSec       float64 `json:"bytes_per_sec"`
 	// LatencyUS is nil when no operation finished inside the window.
 	LatencyUS       *latencySummary `json:"latency_us,omitempty"`
 	WireBytesPerMsg *float64        `json:"wire_bytes_per_msg,omitempty"`
@@ -280,7 +284,7 @@ func runBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 	if !ok {
 		return zero, ctx.Err()
 	}
-	return summarize(cfg, results, sampler.sample())
+	return summarize(cfg, measureStart, results, sampler.sample())
 }
 
 // wireSample is the bytes the connection carried between two instants, and
@@ -441,7 +445,9 @@ func reportErrors(w io.Writer, results []workerResult) {
 // message moved inside the measured window, and none failed.
 var errStarved = errors.New("no operation completed inside the measured window")
 
-func summarize(cfg benchConfig, results []workerResult, wire wireSample) (benchResult, error) {
+// summarize turns what the workers measured in the window that started at
+// start into the result line.
+func summarize(cfg benchConfig, start time.Time, results []workerResult, wire wireSample) (benchResult, error) {
 	var latencies []time.Duration
 	var msgs, errs, slow uint64
 	var timeline *timelineResult
@@ -466,20 +472,21 @@ func summarize(cfg benchConfig, results []workerResult, wire wireSample) (benchR
 
 	seconds := cfg.duration.Seconds()
 	res := benchResult{
-		Scenario:     cfg.scenario,
-		Transport:    cfg.transport,
-		Size:         cfg.size,
-		MetadataSize: cfg.metadataSize,
-		Concurrency:  cfg.concurrency,
-		Payload:      cfg.payload,
-		PayloadBytes: payloadBytes(cfg.payload, cfg.size),
-		Compression:  cfg.compression,
-		DurationS:    seconds,
-		Ops:          uint64(len(latencies)),
-		Msgs:         msgs,
-		Errors:       errs,
-		OpsPerSec:    float64(len(latencies)) / seconds,
-		MsgsPerSec:   float64(msgs) / seconds,
+		Scenario:          cfg.scenario,
+		Transport:         cfg.transport,
+		Size:              cfg.size,
+		MetadataSize:      cfg.metadataSize,
+		Concurrency:       cfg.concurrency,
+		Payload:           cfg.payload,
+		PayloadBytes:      payloadBytes(cfg.payload, cfg.size),
+		Compression:       cfg.compression,
+		DurationS:         seconds,
+		WindowStartUnixUS: start.UnixMicro(),
+		Ops:               uint64(len(latencies)),
+		Msgs:              msgs,
+		Errors:            errs,
+		OpsPerSec:         float64(len(latencies)) / seconds,
+		MsgsPerSec:        float64(msgs) / seconds,
 	}
 	if len(latencies) > 0 {
 		res.LatencyUS = &latencySummary{

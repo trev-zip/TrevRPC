@@ -159,16 +159,20 @@ func TestWireSamplerKeepsTheFirstObservationOfEachBoundary(t *testing.T) {
 // intervals.
 func TestSummarizeDividesWireBytesByTheSampledMessages(t *testing.T) {
 	results := []workerResult{{latencies: []time.Duration{time.Millisecond}, msgs: 10}}
-	res, err := summarize(benchConfig{}, results, wireSample{bytes: 1000, msgs: 4})
+	start := time.UnixMicro(1_700_000_000_500_000)
+	res, err := summarize(benchConfig{}, start, results, wireSample{bytes: 1000, msgs: 4})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if res.WindowStartUnixUS != 1_700_000_000_500_000 {
+		t.Errorf("window_start_unix_us = %d, want 1700000000500000", res.WindowStartUnixUS)
 	}
 	if res.WireBytesPerMsg == nil || *res.WireBytesPerMsg != 250 {
 		t.Fatalf("wire bytes per message = %v, want 250", res.WireBytesPerMsg)
 	}
 	// A sampler starved past the window saw no message: the window's count is
 	// the only one.
-	res, err = summarize(benchConfig{}, results, wireSample{bytes: 1000})
+	res, err = summarize(benchConfig{}, time.Time{}, results, wireSample{bytes: 1000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +293,7 @@ func TestSummarizeAddsUpTimelinesAndOmitsFieldsThatAreOff(t *testing.T) {
 		{latencies: []time.Duration{time.Millisecond}, msgs: 2, slow: 1, timeline: first},
 		{latencies: []time.Duration{time.Millisecond}, msgs: 5, slow: 2, timeline: second},
 	}
-	res, err := summarize(cfg, results, wireSample{})
+	res, err := summarize(cfg, time.Time{}, results, wireSample{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +315,7 @@ func TestSummarizeAddsUpTimelinesAndOmitsFieldsThatAreOff(t *testing.T) {
 
 	// A zero slowUS is off even when a worker counted slow calls, and a worker
 	// without a timeline reports none.
-	res, err = summarize(benchConfig{duration: time.Second}, []workerResult{{latencies: []time.Duration{time.Millisecond}, msgs: 1, slow: 1}}, wireSample{})
+	res, err = summarize(benchConfig{duration: time.Second}, time.Time{}, []workerResult{{latencies: []time.Duration{time.Millisecond}, msgs: 1, slow: 1}}, wireSample{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +464,7 @@ func TestRunWorkerCountsTheMessagesOfCallsLongerThanTheWindow(t *testing.T) {
 		t.Errorf("timeline = %v, want %v", result.timeline.msgs, want)
 	}
 
-	res, err := summarize(cfg, []workerResult{result}, wireSample{})
+	res, err := summarize(cfg, time.Time{}, []workerResult{result}, wireSample{})
 	if err != nil {
 		t.Fatal(err)
 	}

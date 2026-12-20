@@ -261,7 +261,8 @@ func percentile(_ sorted: [Duration], _ p: Double) -> Double {
 
 /// The result line of bench/README.md from the workers' tallies and the wire sample, with the
 /// fields of the Go baseline's in its order. `wallStart` is the window's start in microseconds
-/// since the Unix epoch, for the timeline.
+/// since the Unix epoch, from which the runner measures what the client and the server used in the
+/// window, and for the timeline.
 func summarize(
     _ config: BenchConfig, _ results: [WorkerResult], wire: WireSample?, wallStart: Int64
 ) throws -> JSON {
@@ -292,6 +293,7 @@ func summarize(
         ("metadata_size", .int(config.metadataSize)),
         ("concurrency", .int(config.concurrency)),
         ("duration_s", .double(seconds)),
+        ("window_start_unix_us", .int(Int(wallStart))),
         ("ops", .int(latencies.count)),
         ("msgs", .int(Int(msgs))),
         ("errors", .int(Int(errors))),

@@ -176,6 +176,16 @@ fn check(line: &Value, transport: &str, scenario: &str, concurrency: u64) {
     }
     assert!(line.get("slow").is_none(), "{line}");
     assert!(line.get("timeline").is_none(), "{line}");
+    // The window started after the warmup, a moment ago by the wall clock.
+    let now_us = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros(),
+    )
+    .unwrap();
+    let start_us = line["window_start_unix_us"].as_u64().unwrap();
+    assert!((now_us - 600_000_000..now_us).contains(&start_us), "{line}");
 }
 
 #[test]
@@ -415,6 +425,11 @@ fn bench_reports_slow_and_timeline_when_asked() {
             .map(|count| count.as_u64().unwrap())
             .sum();
         assert_eq!(counted, line["msgs"].as_u64().unwrap(), "{line}");
+        // The timeline starts with the window.
+        assert_eq!(
+            timeline["start_unix_us"], line["window_start_unix_us"],
+            "{line}"
+        );
     }
 }
 

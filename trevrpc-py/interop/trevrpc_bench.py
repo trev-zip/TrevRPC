@@ -1691,9 +1691,11 @@ async def run(args: argparse.Namespace) -> int:
         wire = WireCounter(channels)
 
         loop = asyncio.get_running_loop()
-        # The wall clock at the window's start, for the timeline: the runner times outages by it.
+        # The wall clock at the window's start, for the result and the timeline: the runner times
+        # outages and what the client and the server used in the window by it.
         wall_offset = time.time() - loop.time()
         start = loop.time() + config.warmup
+        window_start_unix_us = round((start + wall_offset) * 1e6)
         end = start + config.duration
         timeline = (
             Timeline.of(start, config.duration, config.timeline_ms) if config.timeline_ms else None
@@ -1756,9 +1758,10 @@ async def run(args: argparse.Namespace) -> int:
         except BenchError as error:
             print(f"bench: {error}", file=sys.stderr)
             return 1
+        result["window_start_unix_us"] = window_start_unix_us
         if timeline is not None:
             result["timeline"] = {
-                "start_unix_us": round((start + wall_offset) * 1e6),
+                "start_unix_us": window_start_unix_us,
                 "bucket_ms": config.timeline_ms,
                 "msgs": timeline.msgs,
             }

@@ -190,6 +190,9 @@ pub struct BenchResult {
     metadata_size: usize,
     concurrency: usize,
     duration_s: f64,
+    /// When the measured window started, in microseconds since the Unix epoch by the wall clock,
+    /// from which the runner measures what the client and the server used in it.
+    window_start_unix_us: u64,
     ops: u64,
     msgs: u64,
     errors: u64,
@@ -782,6 +785,9 @@ fn summarize(
     // A sampler starved until the window had passed sees no message; the window's are then the
     // only count there is.
     let wire_msgs = if wire.msgs == 0 { msgs } else { wire.msgs };
+    let window_start_unix_us = unix_window_start
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |at| u64::try_from(at.as_micros()).unwrap_or(u64::MAX));
     Ok(BenchResult {
         scenario: config.scenario.clone(),
         transport: config.transport.clone(),
@@ -789,6 +795,7 @@ fn summarize(
         metadata_size: config.metadata_size,
         concurrency: config.concurrency,
         duration_s: seconds,
+        window_start_unix_us,
         ops,
         msgs,
         errors,
@@ -808,9 +815,7 @@ fn summarize(
         compression: config.compression.clone(),
         slow: (!config.slow.is_zero()).then_some(slow),
         timeline: timeline.map(|msgs| TimelineResult {
-            start_unix_us: unix_window_start
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |at| u64::try_from(at.as_micros()).unwrap_or(u64::MAX)),
+            start_unix_us: window_start_unix_us,
             bucket_ms: config.timeline.as_millis(),
             msgs,
         }),

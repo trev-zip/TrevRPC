@@ -4,12 +4,31 @@
 # set, and leaves out the dimensions that only repeat them. What a scenario does at each
 # concurrency and with each kind of call is tested where the benchmark clients are.
 {
+  lib,
+  stdenv,
+  jq,
   runCommand,
   trevrpc-bench,
 }:
+let
+  # Every run measured what its client's and its server's processes used, which the runner reads
+  # from /proc, so on Linux only.
+  checkUsage = lib.optionalString stdenv.hostPlatform.isLinux ''
+    unmeasured=$(jq -r 'select((.client_usage | type) != "object" or (.server_usage | type) != "object")
+      | "\(.client) over \(.transport) to \(.server): \(.scenario)"' "$out"/*/results.jsonl)
+    if [ -n "$unmeasured" ]; then
+      echo "runs without client_usage or server_usage:" >&2
+      echo "$unmeasured" >&2
+      exit 1
+    fi
+  '';
+in
 runCommand "trevrpc-bench-check"
   {
-    nativeBuildInputs = [ trevrpc-bench ];
+    nativeBuildInputs = [
+      jq
+      trevrpc-bench
+    ];
     __darwinAllowLocalNetworking = true;
   }
   ''
@@ -33,4 +52,5 @@ runCommand "trevrpc-bench-check"
     # The rule sets; the run above already has the validation scenarios without rules.
     trevrpc-bench --out "$out/validation" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
       --scenarios validation-unary,validation-client-stream --validations standard,cel
+    ${checkUsage}
   ''

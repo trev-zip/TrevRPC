@@ -767,6 +767,9 @@ summarize(Config, Window, {Tallies, Wire}) ->
                 metadata_size => Config#config.metadata,
                 concurrency => Config#config.concurrency,
                 duration_s => Seconds,
+                %% The runner measures what the client and the server used in
+                %% the window from when it started by the wall clock.
+                window_start_unix_us => Window#window.start_unix_us,
                 ops => Ops,
                 msgs => Messages,
                 errors => Errors,

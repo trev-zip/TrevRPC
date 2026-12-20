@@ -276,8 +276,9 @@ fun percentileMicros(
 }
 
 /**
- * The result line of the client contract (bench/README.md) for what [measured] holds, with the
- * timeline's start at [startUnixMicros] by the wall clock. Throws [BenchException] when no
+ * The result line of the client contract (bench/README.md) for what [measured] holds, whose window
+ * started at [startUnixMicros] by the wall clock, which the line and its timeline carry: the runner
+ * measures what the server used in the window from it. Throws [BenchException] when no
  * operation finished inside the window and no message moved there. Without an operation that
  * finished inside, `ops` is 0 and the line has no `latency_us`.
  */
@@ -322,6 +323,7 @@ fun summarize(
             .put("concurrency", config.concurrency)
             .put("connections", 1)
             .put("duration_s", seconds)
+            .put("window_start_unix_us", startUnixMicros)
             .put("ops", ops)
             .put("msgs", messages)
             .put("errors", errors)

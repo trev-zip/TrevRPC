@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Protocol, cast
@@ -137,6 +138,7 @@ def run_with_deadline(
     stdout: IO[str] | int | None = None,
     stderr: IO[str] | int | None = None,
     env: dict[str, str] | None = None,
+    started: Callable[[int], None] | None = None,
 ) -> Completed:
     """Runs a command in a new process group and stops the group when the deadline passes,
     after sending the command SIGQUIT and giving it DUMP_GRACE to exit: a Go program prints every
@@ -144,7 +146,8 @@ def run_with_deadline(
     and SIGKILL if any process of it is still left KILL_GRACE later.
 
     stdout is captured only when it is subprocess.PIPE, and is what the command wrote before it
-    was stopped if it was. `env` replaces the environment.
+    was stopped if it was. `env` replaces the environment. `started` gets the command's process
+    ID once it runs.
     """
     try:
         process = subprocess.Popen(
@@ -160,6 +163,8 @@ def run_with_deadline(
         raise RunnerError(f"could not run {shlex.join(command)}: {error}") from error
     with process:
         try:
+            if started is not None:
+                started(process.pid)
             ended, output = _read_for(process, timeout)
             if ended:
                 return Completed(process.returncode, output)

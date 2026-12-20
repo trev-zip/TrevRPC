@@ -645,7 +645,8 @@ def summarize(
     start_unix_us: int,
     request_bytes: float,
 ) -> dict[str, object]:
-    """The JSON line of the run, from what the workers measured and the wire sample."""
+    """The JSON line of the run, from what the workers measured and the wire sample, whose window
+    started `start_unix_us` microseconds after the Unix epoch by the wall clock."""
     latencies = sorted(latency for result in results for latency in result.latencies)
     msgs = sum(result.msgs for result in results)
     errors = sum(result.errors for result in results)
@@ -659,6 +660,8 @@ def summarize(
         "metadata_size": config.metadata_size,
         "concurrency": config.concurrency,
         "duration_s": seconds,
+        # The runner measures what the client and the server used in the window from it.
+        "window_start_unix_us": start_unix_us,
         "ops": len(latencies),
         "msgs": msgs,
         "errors": errors,

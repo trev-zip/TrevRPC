@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import math
+import time
 import unittest
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
@@ -1839,6 +1840,8 @@ class ClientValidationRunTest(unittest.IsolatedAsyncioTestCase):
         result = json.loads(output.getvalue())
         # The bench ran on the calls' time, not the machine's: 51 calls end in the 0.05 s window.
         self.assertEqual(51, result["ops"])
+        # Its window started, by the wall clock, when the bench started it: just now.
+        self.assertLess(abs(result["window_start_unix_us"] - time.time() * 1e6), 60e6)
         return result, channel
 
     async def test_off_leaves_the_channel_without_a_validator(self) -> None:

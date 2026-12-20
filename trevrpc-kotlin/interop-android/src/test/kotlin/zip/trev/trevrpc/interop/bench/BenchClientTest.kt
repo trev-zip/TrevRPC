@@ -336,6 +336,7 @@ class MeasureTest {
             assertEquals(
                 """{"scenario":"unary","transport":"http3","size":1024,"metadata_size":0,""" +
                     """"metadata_scope":"call","concurrency":2,"connections":1,"duration_s":0.1,""" +
+                    """"window_start_unix_us":1790000000050000,""" +
                     """"ops":15,"msgs":15,"errors":0,"ops_per_sec":150.0,"msgs_per_sec":150.0,""" +
                     """"bytes_per_sec":153600.0,"latency_us":{"p50":10000.0,"p90":20000.0,""" +
                     """"p99":20000.0,"p999":20000.0},"payload_bytes":1027.0,"lost":0,""" +

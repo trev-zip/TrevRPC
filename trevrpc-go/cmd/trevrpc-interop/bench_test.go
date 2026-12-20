@@ -1462,12 +1462,15 @@ func TestOperationLoopCountsTheMessagesOfOperationsLongerThanTheWindow(t *testin
 		t.Errorf("timeline = %v, want %v", w.timeline.msgs, want)
 	}
 
-	result, err := summarize(benchConfig{scenario: "server-stream", size: 64}, trevrpc.TransportQUIC, end.Sub(start), workers)
+	result, err := summarize(benchConfig{scenario: "server-stream", size: 64}, trevrpc.TransportQUIC, start, end, workers)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Ops != 0 || result.Msgs != 30 || result.MsgsPerSec != 100 {
 		t.Errorf("ops, msgs, msgs/s = %d, %d, %g, want 0, 30, 100", result.Ops, result.Msgs, result.MsgsPerSec)
+	}
+	if result.WindowStartUnixUS != start.UnixMicro() {
+		t.Errorf("window_start_unix_us = %d, want %d", result.WindowStartUnixUS, start.UnixMicro())
 	}
 	line, err := json.Marshal(result)
 	if err != nil {
@@ -1583,7 +1586,7 @@ func TestBurstWorkloadCountsOnlyTheTimeInBursts(t *testing.T) {
 		t.Errorf("delivered, timeline = %d, %v, want 13, %v", w.delivered.Load(), w.timeline.msgs, want)
 	}
 
-	result, err := summarize(benchConfig{scenario: "burst-stream", size: 64, concurrency: 1, pause: 0.1}, trevrpc.TransportQUIC, end.Sub(start), workers)
+	result, err := summarize(benchConfig{scenario: "burst-stream", size: 64, concurrency: 1, pause: 0.1}, trevrpc.TransportQUIC, start, end, workers)
 	if err != nil {
 		t.Fatal(err)
 	}

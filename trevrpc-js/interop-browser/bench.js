@@ -117,7 +117,13 @@ export async function runBench(
           ...(BurstScenarios.includes(input.scenario) && { pauseMs: input.pause * 1000 }),
         });
     clearTimeout(stop);
-    return summarize(input, { ...measured, payloadBytes: payloadSize });
+    // windowStartUs: when the window started by the wall clock, from which run.py measures what the
+    // client and the server used in it.
+    return summarize(input, {
+      ...measured,
+      payloadBytes: payloadSize,
+      windowStartUs: Math.round((timeOrigin + start) * 1000),
+    });
   } finally {
     abort.abort();
     target.close();
@@ -408,7 +414,9 @@ export async function measureLive({
  * keyframe_us, the percentiles of keyframes, the microseconds from when each was due to when it
  * arrived, or to the end of its call if it never did, if there are any; and keyframes and
  * keyframes_lost, how many keyframes were due in the window and how many of them never arrived.
- * payloadBytes, if given, is the result's payload_bytes (see payloadBytes).
+ * payloadBytes, if given, is the result's payload_bytes (see payloadBytes). windowStartUs, when the
+ * window started by the wall clock in microseconds since the Unix epoch, goes in the result as
+ * window_start_unix_us when given.
  */
 export function summarize(
   input,
@@ -418,6 +426,7 @@ export function summarize(
     errors,
     slow,
     timeline,
+    windowStartUs,
     ops = latencies.length,
     busy = 0,
     lost = 0,
@@ -445,6 +454,7 @@ export function summarize(
     concurrency: input.concurrency,
     connections: 1,
     duration_s: seconds,
+    ...(windowStartUs !== undefined && { window_start_unix_us: windowStartUs }),
     ops,
     msgs: messages,
     errors,

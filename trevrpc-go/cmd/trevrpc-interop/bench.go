@@ -1243,12 +1243,16 @@ type benchResult struct {
 	Connections   int     `json:"connections"`
 	Concurrency   int     `json:"concurrency"`
 	DurationS     float64 `json:"duration_s"`
-	Ops           uint64  `json:"ops"`
-	Msgs          uint64  `json:"msgs"`
-	Errors        uint64  `json:"errors"`
-	OpsPerSec     float64 `json:"ops_per_sec"`
-	MsgsPerSec    float64 `json:"msgs_per_sec"`
-	BytesPerSec   float64 `json:"bytes_per_sec"`
+	// WindowStartUnixUS is when the measured window started, in microseconds
+	// since the Unix epoch by the wall clock, from which the runner measures
+	// what the client and the server used in the window.
+	WindowStartUnixUS int64   `json:"window_start_unix_us"`
+	Ops               uint64  `json:"ops"`
+	Msgs              uint64  `json:"msgs"`
+	Errors            uint64  `json:"errors"`
+	OpsPerSec         float64 `json:"ops_per_sec"`
+	MsgsPerSec        float64 `json:"msgs_per_sec"`
+	BytesPerSec       float64 `json:"bytes_per_sec"`
 	// LatencyUS is nil when no operation finished inside the window, but
 	// messages moved there.
 	LatencyUS *benchLatency `json:"latency_us,omitempty"`
@@ -1424,7 +1428,7 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 		return waitErr
 	}
 
-	result, err := summarize(config, transport, window, workers)
+	result, err := summarize(config, transport, start, end, workers)
 	if err != nil {
 		return err
 	}
@@ -1540,8 +1544,10 @@ func connectedTransport(pinned string, kinds []trevrpc.TransportKind) (trevrpc.T
 	return want, nil
 }
 
-// summarize turns what the workers measured into the result line.
-func summarize(config benchConfig, transport trevrpc.TransportKind, window time.Duration, workers []benchWorker) (benchResult, error) {
+// summarize turns what the workers measured in the window from start to end
+// into the result line.
+func summarize(config benchConfig, transport trevrpc.TransportKind, start, end time.Time, workers []benchWorker) (benchResult, error) {
+	window := end.Sub(start)
 	var latencies, keyframes []time.Duration
 	var messages, lost, keyframesLost, failures, slow, operations, earlyOps uint64
 	var busy time.Duration
@@ -1610,36 +1616,37 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		earlyCount = &earlyOps
 	}
 	return benchResult{
-		Scenario:         config.scenario,
-		Transport:        string(transport),
-		Size:             config.size,
-		MetadataSize:     config.metadata,
-		MetadataScope:    config.metadataScope,
-		Connections:      config.connections,
-		Concurrency:      config.concurrency,
-		DurationS:        seconds,
-		Ops:              ops,
-		Msgs:             messages,
-		Lost:             lost,
-		Rate:             rate,
-		PauseS:           pause,
-		BusyS:            busySeconds,
-		Payload:          config.payload,
-		Compression:      config.compression,
-		Validation:       validation,
-		ClientValidation: clientValidation,
-		Slow:             slowCount,
-		Timeline:         timeline,
-		Errors:           failures,
-		OpsPerSec:        float64(ops) / seconds,
-		MsgsPerSec:       msgsPerSec,
-		BytesPerSec:      msgsPerSec * config.meanFrameSize(),
-		LatencyUS:        latencyPercentiles(latencies),
-		KeyframeUS:       config.keyframeLatencies(keyframes),
-		Keyframes:        config.keyframeCount(uint64(len(keyframes))),
-		KeyframesLost:    config.keyframeCount(keyframesLost),
-		EarlyOps:         earlyCount,
-		PayloadBytes:     config.payloadBytes(),
+		Scenario:          config.scenario,
+		Transport:         string(transport),
+		Size:              config.size,
+		MetadataSize:      config.metadata,
+		MetadataScope:     config.metadataScope,
+		Connections:       config.connections,
+		Concurrency:       config.concurrency,
+		DurationS:         seconds,
+		WindowStartUnixUS: start.UnixMicro(),
+		Ops:               ops,
+		Msgs:              messages,
+		Lost:              lost,
+		Rate:              rate,
+		PauseS:            pause,
+		BusyS:             busySeconds,
+		Payload:           config.payload,
+		Compression:       config.compression,
+		Validation:        validation,
+		ClientValidation:  clientValidation,
+		Slow:              slowCount,
+		Timeline:          timeline,
+		Errors:            failures,
+		OpsPerSec:         float64(ops) / seconds,
+		MsgsPerSec:        msgsPerSec,
+		BytesPerSec:       msgsPerSec * config.meanFrameSize(),
+		LatencyUS:         latencyPercentiles(latencies),
+		KeyframeUS:        config.keyframeLatencies(keyframes),
+		Keyframes:         config.keyframeCount(uint64(len(keyframes))),
+		KeyframesLost:     config.keyframeCount(keyframesLost),
+		EarlyOps:          earlyCount,
+		PayloadBytes:      config.payloadBytes(),
 	}, nil
 }
 

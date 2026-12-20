@@ -42,6 +42,7 @@ sys.path.append(str(Path(__file__).resolve().parents[1] / "interop"))
 import netem
 import payload
 import tables
+import usage
 from harness import (
     Certificate,
     Failure,
@@ -208,7 +209,8 @@ UNCONNECTED = "could not connect"
 COLUMNS = (
     "scenario", "size", "md", "conc", "conns", "rate", "rules", "transport", "compression",
     "client", "server", "ops/s", "msgs/s", "MB/s", "p50us", "p99us", "key_p99us", "key_lost%",
-    "wire_B/msg", "payload_B", "lost%", "late%", "early%", "recov_ms", "spread%",
+    "wire_B/msg", "payload_B", "client_us/msg", "server_us/msg", "lost%", "late%", "early%",
+    "recov_ms", "spread%",
 )  # fmt: skip
 # Over an emulated link, an operation, or a paced message, is late when it takes longer than this
 # many round trips of the link. Only the scenarios whose operation is one round trip count late
@@ -367,6 +369,10 @@ class Result:
     # The mean encoded size of a request that carries only the payload, which the live scenarios
     # and older clients do not report.
     payload_bytes: float | None = None
+    # The CPU time the client's and the server's processes used in the window per message, in
+    # microseconds, where the runner measured it (see `with_usage`).
+    client_us_per_msg: float | None = None
+    server_us_per_msg: float | None = None
 
     @property
     def early_percent(self) -> float | None:
@@ -425,6 +431,8 @@ class Result:
             "-" if self.keyframe_lost_percent is None else hundredths(self.keyframe_lost_percent),
             "-" if self.wire_bytes_per_msg is None else str(math.floor(self.wire_bytes_per_msg)),
             "-" if self.payload_bytes is None else str(math.floor(self.payload_bytes)),
+            "-" if self.client_us_per_msg is None else hundredths(self.client_us_per_msg),
+            "-" if self.server_us_per_msg is None else hundredths(self.server_us_per_msg),
             hundredths(lost),
             "-" if late is None else hundredths(late),
             "-" if self.early_percent is None else hundredths(self.early_percent),
@@ -650,6 +658,27 @@ def with_outages(result: Result, outages: list[tuple[float, float]]) -> Result:
     return replace(result, recovery_ms=median, record=record)
 
 
+def with_usage(result: Result, sampler: usage.Sampler | None, duration: float) -> Result:
+    """The result with what its client's and its server's processes used in its measured window,
+    `duration` seconds from its `window_start_unix_us`, as `client_usage` and `server_usage` in
+    its record (see usage.Usage.record), for the trees the sampler measured. A result without a
+    window start, as an older client's, gets neither."""
+    if sampler is None or result.record.get("window_start_unix_us") is None:
+        return result
+    start = number_field(result.record, "window_start_unix_us") / 1e6
+    client, server = sampler.window(start, start + duration)
+    record = dict(result.record)
+    for name, measured in (("client_usage", client), ("server_usage", server)):
+        if measured is not None:
+            record[name] = measured.record(result.msgs)
+    return replace(
+        result,
+        record=record,
+        client_us_per_msg=None if client is None else client.per_msg(result.msgs),
+        server_us_per_msg=None if server is None else server.per_msg(result.msgs),
+    )
+
+
 def validation_field(record: dict[str, object]) -> str:
     validation = text_field(record, "validation")
     if validation not in VALIDATIONS:
@@ -802,6 +831,9 @@ class Runner:
     # With --early-hold, the address of the relay in front of the server's native QUIC port, which
     # the native clients' early-data cells dial instead.
     early_addr: str | None
+    # Where the runner reads what the clients and servers use, which measures them only where it
+    # is available (see usage.py).
+    proc: usage.Proc
 
     def __init__(
         self,
@@ -821,6 +853,7 @@ class Runner:
         self.tags = tags or {}
         self.client_env = {}
         self.early_addr = None
+        self.proc = usage.Proc()
 
     def run_matrix(
         self,
@@ -949,13 +982,21 @@ class Runner:
         """Runs the cell once, logging to NAME.log, and says how it went."""
         log = self.out / f"{name}.log"
         offset = 0 if self.server is None else self.server.log_size()
-        with log.open("w", encoding="utf-8") as stderr, self.outages(netem) as outages:
+        sampler = self.sampler()
+        with (
+            log.open("w", encoding="utf-8") as stderr,
+            self.outages(netem) as outages,
+            sampler or contextlib.nullcontext(),
+        ):
             completed = run_with_deadline(
                 command,
                 self.matrix.deadline,
                 stdout=subprocess.PIPE,
                 stderr=stderr,
                 env={**os.environ, **self.client_env.get(client, {})},
+                # The Android client runs in its emulator, where the runner cannot tell its CPU
+                # time from the emulator's and the guest's.
+                started=None if sampler is None or client == ANDROID_CLIENT else sampler.watch,
             )
         line = completed.stdout.strip()
         if completed.returncode is None:
@@ -972,12 +1013,20 @@ class Runner:
             return Attempt(log, offset, None, reason)
         try:
             result = with_outages(parse_result(client, server, line, netem, self.tags), outages)
+            result = with_usage(result, sampler, self.matrix.duration)
         except ValueError as error:
             return Attempt(log, offset, None, f"printed an invalid result ({error}): {line}")
         if result.errors != 0:
             retry = "completed no operation" if result.record.get("ops") == 0 else None
             return Attempt(log, offset, result, f"reported errors: {line}", retry)
         return Attempt(log, offset, result)
+
+    def sampler(self) -> usage.Sampler | None:
+        """A sampler of the server's processes, if the runner started the server, which the run
+        tells to sample the client's too; None where /proc is not available."""
+        if not self.proc.available():
+            return None
+        return usage.Sampler(None if self.server is None else self.server.process.pid, self.proc)
 
     def outages(
         self, profile: str | None

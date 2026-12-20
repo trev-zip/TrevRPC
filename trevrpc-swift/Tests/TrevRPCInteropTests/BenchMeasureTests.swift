@@ -191,6 +191,17 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
         #expect(JSON.string("a\"b\\c\n").rendered == #""a\"b\\c\u000a""#)
     }
 
+    @Test func carriesTheStartOfTheWindowAfterItsLength() throws {
+        let workers = [WorkerResult(latencies: [0.001], messages: 1)]
+        let plain = try summarize(benchConfig(), transport: "quic", workers)
+        #expect(field(plain, "window_start_unix_us") == nil)
+        let result = try summarize(
+            benchConfig(), transport: "quic", workers, windowStartUnixMicros: 1_700_000_000_500_000)
+        #expect(field(result, "window_start_unix_us") == .int(1_700_000_000_500_000))
+        let names = result.map(\.0)
+        #expect(names.firstIndex(of: "window_start_unix_us") == names.firstIndex(of: "duration_s").map { $0 + 1 })
+    }
+
     @Test func slowCountsTheLatenciesAboveTheThreshold() throws {
         let workers = [WorkerResult(latencies: [0.010, 0.040, 0.041, 0.100], messages: 4)]
         let result = try summarize(benchConfig { $0.slowMicros = 40_000 }, transport: "quic", workers)
