@@ -130,6 +130,14 @@ class ChannelOptions(TypedDict, total=False):
     sends it again
     once the handshake completes: the server never saw it. Early data is not forward secret, and
     that includes the connection metadata. QMux over TLS never sends early data."""
+    session: tls.SessionTicket | None
+    """A TLS session for the channel's first QUIC connection to resume, an opaque ticket from
+    another channel's `Channel.session`; `None` by default. It saves a round trip of the handshake,
+    and with `early_data` the calls that may go early go as 0-RTT; it does not need `early_data`.
+    A ticket names the server name it was issued for, and a channel for another server name
+    rejects it with `INVALID_ARGUMENT`. Give it to one channel only, as a server may accept each
+    ticket once. One connection uses it, whether it resumes or not; the tickets the server sends
+    on that connection are what the next one resumes. QMux over TLS does not resume sessions."""
     validator: Validator
     """Checks every request message before it is sent, such as
     `trevrpc.protovalidate.RequestValidator()` for `buf.validate` rules. A request it rejects is not
@@ -204,8 +212,27 @@ class Channel:
         validator = options.get("validator")
         self.validator = MessageValidator(validator) if validator is not None else None
         self._early_data = options.get("early_data", False)
-        self._session_ticket: tls.SessionTicket | None = None
-        """The newest session ticket a QUIC connection got, which the next one resumes, once."""
+        session = options.get("session")
+        if session is not None and not isinstance(session, tls.SessionTicket):
+            raise TrevRpcError(
+                Code.INVALID_ARGUMENT,
+                f"session {session!r} is not a session ticket from Channel.session",
+            )
+        if session is not None and session.server_name != self._server_name:
+            # aioquic would offer it anyway; TLS 1.3 resumes only with the same server name.
+            raise TrevRpcError(
+                Code.INVALID_ARGUMENT,
+                f"session is for server name {session.server_name!r}, not {self._server_name!r}",
+            )
+        self._session_ticket: tls.SessionTicket | None = session
+        """The newest session ticket a QUIC connection got, or the `session` option, which the
+        next QUIC connection resumes, once."""
+        self._session_ready = asyncio.Event()
+        """Set while there is a session ticket, or once the channel closed: what wakes
+        `wait_for_session`. An event binds to the loop of its first wait, not of its creation, so a
+        channel made outside a running loop has one too."""
+        if session is not None:
+            self._session_ready.set()
         self._quic_failed_at: float | None = None
         """When QMux last won a race, while reconnects skip QUIC."""
         self._connection: _Connection | None = None
@@ -217,6 +244,31 @@ class Channel:
         """The transport of the current connection, or `None` while there is none."""
         connection = self._connection
         return connection.kind if connection is not None and connection.is_open else None
+
+    @property
+    def session(self) -> tls.SessionTicket | None:
+        """The TLS session the channel's next QUIC connection would resume: the newest session
+        ticket its QUIC connections received, or the `session` option before the first connection
+        uses it. `None` before a ticket arrives, and after a new connection used it. The server
+        sends tickets after the handshake, so one may arrive a little after the first call's
+        response: `wait_for_session()` waits for it. Reading it does not use it up: pass it to a
+        new channel's `session` option to resume the session there."""
+        return self._session_ticket
+
+    async def wait_for_session(self) -> tls.SessionTicket:
+        """Returns the TLS session the channel's next QUIC connection would resume, what `session`
+        returns, as soon as there is one: at once if there is one already. Like reading `session`,
+        it does not use the session up. It does not connect, and waits for a ticket from a
+        connection that a call or `connect()` makes, which a server may never send: bound it with
+        `asyncio.timeout`. A closed channel gets no more tickets, so it raises a `CANCELLED`
+        `TrevRpcError`, as calls do, when the channel is closed or closes while it waits; a
+        session the closed channel kept is still returned."""
+        while (session := self._session_ticket) is None:
+            if self._closed:
+                raise TrevRpcError(Code.CANCELLED, "channel closed")
+            # A connection dialled after the wake-up may have used the ticket up already.
+            await self._session_ready.wait()
+        return session
 
     def connection_stats(self) -> ConnectionStats | None:
         """A snapshot of the stats of the current connection, read now: its round-trip time,
@@ -244,6 +296,7 @@ class Channel:
     async def close(self) -> None:
         """Closes the connection; calls still running fail with `CANCELLED`."""
         self._closed = True
+        self._session_ready.set()
         if self._dialing is not None:
             self._dialing.cancel()
             self._dialing = None
@@ -349,6 +402,8 @@ class Channel:
     async def _dial_quic(self, host: str, port: int) -> _Connection:
         # A ticket resumes one connection: the server sends the next ones new tickets.
         ticket, self._session_ticket = self._session_ticket, None
+        if not self._closed:
+            self._session_ready.clear()
         return await QuicTransport.connect(
             host,
             port,
@@ -366,6 +421,7 @@ class Channel:
 
     def _keep_session_ticket(self, ticket: tls.SessionTicket) -> None:
         self._session_ticket = ticket
+        self._session_ready.set()
 
     async def _dial_qmux(self, host: str, port: int) -> _Connection:
         return await QMuxSession.connect(

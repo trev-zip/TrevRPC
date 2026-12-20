@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import io
 import json
 import math
 import unittest
+from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast, override
 from unittest import mock
@@ -775,18 +777,37 @@ class VideoWorkloadTest(unittest.IsolatedAsyncioTestCase):
 
 
 class FakeClock:
-    """A clock that moves only when the code under test waits on it."""
+    """A clock that moves only when the code under test waits on it. A sleep inside a `timeout`
+    block that would end after its deadline ends at the deadline instead, with TimeoutError."""
 
     def __init__(self) -> None:
         self.at = 0.0
-        self.clock = Clock(self.now, self.sleep)
+        self.deadline: contextvars.ContextVar[float] = contextvars.ContextVar(
+            "deadline", default=math.inf
+        )
+        self.clock = Clock(self.now, self.sleep, self.timeout)
 
     def now(self) -> float:
         return self.at
 
     async def sleep(self, delay: float) -> None:
+        deadline = self.deadline.get()
+        if self.at + max(delay, 0.0) > deadline:
+            self.at = max(self.at, deadline)
+            await asyncio.sleep(0)
+            raise TimeoutError
+        if math.isinf(delay):
+            raise AssertionError("a sleep that never ends, outside a timeout")
         self.at += max(delay, 0.0)
         await asyncio.sleep(0)
+
+    @contextlib.asynccontextmanager
+    async def timeout(self, delay: float) -> AsyncGenerator[None]:
+        token = self.deadline.set(min(self.deadline.get(), self.at + delay))
+        try:
+            yield
+        finally:
+            self.deadline.reset(token)
 
 
 class Scripted:
@@ -1667,10 +1688,11 @@ class ClientValidationRunTest(unittest.IsolatedAsyncioTestCase):
 class FirstCallChannel:
     """A channel for the first-call scenarios that answers its one call at once, taking `CALL_TIME`
     on `clock` if it has one, and as a server that sends a new session ticket after the handshake
-    would, when `tickets` says so. A call goes early when the channel has a session ticket to
-    resume and sends early data."""
+    would, `TICKET_DELAY` after the response, when `tickets` says so. Its connection resumes the
+    `session` it was given, and a call goes early when it resumes one and sends early data."""
 
     CALL_TIME = 0.01
+    TICKET_DELAY = 0.02
 
     def __init__(
         self,
@@ -1678,6 +1700,7 @@ class FirstCallChannel:
         *,
         clock: FakeClock | None = None,
         tickets: bool = True,
+        session: object = None,
         **options: Any,
     ) -> None:
         self.address = address
@@ -1686,13 +1709,35 @@ class FirstCallChannel:
         self.tickets = tickets
         self.transport = "quic"
         self._connection: object = None
-        self._session_ticket: object = None
+        self._session = session
+        self._ticket: object = None
+        self._ticket_at = 0.0
         self.resumed: object = None
         self.methods: list[str] = []
         self.closed = False
 
-    def _keep_session_ticket(self, ticket: object) -> None:
-        pass
+    @property
+    def session(self) -> object:
+        """The ticket the server sent, once it has arrived, or else the session the connection
+        has not used yet."""
+        now = self.clock.now() if self.clock is not None else math.inf
+        # The wait for the ticket sleeps the time to it, which rounds.
+        if self._ticket is not None and now >= self._ticket_at - 1e-9:
+            return self._ticket
+        return self._session
+
+    async def wait_for_session(self) -> object:
+        """The session, once it is there: it waits on `clock` for a ticket on its way, and for
+        ever when none is."""
+        if (session := self.session) is not None:
+            return session
+        if self._ticket is None:
+            if self.clock is not None:
+                await self.clock.sleep(math.inf)
+            await asyncio.Event().wait()
+        assert self.clock is not None, "without a clock, a ticket arrives with the response"
+        await self.clock.sleep(self._ticket_at - self.clock.now())
+        return self._ticket
 
     async def connect(self) -> None:
         raise AssertionError("the first-call scenarios connect no channel up front")
@@ -1701,7 +1746,8 @@ class FirstCallChannel:
         self.closed = True
 
     async def unary(self, method: trevrpc.Method[Any, Any], request: Any, **options: Any) -> Any:
-        self.resumed = self._session_ticket
+        # The connection uses the session up.
+        self.resumed, self._session = self._session, None
         self.methods.append(method.path)
         if self.clock is not None:
             await self.clock.sleep(self.CALL_TIME)
@@ -1711,40 +1757,55 @@ class FirstCallChannel:
             early = self.resumed is not None and self.options.get("early_data") is True
             on_metadata({"interop-early-data": b"1" if early else b"0"})
         if self.tickets:
-            self._keep_session_ticket(object())
+            self._ticket = object()
+            self._ticket_at = (
+                self.clock.now() + self.TICKET_DELAY if self.clock is not None else 0.0
+            )
         return EchoResponse(message=request.message)
+
+
+async def first_call(channel: FirstCallChannel) -> None:
+    await channel.unary(ECHO_UNARY, EchoRequest(message="x"))
 
 
 class SessionStoreTest(unittest.IsolatedAsyncioTestCase):
     async def test_a_session_resumes_one_connection_and_the_next_ticket_is_waited_for(self) -> None:
+        clock = FakeClock()
         store = SessionStore()
-        first = FirstCallChannel()
-        store.keep_from(cast("trevrpc.Channel", first))
-        store.resume(cast("trevrpc.Channel", first))
-        self.assertIsNone(first._session_ticket)
-        ticket = object()
-        first._keep_session_ticket(ticket)
-        await store.wait_for_ticket(0.1)
+        self.assertIsNone(store.take())
+        first = FirstCallChannel(clock=clock)
+        await first_call(first)
+        self.assertIsNone(first.session)
+        began = clock.now()
+        await store.keep_from(cast("trevrpc.Channel", first), 0.1, clock.clock)
+        # It waits until the ticket arrives, and reading it keeps it.
+        self.assertAlmostEqual(FirstCallChannel.TICKET_DELAY, clock.now() - began, places=9)
+        ticket = store.ticket
+        self.assertIsNotNone(ticket)
+        self.assertIs(ticket, first.session)
 
-        second = FirstCallChannel()
-        store.keep_from(cast("trevrpc.Channel", second))
-        store.resume(cast("trevrpc.Channel", second))
-        self.assertIs(ticket, second._session_ticket)
-        # The ticket went to the channel, and the one before it is not waited for again.
+        session = store.take()
+        self.assertIs(ticket, session)
+        # The ticket goes to the next channel, and the store forgets it.
         self.assertIsNone(store.ticket)
+        second = FirstCallChannel(clock=clock, tickets=False, session=session)
+        await first_call(second)
+        self.assertIs(ticket, second.resumed)
+        # The ticket before is not waited for again: the channel used it up.
+        began = clock.now()
         with self.assertRaises(TimeoutError):
-            await store.wait_for_ticket(0.01)
-        second._keep_session_ticket(object())
-        await store.wait_for_ticket(0.1)
+            await store.keep_from(cast("trevrpc.Channel", second), 0.01, clock.clock)
+        self.assertAlmostEqual(0.01, clock.now() - began, places=9)
+        self.assertIsNone(store.ticket)
 
     async def test_a_worker_of_its_own_resumes_only_its_own_session(self) -> None:
+        clock = FakeClock()
         mine, other = SessionStore(), SessionStore()
-        channel = FirstCallChannel()
-        mine.keep_from(cast("trevrpc.Channel", channel))
-        channel._keep_session_ticket(object())
-        resumed = FirstCallChannel()
-        other.resume(cast("trevrpc.Channel", resumed))
-        self.assertIsNone(resumed._session_ticket)
+        channel = FirstCallChannel(clock=clock)
+        await first_call(channel)
+        await mine.keep_from(cast("trevrpc.Channel", channel), 0.1, clock.clock)
+        self.assertIsNone(other.take())
+        self.assertIsNotNone(mine.take())
 
 
 class EarlyDataTrailersTest(unittest.TestCase):
@@ -1762,40 +1823,27 @@ class EarlyDataTrailersTest(unittest.TestCase):
                 ran_from_early_data(trailers)
 
 
-class SlowTicketStore(SessionStore):
-    """A session store whose ticket takes `TICKET_DELAY` seconds on `clock` to arrive."""
-
-    TICKET_DELAY = 0.02
-
-    def __init__(self, clock: FakeClock) -> None:
-        super().__init__()
-        self.clock = clock
-
-    @override
-    async def wait_for_ticket(self, timeout: float) -> None:
-        await super().wait_for_ticket(timeout)
-        await self.clock.sleep(self.TICKET_DELAY)
-
-
 class FirstCallOperationTest(unittest.IsolatedAsyncioTestCase):
     def operation(
         self, clock: FakeClock, *, resumed: bool, early_data: bool = False, tickets: bool = True
     ) -> tuple[FirstCallOperation, list[FirstCallChannel]]:
         channels: list[FirstCallChannel] = []
 
-        def new_channel() -> trevrpc.Channel:
-            channel = FirstCallChannel(clock=clock, tickets=tickets, early_data=early_data)
+        def new_channel(session: object) -> trevrpc.Channel:
+            channel = FirstCallChannel(
+                clock=clock, tickets=tickets, session=session, early_data=early_data
+            )
             channels.append(channel)
             return cast("trevrpc.Channel", channel)
 
-        store = SlowTicketStore(clock) if resumed else None
         operation = FirstCallOperation(
             new_channel,
             {},
             RepeatPayload("x" * 8),
-            store,
+            SessionStore() if resumed else None,
             early_data=early_data,
             ticket_timeout=0.05,
+            clock=clock.clock,
         )
         return operation, channels
 
@@ -1848,7 +1896,8 @@ class FirstCallOperationTest(unittest.IsolatedAsyncioTestCase):
         clock = FakeClock()
         operation, channels = self.operation(clock, resumed=True, tickets=False)
         worker = Worker()
-        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.03)
+        # The first operation responds at 10 ms and gives up on the ticket 50 ms later.
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.07)
 
         self.assertGreaterEqual(worker.errors, 1)
         self.assertEqual([], worker.latencies)

@@ -76,10 +76,6 @@ option), which stands in for the session cache of the other clients.
 %% new session ticket, in milliseconds, and how often it looks for the ticket.
 -define(FIRST_CALL_WAIT, 5000).
 -define(TICKET_POLL, 1).
-%% How many times a first-call-early operation retries its call without
-%% waiting while its channel dials, before it sleeps ?TICKET_POLL between
-%% them.
--define(EARLY_SPINS, 1000).
 -define(SECOND, 1000000000).
 %% The longest --pause, in seconds: a day, far longer than any window, as every
 %% bench client takes it.
@@ -1250,11 +1246,10 @@ resuming(Opts, Session) -> Opts#{session => Session}.
 %% waiting for the connection to drain.
 run_first_call(Config, Early, Unary, Dialled, Request, Options) ->
     Sent = byte_size(maps:get(message, Request)),
-    Began = erlang:monotonic_time(millisecond),
     case first_channel(Early, Dialled) of
         {ok, Channel} ->
             try
-                case first_unary(Early, Unary, Channel, Request, Options, Began) of
+                case Unary(Channel, Request, Options) of
                     {ok, #{message := <<_:Sent/binary>>}, #{trailers := Trailers}} ->
                         At = erlang:monotonic_time(nanosecond),
                         maybe
@@ -1277,46 +1272,19 @@ run_first_call(Config, Early, Unary, Dialled, Request, Options) ->
     end.
 
 %% A new channel that has started to dial. first-call-early's does not wait
-%% for the connection: its call goes out with the connection's first flight
-%% (see retry_unary/6). The others wait until the handshake completed.
-first_channel(true, Dialled) ->
+%% for the connection when it resumes a session: its call goes out with the
+%% connection's first flight, as the channel holds it until the resumed
+%% connection holds 0-RTT keys. The others, and a worker's first, which has
+%% no session to resume, wait until the handshake completed.
+first_channel(true, #{session := _} = Dialled) ->
     case trevrpc_channel:start_link(Dialled) of
         {ok, Channel} -> {ok, Channel};
         {error, Reason} -> {error, iolist_to_binary(io_lib:format("~0tP", [Reason, 6]))}
     end;
-first_channel(false, Dialled) ->
+first_channel(_Early, Dialled) ->
     case trevrpc_channel:connect(Dialled, ?FIRST_CALL_WAIT) of
         {ok, Channel} -> {ok, Channel};
         {error, Status} -> {error, failure({error, Status})}
-    end.
-
-%% The call of an operation. A call on a channel that has not connected yet
-%% fails with `unavailable` and the channel reconnecting, except a call
-%% that may go as early data once the channel's resumed connection holds
-%% 0-RTT keys, a moment after the dial started. So first-call-early's call
-%% is made again at once until the channel takes it, the way an application
-%% that wants its first call early would, for at most ?FIRST_CALL_WAIT
-%% milliseconds after the operation began at `Began`.
-first_unary(false, Unary, Channel, Request, Options, _Began) ->
-    Unary(Channel, Request, Options);
-first_unary(true, Unary, Channel, Request, Options, Began) ->
-    retry_unary(Unary, Channel, Request, Options, Began, 0).
-
-retry_unary(Unary, Channel, Request, Options, Began, Tries) ->
-    case Unary(Channel, Request, Options) of
-        {error, #{code := unavailable}} = Error ->
-            case erlang:monotonic_time(millisecond) - Began >= ?FIRST_CALL_WAIT of
-                true ->
-                    Error;
-                false ->
-                    case Tries < ?EARLY_SPINS of
-                        true -> erlang:yield();
-                        false -> timer:sleep(?TICKET_POLL)
-                    end,
-                    retry_unary(Unary, Channel, Request, Options, Began, Tries + 1)
-            end;
-        Other ->
-            Other
     end.
 
 %% Whether the server says the call ran from early data. Only

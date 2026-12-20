@@ -659,34 +659,26 @@ class UnreliableClientStreamOperation:
 
 
 class SessionStore:
-    """The session ticket a channel's QUIC connection got, for the next channel to resume. A
-    channel keeps its newest ticket itself, privately, and the runtime has no store to share
-    between channels, so this takes it from the channel the way tests/test_early_data.py does."""
+    """The TLS session a channel's QUIC connection got, which the next channel resumes through its
+    `session` option."""
 
     def __init__(self) -> None:
         self.ticket: tls.SessionTicket | None = None
-        self.received = asyncio.Event()
 
-    def keep_from(self, channel: trevrpc.Channel) -> None:
-        """Makes `channel` hand every session ticket it gets to this store."""
+    def take(self) -> tls.SessionTicket | None:
+        """The stored session, for the next channel's `session` option. One connection uses a
+        session once, so the store forgets it."""
+        ticket, self.ticket = self.ticket, None
+        return ticket
 
-        def keep(ticket: tls.SessionTicket) -> None:
-            self.ticket = ticket
-            self.received.set()
-
-        channel._keep_session_ticket = keep  # type: ignore[method-assign]  # pyrefly: ignore
-
-    def resume(self, channel: trevrpc.Channel) -> None:
-        """Makes `channel`'s first QUIC connection resume the stored session, which one connection
-        uses once, and starts waiting for the next ticket."""
-        channel._session_ticket, self.ticket = self.ticket, None
-        self.received.clear()
-
-    async def wait_for_ticket(self, timeout: float) -> None:
-        """Waits until a ticket has arrived since the last `resume`. Raises TimeoutError if none
-        does within `timeout` seconds."""
-        async with asyncio.timeout(timeout):
-            await self.received.wait()
+    async def keep_from(
+        self, channel: trevrpc.Channel, timeout: float, clock: Clock | None = None
+    ) -> None:
+        """Waits for `channel`'s connection to get a session ticket, and stores it. Raises
+        TimeoutError if none comes within `timeout` seconds on `clock`."""
+        clock = clock or loop_clock()
+        async with clock.timeout(timeout):
+            self.ticket = await channel.wait_for_session()
 
 
 @dataclass
@@ -694,28 +686,28 @@ class FirstCallOperation:
     """One new channel, one unary call on it and its response, then the channel closed. The latency
     is from the start of the dial to the response; the wait for the connection's next session
     ticket, and the close, come after it, in `settle`. Without a `store` every connection runs a
-    full handshake. With one, each resumes the previous connection's session, and a connection
-    that gets no new ticket within `ticket_timeout` fails the operation, since the next one would
-    not resume. With `early_data` the channel sends early data and the call is EarlyDataEcho's,
-    and `was_early` tells whether the server ran it from early data."""
+    full handshake. With one, each resumes the previous connection's session, which
+    `new_channel` gets for the channel's `session` option, and a connection that gets no new
+    ticket within `ticket_timeout` on `clock` fails the operation, since the next one would not
+    resume. With `early_data` the channel sends early data and the call is EarlyDataEcho's, and
+    `was_early` tells whether the server ran it from early data."""
 
-    new_channel: Callable[[], trevrpc.Channel]
+    new_channel: Callable[[tls.SessionTicket | None], trevrpc.Channel]
     options: dict[str, Any]
     payload: Payload
     store: SessionStore | None = None
     early_data: bool = False
     ticket_timeout: float = SESSION_TICKET_TIMEOUT
+    clock: Clock | None = None
     channel: trevrpc.Channel | None = None
     early: bool = False
 
     async def run(self, moments: Moments) -> int:
         message = self.payload.next()
         self.early = False
-        channel = self.channel = self.new_channel()
+        session = self.store.take() if self.store is not None else None
+        channel = self.channel = self.new_channel(session)
         try:
-            if self.store is not None:
-                self.store.keep_from(channel)
-                self.store.resume(channel)
             request = EchoRequest(message=message)
             if self.early_data:
                 trailers: list[trevrpc.Metadata] = []
@@ -735,9 +727,9 @@ class FirstCallOperation:
         """Waits for the next session ticket, if the next operation resumes, and closes the
         channel."""
         try:
-            if self.store is not None:
+            if self.store is not None and self.channel is not None:
                 try:
-                    await self.store.wait_for_ticket(self.ticket_timeout)
+                    await self.store.keep_from(self.channel, self.ticket_timeout, self.clock)
                 except TimeoutError:
                     raise BenchError(
                         f"no new session ticket within {self.ticket_timeout:g}s"
@@ -768,10 +760,13 @@ class Workload(Protocol):
 
 @dataclass(frozen=True)
 class Clock:
-    """Where a workload reads the time and waits: the event loop's clock, or a test's."""
+    """Where a workload reads the time and waits: the event loop's clock, or a test's. `timeout`
+    bounds what an `async with` block waits for on the clock, by default `asyncio.timeout` on
+    the event loop's."""
 
     now: Callable[[], float]
     sleep: Callable[[float], Awaitable[None]]
+    timeout: Callable[[float], contextlib.AbstractAsyncContextManager[object]] = asyncio.timeout
 
 
 def loop_clock() -> Clock:
@@ -1416,7 +1411,9 @@ def workload(
 
 
 def first_call_workload(
-    config: Config, new_channel: Callable[[], trevrpc.Channel], payload: Payload
+    config: Config,
+    new_channel: Callable[[tls.SessionTicket | None], trevrpc.Channel],
+    payload: Payload,
 ) -> Workload:
     """A worker of the first-call scenarios, which resumes sessions of its own."""
     operation = FirstCallOperation(
@@ -1601,12 +1598,13 @@ async def run(args: argparse.Namespace) -> int:
                 loop.create_task(run_bulk(c.echo, bulk_options, bulk_count)) for c in clients
             ]
 
+        def new_first_call_channel(session: tls.SessionTicket | None) -> trevrpc.Channel:
+            return trevrpc.Channel(args.addr, session=session, **options)
+
         def worker_workload(index: int) -> Workload:
             payload = new_payload(config.payload, config.size, index)
             if config.first_call:
-                return first_call_workload(
-                    config, partial(trevrpc.Channel, args.addr, **options), payload
-                )
+                return first_call_workload(config, new_first_call_channel, payload)
             return workload(config, clients[index % len(clients)], payload, sampler)
 
         tasks = [

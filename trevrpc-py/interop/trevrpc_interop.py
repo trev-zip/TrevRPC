@@ -779,10 +779,9 @@ async def early_data(clients: Clients) -> None:
         async with clients.new_channel(
             clients.early_addr, transport="quic", early_data=True
         ) as channel:
-            store.keep_from(channel)
             await call_early_data(EarlyDataEchoClient(channel), "prime", "0")
             try:
-                await store.wait_for_ticket(SESSION_TICKET_TIMEOUT)
+                await store.keep_from(channel, SESSION_TICKET_TIMEOUT)
             except TimeoutError:
                 raise ScenarioError(
                     f"no session ticket within {SESSION_TICKET_TIMEOUT:g}s"
@@ -791,9 +790,8 @@ async def early_data(clients: Clients) -> None:
         raise ScenarioError(f"first connection: {error}") from None
     try:
         async with clients.new_channel(
-            clients.early_addr, transport="quic", early_data=True
+            clients.early_addr, transport="quic", early_data=True, session=store.take()
         ) as channel:
-            store.resume(channel)
             await call_early_data(EarlyDataEchoClient(channel), "early", "1")
     except (ScenarioError, TrevRpcError) as error:
         raise ScenarioError(f"resumed connection: {error}") from None

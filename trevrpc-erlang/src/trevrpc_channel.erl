@@ -13,8 +13,9 @@ with QMux over TLS as the fallback for networks that block UDP.
 The channel reconnects on its own. Each ready connection is a generation:
 a call stays on the generation it started on, fails if that generation
 dies, and is never retried or moved. A call made while the channel is
-reconnecting fails at once with `unavailable`; `wait_until_ready/2`
-waits for the next generation. Reconnects back off from 100 ms, doubling
+reconnecting fails at once with `unavailable`, except while a channel
+with `early_data` dials a connection that resumes its session (see
+below); `wait_until_ready/2` waits for the next generation. Reconnects back off from 100 ms, doubling
 each attempt up to 30 s, with 20 percent jitter, and start over once a
 generation is ready.
 
@@ -56,10 +57,18 @@ method's `early_data` option (`trevrpc_client`'s `early_data` call
 option) go early, and only unary and server-streaming ones without
 datagram messages, message streams or priority updates; every other call
 made while the resumed connection's handshake runs waits for it. A call
-sent early whose server rejects 0-RTT is sent again once the handshake
-completes: the server never saw it. Early data is not forward secret, and
-that includes the connection metadata. QMux over TLS never sends early
-data.
+made while the channel dials that address, before it knows whether the
+connection holds 0-RTT keys, waits too, rather than fail with
+`unavailable`. A call sent early whose server rejects 0-RTT is sent again
+once the handshake completes: the server never saw it. Early data is not
+forward secret, and that includes the connection metadata. QMux over TLS
+never sends early data.
+
+A new channel can resume the session of another: `session/1` returns the
+session a channel's next connection would resume, and a channel started
+with it as its `session` option dials with it at once, so the calls made
+right after `start_link/1` can go early. Keep a session for one channel
+only: a server takes each ticket once.
 """.
 
 -behaviour(gen_server).
@@ -68,9 +77,8 @@ data.
 -export([tcp_opts/1, tls_opts/2, connect_tls/6]).
 -export([session_ticket/1, update_session_ticket/2]).
 -endif.
-%% Read by the interop client's early-data scenario and its bench client's
-%% first-call scenarios.
--export([early_state/1, session/1]).
+%% Read by the interop client's early-data scenario.
+-export([early_state/1]).
 
 -export([
     start_link/1,
@@ -84,7 +92,8 @@ data.
     subscribe/1,
     unsubscribe/1,
     close/1,
-    set_connection_metadata/2
+    set_connection_metadata/2,
+    session/1
 ]).
 -export([open_stream/2, open_stream/3, open_stream/4, open_stream/5, open_stream/6]).
 -export([stream_done/3, learn/3, reserve/4, release/4, optimism/3, confirm_metadata/3]).
@@ -226,6 +235,13 @@ data.
 -define(EARLY_TEST_EVENT(Event), early_test_event(Event)).
 -else.
 -define(EARLY_TEST_EVENT(Event), ok).
+-endif.
+%% And while a test sets a gate, a QUIC attempt of the race waits for the
+%% test's word before it reports its connection to the channel.
+-ifdef(TEST).
+-define(EARLY_TEST_GATE(Channel), early_test_gate(Channel)).
+-else.
+-define(EARLY_TEST_GATE(Channel), ok).
 -endif.
 -define(CANCELLED, 1).
 -define(STREAM_COMPRESSION_MEMORY, 67108864).
@@ -403,7 +419,7 @@ data.
     last_addr :: {inet:ip_address(), inet:port_number()} | undefined,
     early :: #{ref := reference(), conn := pid(), rejected := boolean()} | undefined,
     early_opens = [] :: [
-        {gen_server:from(), opener(), trevrpc_stream:deadline(), boolean(), reference()}
+        {gen_server:from(), opener(), trevrpc_stream:deadline(), boolean(), boolean(), reference()}
     ]
 }).
 
@@ -1048,6 +1064,8 @@ handle_call({unsubscribe, Pid}, _From, #state{subscribers = Subscribers} = State
     Gone = [Monitor || Monitor := Subscriber <- Subscribers, Subscriber =:= Pid],
     _ = [demonitor(Monitor, [flush]) || Monitor <- Gone],
     {reply, ok, State#state{subscribers = maps:without(Gone, Subscribers)}};
+handle_call(session, _From, State) ->
+    {reply, session_of(State), State};
 handle_call(close, _From, State) ->
     {stop, normal, ok, State};
 handle_call({set_connection_metadata, Metadata}, _From, State) ->
@@ -1059,9 +1077,16 @@ handle_call(
 ) ->
     early_open(From, Owner, Deadline, Counted, Early, Resumed, State);
 handle_call(
-    {open_stream, _Owner, _Deadline, _Counted, _Early}, _From, #state{status = connecting} = State
+    {open_stream, Owner, Deadline, Counted, Early}, From, #state{status = connecting} = State
 ) ->
-    {reply, {error, trevrpc_status:new(unavailable, <<"channel is reconnecting">>)}, State};
+    case resuming(State) of
+        %% The resumed attempt has not reported its connection yet: the
+        %% open waits for it, as it would once the connection is known.
+        true ->
+            hold_open(From, Owner, Deadline, Counted, Early, State);
+        false ->
+            {reply, {error, trevrpc_status:new(unavailable, <<"channel is reconnecting">>)}, State}
+    end;
 handle_call({open_stream, Owner, Deadline, false, _Early}, From, State) ->
     open(From, Owner, Deadline, wait, State);
 handle_call({open_stream, Owner, Deadline, true, _Early}, From, State) ->
@@ -1498,6 +1523,11 @@ quic_connect(Tag, Ref, #state{connect_timeout = Timeout}, {Host, Port}, QuicOpts
             catch
                 Class:Reason -> {error, {Class, Reason}}
             end,
+        _ =
+            case Tag of
+                connect_result -> ?EARLY_TEST_GATE(Self);
+                _ -> ok
+            end,
         Self ! {Tag, Ref, Result},
         parent_loop(Self)
     end).
@@ -1629,35 +1659,81 @@ attempt_event(_Ref, _Event, State) ->
 
 %% A resumed QUIC attempt's connection, once known: one that holds 0-RTT
 %% keys takes the calls that may go early until its handshake completes.
+%% The opens held while it was not known yet go on as if they came now.
 resumed(Ref, #{kind := quic, resumed := true}, {quic, Conn}, #state{early = undefined} = State) ->
     case ?SAFE_EARLY(quic:has_early_keys(Conn)) of
         true ->
             ?EARLY_TEST_EVENT(early),
-            State#state{early = #{ref => Ref, conn => Conn, rejected => false}};
+            open_held_early(State#state{early = #{ref => Ref, conn => Conn, rejected => false}});
         _ ->
             State
     end;
 resumed(_Ref, _Attempt, _Transport, State) ->
     State.
 
+%% Whether the race has a QUIC attempt that resumes a session, which can
+%% take the calls that may go early before its handshake completes. A
+%% channel with early data and a session ticket starts one at once, so
+%% that the opens of the calls an application makes right after it started
+%% the channel, or while it reconnects, wait for it rather than fail.
+resuming(#state{attempts = Attempts}) ->
+    lists:any(
+        fun
+            (#{resumed := true}) -> true;
+            (#{}) -> false
+        end,
+        maps:values(Attempts)
+    ).
+
 %% Opens a stream on the resumed connection for a call that may go as early
 %% data, or holds the open until the connection's handshake completes: for
 %% any other call, once the server rejected the early data, and when the
 %% connection refuses a stream.
-early_open(From, Opener, Deadline, Counted, true, #{conn := Conn, rejected := false}, State) ->
+early_open(From, Opener, Deadline, Counted, true, Resumed, State) ->
+    case open_early(Opener, Resumed, State) of
+        {ok, Info, Opened} -> {reply, {ok, Info}, Opened};
+        hold -> hold_open(From, Opener, Deadline, Counted, true, State)
+    end;
+early_open(From, Opener, Deadline, Counted, Early, _Resumed, State) ->
+    hold_open(From, Opener, Deadline, Counted, Early, State).
+
+open_early(Opener, #{conn := Conn, rejected := false}, State) ->
     Transport = {quic, Conn},
     case trevrpc_transport:open_stream(Transport) of
         {ok, Id} ->
             ok = trevrpc_transport:manual_flow_control(Transport, Id),
             {Info, Opened} = opened(Conn, Id, Opener, State),
-            {reply, {ok, Info#{generation := State#state.generation + 1, early => true}}, Opened};
+            {ok, Info#{generation := State#state.generation + 1, early => true}, Opened};
         {error, _} ->
-            hold_open(From, Opener, Deadline, Counted, State)
+            hold
     end;
-early_open(From, Opener, Deadline, Counted, _Early, _Resumed, State) ->
-    hold_open(From, Opener, Deadline, Counted, State).
+open_early(_Opener, _Resumed, _State) ->
+    hold.
 
-hold_open(From, Opener, Deadline, Counted, #state{early_opens = Held} = State) ->
+%% The held opens of calls that may go early, once the resumed connection
+%% holds 0-RTT keys: opened on it, in the order they came. The others wait
+%% on for its handshake.
+open_held_early(#state{early = Resumed, early_opens = Held} = State0) ->
+    {Kept, State} = lists:foldl(
+        fun
+            ({From, Opener, _Deadline, _Counted, true, Timer} = Open, {Acc, S}) ->
+                case open_early(Opener, Resumed, S) of
+                    {ok, Info, Opened} ->
+                        cancel_held_timer(Timer),
+                        gen_server:reply(From, {ok, Info}),
+                        {Acc, Opened};
+                    hold ->
+                        {[Open | Acc], S}
+                end;
+            (Open, {Acc, S}) ->
+                {[Open | Acc], S}
+        end,
+        {[], State0},
+        Held
+    ),
+    State#state{early_opens = lists:reverse(Kept)}.
+
+hold_open(From, Opener, Deadline, Counted, Early, #state{early_opens = Held} = State) ->
     Timer =
         case Deadline of
             infinity ->
@@ -1667,7 +1743,7 @@ hold_open(From, Opener, Deadline, Counted, #state{early_opens = Held} = State) -
                 erlang:start_timer(Timeout, self(), {held_open_timeout, From})
         end,
     ?EARLY_TEST_EVENT(held_open),
-    {noreply, State#state{early_opens = Held ++ [{From, Opener, Deadline, Counted, Timer}]}}.
+    {noreply, State#state{early_opens = Held ++ [{From, Opener, Deadline, Counted, Early, Timer}]}}.
 
 %% A held open whose call's deadline passed before a connection was ready.
 held_open_timeout(From, #state{early_opens = Held} = State) ->
@@ -1690,7 +1766,7 @@ fail_held(#state{early_opens = Held} = State) ->
                 From, {error, trevrpc_status:new(unavailable, <<"channel is reconnecting">>)}
             )
         end
-     || {From, _Opener, _Deadline, _Counted, Timer} <- Held
+     || {From, _Opener, _Deadline, _Counted, _Early, Timer} <- Held
     ],
     State#state{early_opens = []}.
 
@@ -1736,7 +1812,7 @@ open_held(#state{early_opens = []} = State) ->
     State;
 open_held(#state{early_opens = Held} = State0) ->
     lists:foldl(
-        fun({From, Opener, Deadline, Counted, Timer}, State) ->
+        fun({From, Opener, Deadline, Counted, _Early, Timer}, State) ->
             cancel_held_timer(Timer),
             Wait =
                 case Counted of
@@ -2850,20 +2926,22 @@ early_state(Channel) ->
         status => Status
     }.
 
-%% The session the channel's next QUIC connection would resume, the newest
-%% ticket of its own connection and the address that connection reached, or
-%% `undefined` while it holds none. A channel started with it as its
-%% `session` option resumes it. Not part of the API: it reads the state of
-%% the channel's process.
--doc false.
+-doc """
+The session the channel's next QUIC connection would resume, for another
+channel's `session` option, or `undefined` while it holds none: before its
+QUIC connection received a session ticket, and once a reconnect used the
+ticket up. Needs `early_data => true`.
+""".
 -spec session(pid()) -> session() | undefined.
 session(Channel) ->
-    case sys:get_state(Channel) of
-        #state{ticket = Ticket, last_addr = {_, _} = Addr} when Ticket =/= undefined ->
-            #{ticket => Ticket, addr => Addr};
-        #state{} ->
-            undefined
-    end.
+    gen_server:call(Channel, session).
+
+%% The newest ticket of the channel's own QUIC connection and the address
+%% that connection reached.
+session_of(#state{ticket = Ticket, last_addr = {_, _} = Addr}) when Ticket =/= undefined ->
+    #{ticket => Ticket, addr => Addr};
+session_of(#state{}) ->
+    undefined.
 
 -ifdef(TEST).
 %% The session ticket the channel holds for its next connection, or
@@ -2888,4 +2966,20 @@ early_test_event(Event) ->
         Pid -> Pid ! {trevrpc_channel_early, self(), Event}
     end,
     ok.
+
+%% The attempt's process traps exits: a stop or the channel's exit that
+%% comes while it waits ends the wait, and goes on to parent_loop/1.
+early_test_gate(Channel) ->
+    case persistent_term:get({?MODULE, early_test_gate}, undefined) of
+        undefined ->
+            ok;
+        Pid ->
+            Pid ! {trevrpc_channel_gate, Channel, self()},
+            receive
+                {trevrpc_channel_gate, go} -> ok;
+                stop -> self() ! stop;
+                {'EXIT', Channel, _} = Exit -> self() ! Exit
+            end,
+            ok
+    end.
 -endif.

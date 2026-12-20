@@ -296,16 +296,13 @@ connection has nothing to resume, so it falls in the warmup.
   operation is a new channel with one QUIC connection and its own UDP socket. Go and Rust share a
   TLS session store between the worker's channels (`tls.ClientSessionCache`, and in Rust a
   rustls `ClientSessionStore`, wrapped for each connection to tell when its ticket arrives). The
-  Erlang and Python channels keep their session ticket privately, so their clients hand it from
-  one channel to the next through hooks that are not part of the API: the Python client sets the
-  channel's private ticket, as the interop runner's `early-data` scenario does, and the Erlang
-  client reads `trevrpc_channel:session/1` and starts the next channel with the undocumented
-  `session` option. That stands in for a channel that reconnects, which resumes its own ticket.
-  An Erlang channel keeps tickets only with `early_data`, so its `first-call-resumed` turns early
-  data on too, and calls `Echo.Unary`, which never goes early. A call on an Erlang channel that has
-  not connected yet fails as `unavailable`, and waiting for the channel to be ready waits for the
-  whole handshake, so its `first-call-early` makes the call again at once until the channel's
-  resumed connection takes it, which the latency includes.
+  Erlang and Python clients hand the session from one channel to the next: the Erlang client reads
+  `trevrpc_channel:session/1` and starts the next channel with the `session` option, and the
+  Python client reads the channel's `session` property and passes it as the next channel's
+  `session` option. Both look for the new ticket every millisecond. An Erlang channel keeps
+  tickets only with `early_data`, so its `first-call-resumed` turns early data on too, and calls
+  `Echo.Unary`, which never goes early. Its `first-call-early` makes the call right after it
+  starts the channel, which holds the call until its resumed connection takes it.
 - The Go and Rust baselines run `first-call` and `first-call-resumed` over `grpc` and `connect`.
   Each operation is a new gRPC channel or HTTP client. Their session store is their TLS library's
   (`tls.ClientSessionCache` and rustls' `ClientSessionStore`). tonic builds its rustls config

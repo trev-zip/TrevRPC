@@ -47,6 +47,14 @@ early_data_test_() ->
                 {timeout, 60, fresh(fun recovers_from_a_handshake_that_never_completes/0)}},
             {"the server drops a held call whose connection closes",
                 {timeout, 60, fresh(fun server_drops_a_held_call_whose_connection_closes/0)}},
+            {"the server answers an early call before its handshake completes",
+                {timeout, 60, fresh(fun server_answers_before_its_handshake_completes/0)}},
+            {"a reconnect holds calls until its resumed attempt reports its connection",
+                {timeout, 60, fresh(fun reconnect_holds_calls_until_the_attempt_reports/0)}},
+            {"calls held for a resumed attempt fail when the race ends without a connection",
+                {timeout, 60, fresh(fun calls_held_for_an_attempt_fail_with_the_race/0)}},
+            {"calls held for a resumed attempt that fails wait for the rest of the race",
+                {timeout, 60, fresh(fun calls_held_for_a_failed_attempt_wait_for_the_race/0)}},
             {"a new channel resumes the session another channel handed over",
                 {timeout, 60, fresh(fun new_channel_resumes_a_handed_over_session/0)}},
             {"a session needs early data and a ticket with the address it is for",
@@ -192,6 +200,30 @@ resume(Channel) ->
     ok = quic:close(Conn, normal),
     channel_event(Channel, early).
 
+%% Closes the channel's connection, so that it reconnects, with a gate set
+%% (see trevrpc_channel's ?EARLY_TEST_GATE): the reconnect's resumed QUIC
+%% attempt does not report its connection to the channel until the test
+%% lets it. Returns the attempt's process, which the test lets go on with
+%% `{trevrpc_channel_gate, go}`. `Erase` says whether the gate is taken away
+%% for the attempts that follow.
+gated_reconnect(Channel, Erase) ->
+    #{transport := {quic, Conn}} = trevrpc_channel:early_state(Channel),
+    persistent_term:put({trevrpc_channel, early_test_gate}, self()),
+    ok = quic:close(Conn, normal),
+    Attempt = gated_attempt(Channel),
+    _ =
+        case Erase of
+            true -> persistent_term:erase({trevrpc_channel, early_test_gate});
+            false -> ok
+        end,
+    Attempt.
+
+gated_attempt(Channel) ->
+    receive
+        {trevrpc_channel_gate, Channel, Attempt} -> Attempt
+    after ?WAIT -> error(no_gated_attempt)
+    end.
+
 %% Waits for the channel's test event `Event`.
 channel_event(Channel, Event) ->
     receive
@@ -326,11 +358,121 @@ runs_only_opted_in_calls() ->
         trevrpc_server:stop(Server)
     end.
 
+%% A call made while a reconnect's resumed attempt has not reported its
+%% connection yet, which takes no early data, waits for the connection and
+%% its handshake rather than fail with `unavailable`, as it would once the
+%% channel knew the connection.
+reconnect_holds_calls_until_the_attempt_reports() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        Attempt = gated_reconnect(Channel, true),
+        Unsafe = spawn_call(Channel, ?UNSAFE, <<"unsafe">>, #{}),
+        channel_event(Channel, held_open),
+        Attempt ! {trevrpc_channel_gate, go},
+        ?assertMatch({ok, <<"unsafe">>, _}, result(Unsafe)),
+        ran(unsafe),
+        ?assertEqual(false, early_flag(unsafe)),
+        no_more_runs(Channel)
+    after
+        _ = persistent_term:erase({trevrpc_channel, early_test_gate}),
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The calls held for a resumed attempt that has not reported its
+%% connection fail with `unavailable` when the race ends without a
+%% connection: the relay holds back every handshake, so the resumed attempt
+%% and the fresh one after it fail at the connect timeout.
+calls_held_for_an_attempt_fail_with_the_race() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay, #{connect_timeout => 500}),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        Attempt = gated_reconnect(Channel, false),
+        Held = spawn_call(Channel, ?UNSAFE, <<"held">>, #{}),
+        channel_event(Channel, held_open),
+        ?assertMatch({error, #{code := unavailable}}, result(Held)),
+        _ = persistent_term:erase({trevrpc_channel, early_test_gate}),
+        Attempt ! {trevrpc_channel_gate, go},
+        %% Once packets pass again, the channel reconnects.
+        ok = trevrpc_test_early_relay:release(Relay),
+        ok = trevrpc_channel:wait_until_ready(Channel, ?WAIT),
+        no_more_runs(Channel)
+    after
+        _ = persistent_term:erase({trevrpc_channel, early_test_gate}),
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% A call held for a resumed attempt that fails before it reported its
+%% connection waits on for the rest of the race: the relay drops the resumed
+%% connection's packets, the attempt fails at the connect timeout, and a
+%% fresh QUIC attempt, which the relay lets through, wins.
+calls_held_for_a_failed_attempt_wait_for_the_race() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay, #{connect_timeout => 1000}),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        _Attempt = gated_reconnect(Channel, true),
+        Held = spawn_call(Channel, ?UNSAFE, <<"held">>, #{}),
+        channel_event(Channel, held_open),
+        ok = trevrpc_test_early_relay:blackhole(Relay),
+        ?assertMatch({ok, <<"held">>, _}, result(Held)),
+        ran(unsafe),
+        ?assertEqual(false, early_flag(unsafe)),
+        no_more_runs(Channel)
+    after
+        _ = persistent_term:erase({trevrpc_channel, early_test_gate}),
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The server sends the response of an early call as soon as it has run it,
+%% before the client's Finished completes the server's handshake (0.5-RTT
+%% data, RFC 9001 Section 5.7): the relay passes the server's datagrams,
+%% which complete the client's handshake, but holds the client's that would
+%% complete the server's, and the response still arrives.
+server_answers_before_its_handshake_completes() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    try
+        ok = trevrpc_test_early_relay:hold(Relay),
+        resume(Channel),
+        Safe = spawn_call(Channel, ?SAFE, <<"safe">>, #{early_data => true}),
+        ran(safe),
+        ?assertEqual(true, early_flag(safe)),
+        ok = trevrpc_test_early_relay:hold_client(Relay),
+        ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+        ok = trevrpc_test_early_relay:release(Relay),
+        no_more_runs(Channel)
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
 %% A channel started with the session of another one (the `session` option,
 %% from session/1), as a client does that dials a new channel for each call,
 %% dials the address the session is for at once and sends the calls that may
-%% go early before its handshake completes, and a channel that has not
-%% connected has no session to hand over.
+%% go early before its handshake completes, even those made right after it
+%% started, before its resumed connection holds 0-RTT keys; and a channel
+%% that has not connected has no session to hand over.
 new_channel_resumes_a_handed_over_session() ->
     Credentials = trevrpc_test_tls:credentials(),
     Server = start_server(Credentials, true),
@@ -350,14 +492,39 @@ new_channel_resumes_a_handed_over_session() ->
         RelayPort = trevrpc_test_early_relay:port(Relay),
         ?assertMatch(#{ticket := _, addr := {{127, 0, 0, 1}, RelayPort}}, Session),
         ok = trevrpc_test_early_relay:hold(Relay),
+        %% The new channel's resumed attempt does not report its connection
+        %% until the test lets it, so the calls come before the channel knows
+        %% that the connection holds 0-RTT keys.
+        persistent_term:put({trevrpc_channel, early_test_gate}, self()),
         {ok, Other} = trevrpc_channel:start(Opts#{session => Session}),
         try
-            channel_event(Other, early),
+            Attempt =
+                try
+                    receive
+                        {trevrpc_channel_gate, Other, Gated} -> Gated
+                    after ?WAIT -> error(no_attempt)
+                    end
+                after
+                    persistent_term:erase({trevrpc_channel, early_test_gate})
+                end,
             Safe = spawn_call(Other, ?SAFE, <<"safe">>, #{early_data => true}),
+            channel_event(Other, held_open),
+            Unsafe = spawn_call(Other, ?UNSAFE, <<"unsafe">>, #{}),
+            channel_event(Other, held_open),
+            Attempt ! {trevrpc_channel_gate, go},
+            %% The call that may go early goes as soon as the connection is
+            %% known; the other waits for the handshake.
             ran(safe),
             ?assertEqual(true, early_flag(safe)),
+            receive
+                {ran, unsafe} -> error(ran_before_the_handshake)
+            after 0 -> ok
+            end,
             ok = trevrpc_test_early_relay:release(Relay),
             ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+            ?assertMatch({ok, <<"unsafe">>, _}, result(Unsafe)),
+            ran(unsafe),
+            ?assertEqual(false, early_flag(unsafe)),
             %% The session's ticket is used up, until the new connection
             %% receives its own.
             channel_event(Other, ticket),
@@ -372,6 +539,7 @@ new_channel_resumes_a_handed_over_session() ->
             trevrpc_channel:close(Fresh)
         end
     after
+        _ = persistent_term:erase({trevrpc_channel, early_test_gate}),
         closed(Channel),
         trevrpc_test_early_relay:stop(Relay),
         trevrpc_server:stop(Server)

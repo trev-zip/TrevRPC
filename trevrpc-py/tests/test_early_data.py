@@ -5,9 +5,11 @@ every other call until it has, and gets the calls the server rejected sent again
 from __future__ import annotations
 
 import asyncio
+import datetime
 import unittest
 from collections import Counter
-from typing import Unpack, override
+from typing import Any, Unpack, cast, override
+from unittest import mock
 
 import trevrpc
 from aioquic import tls
@@ -133,6 +135,33 @@ def _packet_types(datagram: bytes) -> set[int]:
     return types
 
 
+async def next_session(channel: trevrpc.Channel) -> tls.SessionTicket:
+    """Waits for the session ticket of `channel`'s connection, which follows the handshake."""
+    async with asyncio.timeout(WAIT):
+        return await channel.wait_for_session()
+
+
+def _resumed(channel: trevrpc.Channel) -> bool:
+    """Whether the current QUIC connection of `channel` resumed a session."""
+    transport = channel._connection
+    assert isinstance(transport, QuicTransport)
+    return transport._quic.tls.session_resumed
+
+
+def _ticket(server_name: str) -> tls.SessionTicket:
+    """A session ticket for `server_name`, which no server issued."""
+    now = datetime.datetime.now(datetime.UTC)
+    return tls.SessionTicket(
+        age_add=0,
+        cipher_suite=tls.CipherSuite.AES_128_GCM_SHA256,
+        not_valid_after=now + datetime.timedelta(days=1),
+        not_valid_before=now,
+        resumption_secret=bytes(32),
+        server_name=server_name,
+        ticket=b"ticket",
+    )
+
+
 def _varint(data: bytes, i: int) -> tuple[int, int]:
     if i >= len(data):
         return 0, len(data)
@@ -165,23 +194,13 @@ class EarlyDataTest(unittest.IsolatedAsyncioTestCase):
     async def session(self) -> tls.SessionTicket:
         """Connects once, and returns the session ticket the server sent for the next connection."""
         channel = self.channel(self.server.port)
-        received: asyncio.Future[tls.SessionTicket] = asyncio.get_running_loop().create_future()
-
-        def keep(ticket: tls.SessionTicket) -> None:
-            if not received.done():
-                received.set_result(ticket)
-
-        channel._keep_session_ticket = keep  # type: ignore[method-assign]
         self.assertEqual((await channel.unary(EARLY, s("prime"))).value, "prime")
-        # The ticket follows the handshake.
-        ticket = await asyncio.wait_for(received, WAIT)
+        ticket = await next_session(channel)
         await channel.close()
         return ticket
 
     def resumed(self, port: int, ticket: tls.SessionTicket) -> trevrpc.Channel:
-        channel = self.channel(port)
-        channel._session_ticket = ticket
-        return channel
+        return self.channel(port, session=ticket)
 
     def methods(self) -> Counter[str]:
         return Counter(call.method for call in self.server.calls)
@@ -297,3 +316,164 @@ class EarlyDataTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(transport.early)
         self.assertTrue(transport._handshake.done())
         self.assertEqual((await channel.unary(EARLY, s("x"))).value, "x")
+
+    async def test_the_session_is_the_newest_ticket_and_reading_it_keeps_it(self) -> None:
+        await self.start()
+        channel = self.channel(self.server.port, early_data=False)
+        self.assertIsNone(channel.session)
+        await channel.connect()
+        self.assertFalse(_resumed(channel))
+        # Tickets come without early data too, after the handshake.
+        ticket = await next_session(channel)
+        self.assertEqual(ticket.server_name, "localhost")
+        self.assertIs(channel.session, ticket)
+        self.assertIs(channel.session, ticket)
+
+    async def test_a_channel_given_a_session_resumes_it_without_early_data(self) -> None:
+        await self.start()
+        ticket = await self.session()
+        channel = self.channel(self.server.port, session=ticket, early_data=False)
+        # Until the first connection uses it, it is the session the channel would resume.
+        self.assertIs(channel.session, ticket)
+        await channel.connect()
+        transport = channel._connection
+        assert isinstance(transport, QuicTransport)
+        self.assertFalse(transport.early)
+        self.assertTrue(_resumed(channel))
+        self.assertEqual((await channel.unary(EARLY, s("x"))).value, "x")
+        # The connection used it, and the server's new tickets replace it.
+        self.assertIsNot(await next_session(channel), ticket)
+
+    async def test_a_channel_given_a_session_sends_early_data(self) -> None:
+        await self.start()
+        ticket = await self.session()
+        relay = await Relay.start(self.server.port)
+        self.addCleanup(relay.close)
+        channel = self.channel(relay.port, session=ticket)
+        before = len(self.server.calls)
+        call = asyncio.create_task(channel.unary(EARLY, s("early")))
+        # The call reaches the server while the relay holds back its handshake.
+        await asyncio.wait_for(relay.zero_rtt.wait(), WAIT)
+        await self.server.changed.wait_until(lambda: len(self.server.calls) > before)
+        self.assertFalse(call.done())
+        relay.release()
+        self.assertEqual((await asyncio.wait_for(call, WAIT)).value, "early")
+        self.assertTrue(_resumed(channel))
+
+
+class SessionOptionTest(unittest.TestCase):
+    def test_a_session_must_be_a_session_ticket(self) -> None:
+        for session in ("ticket", b"ticket", object()):
+            with self.assertRaises(trevrpc.TrevRpcError) as caught:
+                trevrpc.Channel("127.0.0.1:1", session=cast("Any", session))
+            self.assertEqual(caught.exception.code, trevrpc.Code.INVALID_ARGUMENT)
+            self.assertIn("session", str(caught.exception))
+
+    def test_a_session_must_be_for_the_channels_server_name(self) -> None:
+        with self.assertRaises(trevrpc.TrevRpcError) as caught:
+            trevrpc.Channel("127.0.0.1:1", session=_ticket("localhost"))
+        self.assertEqual(caught.exception.code, trevrpc.Code.INVALID_ARGUMENT)
+        self.assertIn("'localhost'", str(caught.exception))
+        with self.assertRaises(trevrpc.TrevRpcError):
+            trevrpc.Channel("127.0.0.1:1", server_name="example.com", session=_ticket("localhost"))
+
+    def test_the_channel_would_resume_the_session_it_was_given(self) -> None:
+        ticket = _ticket("localhost")
+        channel = trevrpc.Channel("127.0.0.1:1", server_name="localhost", session=ticket)
+        self.assertIs(channel.session, ticket)
+        self.assertIsNone(trevrpc.Channel("127.0.0.1:1", session=None).session)
+        self.assertIsNone(trevrpc.Channel("127.0.0.1:1").session)
+
+
+async def _waiting(task: asyncio.Task[Any]) -> None:
+    """Lets `task` run until it waits, and checks that it does."""
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert not task.done(), task
+
+
+class WaitForSessionTest(unittest.IsolatedAsyncioTestCase):
+    """`Channel.wait_for_session`, with session tickets kept and used up as a channel's QUIC
+    connections would, without a server."""
+
+    def channel(self, session: tls.SessionTicket | None = None) -> trevrpc.Channel:
+        return trevrpc.Channel("127.0.0.1:1", server_name="localhost", session=session)
+
+    async def dial(self, channel: trevrpc.Channel) -> None:
+        """Dials a QUIC connection, which uses the channel's session up."""
+        with mock.patch.object(QuicTransport, "connect", mock.AsyncMock()):
+            await channel._dial_quic("127.0.0.1", 1)
+
+    async def test_it_returns_a_session_the_channel_has_at_once(self) -> None:
+        given = _ticket("localhost")
+        self.assertIs(await self.channel(given).wait_for_session(), given)
+        channel = self.channel()
+        kept = _ticket("localhost")
+        channel._keep_session_ticket(kept)
+        self.assertIs(await channel.wait_for_session(), kept)
+        # Waiting does not use the session up.
+        self.assertIs(channel.session, kept)
+        self.assertIs(await channel.wait_for_session(), kept)
+
+    async def test_it_waits_for_a_ticket(self) -> None:
+        channel = self.channel()
+        waits = [asyncio.create_task(channel.wait_for_session()) for _ in range(2)]
+        for wait in waits:
+            await _waiting(wait)
+        ticket = _ticket("localhost")
+        channel._keep_session_ticket(ticket)
+        self.assertEqual([ticket, ticket], await asyncio.gather(*waits))
+
+    async def test_after_a_connection_used_the_session_it_waits_for_the_next(self) -> None:
+        given = _ticket("localhost")
+        channel = self.channel(given)
+        await self.dial(channel)
+        self.assertIsNone(channel.session)
+        wait = asyncio.create_task(channel.wait_for_session())
+        await _waiting(wait)
+        ticket = _ticket("localhost")
+        channel._keep_session_ticket(ticket)
+        self.assertIs(await wait, ticket)
+
+    async def test_a_ticket_used_up_before_the_wait_wakes_is_not_returned(self) -> None:
+        channel = self.channel()
+        wait = asyncio.create_task(channel.wait_for_session())
+        await _waiting(wait)
+        # A ticket arrives, and a new connection uses it before the wait runs.
+        channel._keep_session_ticket(_ticket("localhost"))
+        await self.dial(channel)
+        await _waiting(wait)
+        ticket = _ticket("localhost")
+        channel._keep_session_ticket(ticket)
+        self.assertIs(await wait, ticket)
+
+    async def test_a_closed_channel_raises_cancelled_instead_of_waiting(self) -> None:
+        channel = self.channel()
+        wait = asyncio.create_task(channel.wait_for_session())
+        await _waiting(wait)
+        await channel.close()
+        for waiting in (wait, channel.wait_for_session()):
+            with self.assertRaises(trevrpc.TrevRpcError) as caught:
+                await waiting
+            self.assertEqual(caught.exception.code, trevrpc.Code.CANCELLED)
+
+    async def test_a_closed_channel_still_returns_the_session_it_kept(self) -> None:
+        channel = self.channel()
+        ticket = _ticket("localhost")
+        channel._keep_session_ticket(ticket)
+        await channel.close()
+        self.assertIs(await channel.wait_for_session(), ticket)
+
+
+class WaitForSessionOutsideALoopTest(unittest.TestCase):
+    def test_a_channel_made_outside_a_running_loop_waits_in_one(self) -> None:
+        channel = trevrpc.Channel("127.0.0.1:1", server_name="localhost")
+        ticket = _ticket("localhost")
+
+        async def wait() -> tls.SessionTicket:
+            waiting = asyncio.create_task(channel.wait_for_session())
+            await _waiting(waiting)
+            channel._keep_session_ticket(ticket)
+            return await waiting
+
+        self.assertIs(asyncio.run(wait()), ticket)
