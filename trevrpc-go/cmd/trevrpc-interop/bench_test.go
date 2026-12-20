@@ -909,6 +909,8 @@ func TestBenchCommandLineErrors(t *testing.T) {
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--compression", "dictionary", "--dictionary", "d"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live", "--rate", "0"},
 		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "live-droppable", "--size", strconv.Itoa(liveMaxSize + 1)},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "first-call", "--transport", "tcp"},
+		{"bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem", "--scenario", "first-call-early", "--compression", "stream"},
 	} {
 		var stdout, stderr bytes.Buffer
 		if code := run(args, strings.NewReader(""), &stdout, &stderr); code != 2 {

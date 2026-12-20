@@ -14,7 +14,8 @@
 //!                                       paced|unreliable-paced|paced-bulk|paced-background|
 //!                                       burst-stream|validation-unary|validation-client-stream|
 //!                                       live|live-droppable|live-video|live-video-layers|
-//!                                       live-video-urgent
+//!                                       live-video-urgent|first-call|first-call-resumed|
+//!                                       first-call-early
 //!                            [--size 64] [--concurrency 1] [--connections 1]
 //!                            [--duration 5] [--warmup 1]
 //!                            [--messages 100] [--rate 100] [--pause 1] [--metadata-size 0]
@@ -41,6 +42,7 @@ mod live;
 mod proto;
 mod records;
 mod server;
+mod sessions;
 mod validation;
 #[cfg(test)]
 mod validation_tests;

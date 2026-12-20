@@ -63,6 +63,15 @@ func (c *connectionConfig) dial(ctx context.Context, options trevrpc.DialOptions
 // dialAddr is dial to addr, whose TLS sessions go to sessions, or to a cache
 // of the channel's own for nil.
 func (c *connectionConfig) dialAddr(ctx context.Context, addr string, options trevrpc.DialOptions, sessions tls.ClientSessionCache) (*trevrpc.Channel, error) {
+	roots, err := c.roots()
+	if err != nil {
+		return nil, err
+	}
+	return c.dialRoots(ctx, addr, options, roots, sessions)
+}
+
+// roots reads the trusted certificates of --ca.
+func (c *connectionConfig) roots() (*x509.CertPool, error) {
 	ca, err := os.ReadFile(c.caFile)
 	if err != nil {
 		return nil, fmt.Errorf("read CA: %w", err)
@@ -71,6 +80,12 @@ func (c *connectionConfig) dialAddr(ctx context.Context, addr string, options tr
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, fmt.Errorf("CA file %s contains no certificates", c.caFile)
 	}
+	return roots, nil
+}
+
+// dialRoots is dialAddr with the trusted certificates already read, so that
+// a dial the first-call scenarios time does not read and parse --ca.
+func (c *connectionConfig) dialRoots(ctx context.Context, addr string, options trevrpc.DialOptions, roots *x509.CertPool, sessions tls.ClientSessionCache) (*trevrpc.Channel, error) {
 	options.TLSConfig = &tls.Config{RootCAs: roots, ServerName: c.serverName, ClientSessionCache: sessions}
 	options.Transport = transportPolicies[c.transport]
 	options.TCPAddr = c.tcpAddr

@@ -26,6 +26,7 @@
     "live-video-urgent"
 ]).
 -define(VIDEO_SCENARIOS, ["live-video", "live-video-layers", "live-video-urgent"]).
+-define(FIRST_CALL_SCENARIOS, ["first-call", "first-call-resumed", "first-call-early"]).
 -define(CONCURRENCY, 2).
 -define(RATE, 200).
 -define(DURATION, 0.5).
@@ -60,6 +61,10 @@ bench_test_() ->
                     {timeout, 60, fun() -> bidi_counts(Env) end}},
                 {"the video scenarios report the latency of the keyframes in the window",
                     {timeout, 60, fun() -> video_keyframes(Env) end}},
+                {"the first-call scenarios dial a new channel for every operation",
+                    {timeout, 60, fun() -> first_calls(Env) end}},
+                {"the first-call scenarios take native QUIC without compression and one connection only",
+                    fun() -> first_call_refusals(Env) end},
                 {"the slow count and the timeline are absent unless asked for",
                     {timeout, 60, fun() -> extras_off(Env) end}},
                 {"slow counts the operations and messages over the limit",
@@ -301,6 +306,64 @@ video_keyframes(#{flags := Flags}) ->
             ?assert(maps:get(p50, Latency) > 0)
         end
      || Transport <- ["quic", "tcp"], Scenario <- ?VIDEO_SCENARIOS
+    ].
+
+%% Every operation of the first-call scenarios is a new channel with one
+%% connection and one call, so msgs is ops and there are no wire bytes. The
+%% resumed ones resume the session of the worker's previous channel, and only
+%% first-call-early reports the calls that ran from early data: some of them
+%% at least, since the channel sends the call at once while it dials. Each
+%% worker has its own chain of sessions, and a worker whose connection got no
+%% new ticket would fail.
+first_calls(#{flags := Flags}) ->
+    [
+        begin
+            Result = measured(Flags#{
+                "transport" => "quic",
+                "scenario" => Scenario,
+                "size" => "100",
+                "metadata-size" => "10"
+            }),
+            #{ops := Ops, msgs := Messages, errors := Errors} = Result,
+            ?assert(Ops > 0),
+            ?assertEqual(Ops, Messages),
+            ?assertEqual(0, Errors),
+            ?assertEqual(1, maps:get(connections, Result)),
+            ?assertEqual(?CONCURRENCY, maps:get(concurrency, Result)),
+            ?assertNot(is_map_key(wire_bytes_per_msg, Result)),
+            ?assert(maps:get(p50, maps:get(latency_us, Result)) > 0),
+            case Scenario of
+                "first-call-early" ->
+                    %% A call the client sends only once the handshake
+                    %% completed, as on a busy machine, does not go early;
+                    %% trevrpc_early_data_tests sends a new channel's call
+                    %% with a handed-over session through a relay, where
+                    %% it must.
+                    #{early_ops := Early} = Result,
+                    ?assert(Early >= 0),
+                    ?assert(Early =< Ops);
+                _ ->
+                    ?assertNot(is_map_key(early_ops, Result))
+            end
+        end
+     || Scenario <- ?FIRST_CALL_SCENARIOS
+    ].
+
+first_call_refusals(#{flags := Flags}) ->
+    [
+        begin
+            Refused = fun(Extra) ->
+                ?assertThrow(
+                    {usage, _},
+                    trevrpc_interop_bench:bench(maps:merge(Flags#{"scenario" => Scenario}, Extra))
+                )
+            end,
+            Refused(#{"transport" => "tcp"}),
+            Refused(#{"transport" => "quic", "compression" => "stream"}),
+            Refused(#{"transport" => "quic", "compression" => "dictionary", "dictionary" => "d"}),
+            Refused(#{"transport" => "quic", "connections" => "2"})
+        end
+     || Scenario <- ?FIRST_CALL_SCENARIOS
     ].
 
 options(#{flags := Flags}) ->
@@ -756,6 +819,28 @@ operations_that_finish_inside_the_window_count_test() ->
     %% The first three finish in the first 100 ms bucket and the fourth in
     %% the second; the last ends after the window.
     ?assertEqual(#{0 => 4, 1 => 2}, Tally#tally.timeline).
+
+%% An operation that ends the part it measures before it returns, as the
+%% first-call ones do, counts at that time, and its latency runs to it. Each
+%% of these takes 20 ms to its end and 10 ms after it, and the second ran from
+%% early data. In the window [50, 100) ms they begin at 0, 30, 60 and 90 ms,
+%% and end at 20, 50, 80 and 110 ms: the first in the warmup, though it
+%% returns at 30 ms, and the last after the window.
+operations_that_end_before_they_return_are_measured_to_their_end_test() ->
+    put(ended, [0, 1, 0]),
+    Operation = fun(State) ->
+        Early = hd(get(ended)),
+        put(ended, tl(get(ended)) ++ [0]),
+        advance(20 * ?MS),
+        At = get(fake_now),
+        advance(10 * ?MS),
+        {ended, At, Early, {ok, 1, 0, [], State}}
+    end,
+    Window = window(50, 100),
+    Tally = loop(Operation, Window),
+    ?assertEqual([20 * ?MS, 20 * ?MS], lists:reverse(Tally#tally.latencies)),
+    ?assertEqual(1, Tally#tally.early),
+    ?assertEqual(2, Tally#tally.messages).
 
 %% Each operation moves 100 messages over a second, more than the window
 %% [255, 555) ms holds, so none finishes inside it, but the 30 messages that

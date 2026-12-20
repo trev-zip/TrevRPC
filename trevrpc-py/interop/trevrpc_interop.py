@@ -22,7 +22,6 @@ from pathlib import Path
 
 import trevrpc
 import trevrpc_bench
-from aioquic import tls
 from gen.buf.validate.validate_pb import Violations
 from gen.compressed_pb import PlainMessage
 from gen.compressed_trevrpc import CompressedEchoClient, RefusingEchoClient
@@ -41,6 +40,7 @@ from gen.unreliable_trevrpc import DroppableEchoClient, UnreliableEchoClient
 from gen.validated_pb import ValidatedRequest
 from gen.validated_trevrpc import ValidatedEchoClient
 from trevrpc import Code, ResponseStream, TrevRpcError, before_group
+from trevrpc_bench import EARLY_DATA, SESSION_TICKET_TIMEOUT, SessionStore
 
 # The message types the interop dictionary compresses.
 INTEROP_MESSAGE_TYPES = ("trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.EchoResponse")
@@ -48,11 +48,6 @@ INTEROP_MESSAGE_TYPES = ("trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.E
 STREAM_COMPRESSED_RECEIVED = "interop-stream-compressed-received"
 FIELD_COMPRESSED_RECEIVED = "interop-field-compressed-received"
 PLAIN_COMPRESSED_RECEIVED = "interop-plain-compressed-received"
-EARLY_DATA = "interop-early-data"
-
-SESSION_TICKET_TIMEOUT = 5.0
-"""How long the early-data scenario waits for the session ticket of its first connection, which
-arrives after the handshake, in seconds."""
 
 
 @dataclass(frozen=True)
@@ -758,29 +753,6 @@ async def editions(clients: Clients) -> None:
     expect([], points(response), "empty request: points")
 
 
-class SessionStore:
-    """The session ticket a channel's QUIC connection got, for the next channel to resume. A
-    channel keeps its newest ticket itself, privately, and the runtime has no store to share
-    between channels, so this takes it from the channel the way tests/test_early_data.py does."""
-
-    def __init__(self) -> None:
-        self.ticket: tls.SessionTicket | None = None
-        self.received = asyncio.Event()
-
-    def keep_from(self, channel: trevrpc.Channel) -> None:
-        """Makes `channel` hand every session ticket it gets to this store."""
-
-        def keep(ticket: tls.SessionTicket) -> None:
-            self.ticket = ticket
-            self.received.set()
-
-        channel._keep_session_ticket = keep  # type: ignore[method-assign]  # pyrefly: ignore
-
-    def resume(self, channel: trevrpc.Channel) -> None:
-        """Makes `channel`'s first QUIC connection resume the stored session."""
-        channel._session_ticket = self.ticket
-
-
 async def call_early_data(client: EarlyDataEchoClient, message: str, early: str) -> None:
     """Calls EarlyDataEcho.Unary and expects its echo and the trailing metadata
     `{interop-early-data: early}`."""
@@ -810,8 +782,7 @@ async def early_data(clients: Clients) -> None:
             store.keep_from(channel)
             await call_early_data(EarlyDataEchoClient(channel), "prime", "0")
             try:
-                async with asyncio.timeout(SESSION_TICKET_TIMEOUT):
-                    await store.received.wait()
+                await store.wait_for_ticket(SESSION_TICKET_TIMEOUT)
             except TimeoutError:
                 raise ScenarioError(
                     f"no session ticket within {SESSION_TICKET_TIMEOUT:g}s"

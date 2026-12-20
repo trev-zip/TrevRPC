@@ -104,6 +104,21 @@ CLIENT_VALIDATION_CLIENTS = (
 # other client it would be the stream mode again.
 FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang")
 
+# The scenarios that open a new connection for every call (see README.md's First calls), and the
+# clients that run them: the TrevRPC clients that send 0-RTT early data, and the Go and Rust
+# baselines, whose TLS libraries send none, so that they do not run first-call-early (see run.runs).
+FIRST_CALL_SCENARIOS = ("first-call", "first-call-resumed", "first-call-early")
+FIRST_CALL_CLIENTS = (
+    "go",
+    "rust",
+    "erlang",
+    "python",
+    "grpc-go",
+    "connect-go",
+    "grpc-rust",
+    "connect-rust",
+)
+
 
 def runs(cell: Cell) -> bool:
     """Whether a client runs a cell, as it does every cell it does not refuse."""
@@ -114,8 +129,9 @@ def refused(cell: Cell) -> bool:
     """The cells a client refuses, which no table runs: only the clients of
     CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
     BASELINE_CLIENTS, each compressing only with its modes, only the clients of
-    FIELD_COMPRESSION_CLIENTS run stream-zstd, and the Android client runs only ANDROID_SCENARIOS,
-    over one connection, with the repeat payload and without compression (see README.md)."""
+    FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of FIRST_CALL_CLIENTS run the first-call
+    scenarios, and the Android client runs only ANDROID_SCENARIOS, over one connection, with the
+    repeat payload and without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
         return True
     if baseline(cell.client) is not None and (
@@ -124,6 +140,8 @@ def refused(cell: Cell) -> bool:
     ):
         return True
     if cell.compression == "stream-zstd" and cell.client not in FIELD_COMPRESSION_CLIENTS:
+        return True
+    if cell.scenario in FIRST_CALL_SCENARIOS and cell.client not in FIRST_CALL_CLIENTS:
         return True
     if cell.client == "android":
         return (
@@ -290,6 +308,12 @@ def own_server_go_or_trevrpc(cell: Cell) -> bool:
     return own_server(cell) and go_or_trevrpc(cell)
 
 
+def first_call(cell: Cell) -> bool:
+    """Each runtime's client against its own server, over QUIC, next to the Go and Rust baselines;
+    the clients that run the first-call scenarios are tables.FIRST_CALL_CLIENTS (see `refused`)."""
+    return own_server(cell)
+
+
 def browser_compression(cell: Cell) -> bool:
     """Chromium's TrevRPC lanes, and for reference the native TrevRPC clients over QUIC against
     their own server: bidi at every size over WebTransport and QUIC, the rest at 1 KiB."""
@@ -394,6 +418,11 @@ ACCESS = [
 # queue, and 100 down 2.4 s. Paced messages would arrive right at their 500 ms deadline,
 # and bidi round trips run as unary calls do, so neither runs.
 COVERAGE = "delay 233ms up rate 38kbit limit 30 down rate 500kbit limit 100"
+
+# The links of the first-call table: a 20 ms round trip, as in the lossy table, and 100 ms, as
+# between continents, without loss or a rate, so that what the table shows is the round trips each
+# protocol's handshakes take before the response.
+FIRST_CALL_LINKS = ["delay 10ms", "delay 50ms"]
 
 # The link of the priority table: a 20 ms round trip at 50 Mbit/s each way, each direction behind
 # a queue of 100 packets (24 ms), short enough that a bulk call keeps a sender's queue full rather
@@ -569,6 +598,17 @@ TABLES: dict[str, Table] = {
             "netem": ["delay 10ms", *GILBERT_ELLIOTT],
         },
         video,
+    ),
+    "first-call": Table(
+        "First calls on a new connection",
+        {
+            "scenarios": list(FIRST_CALL_SCENARIOS),
+            "sizes": [64],
+            "concurrency": [1],
+            "netem": FIRST_CALL_LINKS,
+            **IMPAIRED_WINDOW,
+        },
+        first_call,
     ),
     "datagrams": Table(
         "Datagram messages",

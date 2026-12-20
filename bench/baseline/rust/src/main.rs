@@ -10,6 +10,7 @@ mod flags;
 mod payload;
 mod proto;
 mod server;
+mod sessions;
 mod wire;
 
 use std::process::ExitCode;

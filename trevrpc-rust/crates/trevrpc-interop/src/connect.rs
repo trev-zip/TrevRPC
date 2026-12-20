@@ -67,7 +67,18 @@ pub async fn channel_with(
                 .map_err(|_| format!("invalid --min-quic-connections {connections:?}"))?,
         );
     }
-    let config = configure(config);
+    // Boxed, so that the futures of the scenarios that connect do not hold its state twice.
+    Box::pin(quic_channel(addr, server_name, tls, configure(config))).await
+}
+
+/// Connects a channel to `addr` as `config` says, over a QUIC endpoint of its own that uses `tls`,
+/// and returns it with its endpoint.
+pub async fn quic_channel(
+    addr: SocketAddr,
+    server_name: &str,
+    tls: quinn::rustls::ClientConfig,
+    config: ChannelConfig,
+) -> Result<(Channel, quinn::Endpoint), BoxError> {
     let endpoint = client_endpoint(addr, &config, tls)?;
     let channel = Channel::connect_with_config(endpoint.clone(), addr, server_name, config)
         .await

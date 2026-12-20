@@ -127,7 +127,12 @@ pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, Bo
     let editions = EditionsEchoClient::new(channel.clone());
     passed &= report("editions", editions::scenario(&editions), selected).await;
     let early = EarlyDataEchoClient::new(channel.clone());
-    passed &= report("early-data", early_data::scenario(flags, &early), selected).await;
+    passed &= report(
+        "early-data",
+        Box::pin(early_data::scenario(flags, &early)),
+        selected,
+    )
+    .await;
 
     channel.close();
     endpoint.wait_idle().await;

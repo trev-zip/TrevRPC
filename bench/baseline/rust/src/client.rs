@@ -15,6 +15,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tonic::codec::CompressionEncoding;
@@ -26,6 +27,7 @@ use crate::bench::{Config, Moments};
 use crate::payload::Payload;
 use crate::proto::{connect, grpc};
 use crate::server::every_message;
+use crate::sessions::SignalledTickets;
 use crate::wire::{CountingStream, WireCounter};
 
 /// How long connecting, the TCP and TLS handshakes and HTTP/2's preface, may take.
@@ -61,14 +63,66 @@ pub enum Client {
 pub async fn dial(config: &Config) -> Result<(Client, Arc<WireCounter>), BoxError> {
     let ca = std::fs::read(&config.ca)?;
     let counter = Arc::new(WireCounter::default());
+    let client = dial_with(config, &ca, Arc::clone(&counter), None).await?;
+    Ok((client, counter))
+}
+
+/// Connects over `config.transport`, with tonic's own TLS for gRPC, or with `tls` over our
+/// connector for either.
+async fn dial_with(
+    config: &Config,
+    ca: &[u8],
+    counter: Arc<WireCounter>,
+    tls: Option<Arc<rustls::ClientConfig>>,
+) -> Result<Client, BoxError> {
     // gRPC metadata values must be printable ASCII, so the pad is made of 'x'.
     let pad = (config.metadata_size > 0).then(|| "x".repeat(config.metadata_size));
-    let client = if config.transport == "connect" {
-        dial_connect(config, &ca, Arc::clone(&counter), pad).await?
+    if config.transport == "connect" {
+        let tls = match tls {
+            Some(tls) => tls,
+            None => Arc::new(tls_config(ca)?),
+        };
+        dial_connect(config, tls, counter, pad).await
     } else {
-        dial_grpc(config, &ca, Arc::clone(&counter), pad).await?
-    };
-    Ok((client, counter))
+        dial_grpc(config, ca, counter, pad, tls).await
+    }
+}
+
+/// Dials a new connection for every operation of the first-call scenarios, which measure what the
+/// first call on a connection costs (see "First calls" in `bench/README.md`).
+///
+/// Both transports run over our TLS connector, whose session store the run controls: rustls'
+/// default store lives in the `ClientConfig`, which tonic builds itself and every clone of ours
+/// shares. The base configuration resumes nothing; an operation that resumes takes a copy with the
+/// worker's store.
+pub struct Redialer {
+    config: Config,
+    ca: Vec<u8>,
+    tls: rustls::ClientConfig,
+}
+
+impl Redialer {
+    pub fn new(config: &Config) -> Result<Self, BoxError> {
+        let ca = std::fs::read(&config.ca)?;
+        let mut tls = tls_config(&ca)?;
+        tls.resumption = rustls::client::Resumption::disabled();
+        Ok(Self {
+            config: config.clone(),
+            ca,
+            tls,
+        })
+    }
+
+    /// Connects over a new TCP connection with a TLS handshake that resumes the sessions of
+    /// `tickets`, or nothing without it.
+    pub async fn dial(&self, tickets: Option<&Arc<SignalledTickets>>) -> Result<Client, BoxError> {
+        let mut tls = self.tls.clone();
+        if let Some(tickets) = tickets {
+            tls.resumption = tickets.resumption();
+        }
+        let counter = Arc::new(WireCounter::default());
+        dial_with(&self.config, &self.ca, counter, Some(Arc::new(tls))).await
+    }
 }
 
 fn could_not_connect(addr: &str, err: &(dyn std::error::Error + 'static)) -> BoxError {
@@ -83,26 +137,34 @@ async fn dial_grpc(
     ca: &[u8],
     counter: Arc<WireCounter>,
     pad: Option<String>,
+    tls: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<Client, BoxError> {
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(ca))
-        .domain_name(config.server_name.clone());
-    let endpoint = Endpoint::from_shared(format!("https://{}", config.addr))?
-        .connect_timeout(CONNECT_TIMEOUT)
-        .tls_config(tls)?;
-    let addr = config.addr.clone();
-    let connector = tower::service_fn(move |_| {
-        let (addr, counter) = (addr.clone(), Arc::clone(&counter));
-        async move {
-            CountingStream::connect(&addr, counter)
-                .await
-                .map(TokioIo::new)
-        }
-    });
-    let channel = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect_with_connector(connector))
-        .await
-        .map_err(|err| could_not_connect(&config.addr, &err))?
-        .map_err(|err| could_not_connect(&config.addr, &err))?;
+    let channel = if let Some(tls) = tls {
+        // Our connector makes the TLS connection, so tonic's endpoint is plain.
+        let endpoint = Endpoint::from_shared(format!("http://{}", config.addr))?
+            .connect_timeout(CONNECT_TIMEOUT);
+        let connector = tls_connector(config, counter, tls)?;
+        tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect_with_connector(connector)).await
+    } else {
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(ca))
+            .domain_name(config.server_name.clone());
+        let endpoint = Endpoint::from_shared(format!("https://{}", config.addr))?
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tls_config(tls)?;
+        let addr = config.addr.clone();
+        let connector = tower::service_fn(move |_| {
+            let (addr, counter) = (addr.clone(), Arc::clone(&counter));
+            async move {
+                CountingStream::connect(&addr, counter)
+                    .await
+                    .map(TokioIo::new)
+            }
+        });
+        tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect_with_connector(connector)).await
+    }
+    .map_err(|err| could_not_connect(&config.addr, &err))?
+    .map_err(|err| could_not_connect(&config.addr, &err))?;
     let mut client = grpc::echo_client::EchoClient::new(channel);
     if let Some(encoding) = grpc_encoding(&config.compression) {
         client = client.send_compressed(encoding).accept_compressed(encoding);
@@ -130,38 +192,11 @@ fn grpc_encoding(compression: &str) -> Option<CompressionEncoding> {
 /// connector does, over the counting TCP connection.
 async fn dial_connect(
     config: &Config,
-    ca: &[u8],
+    tls: Arc<rustls::ClientConfig>,
     counter: Arc<WireCounter>,
     pad: Option<String>,
 ) -> Result<Client, BoxError> {
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(ca) {
-        roots.add(cert?)?;
-    }
-    let mut tls = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h2".to_vec()];
-    let tls = TlsConnector::from(Arc::new(tls));
-    let server_name = ServerName::try_from(config.server_name.clone())?;
-    let addr = config.addr.clone();
-    let connector = tower::service_fn(move |_| {
-        let (addr, counter, tls, server_name) = (
-            addr.clone(),
-            Arc::clone(&counter),
-            tls.clone(),
-            server_name.clone(),
-        );
-        async move {
-            let tcp = CountingStream::connect(&addr, counter).await?;
-            let stream = tls.connect(server_name, tcp).await?;
-            if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                return Err(std::io::Error::other("the server did not negotiate h2"));
-            }
-            Ok(TokioIo::new(stream))
-        }
-    });
+    let connector = tls_connector(config, counter, tls)?;
     let uri: http::Uri = format!("https://{}", config.addr).parse()?;
     let connection = Http2Connection::builder()
         .establishment_timeout(CONNECT_TIMEOUT)
@@ -196,6 +231,59 @@ async fn dial_connect(
         connection,
         client_config,
     )))
+}
+
+/// rustls' defaults with the roots of the PEM `ca`, and ALPN `h2`, as connect-rust's own TLS
+/// connector sets them.
+fn tls_config(ca: &[u8]) -> Result<rustls::ClientConfig, BoxError> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(ca) {
+        roots.add(cert?)?;
+    }
+    let mut tls = rustls::ClientConfig::builder_with_provider(crate::crypto_provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(tls)
+}
+
+/// A connector that makes a TCP connection to `config.addr`, counting its bytes into `counter`,
+/// and a TLS connection over it with `tls`, which must have negotiated ALPN `h2`.
+fn tls_connector(
+    config: &Config,
+    counter: Arc<WireCounter>,
+    tls: Arc<rustls::ClientConfig>,
+) -> Result<
+    impl tower::Service<
+        http::Uri,
+        Response = TokioIo<TlsStream<CountingStream>>,
+        Error = std::io::Error,
+        Future: Send,
+    > + Clone
+    + Send
+    + 'static,
+    BoxError,
+> {
+    let tls = TlsConnector::from(tls);
+    let server_name = ServerName::try_from(config.server_name.clone())?;
+    let addr = config.addr.clone();
+    Ok(tower::service_fn(move |_: http::Uri| {
+        let (addr, counter, tls, server_name) = (
+            addr.clone(),
+            Arc::clone(&counter),
+            tls.clone(),
+            server_name.clone(),
+        );
+        async move {
+            let tcp = CountingStream::connect(&addr, counter).await?;
+            let stream = tls.connect(server_name, tcp).await?;
+            if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(std::io::Error::other("the server did not negotiate h2"));
+            }
+            Ok(TokioIo::new(stream))
+        }
+    }))
 }
 
 /// A response's message length and index.

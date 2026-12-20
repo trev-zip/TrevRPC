@@ -59,6 +59,7 @@ from harness import (
     server_details,
     stop_server,
 )
+from relay import EarlyDataRelay
 
 SCENARIOS = (
     "unary",
@@ -79,6 +80,9 @@ SCENARIOS = (
     "live-video",
     "live-video-layers",
     "live-video-urgent",
+    "first-call",
+    "first-call-resumed",
+    "first-call-early",
 )
 # The scenarios that send at a fixed rate per worker, once per rate in --rates.
 PACED_SCENARIOS = ("paced", "unreliable-paced", "paced-bulk", "paced-background")
@@ -106,6 +110,21 @@ BULK_WORKERS = 63
 # The scenarios that call ValidationBench, once per rule set in --validations. Only the TrevRPC
 # clients run them, natively and in the browser.
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
+# The scenarios that open a new connection for every call and time its handshakes (see README.md's
+# First calls). They run over native QUIC and the baselines' transports, with one channel per worker
+# since each call dials its own, and report no wire_bytes_per_msg. The clients of
+# tables.FIRST_CALL_CLIENTS run them.
+FIRST_CALL_SCENARIOS = tables.FIRST_CALL_SCENARIOS
+# The scenarios the matrix runs without --scenarios: all but the first-call ones, which open a
+# connection for every call and only show something over an emulated link, where the first-call
+# table runs them.
+DEFAULT_SCENARIOS = tuple(
+    scenario for scenario in SCENARIOS if scenario not in tables.FIRST_CALL_SCENARIOS
+)
+# The first-call scenarios that send their call as 0-RTT early data. Their clients report early_ops,
+# how many calls the server ran from it, which the summary shows as early%; the baselines' TLS
+# libraries send none, so they do not run them.
+EARLY_DATA_SCENARIOS = ("first-call-early",)
 # The rules of the validation scenarios' request types: none, standard rules, standard and CEL.
 VALIDATIONS = ("none", "standard", "cel")
 # Whether the client checks the validation scenarios' requests against their rules before sending
@@ -189,7 +208,7 @@ UNCONNECTED = "could not connect"
 COLUMNS = (
     "scenario", "size", "md", "conc", "conns", "rate", "rules", "transport", "compression",
     "client", "server", "ops/s", "msgs/s", "MB/s", "p50us", "p99us", "key_p99us", "key_lost%",
-    "wire_B/msg", "lost%", "late%", "recov_ms", "spread%",
+    "wire_B/msg", "lost%", "late%", "early%", "recov_ms", "spread%",
 )  # fmt: skip
 # Over an emulated link, an operation, or a paced message, is late when it takes longer than this
 # many round trips of the link. Only the scenarios whose operation is one round trip count late
@@ -262,7 +281,12 @@ class Matrix:
             for workers in self.concurrency
             if workers <= BULK_WORKERS or scenario not in BULK_SCENARIOS
             for conns in self.connections
-            if conns == 1 or (transport in NATIVE_TRANSPORTS and conns <= workers)
+            if conns == 1
+            or (
+                transport in NATIVE_TRANSPORTS
+                and conns <= workers
+                and scenario not in FIRST_CALL_SCENARIOS
+            )
             for rate in (self.rates if scenario in RATED_SCENARIOS else (None,))
             for validation in (self.validations if scenario in VALIDATION_SCENARIOS else (None,))
             for client_validation in (
@@ -337,6 +361,17 @@ class Result:
     # video scenarios.
     keyframes: float | None = None
     keyframes_lost: float | None = None
+    # How many of the operations the server ran from 0-RTT early data, for the scenarios of
+    # EARLY_DATA_SCENARIOS.
+    early_ops: float | None = None
+
+    @property
+    def early_percent(self) -> float | None:
+        """The share of the operations whose call ran from early data, for the scenarios of
+        EARLY_DATA_SCENARIOS that completed an operation."""
+        if self.early_ops is None or self.ops <= 0:
+            return None
+        return self.early_ops / self.ops * 100
 
     @property
     def keyframe_lost_percent(self) -> float | None:
@@ -388,6 +423,7 @@ class Result:
             "-" if self.wire_bytes_per_msg is None else str(math.floor(self.wire_bytes_per_msg)),
             hundredths(lost),
             "-" if late is None else hundredths(late),
+            "-" if self.early_percent is None else hundredths(self.early_percent),
             "-" if self.recovery_ms is None else str(math.floor(self.recovery_ms)),
             "-" if spread is None else hundredths(spread),
         ]
@@ -480,6 +516,16 @@ def parse_result(
     scenario = text_field(record, "scenario")
     if scenario in BULK_SCENARIOS and number_field(record, "bulk_msgs", 0) <= 0:
         raise ValueError("the bulk call received no response")
+    # An early-data result counts the calls that ran from early data, of which it had some when it
+    # completed any: without one, the run measured first-call-resumed. A client on a busy machine
+    # can lose the race to its handshake, which --early-hold takes away.
+    early_ops: float | None = None
+    if scenario in EARLY_DATA_SCENARIOS:
+        early_ops, ops = number_field(record, "early_ops"), number_field(record, "ops", 0)
+        if not 0 <= early_ops <= ops:
+            raise ValueError(f"{early_ops:g} of {ops:g} operations ran from early data")
+        if ops > 0 and early_ops == 0:
+            raise ValueError("no call ran from early data")
     latency = record.get("latency_us")
     if "latency_us" not in record and record.get("ops") == 0:
         percentiles = None
@@ -537,6 +583,7 @@ def parse_result(
         keyframe_p99_us=None if keyframes is None else number_field(keyframes, "p99"),
         keyframes=None if keyframe_counts is None else keyframe_counts[0],
         keyframes_lost=None if keyframe_counts is None else keyframe_counts[1],
+        early_ops=early_ops,
     )
 
 
@@ -654,8 +701,10 @@ def runs(compression: str, transport: str, scenario: str) -> bool:
         return False
     if transport in BASELINE_TRANSPORTS and (
         scenario.startswith("unreliable-")
-        or scenario in (*PACED_SCENARIOS, *BURST_SCENARIOS, *LIVE_SCENARIOS)
+        or scenario in (*PACED_SCENARIOS, *BURST_SCENARIOS, *LIVE_SCENARIOS, *EARLY_DATA_SCENARIOS)
     ):
+        return False
+    if scenario in FIRST_CALL_SCENARIOS and transport not in ("quic", *BASELINE_TRANSPORTS):
         return False
     if scenario in VALIDATION_SCENARIOS and transport not in (
         *NATIVE_TRANSPORTS,
@@ -743,6 +792,9 @@ class Runner:
     # The environment each client runs with on top of the runner's, by name: the Android
     # client's emulator's.
     client_env: dict[str, dict[str, str]]
+    # With --early-hold, the address of the relay in front of the server's native QUIC port, which
+    # the native clients' early-data cells dial instead.
+    early_addr: str | None
 
     def __init__(
         self,
@@ -761,6 +813,7 @@ class Runner:
         self.round_trip = round_trip
         self.tags = tags or {}
         self.client_env = {}
+        self.early_addr = None
 
     def run_matrix(
         self,
@@ -795,6 +848,13 @@ class Runner:
             if cell.connections != 1:
                 mode += ["--connections", str(cell.connections)]
             mode += link_flags(netem, cell.scenario, self.round_trip)
+            cell_flags = flags
+            if (
+                self.early_addr is not None
+                and transport == "quic"
+                and cell.scenario in EARLY_DATA_SCENARIOS
+            ):
+                cell_flags = relayed(flags, self.early_addr)
             suffix = "" if cell.compression == "none" else f"-{cell.compression}"
             rate = "" if cell.rate is None else f"-r{cell.rate}"
             validation = "" if cell.validation is None else f"-{cell.validation}"
@@ -812,7 +872,7 @@ class Runner:
                 server,
                 netem,
                 [
-                    *command, "bench", *flags, "--transport", transport,
+                    *command, "bench", *cell_flags, "--transport", transport,
                     "--scenario", cell.scenario, "--size", str(cell.size),
                     "--metadata-size", str(cell.metadata_size),
                     "--concurrency", str(cell.concurrency),
@@ -955,6 +1015,12 @@ def link_flags(profile: str | None, scenario: str, round_trip: float | None = No
     if profile is not None and netem.parse(profile).interrupted:
         flags += ["--timeline-ms", str(TIMELINE_MS)]
     return flags
+
+
+def relayed(flags: list[str], address: str) -> list[str]:
+    """A client's flags with `--addr` pointing at `address`, the early-data relay's."""
+    index = flags.index("--addr") + 1
+    return [*flags[:index], address, *flags[index + 1 :]]
 
 
 def native_transports(server: Server, client: str, tls: list[str]) -> list[tuple[str, list[str]]]:
@@ -1188,7 +1254,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "scenarios whose operation is one round trip count operations that take longer than "
         "twice it as late, as over an emulated link",
     )
-    _ = parser.add_argument("--scenarios", type=comma_list, default=list(SCENARIOS))
+    _ = parser.add_argument("--scenarios", type=comma_list, default=list(DEFAULT_SCENARIOS))
     _ = parser.add_argument("--sizes", type=int_list, default=[64])
     _ = parser.add_argument("--metadata-sizes", type=int_list, default=[0])
     _ = parser.add_argument(
@@ -1225,6 +1291,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=1.0,
         metavar="SECONDS",
         help="seconds each burst-stream worker leaves its stream idle between bursts",
+    )
+    _ = parser.add_argument(
+        "--early-hold",
+        type=seconds,
+        default=0.0,
+        metavar="SECONDS",
+        help="run the native clients' first-call-early cells through a relay that holds back the "
+        "server's datagrams to each new connection for SECONDS, so that every call goes early "
+        "however busy the machine is; for checks, not measurements; 0 (the default) dials the "
+        "server directly, as does --remote, which starts no server to relay to",
     )
     _ = parser.add_argument(
         "--validations",
@@ -1343,7 +1419,7 @@ def check_remote(parser: argparse.ArgumentParser, args: argparse.Namespace) -> N
         parser.error(f"--remote runs no dictionary modes: {', '.join(sorted(dictionary))}")
     # The default scenarios include the live ones, which a remote run leaves out; naming them is
     # an error.
-    if args.scenarios == list(SCENARIOS):
+    if args.scenarios == list(DEFAULT_SCENARIOS):
         args.scenarios = [scenario for scenario in args.scenarios if scenario not in LIVE_SCENARIOS]
     elif live := set(args.scenarios) & set(LIVE_SCENARIOS):
         parser.error(
@@ -1484,7 +1560,11 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
         for spec in servers:
             server = Server(spec.name, spec.command, certificate, out, server_arguments)
             runner.server = server
+            relay = None
             try:
+                if args.early_hold > 0:
+                    relay = EarlyDataRelay(("127.0.0.1", server.port("native")), args.early_hold)
+                    runner.early_addr = f"127.0.0.1:{relay.port}"
                 if link is not None:
                     link.serve(server.ports.values())
                 for profile in profiles:
@@ -1513,6 +1593,9 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
                                 profile,
                             )
             finally:
+                runner.early_addr = None
+                if relay is not None:
+                    relay.stop()
                 runner.stop(server)
 
         for spec in baselines:

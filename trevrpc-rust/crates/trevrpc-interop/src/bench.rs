@@ -5,7 +5,10 @@
 //! the window, whenever it started; the messages of one that succeeds count when they moved inside
 //! it, whenever it finished. The client prints one JSON line with the throughput and latency
 //! percentiles. The live scenarios keep one call per worker for the whole run and measure the
-//! staleness of its newest frame instead; see `live`.
+//! staleness of its newest frame instead; see `live`. The first-call scenarios dial a new
+//! connection for every operation instead; see `first_call`.
+
+mod first_call;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -98,6 +101,13 @@ enum Scenario {
     LiveVideoLayers,
     /// `LiveVideoLayers`, with the keyframes at urgency 0.
     LiveVideoUrgent,
+    /// One `Echo.Unary` call on a new connection that resumes nothing, whose latency counts the
+    /// dial.
+    FirstCall,
+    /// `FirstCall` on a connection that resumes the TLS session of the worker's previous one.
+    FirstCallResumed,
+    /// `FirstCallResumed` with early data on, calling `EarlyDataEcho.Unary`.
+    FirstCallEarly,
 }
 
 impl Scenario {
@@ -121,6 +131,9 @@ impl Scenario {
             "live-video" => Ok(Self::LiveVideo),
             "live-video-layers" => Ok(Self::LiveVideoLayers),
             "live-video-urgent" => Ok(Self::LiveVideoUrgent),
+            "first-call" => Ok(Self::FirstCall),
+            "first-call-resumed" => Ok(Self::FirstCallResumed),
+            "first-call-early" => Ok(Self::FirstCallEarly),
             other => Err(format!("unknown --scenario {other:?}").into()),
         }
     }
@@ -145,6 +158,9 @@ impl Scenario {
             Self::LiveVideo => "live-video",
             Self::LiveVideoLayers => "live-video-layers",
             Self::LiveVideoUrgent => "live-video-urgent",
+            Self::FirstCall => "first-call",
+            Self::FirstCallResumed => "first-call-resumed",
+            Self::FirstCallEarly => "first-call-early",
         }
     }
 
@@ -205,6 +221,19 @@ impl Scenario {
     /// Whether the scenario calls `LiveBench.DroppableFrames` rather than `Frames`.
     const fn droppable(self) -> bool {
         matches!(self, Self::LiveDroppable) || self.video()
+    }
+
+    /// Whether the scenario dials a new connection for every operation.
+    const fn first_call(self) -> bool {
+        matches!(
+            self,
+            Self::FirstCall | Self::FirstCallResumed | Self::FirstCallEarly
+        )
+    }
+
+    /// Whether the scenario resumes the TLS session of the worker's previous connection.
+    const fn resumes(self) -> bool {
+        matches!(self, Self::FirstCallResumed | Self::FirstCallEarly)
     }
 
     /// Whether the scenario calls `ValidationBench`.
@@ -391,6 +420,7 @@ impl Params {
             );
         }
         let (validation, client_validation) = validation_flags(flags, scenario)?;
+        first_call::check_transport(flags, scenario)?;
         let size = number(flags, "size", 64)?;
         if scenario.live() && (size > live::MAX_PAYLOAD || u32::try_from(size).is_err()) {
             return Err(format!(
@@ -809,6 +839,8 @@ struct WorkerResult {
     operations: u64,
     /// The time the successful bursts of `burst-stream` spent inside the window.
     busy: Duration,
+    /// The counted calls of `first-call-early` that the server ran from early data.
+    early: u64,
     /// Failures by message, reported on stderr to explain a non-zero error count.
     errors: BTreeMap<String, u64>,
 }
@@ -1090,8 +1122,12 @@ where
             | Scenario::LiveDroppable
             | Scenario::LiveVideo
             | Scenario::LiveVideoLayers
-            | Scenario::LiveVideoUrgent => Err(Error::from(trevrpc::Status::internal(
-                "the paced, burst and live scenarios run on a schedule, not in operations",
+            | Scenario::LiveVideoUrgent
+            | Scenario::FirstCall
+            | Scenario::FirstCallResumed
+            | Scenario::FirstCallEarly => Err(Error::from(trevrpc::Status::internal(
+                "the paced, burst, live and first-call scenarios do not run in the shared \
+                 operation loop",
             ))),
         }
     }
@@ -1804,6 +1840,43 @@ async fn within_straggler_deadline<R>(
     }
 }
 
+/// The window of a run that starts now, after `--warmup` and for `--duration`, and with `wall`, when
+/// it starts by the wall clock, in microseconds since the Unix epoch.
+fn measured_window(params: &Params, wall: bool) -> Result<(Window, Option<u64>), BoxError> {
+    let now = Instant::now();
+    let wall_now = SystemTime::now();
+    let start = now
+        .checked_add(params.warmup)
+        .ok_or("--warmup is too long")?;
+    let window = Window {
+        start,
+        end: start
+            .checked_add(params.duration)
+            .ok_or("--duration is too long")?,
+    };
+    let start_unix_us = wall
+        .then(|| {
+            wall_now
+                .checked_add(params.warmup)
+                .ok_or_else(|| BoxError::from("--warmup is too long"))
+                .and_then(unix_micros)
+        })
+        .transpose()?;
+    Ok((window, start_unix_us))
+}
+
+/// The delivery timeline of one worker, with `--timeline-ms`.
+fn worker_timeline(
+    params: &Params,
+    window: Window,
+    start_unix_us: Option<u64>,
+) -> Option<Timeline> {
+    params
+        .timeline
+        .zip(start_unix_us)
+        .map(|(bucket, unix_us)| Timeline::new(window, unix_us, bucket))
+}
+
 /// Runs the workers and the wire-byte sampling over `transport`, and returns with them the
 /// responses the bulk calls received, for the scenarios that run them.
 #[allow(clippy::too_many_lines)]
@@ -1815,24 +1888,8 @@ async fn measure<T>(
 where
     T: StreamingRpcTransport + Clone,
 {
-    let now = Instant::now();
-    let wall = SystemTime::now();
-    let start = now
-        .checked_add(params.warmup)
-        .ok_or("--warmup is too long")?;
-    let window = Window {
-        start,
-        end: start
-            .checked_add(params.duration)
-            .ok_or("--duration is too long")?,
-    };
-    let start_unix_us = (params.timeline.is_some() || params.scenario.live())
-        .then(|| {
-            wall.checked_add(params.warmup)
-                .ok_or_else(|| BoxError::from("--warmup is too long"))
-                .and_then(unix_micros)
-        })
-        .transpose()?;
+    let (window, start_unix_us) =
+        measured_window(params, params.timeline.is_some() || params.scenario.live())?;
     let delivered: Vec<Arc<AtomicU64>> = (0..params.concurrency)
         .map(|_| Arc::new(AtomicU64::new(0)))
         .collect();
@@ -1863,10 +1920,7 @@ where
         .zip(transports.iter().cycle())
         .zip(&delivered)
         .map(|((index, transport), delivered)| {
-            let timeline = params
-                .timeline
-                .zip(start_unix_us)
-                .map(|(bucket, unix_us)| Timeline::new(window, unix_us, bucket));
+            let timeline = worker_timeline(params, window, start_unix_us);
             if let Some(wall_window) = wall_window.filter(|_| params.scenario.live()) {
                 return tokio::spawn(live_work(
                     transport.clone(),
@@ -2016,6 +2070,13 @@ where
 /// Runs the load and prints the JSON report.
 pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     let params = Params::parse(flags)?;
+    if params.scenario.first_call() {
+        let (results, early_ops) = first_call::measure(flags, &params).await?;
+        let mut report = Report::new(&params, TransportKind::Quic.as_str(), results, None)?;
+        report.early_ops = early_ops;
+        println!("{}", report.json());
+        return Ok(());
+    }
     let link = Link::connect(flags, &params).await?;
     let measured = measure(link.transports(), &params, &link).await;
     link.close().await;
@@ -2080,6 +2141,8 @@ struct Report {
     /// The responses the bulk calls received over the whole run, warmup included, for the
     /// scenarios that run them.
     bulk_msgs: Option<u64>,
+    /// The counted calls of `first-call-early` that ran from early data.
+    early_ops: Option<u64>,
     /// The pause between bursts, and the time the workers spent in bursts inside the window summed
     /// over them, for `burst-stream`.
     burst: Option<BurstReport>,
@@ -2200,6 +2263,7 @@ impl Report {
             slow,
             timeline,
             bulk_msgs: None,
+            early_ops: None,
             burst,
         })
     }
@@ -2284,6 +2348,9 @@ impl Report {
         let bulk_msgs = self
             .bulk_msgs
             .map_or_else(String::new, |bulk| format!(r#","bulk_msgs":{bulk}"#));
+        let early_ops = self
+            .early_ops
+            .map_or_else(String::new, |early| format!(r#","early_ops":{early}"#));
         let burst = self.burst.as_ref().map_or_else(String::new, |burst| {
             format!(
                 r#","pause_s":{:?},"busy_s":{:?}"#,
@@ -2297,7 +2364,7 @@ impl Report {
                 r#""concurrency":{},"connections":{},"duration_s":{:?},"#,
                 r#""ops":{},"msgs":{},"errors":{},"ops_per_sec":{:.1},"msgs_per_sec":{:.1},"#,
                 r#""bytes_per_sec":{:.1}{}{}{},"lost":{}{}{},"#,
-                r#""payload":"{}","compression":"{}"{}{}{}{}{}}}"#,
+                r#""payload":"{}","compression":"{}"{}{}{}{}{}{}}}"#,
             ),
             self.scenario.name(),
             self.transport,
@@ -2330,6 +2397,7 @@ impl Report {
             slow,
             timeline,
             bulk_msgs,
+            early_ops,
         )
     }
 }

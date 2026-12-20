@@ -5,7 +5,7 @@ QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>`, `fail <name
 `skip <name>: <reason>` for each.
 """.
 
--export([run/1, connect/2, connect/3]).
+-export([run/1, connect/2, connect/3, channel_options/3]).
 
 -define(ECHO, trevrpc_interop_v1_echo).
 -define(COMPRESSED_ECHO, trevrpc_interop_v1_compressed_echo).
@@ -171,7 +171,17 @@ options `Opts` on top.
 """.
 -spec connect(#{string() => string()}, quic | tcp | auto, map()) ->
     {ok, pid()} | {error, trevrpc_status:status()}.
-connect(#{"addr" := Addr, "ca" := Ca} = Flags, Transport, Opts) ->
+connect(Flags, Transport, Opts) ->
+    trevrpc_channel:connect(channel_options(Flags, Transport, Opts), ?DEADLINE).
+
+-doc """
+The channel options `connect/3` connects with, for a caller that starts
+the channel itself.
+""".
+%% Its result is trevrpc_channel:options(), whose public_key type the
+%% interop's dialyzer, without public_key, does not know.
+-spec channel_options(#{string() => string()}, quic | tcp | auto, map()) -> map().
+channel_options(#{"addr" := Addr, "ca" := Ca} = Flags, Transport, Opts) ->
     {Host, Port} = host_port(Addr),
     {TcpHost, TcpPort} = host_port(maps:get("tcp-addr", Flags, Addr)),
     Max =
@@ -181,21 +191,18 @@ connect(#{"addr" := Addr, "ca" := Ca} = Flags, Transport, Opts) ->
             #{} ->
                 #{}
         end,
-    trevrpc_channel:connect(
-        (maps:merge(Max, Opts))#{
-            host => Host,
-            port => Port,
-            tcp_host => TcpHost,
-            tcp_port => TcpPort,
-            transport => Transport,
-            server_name => maps:get("server-name", Flags, "localhost"),
-            cacertfile => Ca,
-            compression => trevrpc_interop:compression(Flags),
-            min_quic_connections => list_to_integer(maps:get("min-quic-connections", Flags, "1"))
-        },
-        ?DEADLINE
-    );
-connect(_Flags, _Transport, _Opts) ->
+    (maps:merge(Max, Opts))#{
+        host => Host,
+        port => Port,
+        tcp_host => TcpHost,
+        tcp_port => TcpPort,
+        transport => Transport,
+        server_name => maps:get("server-name", Flags, "localhost"),
+        cacertfile => Ca,
+        compression => trevrpc_interop:compression(Flags),
+        min_quic_connections => list_to_integer(maps:get("min-quic-connections", Flags, "1"))
+    };
+channel_options(_Flags, _Transport, _Opts) ->
     throw({usage, "client: --addr and --ca are required"}).
 
 host_port(Addr) ->

@@ -770,9 +770,14 @@
               ];
               filter = file: file.hasExt "py";
               # The interop runner takes its compression dictionary from these, erlang_deps's tests
-              # render the runtime's locks, and the bench tests read the Android client's scenarios.
+              # render the runtime's locks, and the bench tests read the Android client's scenarios
+              # and check that the baselines' copies of the interop clients' ticket caches match.
               include = [
                 ./trevrpc-kotlin/interop-android/src/main/kotlin/zip/trev/trevrpc/interop/bench/BenchConfig.kt
+                ./trevrpc-go/cmd/trevrpc-interop/tickets.go
+                ./bench/baseline/go/tickets.go
+                ./trevrpc-rust/crates/trevrpc-interop/src/sessions.rs
+                ./bench/baseline/rust/src/sessions.rs
                 ./testdata/zstd-golden-vectors.txt
                 ./trevrpc-erlang/rebar.lock
                 ./trevrpc-erlang/interop/rebar.lock

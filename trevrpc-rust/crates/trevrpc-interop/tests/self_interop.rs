@@ -688,6 +688,17 @@ fn bench_rejects_unusable_flags() {
             "--compression",
             "stream",
         ],
+        // The first-call scenarios dial QUIC connections, and run without compression.
+        &["--scenario", "first-call", "--transport", "tcp"],
+        &["--scenario", "first-call-resumed", "--transport", "tcp"],
+        &["--scenario", "first-call-early", "--transport", "tcp"],
+        &["--scenario", "first-call", "--compression", "stream"],
+        &[
+            "--scenario",
+            "first-call-early",
+            "--compression",
+            "stream-zstd",
+        ],
     ] {
         let output = server.run("bench", flags);
         assert!(!output.status.success(), "{flags:?} should fail");
@@ -944,6 +955,65 @@ fn bench_runs_the_live_scenarios() {
         assert!(!json.contains("wire_bytes_per_msg"), "{json}");
         assert_close(number(json, "rate"), 100.0, 1e-9, json);
         assert!(json.contains(r#""bucket_ms":200"#), "{json}");
+    }
+    server.finish();
+}
+
+/// The first-call scenarios dial a new connection for every operation: each operation is a message,
+/// and no wire bytes are reported. Resuming the session of the worker's last connection makes the
+/// calls of `first-call-early` go early, which the result counts as `early_ops`, and only it does.
+#[test]
+fn bench_runs_the_first_call_scenarios() {
+    let server = Server::start("bench-first-call");
+    let cells: Vec<Vec<&str>> = ["first-call", "first-call-resumed", "first-call-early"]
+        .into_iter()
+        .map(|scenario| {
+            vec![
+                "--transport",
+                "quic",
+                "--scenario",
+                scenario,
+                "--size",
+                "32",
+                "--concurrency",
+                "2",
+                "--duration",
+                "1",
+                "--warmup",
+                "0.3",
+                "--slow-us",
+                "1",
+            ]
+        })
+        .collect();
+    for (flags, output) in cells.iter().zip(server.bench_each(&cells)) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flags:?} failed: {stderr}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json = stdout.lines().next().expect("one JSON line");
+        let scenario = flags[3];
+        assert!(
+            json.contains(&format!("\"scenario\":\"{scenario}\"")),
+            "{json}"
+        );
+        assert!(json.contains("\"transport\":\"quic\""), "{json}");
+        let ops = number(json, "ops");
+        assert!(ops > 0.0, "{json}");
+        assert_close(number(json, "msgs"), ops, 1e-9, json);
+        assert_close(number(json, "errors"), 0.0, 1e-9, json);
+        assert_close(number(json, "slow"), ops, 1e-9, json);
+        assert!(number(json, "p50") > 0.0, "{json}");
+        assert!(!json.contains("wire_bytes_per_msg"), "{json}");
+        if scenario == "first-call-early" {
+            // Each worker's first connection has nothing to resume, and a call that the client
+            // sends only once its handshake completed, as on a busy machine, does not go early
+            // either, so none need to here; the bench check runs this client's first-call-early
+            // cells through the early-data relay (run.py --early-hold), where they must.
+            let early = number(json, "early_ops");
+            assert!((0.0..=ops).contains(&early), "{json}");
+        } else {
+            assert!(!json.contains("early_ops"), "{json}");
+        }
     }
     server.finish();
 }

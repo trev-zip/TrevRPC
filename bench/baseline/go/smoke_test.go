@@ -477,7 +477,13 @@ func checkResult(t *testing.T, line []byte, transport, scenario string, concurre
 		}
 		prev = v
 	}
-	if wire := num("wire_bytes_per_msg"); wire < 100 {
+	// The first-call scenarios' calls go over connections of their own,
+	// gone by the end of the window, so they report no wire bytes.
+	if firstCall(scenario) {
+		if wire, has := r["wire_bytes_per_msg"]; has {
+			t.Errorf("wire_bytes_per_msg = %v, want none in %s", wire, scenario)
+		}
+	} else if wire := num("wire_bytes_per_msg"); wire < 100 {
 		t.Errorf("wire_bytes_per_msg = %v, want at least the 100 payload bytes", wire)
 	}
 	if r["payload"] != "repeat" || r["compression"] != "none" {

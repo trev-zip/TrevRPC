@@ -211,6 +211,49 @@ fn bench_runs_every_scenario_over_both_transports() {
     }
 }
 
+/// The first-call scenarios dial a new connection for every operation: each call is one message,
+/// and no wire bytes are reported, since no connection outlives its call. The resumed one waits for
+/// its connection's session ticket before it closes it, which the server sends after the handshake.
+#[test]
+fn bench_runs_the_first_call_scenarios_over_both_transports() {
+    let server = Server::start("first-call");
+    for transport in TRANSPORTS {
+        for scenario in ["first-call", "first-call-resumed"] {
+            for concurrency in [1, 4] {
+                let workers = concurrency.to_string();
+                let line = server.bench(
+                    transport,
+                    &[
+                        "--scenario",
+                        scenario,
+                        "--size",
+                        "64",
+                        "--concurrency",
+                        &workers,
+                        "--payload",
+                        "records",
+                        "--metadata-size",
+                        "100",
+                        "--duration",
+                        "0.5",
+                        "--warmup",
+                        "0.1",
+                    ],
+                );
+                assert_eq!(line["transport"], transport, "{line}");
+                assert_eq!(line["scenario"], scenario, "{line}");
+                assert_eq!(line["concurrency"], concurrency, "{line}");
+                assert_eq!(line["errors"], 0, "{line}");
+                assert_eq!(line["msgs"], line["ops"], "{line}");
+                assert!(line["ops"].as_u64().unwrap() > 0, "{line}");
+                assert!(line["latency_us"]["p50"].as_f64().unwrap() > 0.0, "{line}");
+                assert!(line.get("wire_bytes_per_msg").is_none(), "{line}");
+                assert!(line.get("early_ops").is_none(), "{line}");
+            }
+        }
+    }
+}
+
 /// 64 Connect client streams of 100 small messages, each message a DATA frame of its own, which
 /// the server must hold unread without h2 closing the connection for too many small DATA frames,
 /// as it did with connect-rust's adaptive window (see `CONNECT_CONNECTION_WINDOW` in server.rs).
@@ -344,6 +387,10 @@ fn bench_refuses_what_it_does_not_run() {
         &["--scenario", "unary", "--compression", "dictionary"],
         &["--scenario", "server-stream", "--compression", "gzip"],
         &["--scenario", "unary", "--slow-us", "-1"],
+        // The first-call scenarios run without compression, and the baselines have no early data.
+        &["--scenario", "first-call", "--compression", "gzip"],
+        &["--scenario", "first-call-resumed", "--compression", "zstd"],
+        &["--scenario", "first-call-early"],
     ] {
         let output = Command::new(BIN)
             .args(["bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem"])

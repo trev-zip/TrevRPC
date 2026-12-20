@@ -16,7 +16,9 @@ from unittest import mock
 
 import trevrpc
 import trevrpc_bench
+from gen.early_data_trevrpc import EARLY_DATA_ECHO_UNARY
 from gen.interop_pb import EchoRequest, EchoResponse
+from gen.interop_trevrpc import ECHO_UNARY
 from gen.live_bench_pb import Frame, LiveRequest, LiveShed
 from gen.validation_bench_pb import BenchRequest, CelBenchRequest, StandardBenchRequest
 from trevrpc import Code, MessageValidator, TrevRpcError
@@ -25,10 +27,13 @@ from trevrpc_bench import (
     BenchError,
     Clock,
     Config,
+    FirstCallOperation,
     LiveCall,
     Moments,
     OperationLoop,
     RecordsPayload,
+    RepeatPayload,
+    SessionStore,
     WireSampler,
     Worker,
     decodable,
@@ -41,6 +46,7 @@ from trevrpc_bench import (
     paced_message,
     paced_sequence,
     percentile_us,
+    ran_from_early_data,
     staleness_samples,
     summarize,
 )
@@ -50,6 +56,7 @@ from trevrpc_bench import (
 GOLDEN_SHA256 = "1414f2e3835a891eecc8579d6736157e456eee7f4f3547b5a326b48f625a8a98"
 
 
+FIRST_CALL_SCENARIO_NAMES = ("first-call", "first-call-resumed", "first-call-early")
 LIVE_SCENARIO_NAMES = (
     "live",
     "live-droppable",
@@ -1415,6 +1422,31 @@ class CheckTest(unittest.TestCase):
         args = self.parse("--scenario", "unary", "--connections", "2")
         self.assertIn("--connections", trevrpc_bench.check(args) or "")
 
+    def test_first_call_scenarios(self) -> None:
+        for scenario in FIRST_CALL_SCENARIO_NAMES:
+            self.assertIsNone(trevrpc_bench.check(self.parse("--scenario", scenario)))
+            for payload in ("repeat", "records"):
+                args = self.parse(
+                    "--scenario", scenario, "--payload", payload, "--concurrency", "4"
+                )
+                self.assertIsNone(trevrpc_bench.check(args))
+
+    def test_first_call_scenarios_run_over_quic_only(self) -> None:
+        for scenario in FIRST_CALL_SCENARIO_NAMES:
+            args = self.parse("--scenario", scenario)
+            args.transport = "tcp"
+            self.assertEqual(
+                f"the {scenario} scenario runs over --transport quic only",
+                trevrpc_bench.check(args),
+            )
+
+    def test_first_call_scenarios_run_without_compression_on_one_connection(self) -> None:
+        for scenario in FIRST_CALL_SCENARIO_NAMES:
+            args = self.parse("--scenario", scenario, "--compression", "stream")
+            self.assertIn(f"does not run the {scenario} scenario", trevrpc_bench.check(args) or "")
+            args = self.parse("--scenario", scenario, "--concurrency", "2", "--connections", "2")
+            self.assertIn("--connections must be 1", trevrpc_bench.check(args) or "")
+
 
 class ValidationRequestTest(unittest.IsolatedAsyncioTestCase):
     def test_every_rule_set_sends_its_own_request_type_with_the_same_bytes(self) -> None:
@@ -1630,6 +1662,323 @@ class ClientValidationRunTest(unittest.IsolatedAsyncioTestCase):
             run = await self.finish(asyncio.create_task(self.run_bench("--validation", "cel")))
         with self.assertRaisesRegex(RuntimeError, "broken"):
             run.result()
+
+
+class FirstCallChannel:
+    """A channel for the first-call scenarios that answers its one call at once, taking `CALL_TIME`
+    on `clock` if it has one, and as a server that sends a new session ticket after the handshake
+    would, when `tickets` says so. A call goes early when the channel has a session ticket to
+    resume and sends early data."""
+
+    CALL_TIME = 0.01
+
+    def __init__(
+        self,
+        address: str = "",
+        *,
+        clock: FakeClock | None = None,
+        tickets: bool = True,
+        **options: Any,
+    ) -> None:
+        self.address = address
+        self.options = options
+        self.clock = clock
+        self.tickets = tickets
+        self.transport = "quic"
+        self._connection: object = None
+        self._session_ticket: object = None
+        self.resumed: object = None
+        self.methods: list[str] = []
+        self.closed = False
+
+    def _keep_session_ticket(self, ticket: object) -> None:
+        pass
+
+    async def connect(self) -> None:
+        raise AssertionError("the first-call scenarios connect no channel up front")
+
+    async def close(self) -> None:
+        self.closed = True
+
+    async def unary(self, method: trevrpc.Method[Any, Any], request: Any, **options: Any) -> Any:
+        self.resumed = self._session_ticket
+        self.methods.append(method.path)
+        if self.clock is not None:
+            await self.clock.sleep(self.CALL_TIME)
+        else:
+            await asyncio.sleep(0)
+        if (on_metadata := options.get("on_response_metadata")) is not None:
+            early = self.resumed is not None and self.options.get("early_data") is True
+            on_metadata({"interop-early-data": b"1" if early else b"0"})
+        if self.tickets:
+            self._keep_session_ticket(object())
+        return EchoResponse(message=request.message)
+
+
+class SessionStoreTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_session_resumes_one_connection_and_the_next_ticket_is_waited_for(self) -> None:
+        store = SessionStore()
+        first = FirstCallChannel()
+        store.keep_from(cast("trevrpc.Channel", first))
+        store.resume(cast("trevrpc.Channel", first))
+        self.assertIsNone(first._session_ticket)
+        ticket = object()
+        first._keep_session_ticket(ticket)
+        await store.wait_for_ticket(0.1)
+
+        second = FirstCallChannel()
+        store.keep_from(cast("trevrpc.Channel", second))
+        store.resume(cast("trevrpc.Channel", second))
+        self.assertIs(ticket, second._session_ticket)
+        # The ticket went to the channel, and the one before it is not waited for again.
+        self.assertIsNone(store.ticket)
+        with self.assertRaises(TimeoutError):
+            await store.wait_for_ticket(0.01)
+        second._keep_session_ticket(object())
+        await store.wait_for_ticket(0.1)
+
+    async def test_a_worker_of_its_own_resumes_only_its_own_session(self) -> None:
+        mine, other = SessionStore(), SessionStore()
+        channel = FirstCallChannel()
+        mine.keep_from(cast("trevrpc.Channel", channel))
+        channel._keep_session_ticket(object())
+        resumed = FirstCallChannel()
+        other.resume(cast("trevrpc.Channel", resumed))
+        self.assertIsNone(resumed._session_ticket)
+
+
+class EarlyDataTrailersTest(unittest.TestCase):
+    def test_the_server_says_whether_the_call_ran_from_early_data(self) -> None:
+        self.assertTrue(ran_from_early_data([{"interop-early-data": b"1"}]))
+        self.assertFalse(ran_from_early_data([{"interop-early-data": b"0"}]))
+
+    def test_anything_else_fails_the_operation(self) -> None:
+        none: trevrpc.Metadata = {}
+        answer: trevrpc.Metadata = {"interop-early-data": b"1"}
+        unclear: trevrpc.Metadata = {"interop-early-data": b"yes"}
+        no_trailers: list[trevrpc.Metadata] = []
+        for trailers in (no_trailers, [none], [unclear], [answer, answer]):
+            with self.assertRaises(BenchError):
+                ran_from_early_data(trailers)
+
+
+class SlowTicketStore(SessionStore):
+    """A session store whose ticket takes `TICKET_DELAY` seconds on `clock` to arrive."""
+
+    TICKET_DELAY = 0.02
+
+    def __init__(self, clock: FakeClock) -> None:
+        super().__init__()
+        self.clock = clock
+
+    @override
+    async def wait_for_ticket(self, timeout: float) -> None:
+        await super().wait_for_ticket(timeout)
+        await self.clock.sleep(self.TICKET_DELAY)
+
+
+class FirstCallOperationTest(unittest.IsolatedAsyncioTestCase):
+    def operation(
+        self, clock: FakeClock, *, resumed: bool, early_data: bool = False, tickets: bool = True
+    ) -> tuple[FirstCallOperation, list[FirstCallChannel]]:
+        channels: list[FirstCallChannel] = []
+
+        def new_channel() -> trevrpc.Channel:
+            channel = FirstCallChannel(clock=clock, tickets=tickets, early_data=early_data)
+            channels.append(channel)
+            return cast("trevrpc.Channel", channel)
+
+        store = SlowTicketStore(clock) if resumed else None
+        operation = FirstCallOperation(
+            new_channel,
+            {},
+            RepeatPayload("x" * 8),
+            store,
+            early_data=early_data,
+            ticket_timeout=0.05,
+        )
+        return operation, channels
+
+    async def test_every_operation_dials_a_new_channel_and_closes_it(self) -> None:
+        clock = FakeClock()
+        operation, channels = self.operation(clock, resumed=False)
+        worker = Worker()
+        # Operations of 10 ms finish at 10, 20, ... ms: five of them inside the window.
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.055)
+
+        self.assertEqual(5, len(worker.latencies))
+        self.assertGreaterEqual(len(channels), 5)
+        self.assertTrue(all(channel.closed for channel in channels))
+        self.assertTrue(all(channel.methods == [ECHO_UNARY.path] for channel in channels))
+        # Without a session store, no connection resumes anything.
+        self.assertTrue(all(channel.resumed is None for channel in channels))
+        self.assertEqual(0, worker.errors)
+        self.assertEqual(5, worker.messages)
+        self.assertEqual(0, worker.early_ops)
+
+    async def test_a_resumed_operation_resumes_the_previous_channels_session(self) -> None:
+        clock = FakeClock()
+        operation, channels = self.operation(clock, resumed=True)
+        worker = Worker()
+        # An operation takes 10 ms and 20 more for the ticket: four begin before the window ends,
+        # and three respond inside it.
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.095)
+
+        self.assertEqual(3, len(worker.latencies))
+        self.assertEqual(4, len(channels))
+        self.assertIsNone(channels[0].resumed)
+        self.assertTrue(all(channel.resumed is not None for channel in channels[1:]))
+        self.assertTrue(all(channel.closed for channel in channels))
+        self.assertTrue(all(channel.methods == [ECHO_UNARY.path] for channel in channels))
+        # Early data is off: nothing goes early, and Echo.Unary is what runs.
+        self.assertFalse(any(channel.options["early_data"] for channel in channels))
+        self.assertEqual(0, worker.early_ops)
+
+    async def test_the_wait_for_the_ticket_is_no_part_of_the_latency(self) -> None:
+        clock = FakeClock()
+        operation, _ = self.operation(clock, resumed=True)
+        worker = Worker()
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.095)
+
+        self.assertEqual(3, len(worker.latencies))
+        for latency in worker.latencies:
+            self.assertAlmostEqual(FirstCallChannel.CALL_TIME, latency, places=9)
+
+    async def test_an_operation_whose_connection_gets_no_ticket_fails(self) -> None:
+        clock = FakeClock()
+        operation, channels = self.operation(clock, resumed=True, tickets=False)
+        worker = Worker()
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.03)
+
+        self.assertGreaterEqual(worker.errors, 1)
+        self.assertEqual([], worker.latencies)
+        self.assertEqual(0, worker.messages)
+        # A failed operation delivers nothing, though its call had its response.
+        self.assertEqual(0, worker.delivered)
+        self.assertTrue(all(channel.closed for channel in channels))
+
+    async def test_the_operations_whose_ticket_arrived_are_delivered(self) -> None:
+        clock = FakeClock()
+        operation, _ = self.operation(clock, resumed=True)
+        worker = Worker()
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.095)
+
+        self.assertGreaterEqual(worker.delivered, len(worker.latencies))
+        self.assertGreater(worker.delivered, 0)
+
+    async def test_a_failed_call_closes_its_channel(self) -> None:
+        clock = FakeClock()
+        operation, channels = self.operation(clock, resumed=True)
+        worker = Worker()
+        with mock.patch.object(
+            FirstCallChannel, "unary", side_effect=TrevRpcError(Code.UNAVAILABLE, "down")
+        ):
+            await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.003)
+
+        self.assertGreaterEqual(worker.errors, 1)
+        self.assertTrue(channels)
+        self.assertTrue(all(channel.closed for channel in channels))
+
+    async def test_a_response_of_the_wrong_size_fails_the_operation(self) -> None:
+        clock = FakeClock()
+        operation, channels = self.operation(clock, resumed=False)
+        with (
+            mock.patch.object(
+                FirstCallChannel, "unary", return_value=EchoResponse(message="short")
+            ),
+            self.assertRaises(BenchError),
+        ):
+            await operation.run(Moments(clock.now, Worker()))
+        self.assertTrue(channels[0].closed)
+
+    async def test_the_early_operation_counts_the_calls_that_ran_from_early_data(self) -> None:
+        clock = FakeClock()
+        operation, channels = self.operation(clock, resumed=True, early_data=True)
+        worker = Worker()
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.0, 0.095)
+
+        self.assertTrue(
+            all(channel.methods == [EARLY_DATA_ECHO_UNARY.path] for channel in channels)
+        )
+        self.assertTrue(all(channel.options["early_data"] is True for channel in channels))
+        # The first channel has no session to resume; every later one does, and the fourth
+        # responds after the window.
+        self.assertEqual(3, len(worker.latencies))
+        self.assertEqual(2, worker.early_ops)
+
+    async def test_early_ops_count_only_inside_the_window(self) -> None:
+        clock = FakeClock()
+        operation, channels = self.operation(clock, resumed=True, early_data=True)
+        worker = Worker()
+        # Responses come at 10, 40, 70 and 100 ms: the first, which has no session, is before the
+        # window, and the last, after it.
+        await OperationLoop(operation, None, clock.clock).work(worker, 0.03, 0.095)
+
+        self.assertEqual(2, len(worker.latencies))
+        self.assertEqual(2, worker.early_ops)
+        self.assertEqual(3, sum(channel.resumed is not None for channel in channels))
+
+    def test_only_the_early_scenario_reports_early_ops(self) -> None:
+        worker = Worker(latencies=[0.01, 0.02], messages=2, early_ops=2)
+        for scenario in FIRST_CALL_SCENARIO_NAMES:
+            result = summarize(config(scenario=scenario), "quic", [worker])
+            self.assertEqual(2, result["ops"])
+            self.assertEqual(2, result["msgs"])
+            self.assertNotIn("wire_bytes_per_msg", result)
+            if scenario == "first-call-early":
+                self.assertEqual(2, result["early_ops"])
+            else:
+                self.assertNotIn("early_ops", result)
+        self.assertNotIn("early_ops", summarize(config(scenario="unary"), "quic", [worker]))
+
+
+class FirstCallRunTest(unittest.IsolatedAsyncioTestCase):
+    async def bench(
+        self, scenario: str, *argv: str
+    ) -> tuple[dict[str, Any], list[FirstCallChannel]]:
+        parser = argparse.ArgumentParser()
+        trevrpc_bench.add_parser(parser.add_subparsers(dest="command"))
+        common = "bench --addr 127.0.0.1:1 --ca ca.pem --transport quic --duration 0.1 --warmup 0"
+        args = parser.parse_args([*common.split(), "--scenario", scenario, *argv])
+        channels: list[FirstCallChannel] = []
+
+        def new_channel(address: str, **options: Any) -> FirstCallChannel:
+            channel = FirstCallChannel(address, **options)
+            channels.append(channel)
+            return channel
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(trevrpc, "Channel", new_channel),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(0, await trevrpc_bench.run(args))
+        return json.loads(output.getvalue()), channels
+
+    async def test_each_scenario_dials_its_own_channels_and_reports_its_result(self) -> None:
+        for scenario in FIRST_CALL_SCENARIO_NAMES:
+            result, channels = await self.bench(scenario, "--concurrency", "2")
+            self.assertEqual("quic", result["transport"])
+            self.assertEqual(scenario, result["scenario"])
+            self.assertEqual(1, result["connections"])
+            self.assertEqual(2, result["concurrency"])
+            self.assertEqual(0, result["errors"])
+            self.assertGreater(result["ops"], 0)
+            self.assertEqual(result["ops"], result["msgs"])
+            self.assertNotIn("wire_bytes_per_msg", result)
+            self.assertIn("p50", result["latency_us"])
+            self.assertTrue(all(channel.closed for channel in channels))
+            self.assertTrue(all(channel.address == "127.0.0.1:1" for channel in channels))
+            early = scenario == "first-call-early"
+            self.assertEqual(early, all(c.options.get("early_data") is True for c in channels))
+            self.assertEqual(not early, all("early_data" not in c.options for c in channels))
+            if early:
+                # Each of the two workers' first operations has no session to resume.
+                self.assertEqual(result["ops"] - 2, result["early_ops"])
+            else:
+                self.assertNotIn("early_ops", result)
+            resumed = [c.resumed is not None for c in channels]
+            self.assertEqual(scenario != "first-call", any(resumed))
 
 
 if __name__ == "__main__":

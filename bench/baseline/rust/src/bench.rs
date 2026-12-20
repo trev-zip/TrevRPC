@@ -1,19 +1,22 @@
 //! `bench`: the load client of the client contract in `bench/README.md`, measuring as the Go
 //! baseline does (`bench/baseline/go/bench.go`). Every worker shares one connection and has one
 //! call in flight; operations count when they finish inside the measured window, and streamed
-//! messages when they move inside it.
+//! messages when they move inside it. The first-call scenarios give every operation a connection
+//! of its own instead.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustls::client::{ClientSessionMemoryCache, ClientSessionStore};
 use serde::Serialize;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::BoxError;
-use crate::client::{self, Bidi, Client};
+use crate::client::{self, Bidi, Client, Redialer};
 use crate::flags::Flags;
 use crate::payload::Payload;
+use crate::sessions::SignalledTickets;
 use crate::wire::WireCounter;
 
 /// How long after the measured window a call may still run before the run gives up on it.
@@ -26,14 +29,25 @@ const ERROR_BACKOFF: Duration = Duration::from_millis(1);
 /// The largest `--metadata-size`, the largest value TrevRPC metadata allows, so every runtime
 /// accepts the same sizes.
 const MAX_METADATA_SIZE: usize = 8 * 1024;
+/// How many server names a first-call worker's session store keeps sessions for: the server's
+/// alone.
+const STORED_SERVERS: usize = 1;
 
 const TRANSPORTS: [&str; 2] = ["grpc", "connect"];
-const SCENARIOS: [&str; 4] = ["unary", "server-stream", "client-stream", "bidi"];
+const SCENARIOS: [&str; 6] = [
+    "unary",
+    "server-stream",
+    "client-stream",
+    "bidi",
+    "first-call",
+    "first-call-resumed",
+];
 /// The `--compression` modes, each of which compresses every message on its own, which is all
 /// gRPC and Connect offer, and the scenarios they run.
 const COMPRESSIONS: [&str; 3] = ["none", "gzip", "zstd"];
 const COMPRESSED_SCENARIOS: [&str; 3] = ["unary", "client-stream", "bidi"];
 
+#[derive(Clone)]
 pub struct Config {
     pub addr: String,
     pub ca: String,
@@ -151,6 +165,11 @@ impl Config {
         Ok(config)
     }
 
+    /// Whether the scenario dials a new connection for every operation.
+    fn first_call(&self) -> bool {
+        self.scenario.starts_with("first-call")
+    }
+
     fn messages_u32(&self) -> u32 {
         u32::try_from(self.messages).unwrap_or(u32::MAX)
     }
@@ -208,9 +227,18 @@ struct TimelineResult {
 pub struct Moments {
     delivered: Arc<AtomicU64>,
     times: Vec<Instant>,
+    /// When the running operation got its response, if it goes on after that: a first-call
+    /// operation waits for a session ticket, which is not part of its latency.
+    answered: Option<Instant>,
 }
 
 impl Moments {
+    /// Notes that the operation got its response now, so that what it still waits for does not
+    /// count in its latency.
+    pub fn answered(&mut self) {
+        self.answered = Some(Instant::now());
+    }
+
     /// Notes that a message moved now.
     pub fn moved(&mut self) {
         // Delivered before the time is read, so that a message that moves in the window is
@@ -250,6 +278,13 @@ enum Worker {
         call: Option<Bidi>,
         next: u32,
     },
+    /// Dials a new connection for every operation, which resumes the TLS session of the
+    /// worker's last one when `sessions` is set.
+    FirstCall {
+        redialer: Arc<Redialer>,
+        payload: Payload,
+        sessions: Option<Arc<dyn ClientSessionStore>>,
+    },
 }
 
 fn check_size(got: usize, want: usize) -> Result<(), BoxError> {
@@ -261,6 +296,20 @@ fn check_size(got: usize, want: usize) -> Result<(), BoxError> {
 }
 
 impl Worker {
+    /// A worker of a first-call scenario. A resumed one has a session store of its own, so that
+    /// workers do not resume each other's sessions.
+    fn first_call(redialer: Arc<Redialer>, config: &Config, payload: Payload) -> Self {
+        Self::FirstCall {
+            redialer,
+            payload,
+            sessions: (config.scenario == "first-call-resumed").then(|| {
+                let store: Arc<dyn ClientSessionStore> =
+                    Arc::new(ClientSessionMemoryCache::new(STORED_SERVERS));
+                store
+            }),
+        }
+    }
+
     async fn new(client: Client, config: &Config, payload: Payload) -> Self {
         match config.scenario.as_str() {
             "unary" => Self::Unary { client, payload },
@@ -371,18 +420,54 @@ impl Operation for Worker {
                 }
                 result.map(|()| 1)
             }
+            Self::FirstCall {
+                redialer,
+                payload,
+                sessions,
+            } => {
+                let message = payload.next();
+                let want = message.len();
+                // A store of this connection's own, over the worker's, that tells when the
+                // connection has received a ticket.
+                let tickets = sessions
+                    .as_ref()
+                    .map(|sessions| SignalledTickets::new(Arc::clone(sessions)));
+                let client = redialer.dial(tickets.as_ref()).await?;
+                let echo = client.unary(message).await?;
+                moments.answered();
+                check_size(echo.len, want)?;
+                // rustls uses each ticket once, so the next connection resumes only if this one
+                // has received its own before it closes.
+                if let Some(tickets) = tickets {
+                    tickets.received().await?;
+                }
+                // Dropping the client closes the connection, without waiting for it to drain.
+                drop(client);
+                Ok(1)
+            }
         }
     }
 }
 
 /// Connects, runs the warmup and the measured window, and summarizes.
 pub async fn run(config: &Config) -> Result<BenchResult, BoxError> {
-    let (client, counter) = client::dial(config).await?;
     let mut workers = Vec::with_capacity(config.concurrency);
-    for index in 0..config.concurrency {
-        let payload = Payload::new(&config.payload, config.size, index);
-        workers.push(Worker::new(client.clone(), config, payload).await);
-    }
+    let counter = if config.first_call() {
+        // Every operation dials its own connection, which counts no bytes.
+        let redialer = Arc::new(Redialer::new(config)?);
+        for index in 0..config.concurrency {
+            let payload = Payload::new(&config.payload, config.size, index);
+            workers.push(Worker::first_call(Arc::clone(&redialer), config, payload));
+        }
+        Arc::new(WireCounter::default())
+    } else {
+        let (client, counter) = client::dial(config).await?;
+        for index in 0..config.concurrency {
+            let payload = Payload::new(&config.payload, config.size, index);
+            workers.push(Worker::new(client.clone(), config, payload).await);
+        }
+        counter
+    };
 
     let start = Instant::now();
     let unix_start = SystemTime::now();
@@ -576,6 +661,7 @@ async fn run_worker(
     let mut moments = Moments {
         delivered: Arc::clone(&sampler.delivered[index]),
         times: Vec::new(),
+        answered: None,
     };
     loop {
         let op_start = Instant::now();
@@ -584,6 +670,7 @@ async fn run_worker(
             return result;
         }
         moments.times.clear();
+        moments.answered = None;
         let outcome = match timeout_at(drain, worker.run(&mut moments)).await {
             Ok(outcome) => outcome,
             Err(_) => Err("the call outlasted the window's drain grace".into()),
@@ -595,7 +682,11 @@ async fn run_worker(
             // before the end sample.
             sampler.delivered[index].fetch_add(msgs, Ordering::Relaxed);
         }
-        let op_end = Instant::now();
+        // A successful operation ends when its response arrives, and a failed one when it fails.
+        let op_end = match (&outcome, moments.answered) {
+            (Ok(_), Some(answered)) => answered,
+            _ => Instant::now(),
+        };
         let in_window = window.contains(op_end);
         let msgs = match outcome {
             Ok(msgs) => msgs,
@@ -709,7 +800,8 @@ fn summarize(
             p99: percentile(&latencies, 0.99),
             p999: percentile(&latencies, 0.999),
         }),
-        wire_bytes_per_msg: (wire_msgs > 0).then(|| wire.bytes as f64 / wire_msgs as f64),
+        wire_bytes_per_msg: (wire_msgs > 0 && !config.first_call())
+            .then(|| wire.bytes as f64 / wire_msgs as f64),
         payload: config.payload.clone(),
         compression: config.compression.clone(),
         slow: (!config.slow.is_zero()).then_some(slow),
@@ -757,6 +849,8 @@ mod tests {
         script: VecDeque<Result<u64, &'static str>>,
         // Messages of each operation, moved one by one at these offsets into it.
         streamed: Vec<Duration>,
+        // When into each operation its response arrives, if it goes on after that.
+        answered: Option<Duration>,
     }
 
     impl Operation for Scripted {
@@ -765,6 +859,10 @@ mod tests {
             for &offset in &self.streamed {
                 tokio::time::sleep_until(start + offset).await;
                 moments.moved();
+            }
+            if let Some(offset) = self.answered {
+                tokio::time::sleep_until(start + offset).await;
+                moments.answered();
             }
             tokio::time::sleep_until(start + self.took).await;
             match self.script.pop_front().unwrap_or(Ok(1)) {
@@ -794,6 +892,7 @@ mod tests {
             // The first two end in the warmup.
             script: VecDeque::from([Err("warm"), Err("warm"), Ok(1), Err("first"), Err("second")]),
             streamed: Vec::new(),
+            answered: None,
         };
         let result = run_worker(
             &mut worker,
@@ -814,6 +913,7 @@ mod tests {
             took: Duration::from_millis(10),
             script: VecDeque::new(),
             streamed: Vec::new(),
+            answered: None,
         };
         let options = WorkerOptions {
             slow: Duration::from_millis(5),
@@ -828,6 +928,56 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_operation_ends_when_it_is_answered_not_when_it_stops_waiting() {
+        let window = window_after(Duration::ZERO, Duration::from_millis(100));
+        // Each operation is answered 4 ms in and waits until 10 ms for what follows its response;
+        // the last one, from 90 to 100 ms, is answered inside the window and ends outside it.
+        let mut worker = Scripted {
+            took: Duration::from_millis(10),
+            script: VecDeque::new(),
+            streamed: Vec::new(),
+            answered: Some(Duration::from_millis(4)),
+        };
+        let options = WorkerOptions {
+            slow: Duration::from_millis(5),
+            timeline: Duration::ZERO,
+        };
+        let result = run_worker(&mut worker, &sampler(window), 0, window, options).await;
+        assert_eq!(result.latencies.len(), 10);
+        assert!(
+            result
+                .latencies
+                .iter()
+                .all(|&latency| latency == Duration::from_millis(4))
+        );
+        assert_eq!(result.msgs, 10);
+        assert_eq!(result.slow, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_operation_that_fails_after_its_response_counts_when_it_fails() {
+        let window = window_after(Duration::ZERO, Duration::from_millis(100));
+        let mut worker = Scripted {
+            took: Duration::from_millis(10),
+            script: VecDeque::from([Err("no ticket")]),
+            streamed: Vec::new(),
+            answered: Some(Duration::from_millis(4)),
+        };
+        let result = run_worker(
+            &mut worker,
+            &sampler(window),
+            0,
+            window,
+            WorkerOptions::default(),
+        )
+        .await;
+        assert_eq!(result.errors, 1);
+        assert_eq!(result.first_error.as_deref(), Some("no ticket"));
+        // The failed operation is no sample, and the nine that follow it are.
+        assert_eq!(result.latencies.len(), 9);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn counts_the_messages_of_calls_longer_than_the_window() {
         let window = window_after(Duration::from_millis(10), Duration::from_millis(20));
         // One call from 0 to 50 ms, whose messages move every 10 ms.
@@ -835,6 +985,7 @@ mod tests {
             took: Duration::from_millis(50),
             script: VecDeque::new(),
             streamed: (0..5).map(|i| Duration::from_millis(i * 10)).collect(),
+            answered: None,
         };
         let result = run_worker(
             &mut worker,

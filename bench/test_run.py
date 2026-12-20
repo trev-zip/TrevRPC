@@ -102,6 +102,26 @@ class ParseResultTest(unittest.TestCase):
             result = run.parse_result("go", "go", json.dumps({**paced, "bulk_msgs": 1}))
             self.assertEqual(scenario, result.scenario)
 
+    def test_an_early_data_scenario_needs_its_early_calls(self) -> None:
+        # Without one, the run measured first-call-resumed; without the count, or with more than
+        # the ops, the client miscounted.
+        early = {**RESULT, "scenario": "first-call-early"}
+        counts: tuple[dict[str, int], ...] = (
+            {}, {"early_ops": -1}, {"early_ops": 0}, {"early_ops": 101},
+        )  # fmt: skip
+        for count in counts:
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                _ = run.parse_result("go", "go", json.dumps({**early, **count}))
+        result = run.parse_result("go", "go", json.dumps({**early, "early_ops": 1}))
+        self.assertEqual(1, result.early_percent)
+        # A window without operations has none to count.
+        empty = {**early, "early_ops": 0, "ops": 0, "msgs": 0, "ops_per_sec": 0}
+        empty = {key: value for key, value in empty.items() if key != "latency_us"}
+        self.assertIsNone(run.parse_result("go", "go", json.dumps(empty)).early_percent)
+        # The other first-call scenarios count none.
+        resumed = run.parse_result("go", "go", json.dumps({**RESULT, "scenario": "first-call"}))
+        self.assertIsNone(resumed.early_percent)
+
     def test_no_latency_when_no_operation_finished_but_messages_moved(self) -> None:
         record = {key: value for key, value in RESULT.items() if key != "latency_us"}
         result = run.parse_result(
@@ -178,12 +198,19 @@ class SummaryTest(unittest.TestCase):
             ["bidi", "64", "0", "4", "1", "-", "-", "quic", "none", "go", "go"], bidi[:11]
         )
         # ops/s, msgs/s, MB/s, p50us, p99us, key_p99us, key_lost%, wire_B/msg, lost%, late%,
-        # recov_ms, spread%
+        # early%, recov_ms, spread%
         self.assertEqual(
-            ["1234", "1234", "12.34", "10", "30", "-", "-", "-", "0", "-", "-", "-"], bidi[11:]
+            ["1234", "1234", "12.34", "10", "30", "-", "-", "-", "0", "-", "-", "-", "-"],
+            bidi[11:],
         )
         self.assertEqual(["unary", "rust", "go"], [unary[0], unary[9], unary[10]])
-        self.assertEqual(["80", "33.33", "-", "-", "-"], unary[18:])
+        self.assertEqual(["80", "33.33", "-", "-", "-", "-"], unary[18:])
+
+    def test_an_early_data_row_shows_the_share_of_calls_that_went_early(self) -> None:
+        record = {**RESULT, "scenario": "first-call-early", "early_ops": 75}
+        row = run.summary([run.parse_result("go", "go", json.dumps(record))]).splitlines()[1]
+        # lost%, late%, early%
+        self.assertEqual(["0", "-", "75"], row.split()[19:22])
 
     def test_shows_the_rate_of_paced_runs_in_rate_order(self) -> None:
         paced = {**RESULT, "scenario": "unreliable-paced"}
@@ -570,6 +597,66 @@ class MatrixTest(unittest.TestCase):
                          command[command.index("--scenario") :][:4])  # fmt: skip
         self.assertEqual(["--rate", "60"], command[command.index("--rate") :][:2])
 
+    def test_early_data_cells_dial_the_relay_with_early_hold(self) -> None:
+        matrix = run.Matrix(
+            list(run.FIRST_CALL_SCENARIOS), [64], [0], [1], 1, 0.5, 10, keep=tables.runs
+        )
+        runner = run.Runner(matrix, Path("/"))
+        commands: list[list[str]] = []
+
+        def run_one(*cell: object) -> None:
+            commands.append(cast(list[str], cell[-1]))
+
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
+        flags = ["--addr", "127.0.0.1:1", "--ca", "ca.pem"]
+
+        def addresses(client: str, server: str, transport: str) -> dict[str, str]:
+            commands.clear()
+            runner.run_matrix(client, server, [client], transport, flags, None)
+            return {
+                command[command.index("--scenario") + 1]: command[command.index("--addr") + 1]
+                for command in commands
+            }
+
+        # Without a relay, every cell dials the server.
+        self.assertEqual(
+            dict.fromkeys(run.FIRST_CALL_SCENARIOS, "127.0.0.1:1"), addresses("go", "go", "quic")
+        )
+        # With one, only the early-data cells dial it; the baselines have none.
+        runner.early_addr = "127.0.0.1:2"
+        self.assertEqual(
+            {"first-call": "127.0.0.1:1", "first-call-resumed": "127.0.0.1:1",
+             "first-call-early": "127.0.0.1:2"},
+            addresses("go", "go", "quic"),
+        )  # fmt: skip
+        self.assertEqual(
+            dict.fromkeys(("first-call", "first-call-resumed"), "127.0.0.1:1"),
+            addresses("grpc-go", "grpc-go", "grpc"),
+        )
+        # The client's other flags stay as they were.
+        command = commands[0]
+        self.assertEqual(["--ca", "ca.pem"], command[command.index("--ca") :][:2])
+
+    def test_the_first_call_scenarios_run_only_when_named(self) -> None:
+        # They open a connection for every call, which loopback shows nothing of.
+        default = run.parse_args(["--baseline", "go=b"]).scenarios
+        self.assertEqual(list(run.DEFAULT_SCENARIOS), default)
+        self.assertFalse(set(run.FIRST_CALL_SCENARIOS) & set(default))
+        self.assertEqual(
+            set(run.SCENARIOS), set(run.DEFAULT_SCENARIOS) | set(run.FIRST_CALL_SCENARIOS)
+        )
+        named = run.parse_args(["--baseline", "go=b", "--scenarios", "first-call-early"])
+        self.assertEqual(["first-call-early"], named.scenarios)
+        table = run.parse_args(["--baseline", "go=b", "--table", "first-call"])
+        self.assertEqual(list(run.FIRST_CALL_SCENARIOS), table.scenarios)
+
+    def test_early_hold_takes_non_negative_seconds(self) -> None:
+        self.assertEqual(0.0, run.parse_args(["--baseline", "go=b"]).early_hold)
+        args = run.parse_args(["--baseline", "go=b", "--early-hold", "0.05"])
+        self.assertEqual(0.05, args.early_hold)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            _ = run.parse_args(["--baseline", "go=b", "--early-hold", "-1"])
+
     def test_bulk_cells_leave_the_bulk_call_a_stream(self) -> None:
         # The bulk call takes a stream next to the workers', and the servers allow 64.
         matrix = run.Matrix(["paced", *run.BULK_SCENARIOS], [64], [0], [1, 63, 64], 0.2, 0, 10)
@@ -591,6 +678,40 @@ class MatrixTest(unittest.TestCase):
                 if cell.scenario in run.BULK_SCENARIOS
             }),
         )  # fmt: skip
+
+    def test_first_call_cells_run_over_quic_and_the_baselines_with_one_channel(self) -> None:
+        matrix = run.Matrix(
+            list(run.FIRST_CALL_SCENARIOS), [64], [0], [1, 4], 0.2, 0, 10,
+            connections=(1, 4), keep=tables.runs,
+        )  # fmt: skip
+
+        def scenarios(client: str, server: str, transport: str) -> list[tuple[str, int, int]]:
+            return [
+                (cell.scenario, cell.concurrency, cell.connections)
+                for cell in matrix.cells(client, server, transport, None)
+            ]
+
+        # Each call dials its own connection, so more channels would change nothing.
+        self.assertEqual(
+            [(scenario, workers, 1) for scenario in run.FIRST_CALL_SCENARIOS for workers in (1, 4)],
+            scenarios("go", "go", "quic"),
+        )
+        self.assertEqual([], scenarios("go", "go", "tcp"))
+        # The baselines' TLS libraries send no early data.
+        for client, transport in (("grpc-go", "grpc"), ("connect-rust", "connect")):
+            self.assertEqual(
+                [(scenario, workers, 1) for scenario in ("first-call", "first-call-resumed")
+                 for workers in (1, 4)],
+                scenarios(client, client, transport),
+            )  # fmt: skip
+        # Nor do the clients without early data run them.
+        for client, server, transport in (
+            ("swift", "go", "quic"), ("grpc-python", "grpc-go", "grpc"),
+            ("grpc-swift", "grpc-go", "grpc"), ("android", "go", "quic"),
+            ("chromium", "go", "webtransport"),
+        ):  # fmt: skip
+            with self.subTest(client=client):
+                self.assertEqual([], scenarios(client, server, transport))
 
     def test_validation_cells_run_once_per_rule_set_on_trevrpc_only(self) -> None:
         matrix = run.Matrix(
@@ -844,6 +965,13 @@ class TableTest(unittest.TestCase):
             {("go", "quic"): 9, ("rust", "quic"): 9, ("chromium", "webtransport"): 18},
             self.cells("video"),
         )  # fmt: skip
+        # First calls run the three scenarios over QUIC and the two without early data on the
+        # baselines, over two links.
+        self.assertEqual(
+            {("go", "quic"): 6, ("rust", "quic"): 6, ("grpc-go", "grpc"): 4,
+             ("connect-go", "connect"): 4},
+            self.cells("first-call"),
+        )  # fmt: skip
         # Connection metadata runs with metadata, on TrevRPC only.
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 12, ("rust", "quic"): 12, ("rust", "tcp"): 12,
@@ -884,8 +1012,10 @@ class TableTest(unittest.TestCase):
             cells("comparison"),
         )  # fmt: skip
         self.assertEqual(self.cells("lossy")[("grpc-go", "grpc")], cells("lossy")["grpc-python"])
-        # The link table runs Rust's next to Go's, with the compression modes they have.
+        # The link table runs Rust's next to Go's, with the compression modes they have, and the
+        # first-call table runs Rust's, whose TLS library, like Go's, resumes sessions.
         self.assertEqual({"grpc-rust": 9, "connect-rust": 3}, cells("link"))
+        self.assertEqual({"grpc-rust": 4, "connect-rust": 4}, cells("first-call"))
         # The other tables run Go's only.
         for table in ("compression", "access", "coverage", "metadata", "browser"):
             with self.subTest(table=table):
@@ -946,6 +1076,7 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 6, "tcp": 6}, cells("priority"))
         self.assertEqual({"quic": 12, "tcp": 0}, cells("live"))
         self.assertEqual({"quic": 9, "tcp": 0}, cells("video"))
+        self.assertEqual({"quic": 6, "tcp": 0}, cells("first-call"))
 
     def test_tables_run_the_python_and_swift_clients_against_the_go_server(self) -> None:
         def cells(client: str, table: str, server: str) -> dict[str, int]:
@@ -973,6 +1104,11 @@ class TableTest(unittest.TestCase):
                 self.assertEqual({"quic": 12, "tcp": 0}, cells(client, "live", "go"))
                 self.assertEqual({"quic": 0, "tcp": 0}, cells(client, "live", "rust"))
                 self.assertEqual({"quic": 9, "tcp": 0}, cells(client, "video", "go"))
+                # Swift sends no early data, so it runs no first call.
+                self.assertEqual(
+                    {"quic": 6 if client == "python" else 0, "tcp": 0},
+                    cells(client, "first-call", "go"),
+                )
 
     def test_the_live_table_runs_two_loads_not_their_cross_product_over_three_links(self) -> None:
         args = run.parse_args(["--table", "live", "--baseline", "go=b"])
@@ -1016,9 +1152,11 @@ class TableTest(unittest.TestCase):
 
         browser = run.parse_args(["--table", "browser-lossy", "--baseline", "go=b"])
         live = run.parse_args(["--table", "live", "--baseline", "go=b"])
+        first_call = run.parse_args(["--table", "first-call", "--baseline", "go=b"])
 
-        # Burst loss, deep queues and outages every 5 s all need long windows.
-        for table in (lossy, access, browser, live):
+        # Burst loss, deep queues and outages every 5 s all need long windows, and a first call
+        # over a 100 ms round trip takes a few of them.
+        for table in (lossy, access, browser, live, first_call):
             self.assertEqual((20.0, 3.0), (table.duration, table.warmup))
 
     def test_the_burst_table_holds_about_twenty_bursts_of_a_worker_per_window(self) -> None:
@@ -1129,7 +1267,7 @@ class RemoteTest(unittest.TestCase):
         )
 
         self.assertEqual(
-            [scenario for scenario in run.SCENARIOS if scenario not in run.LIVE_SCENARIOS],
+            [scenario for scenario in run.DEFAULT_SCENARIOS if scenario not in run.LIVE_SCENARIOS],
             args.scenarios,
         )
         _ = run.parse_args(

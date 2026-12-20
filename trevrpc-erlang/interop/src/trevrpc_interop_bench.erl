@@ -7,6 +7,13 @@ measured window, and prints the result as one JSON line.
 It runs every scenario and compression mode of the contract. It reports
 no `wire_bytes_per_msg`: erlang_quic counts application bytes, not the
 UDP payload the other clients count.
+
+The first-call scenarios connect nothing up front: each operation starts a
+channel of its own with one QUIC connection, and measures from its start
+to the response of one unary call. `first-call-resumed` and
+`first-call-early` hand the session of each operation's channel to the
+next one's (`trevrpc_channel:session/1` and the `session` channel
+option), which stands in for the session cache of the other clients.
 """.
 
 -export([run/1, bench/1, flags/0]).
@@ -28,6 +35,7 @@ UDP payload the other clients count.
 -include("trevrpc_interop_bench.hrl").
 
 -define(ECHO, trevrpc_interop_v1_echo).
+-define(EARLY_DATA_ECHO, trevrpc_interop_v1_early_data_echo).
 -define(COMPRESSED_ECHO, trevrpc_interop_v1_compressed_echo).
 -define(UNRELIABLE_ECHO, trevrpc_interop_v1_unreliable_echo).
 -define(VALIDATION_BENCH, trevrpc_interop_v1_validation_bench).
@@ -60,6 +68,18 @@ UDP payload the other clients count.
 %% lists, as the Rust bench client's does.
 -define(FAILURE_BREAKDOWN_LEN, 5).
 -define(RECEIVED, <<"interop-received">>).
+%% The trailing metadata entry with which EarlyDataEcho.Unary says whether the
+%% call ran from early data, as <<"1">> or <<"0">>.
+-define(EARLY_DATA, <<"interop-early-data">>).
+%% How long a first-call operation waits for its channel to connect, and, in
+%% the resumed scenarios, after its response, for the connection to receive a
+%% new session ticket, in milliseconds, and how often it looks for the ticket.
+-define(FIRST_CALL_WAIT, 5000).
+-define(TICKET_POLL, 1).
+%% How many times a first-call-early operation retries its call without
+%% waiting while its channel dials, before it sleeps ?TICKET_POLL between
+%% them.
+-define(EARLY_SPINS, 1000).
 -define(SECOND, 1000000000).
 %% The longest --pause, in seconds: a day, far longer than any window, as every
 %% bench client takes it.
@@ -83,7 +103,10 @@ UDP payload the other clients count.
     "live-droppable",
     "live-video",
     "live-video-layers",
-    "live-video-urgent"
+    "live-video-urgent",
+    "first-call",
+    "first-call-resumed",
+    "first-call-early"
 ]).
 
 -record(config, {
@@ -170,6 +193,12 @@ change of a channel's state, and at the end why operations failed.
     | {error, {unconnected | wrong_transport | unmeasured, unicode:chardata()}}.
 bench(Flags) ->
     Config = config(Flags),
+    case first_call(Config) of
+        true -> measure(Config, [], quic);
+        false -> connect_and_measure(Config)
+    end.
+
+connect_and_measure(Config) ->
     case connect(Config) of
         {ok, Channels} ->
             try
@@ -251,6 +280,10 @@ validate(#config{scenario = Scenario} = Config) ->
         usage("--client-validation on runs the validation scenarios only", []),
     live(Config) andalso Config#config.payload =/= repeat andalso
         usage("--payload records does not run the ~s scenario", [Scenario]),
+    first_call(Config) andalso Config#config.transport =/= quic andalso
+        usage("--transport ~s does not run the ~s scenario, which runs over quic only", [
+            Config#config.transport, Scenario
+        ]),
     Checks = [
         {Config#config.size >= 0, "--size must not be negative"},
         {
@@ -269,6 +302,10 @@ validate(#config{scenario = Scenario} = Config) ->
             "--metadata-size must be between 0 and 8192"
         },
         {Config#config.concurrency >= 1, "--concurrency must be at least 1"},
+        {
+            not first_call(Config) orelse Config#config.connections =:= 1,
+            io_lib:format("--connections must be 1 for the ~s scenario", [Scenario])
+        },
         {
             Config#config.connections >= 1 andalso
                 Config#config.connections =< Config#config.concurrency,
@@ -381,6 +418,16 @@ live_request(#config{size = Size, rate = Rate, scenario = Scenario} = Config) ->
             end
     end.
 
+%% Whether the scenario opens a new channel for every operation: first-call,
+%% first-call-resumed and first-call-early.
+first_call(#config{scenario = "first-call" ++ _}) -> true;
+first_call(#config{}) -> false.
+
+%% Whether the first-call scenario resumes the session of the worker's
+%% previous channel.
+resumes(#config{scenario = Scenario}) ->
+    Scenario =:= "first-call-resumed" orelse Scenario =:= "first-call-early".
+
 validated(#config{scenario = Scenario}) ->
     Scenario =:= "validation-unary" orelse Scenario =:= "validation-client-stream".
 
@@ -428,6 +475,10 @@ usage(Format, Args) ->
 %% --client-validation on, and without field compression under --compression
 %% stream-zstd, which stream-compresses with zstd alone.
 connect(#config{connections = Count, transport = Transport, flags = Flags} = Config) ->
+    connect(Count, Transport, Flags, channel_opts(Config), []).
+
+%% The options of the channels of the scenario beyond its flags.
+channel_opts(#config{} = Config) ->
     Pad =
         case Config of
             #config{metadata_scope = "connection", metadata = Size} when Size > 0 ->
@@ -446,13 +497,11 @@ connect(#config{connections = Count, transport = Transport, flags = Flags} = Con
             _ -> Metadata
         end,
     %% The bulk call must share its connection with the paced calls.
-    Opts =
-        case Config#config.scenario of
-            "paced-bulk" -> Fields#{max_quic_connections => 1};
-            "paced-background" -> Fields#{max_quic_connections => 1};
-            _ -> Fields
-        end,
-    connect(Count, Transport, Flags, Opts, []).
+    case Config#config.scenario of
+        "paced-bulk" -> Fields#{max_quic_connections => 1};
+        "paced-background" -> Fields#{max_quic_connections => 1};
+        _ -> Fields
+    end.
 
 connect(0, _Transport, _Flags, _Opts, Channels) ->
     {ok, lists:reverse(Channels)};
@@ -536,7 +585,12 @@ measure(Config, Channels, Transport) ->
         end,
     Workers = [
         spawn_link(fun() ->
-            Channel = lists:nth(1 + Index rem Count, Channels),
+            %% The first-call workers have no channel: each operation starts its own.
+            Channel =
+                case Channels of
+                    [] -> undefined;
+                    _ -> lists:nth(1 + Index rem Count, Channels)
+                end,
             Payload = trevrpc_interop_payload:new(
                 Config#config.payload, Config#config.size, Index
             ),
@@ -758,8 +812,7 @@ loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally, Cloc
             close(State),
             Tally;
         false ->
-            Result = Operation(State),
-            Finished = Now(),
+            {Result, Finished, Early} = ended(Operation(State), Now),
             Inside = Finished >= Start andalso Finished < End,
             case Result of
                 {ok, Messages, Lost, Moments, Next} ->
@@ -769,7 +822,8 @@ loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally, Cloc
                                 Latency = Finished - Began,
                                 slow(Window, Latency, Tally#tally{
                                     latencies = [Latency | Tally#tally.latencies],
-                                    lost = Tally#tally.lost + Lost
+                                    lost = Tally#tally.lost + Lost,
+                                    early = Tally#tally.early + Early
                                 });
                             false ->
                                 Tally
@@ -796,6 +850,16 @@ loop(Operation, State, #window{start = Start, 'end' = End} = Window, Tally, Cloc
                     loop(Operation, Next, Window, Failed, Clock)
             end
     end.
+
+%% What an operation returned, when it ended and whether it ran from early
+%% data (0 or 1). An operation that does something after the part it
+%% measures, such as a first-call one, returns `{ended, At, Early, Result}`
+%% with the monotonic time at which that part ended; any other ends when it
+%% returns, and none ran from early data.
+ended({ended, At, Early, Result}, _Now) ->
+    {Result, At, Early};
+ended(Result, Now) ->
+    {Result, Now(), 0}.
 
 %% Counts the messages that moved at `Moments` inside the window.
 moved(#window{start = Start, 'end' = End} = Window, Moments, Tally) ->
@@ -858,6 +922,8 @@ pad(Size) ->
 operation(#config{scenario = "unary"} = Config, Channel, Window) ->
     Service = service(Config),
     unary(fun Service:unary/3, fun echo_request/1, Config, Channel, Window);
+operation(#config{scenario = "first-call" ++ _} = Config, _Channel, Window) ->
+    first_call_operation(Config, Window);
 operation(#config{scenario = "validation-unary"} = Config, Channel, Window) ->
     {Unary, _ClientStream} = validation_methods(Config),
     unary(Unary, fun bench_request/1, Config, Channel, Window);
@@ -1134,6 +1200,169 @@ received(#{?RECEIVED := Value}) ->
     end;
 received(#{}) ->
     {error, <<"no ", ?RECEIVED/binary, " count in the trailers">>}.
+
+%%% The first-call scenarios
+
+%% An operation of first-call, first-call-resumed or first-call-early: a new
+%% channel with one QUIC connection, one unary call of the payload's message
+%% on it, and the channel's end. The operation is measured from its start,
+%% the start of the dial, to the response. In the resumed scenarios the
+%% channel resumes the session its worker's previous channel handed over, and
+%% early_data is on, which is what makes a channel keep a ticket; once the
+%% response is in, the operation waits for the new ticket of its connection,
+%% outside the measured time, and hands its session to the next. An operation
+%% whose connection got none fails, and its worker starts over without a
+%% session. first-call-early calls EarlyDataEcho.Unary, which goes out as
+%% early data from the resumed connection, and counts the calls the server
+%% says ran from early data; the others call Echo.Unary, which waits for the
+%% handshake.
+first_call_operation(#config{flags = Flags} = Config, Window) ->
+    Options = options(Config, Window),
+    Early = Config#config.scenario =:= "first-call-early",
+    Unary =
+        case Early of
+            true -> fun ?EARLY_DATA_ECHO:unary/3;
+            false -> fun ?ECHO:unary/3
+        end,
+    Opts = (channel_opts(Config))#{early_data => resumes(Config), max_quic_connections => 1},
+    Reach = Flags#{"min-quic-connections" => "1"},
+    fun(#{payload := Payload} = State) ->
+        {Message, Next} = trevrpc_interop_payload:next(Payload),
+        Session = maps:get(session, State, undefined),
+        Dialled = trevrpc_interop_client:channel_options(Reach, quic, resuming(Opts, Session)),
+        Outcome = run_first_call(Config, Early, Unary, Dialled, #{message => Message}, Options),
+        case Outcome of
+            {ok, At, Ran, Handover} ->
+                {ended, At, Ran, {ok, 1, 0, [], State#{payload := Next, session => Handover}}};
+            {error, Reason} ->
+                {error, Reason, State#{payload := Next, session => undefined}}
+        end
+    end.
+
+%% The channel options that resume `Session`, if there is one.
+resuming(Opts, undefined) -> Opts;
+resuming(Opts, Session) -> Opts#{session => Session}.
+
+%% Runs one first-call operation on a channel of its own with the options
+%% `Dialled`, and returns when its response arrived, whether the server
+%% says it ran from early data (0 or 1) and the session to hand to the next
+%% operation, or why it failed. The channel is closed at once, without
+%% waiting for the connection to drain.
+run_first_call(Config, Early, Unary, Dialled, Request, Options) ->
+    Sent = byte_size(maps:get(message, Request)),
+    Began = erlang:monotonic_time(millisecond),
+    case first_channel(Early, Dialled) of
+        {ok, Channel} ->
+            try
+                case first_unary(Early, Unary, Channel, Request, Options, Began) of
+                    {ok, #{message := <<_:Sent/binary>>}, #{trailers := Trailers}} ->
+                        At = erlang:monotonic_time(nanosecond),
+                        maybe
+                            {ok, Ran} ?= early_report(Early, Trailers),
+                            {ok, Handover} ?= session_handover(Config, Channel),
+                            {ok, At, Ran, Handover}
+                        else
+                            {error, _} = Error -> Error
+                        end;
+                    {ok, Reply, _Metadata} ->
+                        {error, failure({ok, Reply})};
+                    Other ->
+                        {error, failure(Other)}
+                end
+            after
+                trevrpc_channel:close(Channel)
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+%% A new channel that has started to dial. first-call-early's does not wait
+%% for the connection: its call goes out with the connection's first flight
+%% (see retry_unary/6). The others wait until the handshake completed.
+first_channel(true, Dialled) ->
+    case trevrpc_channel:start_link(Dialled) of
+        {ok, Channel} -> {ok, Channel};
+        {error, Reason} -> {error, iolist_to_binary(io_lib:format("~0tP", [Reason, 6]))}
+    end;
+first_channel(false, Dialled) ->
+    case trevrpc_channel:connect(Dialled, ?FIRST_CALL_WAIT) of
+        {ok, Channel} -> {ok, Channel};
+        {error, Status} -> {error, failure({error, Status})}
+    end.
+
+%% The call of an operation. A call on a channel that has not connected yet
+%% fails with `unavailable` and the channel reconnecting, except a call
+%% that may go as early data once the channel's resumed connection holds
+%% 0-RTT keys, a moment after the dial started. So first-call-early's call
+%% is made again at once until the channel takes it, the way an application
+%% that wants its first call early would, for at most ?FIRST_CALL_WAIT
+%% milliseconds after the operation began at `Began`.
+first_unary(false, Unary, Channel, Request, Options, _Began) ->
+    Unary(Channel, Request, Options);
+first_unary(true, Unary, Channel, Request, Options, Began) ->
+    retry_unary(Unary, Channel, Request, Options, Began, 0).
+
+retry_unary(Unary, Channel, Request, Options, Began, Tries) ->
+    case Unary(Channel, Request, Options) of
+        {error, #{code := unavailable}} = Error ->
+            case erlang:monotonic_time(millisecond) - Began >= ?FIRST_CALL_WAIT of
+                true ->
+                    Error;
+                false ->
+                    case Tries < ?EARLY_SPINS of
+                        true -> erlang:yield();
+                        false -> timer:sleep(?TICKET_POLL)
+                    end,
+                    retry_unary(Unary, Channel, Request, Options, Began, Tries + 1)
+            end;
+        Other ->
+            Other
+    end.
+
+%% Whether the server says the call ran from early data. Only
+%% first-call-early's calls say; the others never go early.
+early_report(false, _Trailers) ->
+    {ok, 0};
+early_report(true, #{?EARLY_DATA := <<"1">>}) ->
+    {ok, 1};
+early_report(true, #{?EARLY_DATA := <<"0">>}) ->
+    {ok, 0};
+early_report(true, #{}) ->
+    {error, <<"no ", ?EARLY_DATA/binary, " entry in the trailers">>}.
+
+%% The session the next operation resumes: in the resumed scenarios, once
+%% the channel's connection has received a new session ticket, which it must
+%% within ?FIRST_CALL_WAIT milliseconds.
+session_handover(Config, Channel) ->
+    case resumes(Config) of
+        true ->
+            new_session(Channel, erlang:monotonic_time(millisecond) + ?FIRST_CALL_WAIT);
+        false ->
+            {ok, undefined}
+    end.
+
+new_session(Channel, Deadline) ->
+    Session =
+        try
+            trevrpc_channel:session(Channel)
+        catch
+            exit:_ -> undefined
+        end,
+    case Session of
+        #{} ->
+            {ok, Session};
+        undefined ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    {error,
+                        iolist_to_binary(
+                            io_lib:format("no new session ticket within ~b ms", [?FIRST_CALL_WAIT])
+                        )};
+                false ->
+                    timer:sleep(?TICKET_POLL),
+                    new_session(Channel, Deadline)
+            end
+    end.
 
 %%% The burst-stream scenario
 
@@ -1806,9 +2035,16 @@ summarize(Config, Window, Transport, Tallies) ->
                     false ->
                         Bursts
                 end,
+            Early =
+                case Config#config.scenario of
+                    "first-call-early" ->
+                        Validated#{early_ops => lists:sum([T#tally.early || T <- Tallies])};
+                    _ ->
+                        Validated
+                end,
             Slow =
                 case Window#window.slow_ns of
-                    0 -> Validated;
+                    0 -> Early;
                     _ -> Validated#{slow => lists:sum([T#tally.slow || T <- Tallies])}
                 end,
             {ok,

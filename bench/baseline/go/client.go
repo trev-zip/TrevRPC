@@ -48,7 +48,8 @@ type bidiStream interface {
 	CloseSend() error
 }
 
-// connection is one established client connection that every worker shares.
+// connection is one client connection: the one every worker shares, or in
+// the first-call scenarios one operation's.
 type connection struct {
 	client echoClient
 	wire   *wireCounter
@@ -56,20 +57,31 @@ type connection struct {
 }
 
 // dial connects over cfg.transport and waits until the connection is
-// established, so connection setup is never part of a measurement.
-func dial(ctx context.Context, cfg benchConfig) (connection, error) {
-	tlsConfig, err := clientTLS(cfg)
-	if err != nil {
-		return connection{}, err
-	}
-	// gRPC metadata values must be printable ASCII, so the pad is made of 'x'.
-	pad := strings.Repeat("x", cfg.metadataSize)
+// established, so connection setup is never part of a measurement, except in
+// the first-call scenarios, whose operations open their own (see
+// firstCallWorker).
+func dial(ctx context.Context, cfg benchConfig, tlsConfig *tls.Config) (connection, error) {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	if cfg.transport == "connect" {
-		return dialConnect(ctx, cfg.addr, tlsConfig, pad, connectClientOptions(cfg.compression))
+		return dialConnect(ctx, cfg.addr, tlsConfig, pad(cfg), connectClientOptions(cfg.compression))
 	}
-	return dialGRPC(ctx, cfg.addr, tlsConfig, pad, grpcCallOptions(cfg.compression))
+	return dialGRPC(ctx, cfg.addr, tlsConfig, pad(cfg), grpcCallOptions(cfg.compression))
+}
+
+// newConnection returns a client of cfg.transport that has not connected:
+// its first call connects, as an application's does.
+func newConnection(cfg benchConfig, tlsConfig *tls.Config) (connection, error) {
+	if cfg.transport == "connect" {
+		return newConnect(cfg.addr, tlsConfig, pad(cfg), connectClientOptions(cfg.compression)), nil
+	}
+	return newGRPC(cfg.addr, tlsConfig, pad(cfg), grpcCallOptions(cfg.compression))
+}
+
+// pad returns the bench-pad value of --metadata-size, or "" for none. gRPC
+// metadata values must be printable ASCII, so the pad is made of 'x'.
+func pad(cfg benchConfig) string {
+	return strings.Repeat("x", cfg.metadataSize)
 }
 
 func clientTLS(cfg benchConfig) (*tls.Config, error) {
@@ -91,6 +103,19 @@ func clientTLS(cfg benchConfig) (*tls.Config, error) {
 // no tuning is applied so the numbers are stock gRPC. Every call carries
 // options, which select its compression.
 func dialGRPC(ctx context.Context, addr string, tlsConfig *tls.Config, pad string, options []grpc.CallOption) (connection, error) {
+	conn, err := newGRPC(addr, tlsConfig, pad, options)
+	if err != nil {
+		return connection{}, err
+	}
+	if err := waitReady(ctx, conn.client.(grpcClient).conn); err != nil {
+		conn.close()
+		return connection{}, err
+	}
+	return conn, nil
+}
+
+// newGRPC is dialGRPC without connecting: the first call connects.
+func newGRPC(addr string, tlsConfig *tls.Config, pad string, options []grpc.CallOption) (connection, error) {
 	counter := &wireCounter{}
 	conn, err := grpc.NewClient("passthrough:///"+addr,
 		grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)),
@@ -98,11 +123,7 @@ func dialGRPC(ctx context.Context, addr string, tlsConfig *tls.Config, pad strin
 	if err != nil {
 		return connection{}, err
 	}
-	if err := waitReady(ctx, conn); err != nil {
-		_ = conn.Close()
-		return connection{}, err
-	}
-	client := grpcClient{client: echopb.NewEchoClient(conn), options: options}
+	client := grpcClient{conn: conn, client: echopb.NewEchoClient(conn), options: options}
 	if pad != "" {
 		client.md = metadata.Pairs(padKey, pad)
 	}
@@ -130,6 +151,7 @@ func waitReady(ctx context.Context, conn *grpc.ClientConn) error {
 
 // grpcClient adapts the generated grpc-go client.
 type grpcClient struct {
+	conn    *grpc.ClientConn
 	client  echopb.EchoClient
 	md      metadata.MD // the bench-pad entry, or nil without --metadata-size
 	options []grpc.CallOption
@@ -168,6 +190,17 @@ func (c grpcClient) Bidi(ctx context.Context) (bidiStream, error) {
 // limit (250 in net/http) is reached, so that every worker shares one
 // connection.
 func dialConnect(ctx context.Context, addr string, tlsConfig *tls.Config, pad string, options []connecthttp.Option) (connection, error) {
+	conn := newConnect(addr, tlsConfig, pad, options)
+	// One call establishes the connection the workers will share.
+	if _, err := conn.client.Unary(ctx, &echopb.EchoRequest{}); err != nil {
+		conn.close()
+		return connection{}, fmt.Errorf("could not connect to %s: %w", addr, err)
+	}
+	return conn, nil
+}
+
+// newConnect is dialConnect without connecting: the first call connects.
+func newConnect(addr string, tlsConfig *tls.Config, pad string, options []connecthttp.Option) connection {
 	counter := &wireCounter{}
 	var protocols http.Protocols
 	protocols.SetHTTP2(true)
@@ -181,12 +214,7 @@ func dialConnect(ctx context.Context, addr string, tlsConfig *tls.Config, pad st
 		client: echopbconnect.NewEchoClient(connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: transport}, "https://"+addr, options...))),
 		pad:    pad,
 	}
-	// One call establishes the connection the workers will share.
-	if _, err := client.Unary(ctx, &echopb.EchoRequest{}); err != nil {
-		transport.CloseIdleConnections()
-		return connection{}, fmt.Errorf("could not connect to %s: %w", addr, err)
-	}
-	return connection{client: client, wire: counter, close: transport.CloseIdleConnections}, nil
+	return connection{client: client, wire: counter, close: transport.CloseIdleConnections}
 }
 
 // connectClient adapts the generated connect-go client.

@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
-	"sync"
-	"time"
 
 	trevrpc "trev.zip/llc/trevrpc/trevrpc-go"
 	"trev.zip/llc/trevrpc/trevrpc-go/cmd/trevrpc-interop/interoppb"
@@ -34,10 +31,6 @@ func (earlyDataEchoServer) Unary(ctx context.Context, request *interoppb.EchoReq
 	return &interoppb.EchoResponse{Message: request.Message}, nil
 }
 
-// sessionTicketTimeout bounds how long the early-data scenario waits for the
-// session ticket of its first connection, which arrives after the handshake.
-const sessionTicketTimeout = 5 * time.Second
-
 // runEarlyData is the early-data scenario. Without --early-addr it calls
 // EarlyDataEcho.Unary on the scenarios' channel, which does not send early
 // data, and expects the server to say the call did not run from it. With
@@ -65,25 +58,6 @@ func runEarlyData(ctx context.Context, env *scenarioEnv) error {
 	return nil
 }
 
-// ticketCache is a TLS session cache that signals when it first stores a
-// session, which the server's session ticket gives it.
-type ticketCache struct {
-	tls.ClientSessionCache
-	once   sync.Once
-	stored chan struct{}
-}
-
-func newTicketCache() *ticketCache {
-	return &ticketCache{ClientSessionCache: tls.NewLRUClientSessionCache(1), stored: make(chan struct{})}
-}
-
-func (c *ticketCache) Put(key string, session *tls.ClientSessionState) {
-	c.ClientSessionCache.Put(key, session)
-	if session != nil {
-		c.once.Do(func() { close(c.stored) })
-	}
-}
-
 // primeEarlyData connects once with sessions, which holds no session yet, so
 // that its call cannot run from early data, and waits until sessions holds
 // the ticket the server sends after the handshake.
@@ -96,16 +70,7 @@ func primeEarlyData(ctx context.Context, env *scenarioEnv, sessions *ticketCache
 	if err := callEarlyData(ctx, interoppb.NewEarlyDataEchoClient(channel), "prime", "0"); err != nil {
 		return err
 	}
-	timeout := time.NewTimer(sessionTicketTimeout)
-	defer timeout.Stop()
-	select {
-	case <-sessions.stored:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timeout.C:
-		return fmt.Errorf("no session ticket within %v", sessionTicketTimeout)
-	}
+	return sessions.await(ctx, 0)
 }
 
 // callEarlyData calls EarlyDataEcho.Unary with message and expects its echo

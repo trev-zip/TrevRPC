@@ -24,7 +24,8 @@ bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD.
              [--metadata-sizes LIST] [--metadata-scopes LIST] [--payload repeat|records]
              [--compressions LIST] [--duration SECONDS] [--warmup SECONDS]
              [--messages N] [--rates LIST] [--pause SECONDS] [--validations LIST]
-             [--client-validations LIST] [--repeat N] [--tolerance PERCENT] [--netem PROFILE...]
+             [--client-validations LIST] [--early-hold SECONDS] [--repeat N] [--tolerance PERCENT]
+             [--netem PROFILE...]
              [--out DIR]
 bench/run.py ... --client android=CMD --android-emulator
 bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
@@ -86,7 +87,7 @@ reads, with that table's options (scenarios, sizes, concurrency, payload,
 compression modes, netem profiles, messages, pause, duration) as defaults; explicit
 flags still override them. The tables are in [`tables.py`](tables.py):
 `comparison`, `compression`, `link`, `lossy`, `metadata`, `datagrams`,
-`validation`, `browser`, `browser-compression`, `browser-lossy`, `access`, `coverage`, `priority`, `live` and `burst`.
+`validation`, `browser`, `browser-compression`, `browser-lossy`, `access`, `coverage`, `priority`, `live`, `video`, `burst` and `first-call`.
 `burst` runs `burst-stream` with `--pause 1` and `--messages 100`, for 20 s after 2 s of warmup
 (see [`burst-stream`](#client)).
 They refer to the packaged servers and clients
@@ -259,6 +260,80 @@ keyframe: a result whose window counted frames but holds no keyframe is refused.
 The `video` table runs the three with one worker at 16 KiB frames and 60 a second, so 64 KiB
 keyframes, on the cells and links of the `live` table; see the wiki's Benchmarks page for what
 they show.
+
+## First calls
+
+`first-call`, `first-call-resumed` and `first-call-early` measure what the first call on a new
+connection costs: the call of a process that just started, such as a CLI, a job or a serverless
+function, or of a client whose idle connection timed out. Every other scenario connects before
+the warmup and never measures it. In these, each operation opens a new connection, makes one unary
+call of `--size` bytes on it and reads the response. Its latency runs from the start of the dial
+to the response, so it counts every round trip the handshakes take. Then the worker closes the
+connection, without waiting for it to drain.
+
+- `first-call` runs a full handshake every time: the worker keeps no TLS session, so every
+  connection checks the server's certificate. TrevRPC calls `Echo.Unary` over native QUIC, whose
+  handshake takes one round trip before the call can go. The baselines call it over a new TCP
+  connection with TLS 1.3 and HTTP/2, which take at least two.
+- `first-call-resumed` resumes the TLS session of the worker's previous connection with the
+  session ticket the server sent it. That skips the certificate and its check, but not a round
+  trip. The call is `Echo.Unary`, which waits for the handshake to complete.
+- `first-call-early` is `first-call-resumed` with [0-RTT early data](../wiki/Connection-Lifecycle.md#tls-resumption-and-0-rtt)
+  on, calling `EarlyDataEcho.Unary`, whose method has the `early_data` option. The call goes out
+  with the client's first flight, so it takes one round trip in all. The server says in the
+  call's trailing metadata (`interop-early-data`) whether the call ran from early data, and the
+  result counts the calls that did as `early_ops`.
+
+Each worker keeps its own session store, which only its own connections use, so that workers do not
+resume each other's sessions. In the resumed scenarios, once the response is in, the worker waits,
+outside the measured latency, until the connection has stored a new session ticket from the server,
+for up to 5 seconds, and only then closes it. Some stacks use a ticket only once, and a connection
+closed before its ticket arrived would leave the next one nothing to resume. An operation whose
+connection got no ticket in time fails, since the next one would not resume. A worker's first
+connection has nothing to resume, so it falls in the warmup.
+
+- The TrevRPC clients run them over `quic` only, and exit non-zero for `--transport tcp`. Each
+  operation is a new channel with one QUIC connection and its own UDP socket. Go and Rust share a
+  TLS session store between the worker's channels (`tls.ClientSessionCache`, and in Rust a
+  rustls `ClientSessionStore`, wrapped for each connection to tell when its ticket arrives). The
+  Erlang and Python channels keep their session ticket privately, so their clients hand it from
+  one channel to the next through hooks that are not part of the API: the Python client sets the
+  channel's private ticket, as the interop runner's `early-data` scenario does, and the Erlang
+  client reads `trevrpc_channel:session/1` and starts the next channel with the undocumented
+  `session` option. That stands in for a channel that reconnects, which resumes its own ticket.
+  An Erlang channel keeps tickets only with `early_data`, so its `first-call-resumed` turns early
+  data on too, and calls `Echo.Unary`, which never goes early. A call on an Erlang channel that has
+  not connected yet fails as `unavailable`, and waiting for the channel to be ready waits for the
+  whole handshake, so its `first-call-early` makes the call again at once until the channel's
+  resumed connection takes it, which the latency includes.
+- The Go and Rust baselines run `first-call` and `first-call-resumed` over `grpc` and `connect`.
+  Each operation is a new gRPC channel or HTTP client. Their session store is their TLS library's
+  (`tls.ClientSessionCache` and rustls' `ClientSessionStore`). tonic builds its rustls config
+  itself, with no way to give it a session store, so in these scenarios the Rust baseline's gRPC
+  client runs over the same tokio-rustls connector as its Connect client. The TLS libraries of the gRPC and
+  Connect clients send no early data, so `first-call-early` has no baseline. The other baselines,
+  and the Swift, Android and browser clients, run none of these scenarios.
+- They run with `--compression none`, either payload, and one channel per worker (`--connections
+  1`), since every operation dials its own. `msgs` counts their calls, as `ops` does, and they
+  report no `wire_bytes_per_msg`. `run.py` shows `early_ops` as a share of `ops` in the `early%`
+  column. It fails a `first-call-early` result without `early_ops`, or with more than `ops`, or
+  with none when it has operations, since then the run measured `first-call-resumed`.
+- Over loopback, a client on a busy machine can lose the race to its handshake: once the server's
+  flight is in, the call goes after the handshake, not early. The Python client lost all of them
+  in the flake check's short runs on a busy builder. `--early-hold SECONDS` runs the native
+  clients' `first-call-early` cells through the interop runner's early-data relay
+  ([`relay.py`](../interop/relay.py)), which holds back the server's datagrams to each new
+  connection for that long, so that every call made meanwhile goes early. The flake check runs
+  the first-call scenarios with a hold of 0.25 s, the relay's own, and a warmup that holds each
+  worker's first connection, which has nothing to resume. It adds the hold to every operation, so
+  it is for checks, not measurements; on the bench host every call went early without it. A run
+  with `--remote` starts no server to relay to, so it dials the remote server directly.
+- The matrix runs them only when `--scenarios` or `--table first-call` names them: they open a
+  connection for every call, which shows little over loopback.
+
+The `first-call` table runs the three with one worker at 64 bytes, each TrevRPC client that sends
+early data against its own server (Python's against Go's) and the Go and Rust baselines, over a
+20 ms and a 100 ms round trip; see the wiki's Benchmarks page for what they show.
 
 ## Network emulation
 
@@ -587,7 +662,7 @@ for the whole run.
 ```text
 <binary> bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
                [--server-name localhost] --transport quic|tcp|grpc|connect
-               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|burst-stream|validation-unary|validation-client-stream|live|live-droppable|live-video|live-video-layers|live-video-urgent
+               --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|burst-stream|validation-unary|validation-client-stream|live|live-droppable|live-video|live-video-layers|live-video-urgent|first-call|first-call-resumed|first-call-early
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
                [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS] [--metadata-size BYTES]
                [--metadata-scope call|connection] [--payload repeat|records] [--compression MODE] [--dictionary FILE]
@@ -726,6 +801,9 @@ for the whole run.
 | `live-video`               | `live-droppable` with video-shaped frames (see [Video frames](#video-frames))                                                  | decodable frames       |
 | `live-video-layers`        | `live-video`, shedding layer 1 before delta frames                                                                             | decodable frames       |
 | `live-video-urgent`        | `live-video-layers`, keyframes at urgency 0                                                                                    | decodable frames       |
+| `first-call`               | `Unary {message}` on a new connection with a full handshake, from the dial to the response (see [First calls](#first-calls))   | 1                      |
+| `first-call-resumed`       | `first-call`, resuming the TLS session of the worker's previous connection                                                     | 1                      |
+| `first-call-early`         | `first-call-resumed` with 0-RTT early data, on `EarlyDataEcho.Unary`                                                           | 1                      |
 
 `paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust, Erlang and Swift channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show.
 
@@ -853,6 +931,8 @@ non-zero if it could not connect or measure:
 - `validation` echoes `--validation`, for the validation scenarios only.
 - `client_validation` echoes `--client-validation`, for the validation scenarios only. A client
   that leaves it out did not check the requests itself.
+- `early_ops`, for `first-call-early` only, counts the operations the window counts whose call
+  the server ran from 0-RTT early data, as its trailing metadata says.
 - `bulk_msgs` counts the responses the bulk calls received over the whole run,
   warmup included, for `paced-bulk` and `paced-background` only. `run.py`
   fails a result of theirs without any: it measured `paced` alone.

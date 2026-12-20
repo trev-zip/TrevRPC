@@ -15,6 +15,9 @@ numbers measure one Python thread. It prints one JSON line and exits 0, or print
 the last line of stderr and exits 1: `could not connect: ...` when a channel did not connect, and
 `no operation completed in the ...` when no operation finished inside the window and no message
 moved there.
+
+The first-call scenarios make a new channel for every operation (see `FirstCallOperation`), so they
+connect no channel up front, and run over QUIC only.
 """
 
 from __future__ import annotations
@@ -34,7 +37,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import trevrpc
+from aioquic import tls
 from gen.compressed_trevrpc import CompressedEchoClient
+from gen.early_data_trevrpc import EarlyDataEchoClient
 from gen.interop_pb import EchoRequest, EchoResponse
 from gen.interop_trevrpc import EchoClient
 from gen.live_bench_pb import Frame, LiveRequest, LiveShed
@@ -73,6 +78,9 @@ SCENARIOS = (
     "live-video",
     "live-video-layers",
     "live-video-urgent",
+    "first-call",
+    "first-call-resumed",
+    "first-call-early",
 )
 # The scenarios each compression mode runs; None is every scenario. The stream modes call
 # CompressedEcho, whose streaming methods allow stream compression and whose Unary allows
@@ -106,6 +114,18 @@ LIVE_SCENARIOS = ("live", "live-droppable", *VIDEO_SCENARIOS)
 LIVE_KEYFRAME_SCALE = 4
 # The largest frame a server sends, and so the largest keyframe the video scenarios may ask for.
 LIVE_MAX_SIZE = 4 << 20
+# The first-call scenarios: each operation is a new channel, one unary call on it, and the channel
+# closed. The resumed ones resume the TLS session of the worker's previous channel, and the early
+# one sends its call as 0-RTT early data too.
+FIRST_CALL_SCENARIOS = ("first-call", "first-call-resumed", "first-call-early")
+RESUMED_SCENARIOS = ("first-call-resumed", "first-call-early")
+EARLY_SCENARIO = "first-call-early"
+# How long a resumed first-call operation waits, outside its latency, for its connection to get a
+# new session ticket, and the early-data interop scenario for its first connection's, in seconds.
+SESSION_TICKET_TIMEOUT = 5.0
+# What the server's trailing metadata says about a call to EarlyDataEcho: b"1" if it ran from early
+# data, b"0" if not.
+EARLY_DATA = "interop-early-data"
 # The interval of the staleness samples of the live scenarios, in microseconds: one per millisecond
 # of the measured window.
 LIVE_SAMPLE_US = 1000
@@ -281,6 +301,8 @@ class Worker:
     `keyframe_latencies`)."""
     keyframes_lost: int = 0
     """The keyframes of `keyframes` that never arrived."""
+    early_ops: int = 0
+    """The operations of first-call-early inside the window whose call ran from early data."""
     messages: int = 0
     lost: int = 0
     errors: int = 0
@@ -401,6 +423,10 @@ class Config:
             return float(self.size)
         gop = live_video_gop(self.rate)
         return self.size * (gop - 1 + LIVE_KEYFRAME_SCALE) / gop
+
+    @property
+    def first_call(self) -> bool:
+        return self.scenario in FIRST_CALL_SCENARIOS
 
     @property
     def burst(self) -> bool:
@@ -632,6 +658,110 @@ class UnreliableClientStreamOperation:
         pass
 
 
+class SessionStore:
+    """The session ticket a channel's QUIC connection got, for the next channel to resume. A
+    channel keeps its newest ticket itself, privately, and the runtime has no store to share
+    between channels, so this takes it from the channel the way tests/test_early_data.py does."""
+
+    def __init__(self) -> None:
+        self.ticket: tls.SessionTicket | None = None
+        self.received = asyncio.Event()
+
+    def keep_from(self, channel: trevrpc.Channel) -> None:
+        """Makes `channel` hand every session ticket it gets to this store."""
+
+        def keep(ticket: tls.SessionTicket) -> None:
+            self.ticket = ticket
+            self.received.set()
+
+        channel._keep_session_ticket = keep  # type: ignore[method-assign]  # pyrefly: ignore
+
+    def resume(self, channel: trevrpc.Channel) -> None:
+        """Makes `channel`'s first QUIC connection resume the stored session, which one connection
+        uses once, and starts waiting for the next ticket."""
+        channel._session_ticket, self.ticket = self.ticket, None
+        self.received.clear()
+
+    async def wait_for_ticket(self, timeout: float) -> None:
+        """Waits until a ticket has arrived since the last `resume`. Raises TimeoutError if none
+        does within `timeout` seconds."""
+        async with asyncio.timeout(timeout):
+            await self.received.wait()
+
+
+@dataclass
+class FirstCallOperation:
+    """One new channel, one unary call on it and its response, then the channel closed. The latency
+    is from the start of the dial to the response; the wait for the connection's next session
+    ticket, and the close, come after it, in `settle`. Without a `store` every connection runs a
+    full handshake. With one, each resumes the previous connection's session, and a connection
+    that gets no new ticket within `ticket_timeout` fails the operation, since the next one would
+    not resume. With `early_data` the channel sends early data and the call is EarlyDataEcho's,
+    and `was_early` tells whether the server ran it from early data."""
+
+    new_channel: Callable[[], trevrpc.Channel]
+    options: dict[str, Any]
+    payload: Payload
+    store: SessionStore | None = None
+    early_data: bool = False
+    ticket_timeout: float = SESSION_TICKET_TIMEOUT
+    channel: trevrpc.Channel | None = None
+    early: bool = False
+
+    async def run(self, moments: Moments) -> int:
+        message = self.payload.next()
+        self.early = False
+        channel = self.channel = self.new_channel()
+        try:
+            if self.store is not None:
+                self.store.keep_from(channel)
+                self.store.resume(channel)
+            request = EchoRequest(message=message)
+            if self.early_data:
+                trailers: list[trevrpc.Metadata] = []
+                response = await EarlyDataEchoClient(channel).unary(
+                    request, on_response_metadata=trailers.append, **self.options
+                )
+                self.early = ran_from_early_data(trailers)
+            else:
+                response = await EchoClient(channel).unary(request, **self.options)
+            _check_size(message, response.message)
+        except BaseException:
+            await self.close()
+            raise
+        return 1
+
+    async def settle(self) -> None:
+        """Waits for the next session ticket, if the next operation resumes, and closes the
+        channel."""
+        try:
+            if self.store is not None:
+                try:
+                    await self.store.wait_for_ticket(self.ticket_timeout)
+                except TimeoutError:
+                    raise BenchError(
+                        f"no new session ticket within {self.ticket_timeout:g}s"
+                    ) from None
+        finally:
+            await self.close()
+
+    def was_early(self) -> bool:
+        return self.early
+
+    async def close(self) -> None:
+        channel, self.channel = self.channel, None
+        if channel is not None:
+            await channel.close()
+
+
+def ran_from_early_data(trailers: list[trevrpc.Metadata]) -> bool:
+    """Whether the trailing metadata of a call to EarlyDataEcho says it ran from early data."""
+    values = [entry[EARLY_DATA] for entry in trailers if EARLY_DATA in entry]
+    if len(values) != 1 or values[0] not in (b"1", b"0"):
+        raise BenchError(f"trailing metadata {EARLY_DATA} = {values!r}, want b'1' or b'0'")
+    return values[0] == b"1"
+
+
 class Workload(Protocol):
     async def work(self, worker: Worker, start: float, end: float) -> None: ...
 
@@ -651,8 +781,9 @@ def loop_clock() -> Clock:
 @dataclass
 class OperationLoop:
     """Runs its operation back to back until the end of the window. An operation counts when it
-    finishes inside the window, whenever it started; the messages of one that succeeds count
-    when they moved inside it, whenever it finished."""
+    finishes inside the window, whenever it started, which for one with a `settle` step is when
+    its `run` returns, or when `settle` fails; the messages of one that succeeds count when they
+    moved inside it, whenever it finished."""
 
     operation: Operation
     sampler: WireSampler | None
@@ -661,6 +792,7 @@ class OperationLoop:
     async def work(self, worker: Worker, start: float, end: float) -> None:
         clock = self.clock or loop_clock()
         operation = self.operation
+        settle = getattr(operation, "settle", None)
         moments = Moments(clock.now, worker)
         try:
             while True:
@@ -672,21 +804,31 @@ class OperationLoop:
                 moments.times.clear()
                 try:
                     messages = await operation.run(moments)
+                    if not moments.times and settle is None:
+                        # Before finished is read, so that an operation that ends in the window is
+                        # delivered before the end sample.
+                        worker.delivered += messages
+                    finished = clock.now()
+                    if settle is not None:
+                        # What an operation does after its response, outside its latency, and
+                        # which can fail it, when it fails: it then delivers nothing. No sampler
+                        # runs with these operations, which take the end sample after finished.
+                        await settle()
+                        if not moments.times:
+                            worker.delivered += messages
                 except TrevRpcError, BenchError:
                     if start <= clock.now() < end:
                         worker.errors += 1
                     await clock.sleep(ERROR_BACKOFF)
                     continue
-                if not moments.times:
-                    # Before finished is read, so that an operation that ends in the window is
-                    # delivered before the end sample.
-                    worker.delivered += messages
-                finished = clock.now()
                 if start <= finished < end:
                     worker.latencies.append(finished - began)
                     lost = getattr(operation, "lost", None)
                     if lost is not None:
                         worker.lost += lost()
+                    was_early = getattr(operation, "was_early", None)
+                    if was_early is not None:
+                        worker.early_ops += was_early()
                 if moments.times:
                     worker.count(moments.times, start, end)
                 elif start <= finished < end:
@@ -1273,6 +1415,20 @@ def workload(
     return OperationLoop(operation, sampler)
 
 
+def first_call_workload(
+    config: Config, new_channel: Callable[[], trevrpc.Channel], payload: Payload
+) -> Workload:
+    """A worker of the first-call scenarios, which resumes sessions of its own."""
+    operation = FirstCallOperation(
+        new_channel,
+        config.call_options(),
+        payload,
+        SessionStore() if config.scenario in RESUMED_SCENARIOS else None,
+        early_data=config.scenario == EARLY_SCENARIO,
+    )
+    return OperationLoop(operation, None)
+
+
 def percentile_us(ordered: list[float], p: float) -> float:
     """The nearest-rank percentile of sorted latencies in seconds, in microseconds."""
     rank = max(math.ceil(p * len(ordered)), 1)
@@ -1336,6 +1492,8 @@ def summarize(config: Config, transport: str, workers: list[Worker]) -> dict[str
             }
     if config.scenario in PACED_SCENARIOS or config.live:
         result["rate"] = config.rate
+    if config.scenario == EARLY_SCENARIO:
+        result["early_ops"] = sum(worker.early_ops for worker in workers)
     if config.burst:
         result["pause_s"] = config.pause
         result["busy_s"] = busy
@@ -1382,6 +1540,8 @@ async def run(args: argparse.Namespace) -> int:
         )
     if config.compression == "stream-zstd":
         options["field_compression"] = False
+    if config.scenario == EARLY_SCENARIO:
+        options["early_data"] = True
     if config.metadata_scope == "connection" and config.metadata_size > 0:
         options["connection_metadata"] = {PAD_KEY: "x" * config.metadata_size}
     if config.client_validation == "on":
@@ -1390,7 +1550,12 @@ async def run(args: argparse.Namespace) -> int:
 
         options["validator"] = RequestValidator()
 
-    channels = [trevrpc.Channel(args.addr, **options) for _ in range(config.connections)]
+    # The first-call scenarios dial a channel of their own for every operation, and no other.
+    channels = (
+        []
+        if config.first_call
+        else [trevrpc.Channel(args.addr, **options) for _ in range(config.connections)]
+    )
     try:
         try:
             for channel in channels:
@@ -1398,7 +1563,8 @@ async def run(args: argparse.Namespace) -> int:
         except TrevRpcError as error:
             print(f"bench: could not connect: {error}", file=sys.stderr)
             return 1
-        transport = channels[0].transport or args.transport
+        transport = channels[0].transport if channels else None
+        transport = transport or args.transport
 
         wire = WireCounter(channels)
 
@@ -1416,7 +1582,7 @@ async def run(args: argparse.Namespace) -> int:
         bulk = config.scenario in BULK_PRIORITIES
         sampler = (
             WireSampler(wire.total, workers, start, end, track=wire.track)
-            if transport == "quic" and not bulk and not config.live
+            if transport == "quic" and not bulk and not config.live and not config.first_call
             else None
         )
         clients = [
@@ -1424,6 +1590,7 @@ async def run(args: argparse.Namespace) -> int:
                     CompressedEchoClient(channel), LiveBenchClient(channel))
             for channel in channels
         ]  # fmt: skip
+
         bulk_tasks: list[asyncio.Task[None]] = []
         bulk_count = BulkCount()
         if bulk:
@@ -1433,15 +1600,17 @@ async def run(args: argparse.Namespace) -> int:
             bulk_tasks = [
                 loop.create_task(run_bulk(c.echo, bulk_options, bulk_count)) for c in clients
             ]
+
+        def worker_workload(index: int) -> Workload:
+            payload = new_payload(config.payload, config.size, index)
+            if config.first_call:
+                return first_call_workload(
+                    config, partial(trevrpc.Channel, args.addr, **options), payload
+                )
+            return workload(config, clients[index % len(clients)], payload, sampler)
+
         tasks = [
-            loop.create_task(
-                workload(
-                    config,
-                    clients[index % len(clients)],
-                    new_payload(config.payload, config.size, index),
-                    sampler,
-                ).work(worker, start, end)
-            )
+            loop.create_task(worker_workload(index).work(worker, start, end))
             for index, worker in enumerate(workers)
         ]
         await asyncio.sleep(max(start - loop.time(), 0))
@@ -1525,6 +1694,11 @@ def check(args: argparse.Namespace) -> str | None:
         return f"--payload {args.payload} does not run the {args.scenario} scenario"
     if args.size < 0:
         return "--size must not be negative"
+    if args.scenario in FIRST_CALL_SCENARIOS:
+        if args.transport != "quic":
+            return f"the {args.scenario} scenario runs over --transport quic only"
+        if args.connections != 1:
+            return f"--connections must be 1 for the {args.scenario} scenario"
     if args.scenario in VIDEO_SCENARIOS and args.size * LIVE_KEYFRAME_SCALE > LIVE_MAX_SIZE:
         return (
             f"--size must be at most {LIVE_MAX_SIZE // LIVE_KEYFRAME_SCALE} for the "

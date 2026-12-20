@@ -16,6 +16,13 @@ runCommand "trevrpc-bench-check"
     export HOME=$TMPDIR
     # Every scenario over every lane, with several workers.
     trevrpc-bench --out "$out/plain" --duration 0.2 --warmup 0 --concurrency 4 --messages 10 --pause 0.05
+    # The first-call scenarios, which the default matrix leaves out. The early-data relay holds
+    # back the server's answer to each first-call-early connection, so that its calls go early on
+    # a busy builder too, which loses the race to the handshake over loopback. Each worker's first
+    # connection, which has no session to resume, falls in the warmup: through the relay its full
+    # handshake can take two holds, as the Go client's does.
+    trevrpc-bench --out "$out/first-call" --duration 1 --warmup 1 --concurrency 2 \
+      --scenarios first-call,first-call-resumed,first-call-early --early-hold 0.25
     # Every compression mode, on a unary and a streaming scenario.
     trevrpc-bench --out "$out/compression" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
       --scenarios unary,bidi --payload records \

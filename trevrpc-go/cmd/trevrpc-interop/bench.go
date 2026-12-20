@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -87,7 +88,7 @@ type benchConfig struct {
 
 func (c *benchConfig) register(flags *flag.FlagSet) {
 	c.connectionConfig.register(flags, "transport: quic or tcp (QMux over TLS)")
-	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, burst-stream, validation-unary, validation-client-stream, live, live-droppable, live-video, live-video-layers or live-video-urgent")
+	flags.StringVar(&c.scenario, "scenario", "", "unary, server-stream, client-stream, bidi, unreliable-server-stream, unreliable-client-stream, paced, unreliable-paced, paced-bulk, paced-background, burst-stream, validation-unary, validation-client-stream, live, live-droppable, live-video, live-video-layers, live-video-urgent, first-call, first-call-resumed or first-call-early")
 	flags.IntVar(&c.size, "size", 64, "length of EchoRequest.message in bytes")
 	flags.IntVar(&c.metadata, "metadata-size", 0, "bytes of the bench-pad request metadata entry sent with every call; 0 sends none")
 	flags.StringVar(&c.metadataScope, "metadata-scope", "call", "call (the bench-pad entry goes with every call) or connection (as connection metadata)")
@@ -147,6 +148,8 @@ func (c *benchConfig) validate() error {
 		return fmt.Errorf("bench: unknown --payload %q", c.payload)
 	case c.live() && c.payload != "repeat":
 		return fmt.Errorf("bench: --payload %s does not run the %s scenario", c.payload, c.scenario)
+	case c.firstCall() && c.transport != "quic":
+		return fmt.Errorf("bench: the %s scenario runs over --transport quic only", c.scenario)
 	case c.metadataScope != "call" && c.metadataScope != "connection":
 		return fmt.Errorf("bench: unknown --metadata-scope %q", c.metadataScope)
 	}
@@ -309,6 +312,22 @@ type lossyOperation interface {
 	lost() int
 }
 
+// settlingOperation is implemented by the operations that have work to finish
+// after each run, outside its latency.
+type settlingOperation interface {
+	// settle finishes the last run, which succeeded or not, and fails a
+	// successful run whose aftermath failed.
+	settle(ctx context.Context, succeeded bool) error
+}
+
+// earlyOperation is implemented by the operations that send their call as
+// 0-RTT early data.
+type earlyOperation interface {
+	// wentEarly reports whether the server ran the last successful run's call
+	// from early data.
+	wentEarly() bool
+}
+
 // benchClients are the clients of the services the scenarios call.
 type benchClients struct {
 	// channel is the connection the clients share, on which the validation
@@ -318,6 +337,9 @@ type benchClients struct {
 	unreliable *interoppb.UnreliableEchoClient
 	compressed *interoppb.CompressedEchoClient
 	live       *interoppb.LiveBenchClient
+	// dialFirst dials the new channel of each operation of the first-call
+	// scenarios.
+	dialFirst firstCallDial
 }
 
 // The calls of Echo and CompressedEcho, which have the same messages, and of
@@ -407,9 +429,12 @@ var benchScenarios = map[string]func(clients benchClients, config benchConfig, p
 	"live-droppable": func(clients benchClients, config benchConfig, _ benchPayload) benchWorkload {
 		return &liveWorkload{open: openLive(clients.live.DroppableFrames), options: config.callOptions(), request: config.liveRequest(), grace: liveGrace}
 	},
-	"live-video":        liveVideoWorkload,
-	"live-video-layers": liveVideoWorkload,
-	"live-video-urgent": liveVideoWorkload,
+	"live-video":         liveVideoWorkload,
+	"live-video-layers":  liveVideoWorkload,
+	"live-video-urgent":  liveVideoWorkload,
+	"first-call":         firstCallWorkload,
+	"first-call-resumed": firstCallWorkload,
+	"first-call-early":   firstCallWorkload,
 }
 
 // unaryOperation makes one unary call with a request that request builds
@@ -1030,6 +1055,9 @@ type benchWorker struct {
 	// successful bursts spent inside the window.
 	operations uint64
 	busy       time.Duration
+	// earlyOps counts the operations the window counts whose call the server
+	// ran from 0-RTT early data.
+	earlyOps uint64
 }
 
 // count counts the messages that moved at times inside [start, end).
@@ -1078,7 +1106,8 @@ func (t *benchTimeline) add(at time.Time, messages int) {
 }
 
 // operationLoop runs its operation back to back until end. An operation
-// counts when it finishes inside [start, end), whenever it started; the
+// counts when it finishes inside [start, end), whenever it started, which for
+// a settlingOperation is when its run returns, or when its settle fails; the
 // messages of one that succeeds count when they moved inside it, whenever it
 // finished.
 type operationLoop struct {
@@ -1103,12 +1132,25 @@ func (l operationLoop) work(ctx context.Context, w *benchWorker, start, end time
 		}
 		moments.times = moments.times[:0]
 		messages, err := operation.run(ctx, moments)
-		if err == nil && len(moments.times) == 0 {
+		settling, settles := operation.(settlingOperation)
+		if err == nil && len(moments.times) == 0 && !settles {
 			// Before finished is read, so that an operation that ends in the
 			// window is delivered before the end sample.
 			w.delivered.Add(uint64(messages))
 		}
 		finished := now()
+		if settles {
+			// A successful run finishes at its response, but one whose
+			// aftermath fails finishes when it fails, and delivers nothing.
+			// No sampler runs with these operations, which take the end
+			// sample after finished.
+			if settleErr := settling.settle(ctx, err == nil); err == nil && settleErr != nil {
+				err, finished = settleErr, now()
+			}
+			if err == nil && len(moments.times) == 0 {
+				w.delivered.Add(uint64(messages))
+			}
+		}
 		inWindow := !finished.Before(start) && finished.Before(end)
 		if err != nil {
 			if inWindow {
@@ -1125,6 +1167,9 @@ func (l operationLoop) work(ctx context.Context, w *benchWorker, start, end time
 			w.record(finished.Sub(began))
 			if lossy, ok := operation.(lossyOperation); ok {
 				w.lost += uint64(lossy.lost())
+			}
+			if early, ok := operation.(earlyOperation); ok && early.wentEarly() {
+				w.earlyOps++
 			}
 		}
 		if len(moments.times) > 0 {
@@ -1223,7 +1268,10 @@ type benchResult struct {
 	// BulkMsgs counts the responses the bulk calls of paced-bulk and
 	// paced-background received over the whole run, warmup included, which
 	// only those scenarios report.
-	BulkMsgs    *uint64 `json:"bulk_msgs,omitempty"`
+	BulkMsgs *uint64 `json:"bulk_msgs,omitempty"`
+	// EarlyOps counts the operations whose call the server ran from 0-RTT
+	// early data, which only first-call-early reports.
+	EarlyOps    *uint64 `json:"early_ops,omitempty"`
 	Payload     string  `json:"payload"`
 	Compression string  `json:"compression"`
 	// Validation is the rules the requests carried, and ClientValidation
@@ -1251,10 +1299,12 @@ type benchTimelineResult struct {
 func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 	// Only the QUIC client exposes byte counters; QMux dials its own TLS
 	// connection, which the client cannot observe.
+	// The first-call scenarios' channels are gone by the end of the window, so
+	// they report none.
 	var wire *wireCounter
 	// stream-zstd stream-compresses with zstd alone, without field compression.
 	dialOptions := trevrpc.DialOptions{DisableFieldCompression: config.compression == "stream-zstd"}
-	if config.transport == "quic" {
+	if config.transport == "quic" && !config.firstCall() {
 		wire = new(wireCounter)
 		dialOptions.QUICConfig = wire.quicConfig()
 	}
@@ -1269,10 +1319,24 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 	if config.metadataScope == "connection" {
 		dialOptions.ConnectionMetadata = config.padMetadata()
 	}
+	// The first-call scenarios read --ca once, so that their timed dials do
+	// not.
+	roots, err := config.roots()
+	if err != nil {
+		return err
+	}
+	dialFirst := func(ctx context.Context, sessions tls.ClientSessionCache, early bool) (*trevrpc.Channel, error) {
+		options := dialOptions
+		options.EarlyData = early
+		return config.dialRoots(ctx, config.addr, options, roots, sessions)
+	}
+	// The first-call scenarios dial a channel of their own for every call, and
+	// this one, which connects before the warmup like every other scenario's,
+	// only says what they connect over.
 	channels := make([]*trevrpc.Channel, config.connections)
 	clients := make([]benchClients, config.connections)
 	for i := range channels {
-		channel, err := config.dial(ctx, dialOptions)
+		channel, err := config.dialRoots(ctx, config.addr, dialOptions, roots, nil)
 		if err != nil {
 			return err
 		}
@@ -1284,6 +1348,7 @@ func runBench(ctx context.Context, config benchConfig, out io.Writer) error {
 			unreliable: interoppb.NewUnreliableEchoClient(channel),
 			compressed: interoppb.NewCompressedEchoClient(channel),
 			live:       interoppb.NewLiveBenchClient(channel),
+			dialFirst:  dialFirst,
 		}
 	}
 	// The result reports the transport the channels connected over, not the
@@ -1467,7 +1532,7 @@ func connectedTransport(pinned string, kinds []trevrpc.TransportKind) (trevrpc.T
 // summarize turns what the workers measured into the result line.
 func summarize(config benchConfig, transport trevrpc.TransportKind, window time.Duration, workers []benchWorker) (benchResult, error) {
 	var latencies, keyframes []time.Duration
-	var messages, lost, keyframesLost, failures, slow, operations uint64
+	var messages, lost, keyframesLost, failures, slow, operations, earlyOps uint64
 	var busy time.Duration
 	var timeline *benchTimelineResult
 	for i := range workers {
@@ -1489,6 +1554,7 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		failures += w.errors
 		operations += w.operations
 		busy += w.busy
+		earlyOps += w.earlyOps
 	}
 	if len(latencies) == 0 && messages == 0 {
 		return benchResult{}, fmt.Errorf("no operation completed in the %s measured window (%d failed)", window, failures)
@@ -1528,6 +1594,10 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 	if config.slowUS > 0 {
 		slowCount = &slow
 	}
+	var earlyCount *uint64
+	if config.early() {
+		earlyCount = &earlyOps
+	}
 	return benchResult{
 		Scenario:         config.scenario,
 		Transport:        string(transport),
@@ -1557,6 +1627,7 @@ func summarize(config benchConfig, transport trevrpc.TransportKind, window time.
 		KeyframeUS:       config.keyframeLatencies(keyframes),
 		Keyframes:        config.keyframeCount(uint64(len(keyframes))),
 		KeyframesLost:    config.keyframeCount(keyframesLost),
+		EarlyOps:         earlyCount,
 	}, nil
 }
 

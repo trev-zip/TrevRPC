@@ -68,8 +68,9 @@ data.
 -export([tcp_opts/1, tls_opts/2, connect_tls/6]).
 -export([session_ticket/1, update_session_ticket/2]).
 -endif.
-%% Read by the interop client's early-data scenario too.
--export([early_state/1]).
+%% Read by the interop client's early-data scenario and its bench client's
+%% first-call scenarios.
+-export([early_state/1, session/1]).
 
 -export([
     start_link/1,
@@ -89,7 +90,7 @@ data.
 -export([stream_done/3, learn/3, reserve/4, release/4, optimism/3, confirm_metadata/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--export_type([options/0, stream_info/0, state/0]).
+-export_type([options/0, session/0, stream_info/0, state/0]).
 
 %% A channel's state: ready with the number of its generation, connecting
 %% (before the first generation and between generations), or closed for
@@ -145,8 +146,16 @@ data.
     validator => trevrpc_validator:validator(),
     %% Whether resumed QUIC connections send calls as 0-RTT early data (off
     %% by default); see the module documentation.
-    early_data => boolean()
+    early_data => boolean(),
+    %% The session of an earlier channel (see session/1), which this
+    %% channel's first QUIC connection resumes, as its own reconnects do.
+    %% Needs early_data.
+    session => session()
 }.
+
+%% A session to resume: the ticket of a QUIC connection and the address it
+%% reached.
+-type session() :: #{ticket := term(), addr := {inet:ip_address(), inet:port_number()}}.
 
 %% What a calling process needs to use a stream it opened.
 -type stream_info() :: #{
@@ -785,6 +794,12 @@ init(Opts) ->
                 Early when is_boolean(Early) -> ok;
                 _ -> {error, {invalid_option, early_data}}
             end,
+        ok ?=
+            case {maps:get(session, Opts, undefined), maps:get(early_data, Opts, false)} of
+                {undefined, _} -> ok;
+                {#{ticket := _, addr := {_, Port}}, true} when is_integer(Port) -> ok;
+                _ -> {error, {invalid_option, session}}
+            end,
         {ok, State} = init(Opts, Compression),
         ok = trevrpc_validator:install(Validator),
         {ok, replace_metadata(ConnectionMetadata, State)}
@@ -798,6 +813,7 @@ init(Opts, Compression) ->
     Idle = maps:get(idle_timeout, Opts, 30000),
     Host = host(maps:get(host, Opts)),
     Port = maps:get(port, Opts),
+    Session = maps:get(session, Opts, #{}),
     QuicTls = maps:with([server_name, cacertfile, cacerts], Opts),
     QuicOpts = maps:merge(
         trevrpc_quic:transport_opts(MaxFrame, 64, Idle), QuicTls#{
@@ -844,7 +860,9 @@ init(Opts, Compression) ->
             maps:get(stream_compression_memory, Opts, ?STREAM_COMPRESSION_MEMORY)
         ),
         field_compression = maps:get(field_compression, Opts, true),
-        early_data = maps:get(early_data, Opts, false)
+        early_data = maps:get(early_data, Opts, false),
+        ticket = maps:get(ticket, Session, undefined),
+        last_addr = maps:get(addr, Session, undefined)
     },
     {ok, race(State)}.
 
@@ -2831,6 +2849,21 @@ early_state(Channel) ->
         transport => Transport,
         status => Status
     }.
+
+%% The session the channel's next QUIC connection would resume, the newest
+%% ticket of its own connection and the address that connection reached, or
+%% `undefined` while it holds none. A channel started with it as its
+%% `session` option resumes it. Not part of the API: it reads the state of
+%% the channel's process.
+-doc false.
+-spec session(pid()) -> session() | undefined.
+session(Channel) ->
+    case sys:get_state(Channel) of
+        #state{ticket = Ticket, last_addr = {_, _} = Addr} when Ticket =/= undefined ->
+            #{ticket => Ticket, addr => Addr};
+        #state{} ->
+            undefined
+    end.
 
 -ifdef(TEST).
 %% The session ticket the channel holds for its next connection, or

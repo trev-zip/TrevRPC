@@ -57,7 +57,7 @@ func parseBenchFlags(args []string) (benchConfig, error) {
 	fs.StringVar(&cfg.ca, "ca", "", "CA certificate PEM file")
 	fs.StringVar(&cfg.serverName, "server-name", "localhost", "TLS server name")
 	fs.StringVar(&cfg.transport, "transport", "grpc", "grpc|connect")
-	fs.StringVar(&cfg.scenario, "scenario", "", "unary|server-stream|client-stream|bidi")
+	fs.StringVar(&cfg.scenario, "scenario", "", strings.Join(scenarios, "|"))
 	fs.IntVar(&cfg.size, "size", 64, "EchoRequest.message length in bytes")
 	fs.IntVar(&cfg.concurrency, "concurrency", 1, "number of workers")
 	fs.Float64Var(&duration, "duration", 5, "measured seconds")
@@ -103,7 +103,7 @@ func parseBenchFlags(args []string) (benchConfig, error) {
 
 var (
 	transports = []string{"grpc", "connect"}
-	scenarios  = []string{"unary", "server-stream", "client-stream", "bidi"}
+	scenarios  = []string{"unary", "server-stream", "client-stream", "bidi", "first-call", "first-call-resumed"}
 )
 
 // latencySummary is in microseconds.
@@ -218,7 +218,13 @@ type workerResult struct {
 // All workers share one connection; see dial.
 func runBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 	var zero benchResult
-	conn, err := dial(ctx, cfg)
+	tlsConfig, err := clientTLS(cfg)
+	if err != nil {
+		return zero, err
+	}
+	// The first-call scenarios open a connection for every call, and this one
+	// only checks that the server is there.
+	conn, err := dial(ctx, cfg, tlsConfig)
 	if err != nil {
 		return zero, err
 	}
@@ -229,7 +235,12 @@ func runBench(ctx context.Context, cfg benchConfig) (benchResult, error) {
 	defer cancel()
 	workers := make([]worker, cfg.concurrency)
 	for i := range workers {
-		workers[i] = newWorker(runCtx, conn.client, cfg, newBenchPayload(cfg.payload, cfg.size, i))
+		payload := newBenchPayload(cfg.payload, cfg.size, i)
+		if firstCall(cfg.scenario) {
+			workers[i] = newFirstCallWorker(cfg, tlsConfig, payload)
+		} else {
+			workers[i] = newWorker(runCtx, conn.client, cfg, payload)
+		}
 	}
 	defer func() {
 		for _, w := range workers {
@@ -336,8 +347,9 @@ func sleepUntil(ctx context.Context, t time.Time) bool {
 
 // runWorker runs operations back to back until the measured window ends. An
 // operation counts, and a failed one as an error, when it finishes inside
-// [measureStart, measureEnd), whenever it started; failures that end during
-// the warmup are ignored. The first counted error is kept. The messages of an
+// [measureStart, measureEnd), whenever it started, which for a settler is
+// when do returns, or when its settle fails; failures that end during the
+// warmup are ignored. The first counted error is kept. The messages of an
 // operation that succeeds count when they moved inside the window, whenever
 // it finished, in the result and in options.timeline. The worker tells
 // sampler, as worker index, when it starts an operation and when each message
@@ -357,12 +369,25 @@ func runWorker(ctx context.Context, w worker, sampler *wireSampler, index int, m
 		}
 		moments.times = moments.times[:0]
 		msgs, err := w.do(ctx, moments)
-		if err == nil && len(moments.times) == 0 {
+		s, settles := w.(settler)
+		if err == nil && len(moments.times) == 0 && !settles {
 			// Before opEnd is read, so that an operation that ends in the
 			// window is delivered before the end sample.
 			sampler.deliver(index, uint64(msgs))
 		}
 		opEnd := now()
+		if settles {
+			// A successful operation ends at its response, but one whose
+			// aftermath fails ends when it fails, and delivers nothing. Their
+			// wire bytes are not reported, so the sample's order does not
+			// matter.
+			if settleErr := s.settle(ctx, err == nil); err == nil && settleErr != nil {
+				err, opEnd = settleErr, now()
+			}
+			if err == nil && len(moments.times) == 0 {
+				sampler.deliver(index, uint64(msgs))
+			}
+		}
 		inWindow := !opEnd.Before(measureStart) && opEnd.Before(measureEnd)
 		if err != nil {
 			if inWindow {
@@ -464,12 +489,13 @@ func summarize(cfg benchConfig, results []workerResult, wire wireSample) (benchR
 		res.Slow = &slow
 	}
 	// A sampler starved until the window had passed sees no message; the
-	// window's are then the only count there is.
+	// window's are then the only count there is. The first-call scenarios'
+	// calls go over connections of their own, which the sampler does not see.
 	wireMsgs := wire.msgs
 	if wireMsgs == 0 {
 		wireMsgs = msgs
 	}
-	if wireMsgs > 0 {
+	if wireMsgs > 0 && !firstCall(cfg.scenario) {
 		perMsg := float64(wire.bytes) / float64(wireMsgs)
 		res.WireBytesPerMsg = &perMsg
 	}

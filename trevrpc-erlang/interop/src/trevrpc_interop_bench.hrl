@@ -9,7 +9,9 @@
 %% per echo, and `busy`, the nanoseconds its successful bursts spent inside
 %% it. A video scenario's worker also has the latencies of its keyframes
 %% due inside the window, in nanoseconds, those that never arrived counted
-%% until the end of their call, and how many of them never arrived.
+%% until the end of their call, and how many of them never arrived. A
+%% first-call-early worker also counts its operations that ran from early
+%% data.
 -record(tally, {
     latencies = [] :: [non_neg_integer()],
     keyframes = [] :: [integer()],
@@ -21,7 +23,8 @@
     slow = 0 :: non_neg_integer(),
     timeline = #{} :: #{non_neg_integer() => pos_integer()},
     operations = 0 :: non_neg_integer(),
-    busy = 0 :: non_neg_integer()
+    busy = 0 :: non_neg_integer(),
+    early = 0 :: non_neg_integer()
 }).
 
 %% The window every worker measures, in erlang:monotonic_time(nanosecond)

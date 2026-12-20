@@ -27,6 +27,7 @@ flowchart TB
 | Compression                  | each message on its own      | each message on its own      | zstd against a trained dictionary or the stream's earlier data |
 | Messages that may be dropped | no                           | no                           | datagrams (QUIC)                                               |
 | Metadata repeated every call | compressed by HPACK          | compressed by HPACK (HTTP/2) | sent once per connection as connection metadata                |
+| First call on a connection   | 3 or 4 round trips           | 3 round trips                | 2, or 1 with 0-RTT early data ([First calls](#first-calls))    |
 | Browsers                     | gRPC-Web, usually via proxy  | `fetch`                      | WebTransport, or QMux over WebSocket                           |
 
 Three typical uses, from the tables further down this page. TrevRPC's bars are each runtime's client against its own server, and the Python client, which has no server, against the Go server; gRPC is grpc-go and Connect is connect-go, both over HTTP/2 with TLS.
@@ -868,6 +869,33 @@ The Android client runs `burst-stream` too. [#867](https://trev.zip/llc/TrevRPC/
 
 - **#867 costs bursts nothing measurable.** Over HTTP/2 the single-worker cells are within 3% of each other, with the same median echo (5.5 ms at 64 B, 7.4-7.7 ms at 4 KiB), and the 64-worker cells differ by less than their rounds do: the 4 KiB rounds ran 375-542k messages per second with #867 and 277-513k without. HTTP/3, whose code is the same in both builds, differed by more between the builds (0.79 to 1.76 times) than HTTP/2 did.
 - **The emulator dominates.** A 64-byte burst takes about 7 ms over HTTP/2, against 0.4 ms for Go's client over QMux.
+
+## First calls
+
+`--table first-call` measures what the first call on a new connection costs: the call of a process that just started, such as a CLI, a job or a serverless function, or of a client whose idle connection timed out. Every other table connects before it measures. Here each operation opens a new connection, makes one 64-byte unary call and reads the response, and its latency runs from the start of the dial to the response. One worker makes them back to back, for 20 s after 3 s of warmup, over links without loss or a rate limit, so the latency is the round trips each protocol's handshakes take, plus a millisecond or two of work.
+
+- **New**, `first-call`: a full handshake every time.
+- **Resumed**, `first-call-resumed`: each connection resumes the TLS session of the one before with its session ticket. That skips the certificate and its check, but no round trip.
+- **0-RTT**, `first-call-early`: a resumed connection with [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt), calling a method with the `early_data` option, so the call goes out with the client's first flight. In every 0-RTT cell, every call ran from early data, as the server reported it.
+
+The [bench host](#the-bench-host), TrevRPC at `ca5e12d6` (`main` after [#1222](https://trev.zip/llc/TrevRPC/pulls/1222)) with the scenarios added, medians of two runs on 2026-12-19, each within 1% of the other. Each runtime's client is against its own server, the Python client against the Go server, and the baselines against their own servers. The gRPC and Connect libraries send no TLS early data, so they have no 0-RTT column. Median latency in ms:
+
+| Client                    | 20 ms: new | 20 ms: resumed | 20 ms: 0-RTT | 100 ms: new | 100 ms: resumed | 100 ms: 0-RTT |
+| ------------------------- | ---------- | -------------- | ------------ | ----------- | --------------- | ------------- |
+| TrevRPC Go                | 41.4       | 41.3           | 21.2         | 203.2       | 202.8           | 102.0         |
+| TrevRPC Rust              | 41.1       | 41.0           | 20.8         | 202.3       | 202.2           | 101.2         |
+| TrevRPC Erlang            | 42.8       | 42.3           | 42.5         | 204.4       | 203.9           | 204.2         |
+| TrevRPC Erlang, Go server | -          | 41.6           | 21.3         | -           | 203.8           | 102.2         |
+| TrevRPC Python            | 43.9       | 43.0           | 22.9         | 206.0       | 205.3           | 103.9         |
+| grpc-go                   | 82.4       | 82.3           | -            | 403.7       | 403.3           | -             |
+| connect-go                | 61.3       | 61.1           | -            | 303.0       | 302.5           | -             |
+| grpc-rust (tonic)         | 60.9       | 60.6           | -            | 302.4       | 302.3           | -             |
+| connect-rust              | 60.8       | 60.6           | -            | 302.4       | 302.3           | -             |
+
+- **Counted in round trips, TrevRPC's first call takes 2, or 1 with 0-RTT; Connect and tonic take 3, and grpc-go 4.** QUIC sets up the connection and TLS in one round trip, where TCP and then TLS 1.3 take one each, before the call's own round trip. grpc-go takes a fourth: its connection becomes ready only once the server's HTTP/2 SETTINGS frame has arrived, which the server sends after the handshake completes. So over a 100 ms round trip, a first call with 0-RTT returns in a third of the time Connect's takes and a quarter of grpc-go's, and without 0-RTT in two thirds and a half of theirs. The p99s are within 2 ms of the medians over the 20 ms round trip, and within 8 ms over 100 ms.
+- **Resuming saves no round trip,** only the certificate and its check: up to 0.9 ms here, with a P-256 certificate from a test CA. 0-RTT is what saves one, and only on a connection that resumes, for methods whose schema opts in, since anyone on the path can replay early data (see [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt)).
+- **The Erlang server answers an early call only once its handshake completes,** since erlang_quic sends nothing before then: the call runs early, but its response waits a round trip, so Erlang's own 0-RTT cells take as long as its resumed ones ([#1224](https://trev.zip/llc/TrevRPC/issues/1224)). Against the Go server, the Erlang client's 0-RTT call takes one round trip like the others. The Swift, JavaScript and Kotlin clients send no early data (see [Current Limitations](Current-Limitations.md)), and run none of these cells.
+- **An Erlang channel's first call cannot go early by itself.** On a new channel, a call fails as `unavailable` until the channel has connected, and waiting for the channel to be ready waits for the whole handshake. So the Erlang client makes the call again at once until the resumed connection takes it, which its latency includes ([#1225](https://trev.zip/llc/TrevRPC/issues/1225)). The Erlang and Python channels also keep their session ticket privately, so these clients hand it from one channel to the next through hooks outside the API, which stands in for a channel that reconnects and resumes its own ticket. The Go and Rust clients use their TLS library's session store, which an application can share between channels or keep across runs.
 
 ## Call priority
 

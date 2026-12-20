@@ -47,6 +47,10 @@ early_data_test_() ->
                 {timeout, 60, fresh(fun recovers_from_a_handshake_that_never_completes/0)}},
             {"the server drops a held call whose connection closes",
                 {timeout, 60, fresh(fun server_drops_a_held_call_whose_connection_closes/0)}},
+            {"a new channel resumes the session another channel handed over",
+                {timeout, 60, fresh(fun new_channel_resumes_a_handed_over_session/0)}},
+            {"a session needs early data and a ticket with the address it is for",
+                fun session_option_validation/0},
             {"only unary and server-streaming routes take early data", fun route_validation/0}
         ]
     end}.
@@ -321,6 +325,73 @@ runs_only_opted_in_calls() ->
         trevrpc_test_early_relay:stop(Relay),
         trevrpc_server:stop(Server)
     end.
+
+%% A channel started with the session of another one (the `session` option,
+%% from session/1), as a client does that dials a new channel for each call,
+%% dials the address the session is for at once and sends the calls that may
+%% go early before its handshake completes, and a channel that has not
+%% connected has no session to hand over.
+new_channel_resumes_a_handed_over_session() ->
+    Credentials = trevrpc_test_tls:credentials(),
+    Server = start_server(Credentials, true),
+    {ok, Port} = trevrpc_server:port(Server),
+    Relay = trevrpc_test_early_relay:start(Port),
+    Channel = primed_channel(Credentials, Relay),
+    Opts = #{
+        host => {127, 0, 0, 1},
+        port => trevrpc_test_early_relay:port(Relay),
+        transport => quic,
+        server_name => "localhost",
+        cacerts => maps:get(cacerts, Credentials),
+        early_data => true
+    },
+    try
+        Session = trevrpc_channel:session(Channel),
+        RelayPort = trevrpc_test_early_relay:port(Relay),
+        ?assertMatch(#{ticket := _, addr := {{127, 0, 0, 1}, RelayPort}}, Session),
+        ok = trevrpc_test_early_relay:hold(Relay),
+        {ok, Other} = trevrpc_channel:start(Opts#{session => Session}),
+        try
+            channel_event(Other, early),
+            Safe = spawn_call(Other, ?SAFE, <<"safe">>, #{early_data => true}),
+            ran(safe),
+            ?assertEqual(true, early_flag(safe)),
+            ok = trevrpc_test_early_relay:release(Relay),
+            ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+            %% The session's ticket is used up, until the new connection
+            %% receives its own.
+            channel_event(Other, ticket),
+            ?assertMatch(#{ticket := _, addr := {_, _}}, trevrpc_channel:session(Other))
+        after
+            trevrpc_channel:close(Other)
+        end,
+        {ok, Fresh} = trevrpc_channel:start(Opts#{port => 1}),
+        try
+            ?assertEqual(undefined, trevrpc_channel:session(Fresh))
+        after
+            trevrpc_channel:close(Fresh)
+        end
+    after
+        closed(Channel),
+        trevrpc_test_early_relay:stop(Relay),
+        trevrpc_server:stop(Server)
+    end.
+
+session_option_validation() ->
+    Session = #{ticket => ticket, addr => {{127, 0, 0, 1}, 4433}},
+    Opts = #{host => {127, 0, 0, 1}, port => 4433, transport => quic},
+    ?assertEqual(
+        {error, {invalid_option, session}},
+        trevrpc_channel:start(Opts#{session => Session})
+    ),
+    ?assertEqual(
+        {error, {invalid_option, session}},
+        trevrpc_channel:start(Opts#{early_data => true, session => #{ticket => ticket}})
+    ),
+    ?assertEqual(
+        {error, {invalid_option, session}},
+        trevrpc_channel:start(Opts#{early_data => true, session => ticket})
+    ).
 
 %% The tickets of a server without early data leave 0-RTT out, so a channel
 %% that resumes with one sends everything after the handshake, and the
