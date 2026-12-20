@@ -310,6 +310,7 @@ func TestPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 	qmuxSeen := seen{callPriority{Urgency: 6, Incremental: true}, true, "*qmux.Stream", "6 true", "7 false"}
 	want := map[string]seen{
 		"quic":      {callPriority{Urgency: 6, Incremental: true}, true, "*quic.Stream", "", ""},
+		"h3":        {callPriority{Urgency: 6, Incremental: true}, true, "*http3.Stream", "", ""},
 		"qmux":      qmuxSeen,
 		"websocket": qmuxSeen,
 	}

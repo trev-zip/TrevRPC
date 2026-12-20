@@ -11,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 const (
@@ -74,7 +77,34 @@ func (l *Listener) handleHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := &httpBody{body: r.Body, writer: w, controller: controller, peer: callPeer{remoteAddrOf(r.RemoteAddr), httpTransport(r), httpConnStats(r)}}
+	if streamer, ok := w.(http3.HTTPStreamer); ok {
+		// quic-go's HTTP/3 server gives the response stream the priority of
+		// the client's Priority header, and no other. Taking the stream
+		// over once the header is out lets the call's priority, the route's
+		// default and SetResponsePriority apply as on native QUIC. The
+		// response body goes out the same, in DATA frames, but ends here
+		// rather than when the handler returns.
+		body.stream = streamer.HTTPStream()
+		defer endHTTP3Response(body.stream)
+	}
 	handleRPCStream(r.Context(), l.serveCtx, l.server, body, slot, l.workers)
+}
+
+// endHTTP3Response ends the response on a stream taken over from quic-go's
+// HTTP/3 server, which leaves that to the handler, as the server would have:
+// with FIN, after stopping what is left of the request, or with a reset of
+// both directions when the handler panics.
+func endHTTP3Response(stream *http3.Stream) {
+	if recovered := recover(); recovered != nil {
+		stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeInternalError))
+		stream.CancelWrite(quic.StreamErrorCode(http3.ErrCodeInternalError))
+		panic(recovered)
+	}
+	// A no-op once the request was read to its end.
+	stream.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
+	// Close resets the stream instead if a write failed partway through a
+	// DATA frame.
+	_ = stream.Close()
 }
 
 // acquireHTTPStreamSlot takes a stream slot of the connection r arrived on.
@@ -95,23 +125,34 @@ func isTrevRPCMediaType(values []string) bool {
 	return err == nil && strings.EqualFold(mediaType, httpContentType) && len(parameters) == 0
 }
 
-// httpBody exposes the request body and response writer of one HTTP request
-// as an RPC stream. Every write is flushed so frames reach the peer promptly.
-// Close releases the request body, which aborts the receive direction if the
-// peer is still sending. The HTTP server finishes the response only when the
-// handler returns, so unlike multiplexed-transport streams the request side
-// cannot be drained after the response ends.
+// httpBody exposes the request body and response of one HTTP request as an
+// RPC stream. Over HTTP/2 every write goes to the response writer and is
+// flushed, so frames reach the peer promptly, and the HTTP server finishes the
+// response only when the handler returns. Over HTTP/3 writes go straight to
+// the stream taken over from the server, and endHTTP3Response finishes it as
+// handleHTTPRPC returns. Either way Close releases the request body, which
+// aborts the receive direction if the peer is still sending, so unlike
+// multiplexed-transport streams the request side cannot be drained after the
+// response ends.
 type httpBody struct {
 	body       io.ReadCloser
 	writer     http.ResponseWriter
 	controller *http.ResponseController
 	peer       callPeer
 	closeOnce  sync.Once
+	// stream is the HTTP/3 stream taken over from the server once the
+	// response header was sent, which the response is written to instead of
+	// writer; nil over HTTP/2.
+	stream *http3.Stream
 }
 
 func (b *httpBody) Read(p []byte) (int, error) { return b.body.Read(p) }
 
 func (b *httpBody) Write(p []byte) (int, error) {
+	if b.stream != nil {
+		// It writes to the QUIC stream directly, with nothing to flush.
+		return b.stream.Write(p)
+	}
 	n, err := b.writer.Write(p)
 	if err == nil {
 		err = b.controller.Flush()
@@ -132,6 +173,15 @@ func (b *httpBody) SetReadDeadline(deadline time.Time) error {
 func (b *httpBody) trevrpcCancelRead() { _ = b.Close() }
 
 func (b *httpBody) trevrpcPeer() callPeer { return b.peer }
+
+// trevrpcPriorityStream returns the HTTP/3 stream of the response, or nil over
+// HTTP/2, whose server has no stream priorities.
+func (b *httpBody) trevrpcPriorityStream() rfc9218Stream {
+	if b.stream == nil {
+		return nil
+	}
+	return b.stream
+}
 
 // httpTransport returns the transport of an HTTP RPC request, which arrives
 // over HTTP/3 or HTTP/2.

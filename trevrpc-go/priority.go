@@ -176,9 +176,8 @@ func RoutePriority(urgency uint8, incremental bool) RouteOption {
 //
 // It has no effect where the server cannot reach the call's stream: in a
 // context that NewHandlerContext built, on WebTransport, whose Go
-// implementation has no stream priorities, and on the ordinary HTTP mapping,
-// where the HTTP/3 server applies the client's RFC 9218 Priority header
-// instead.
+// implementation has no stream priorities, and on the ordinary HTTP mapping
+// over HTTP/2.
 func SetResponsePriority(ctx context.Context, urgency uint8, incremental bool) error {
 	state, ok := ctx.Value(handlerContextKey{}).(*callState)
 	if !ok {
