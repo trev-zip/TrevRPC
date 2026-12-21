@@ -51,6 +51,10 @@ USAGE = f"usage: {PROGRAM} bench [flags]"
 # grpcio's compression of each --compression mode; the channel compresses every request with it,
 # and the Go server answers with the request's.
 GRPC_COMPRESSIONS = {"none": grpc.Compression.NoCompression, "gzip": grpc.Compression.Gzip}
+# The algorithms the channel advertises in grpc-accept-encoding in each mode, as grpcio's bitset of
+# identity (1), deflate (2) and gzip (4): only the mode's. By default it advertises deflate and
+# gzip, and servers such as tonic then gzip their responses to an uncompressed call.
+GRPC_ACCEPTED = {"none": 1, "gzip": 1 | 4}
 
 
 type GrpcBidiCall = grpc.aio.StreamStreamCall[interop_pb2.EchoRequest, interop_pb2.EchoResponse]
@@ -122,13 +126,16 @@ class GrpcTransport:
 
 
 async def dial_grpc(config: Config, ca: bytes) -> GrpcTransport:
-    """Connects grpcio's channel, with its defaults but the TLS server name, and waits until its
-    connection is established. Like the Go baseline, it says it could not connect when the
-    connection fails, which run.py runs a cell again on."""
+    """Connects grpcio's channel, with its defaults but the TLS server name and the encodings it
+    accepts, and waits until its connection is established. Like the Go baseline, it says it could
+    not connect when the connection fails, which run.py runs a cell again on."""
     channel = grpc.aio.secure_channel(
         config.addr,
         grpc.ssl_channel_credentials(root_certificates=ca),
-        options=[("grpc.ssl_target_name_override", config.server_name)],
+        options=[
+            ("grpc.ssl_target_name_override", config.server_name),
+            ("grpc.compression_enabled_algorithms_bitset", GRPC_ACCEPTED[config.compression]),
+        ],
         compression=GRPC_COMPRESSIONS[config.compression],
     )
     ready = grpc.ChannelConnectivity.READY

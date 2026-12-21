@@ -428,7 +428,7 @@ Each language's own gRPC and Connect libraries ([Comparison with gRPC and Connec
 
 A client of one language often talks to a server of another, and a framework's numbers against its own server say little about that: a Swift app with a Rust backend gets what grpc-swift does against tonic, or what TrevRPC's Swift client does against the Rust server. `--table pairs` runs every client against every server: the TrevRPC clients against the Go, Rust and Erlang servers over QUIC and QMux, and every baseline's gRPC, Connect and REST clients against every baseline server of their protocol. It uses the [structured](#structured-payloads) payload at 1 KiB (five records), with one worker and 64, without compression. A cell whose compression mode the server's library does not have is skipped, as grpcbox has no zstd, but this table runs none.
 
-These tables come from a session of its own on the [bench host](#the-bench-host), on 2026-12-21, which took 1 hour 9 minutes with `--repeat 3 --tolerance 3`, with the same settings as the others but newer code (`main` after [#1274](https://trev.zip/llc/TrevRPC/pulls/1274)), so compare their cells with each other rather than with the other tables; their home pairs, such as Go → Go, ran again here. The Swift client is the stock build ([#1107](https://trev.zip/llc/TrevRPC/issues/1107)), and the Android client did not run. Every pair of libraries interoperated, on every cell. The one pairing that needed a change was gun's HTTP/2 against the Go and Rust servers, whose calls took 40 ms each until the Erlang baseline set `TCP_NODELAY` on gun's sockets ([`bench/baseline/erlang/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/baseline/erlang/README.md#rest)).
+These tables come from a session of its own on the [bench host](#the-bench-host), on 2026-12-21, which took 1 hour 9 minutes with `--repeat 3 --tolerance 3`, with the same settings as the others but newer code (`main` after [#1279](https://trev.zip/llc/TrevRPC/pulls/1279), with the Go and Python gRPC clients accepting only their compression mode's encoding), so compare their cells with each other rather than with the other tables; their home pairs, such as Go → Go, ran again here. The Swift client is the stock build ([#1107](https://trev.zip/llc/TrevRPC/issues/1107)), and the Android client did not run. Every pair of libraries interoperated, on every cell; one call of grpcbox's `client-stream` to its own server failed in one run of three ([#1282](https://trev.zip/llc/TrevRPC/issues/1282)), and the other two kept the cell. The one pairing that needed a change was gun's HTTP/2 against the Go and Rust servers, whose calls took 40 ms each until the Erlang baseline set `TCP_NODELAY` on gun's sockets ([`bench/baseline/erlang/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/baseline/erlang/README.md#rest)).
 
 Thousands of messages per second. Rows are client → server, by language; the gRPC, Connect and REST columns are each language's baseline (grpc-go, tonic, grpcbox, grpcio and grpc-swift for gRPC; connect-go, connect-rust and connect-py for Connect; `net/http`, axum and reqwest, cowboy and gun, httpx, and AsyncHTTPClient for REST), and – marks a language without a Connect library. REST runs only `unary` and `server-stream`, over HTTP/2 on one connection and over HTTP/1.1 with a pool of 64. The tables leave out `server-stream`, `client-stream` and `bidi` with one worker.
 
@@ -436,108 +436,108 @@ Thousands of messages per second. Rows are client → server, by language; the g
 
 | Client → server | gRPC | Connect | REST | REST HTTP/1.1 | TrevRPC QUIC | TrevRPC QMux |
 | --------------- | ---- | ------- | ---- | ------------- | ------------ | ------------ |
-| Go → Go         | 9.0  | 6.0     | 5.4  | 8.4           | 6.6          | 9.3          |
-| Go → Rust       | 6.7  | 7.9     | 7.5  | 9.8           | 8.2          | 10.7         |
-| Go → Erlang     | 3.1  | –       | 3.6  | 5.3           | 4.9          | 5.5          |
-| Rust → Go       | 7.8  | 6.8     | 5.7  | 9.9           | 9.1          | 12.8         |
-| Rust → Rust     | 7.3  | 8.7     | 7.9  | 12.2          | 10.6         | 11.4         |
-| Rust → Erlang   | 3.3  | –       | 3.9  | 5.9           | 5.9          | 6.2          |
-| Erlang → Go     | 2.4  | –       | 3.3  | 4.8           | 3.6          | 4.1          |
-| Erlang → Rust   | 2.8  | –       | 4.4  | 5.4           | 4.4          | 4.8          |
-| Erlang → Erlang | 2.1  | –       | 3.0  | 3.7           | 3.3          | 3.5          |
-| Python → Go     | 2.5  | 2.0     | 0.6  | 0.8           | 1.8          | 2.6          |
-| Python → Rust   | 2.3  | 2.0     | 0.7  | 0.8           | 2.0          | 2.7          |
+| Go → Go         | 9.1  | 5.9     | 5.3  | 8.3           | 6.6          | 9.3          |
+| Go → Rust       | 9.3  | 7.8     | 7.5  | 9.9           | 8.2          | 10.7         |
+| Go → Erlang     | 3.6  | –       | 3.6  | 5.2           | 4.9          | 5.8          |
+| Rust → Go       | 7.7  | 6.8     | 5.6  | 9.9           | 9.0          | 12.7         |
+| Rust → Rust     | 7.4  | 9.0     | 8.0  | 12.3          | 10.2         | 11.1         |
+| Rust → Erlang   | 3.4  | –       | 3.9  | 5.8           | 6.0          | 6.1          |
+| Erlang → Go     | 2.4  | –       | 3.4  | 4.9           | 3.6          | 4.1          |
+| Erlang → Rust   | 2.8  | –       | 4.4  | 5.4           | 4.3          | 4.7          |
+| Erlang → Erlang | 2.2  | –       | 2.9  | 3.7           | 3.3          | 3.4          |
+| Python → Go     | 2.5  | 2.0     | 0.6  | 0.8           | 1.9          | 2.6          |
+| Python → Rust   | 2.6  | 2.0     | 0.7  | 0.8           | 2.0          | 2.8          |
 | Python → Erlang | 1.8  | –       | 0.6  | 0.8           | 1.8          | 2.3          |
-| Swift → Go      | 2.7  | –       | 2.8  | 4.3           | 4.2          | 6.7          |
-| Swift → Rust    | 2.7  | –       | 3.4  | 4.3           | 4.3          | 6.5          |
-| Swift → Erlang  | 2.0  | –       | 2.3  | 2.9           | 3.3          | 4.3          |
+| Swift → Go      | 2.6  | –       | 2.8  | 4.3           | 4.2          | 6.8          |
+| Swift → Rust    | 2.7  | –       | 3.4  | 4.4           | 4.3          | 6.3          |
+| Swift → Erlang  | 2.1  | –       | 2.3  | 2.9           | 3.3          | 4.4          |
 
 `unary`, 64 workers:
 
 | Client → server | gRPC | Connect | REST | REST HTTP/1.1 | TrevRPC QUIC | TrevRPC QMux |
 | --------------- | ---- | ------- | ---- | ------------- | ------------ | ------------ |
-| Go → Go         | 75   | 22      | 17.7 | 60            | 51           | 64           |
-| Go → Rust       | 40   | 23      | 19.3 | 77            | 40           | 93           |
-| Go → Erlang     | 6.5  | –       | 7.9  | 36            | 39           | 48           |
-| Rust → Go       | 44   | 25      | 20.0 | 80            | 86           | 73           |
+| Go → Go         | 76   | 22      | 17.4 | 60            | 51           | 64           |
+| Go → Rust       | 49   | 23      | 19.1 | 78            | 40           | 93           |
+| Go → Erlang     | 8.1  | –       | 8.0  | 36            | 39           | 48           |
+| Rust → Go       | 44   | 24      | 19.5 | 80            | 86           | 73           |
 | Rust → Rust     | 42   | 46      | 45   | 103           | 100          | 134          |
-| Rust → Erlang   | 7.9  | –       | 8.2  | 42            | 57           | 54           |
-| Erlang → Go     | 8.3  | –       | 8.8  | 32            | 33           | 35           |
-| Erlang → Rust   | 8.9  | –       | 10.6 | 39            | 40           | 43           |
-| Erlang → Erlang | 6.1  | –       | 7.9  | 26            | 29           | 26           |
-| Python → Go     | 4.7  | 4.1     | 0.7  | 0.4           | 3.9          | 4.8          |
-| Python → Rust   | 4.5  | 4.3     | 0.7  | 0.4           | 3.8          | 4.7          |
+| Rust → Erlang   | 8.2  | –       | 8.4  | 43            | 58           | 53           |
+| Erlang → Go     | 8.2  | –       | 8.7  | 32            | 33           | 35           |
+| Erlang → Rust   | 8.9  | –       | 10.8 | 39            | 40           | 42           |
+| Erlang → Erlang | 6.1  | –       | 8.0  | 26            | 29           | 26           |
+| Python → Go     | 4.7  | 4.1     | 0.7  | 0.4           | 4.0          | 4.8          |
+| Python → Rust   | 4.7  | 4.3     | 0.7  | 0.4           | 3.9          | 4.7          |
 | Python → Erlang | 4.7  | –       | 0.7  | 0.4           | 3.8          | 4.8          |
-| Swift → Go      | 17.4 | –       | 7.8  | 31            | 46           | 61           |
-| Swift → Rust    | 17.4 | –       | 8.6  | 37            | 46           | 76           |
-| Swift → Erlang  | 8.4  | –       | 6.9  | 22            | 37           | 43           |
+| Swift → Go      | 17.4 | –       | 7.7  | 31            | 46           | 61           |
+| Swift → Rust    | 17.6 | –       | 8.6  | 37            | 46           | 76           |
+| Swift → Erlang  | 8.4  | –       | 7.1  | 22            | 37           | 43           |
 
 `server-stream`, 64 workers:
 
 | Client → server | gRPC  | Connect | REST | REST HTTP/1.1 | TrevRPC QUIC | TrevRPC QMux |
 | --------------- | ----- | ------- | ---- | ------------- | ------------ | ------------ |
-| Go → Go         | 638   | 202     | 134  | 328           | 464          | 512          |
-| Go → Rust       | 231   | 230     | 98   | 366           | 543          | 622          |
-| Go → Erlang     | 38    | –       | 27   | 160           | 196          | 333          |
-| Rust → Go       | 588   | 305     | 184  | 481           | 1,044        | 903          |
-| Rust → Rust     | 1,206 | 1,254   | 111  | 551           | 1,490        | 1,801        |
-| Rust → Erlang   | 46    | –       | 27   | 195           | 218          | 388          |
-| Erlang → Go     | 28    | –       | 159  | 274           | 582          | 633          |
-| Erlang → Rust   | 282   | –       | 98   | 295           | 838          | 746          |
-| Erlang → Erlang | 22    | –       | 26   | 143           | 328          | 327          |
-| Python → Go     | 47    | 49      | 7.3  | 10.9          | 32           | 58           |
-| Python → Rust   | 36    | 73      | 7.3  | 11.2          | 33           | 58           |
-| Python → Erlang | 37    | –       | 7.1  | 10.5          | 23           | 49           |
-| Swift → Go      | 240   | –       | 132  | 170           | 183          | 726          |
-| Swift → Rust    | 477   | –       | 138  | 183           | 110          | 1,141        |
-| Swift → Erlang  | 43    | –       | 24   | 108           | 145          | 354          |
+| Go → Go         | 621   | 200     | 133  | 328           | 461          | 514          |
+| Go → Rust       | 1,032 | 232     | 98   | 367           | 542          | 621          |
+| Go → Erlang     | 40    | –       | 27   | 163           | 192          | 336          |
+| Rust → Go       | 599   | 304     | 189  | 481           | 1,050        | 902          |
+| Rust → Rust     | 1,198 | 1,251   | 110  | 549           | 1,487        | 1,829        |
+| Rust → Erlang   | 49    | –       | 28   | 197           | 223          | 385          |
+| Erlang → Go     | 29    | –       | 159  | 274           | 586          | 615          |
+| Erlang → Rust   | 274   | –       | 102  | 297           | 832          | 752          |
+| Erlang → Erlang | 23    | –       | 27   | 145           | 329          | 330          |
+| Python → Go     | 47    | 48      | 7.4  | 11.0          | 33           | 57           |
+| Python → Rust   | 48    | 73      | 7.2  | 11.1          | 33           | 57           |
+| Python → Erlang | 38    | –       | 7.1  | 10.6          | 23           | 50           |
+| Swift → Go      | 245   | –       | 136  | 169           | 172          | 728          |
+| Swift → Rust    | 502   | –       | 107  | 184           | 114          | 1,140        |
+| Swift → Erlang  | 42    | –       | 24   | 106           | 144          | 351          |
 
 `client-stream`, 64 workers:
 
 | Client → server | gRPC | Connect | TrevRPC QUIC | TrevRPC QMux |
 | --------------- | ---- | ------- | ------------ | ------------ |
-| Go → Go         | 389  | 71      | 235          | 276          |
-| Go → Rust       | 295  | 71      | 269          | 327          |
-| Go → Erlang     | 28   | –       | 181          | 227          |
-| Rust → Go       | 432  | 102     | 451          | 343          |
-| Rust → Rust     | 485  | 107     | 629          | 736          |
-| Rust → Erlang   | 174  | –       | 359          | 407          |
-| Erlang → Go     | 38   | –       | 84           | 95           |
-| Erlang → Rust   | 44   | –       | 89           | 101          |
-| Erlang → Erlang | 11.8 | –       | 77           | 92           |
-| Python → Go     | 5.4  | 7.2     | 5.9          | 7.3          |
+| Go → Go         | 387  | 71      | 236          | 277          |
+| Go → Rust       | 371  | 71      | 268          | 328          |
+| Go → Erlang     | 30   | –       | 179          | 230          |
+| Rust → Go       | 429  | 103     | 452          | 341          |
+| Rust → Rust     | 485  | 104     | 627          | 732          |
+| Rust → Erlang   | 177  | –       | 368          | 384          |
+| Erlang → Go     | 42   | –       | 84           | 94           |
+| Erlang → Rust   | 44   | –       | 89           | 102          |
+| Erlang → Erlang | 11.7 | –       | 77           | 91           |
+| Python → Go     | 5.3  | 7.1     | 5.9          | 7.3          |
 | Python → Rust   | 5.4  | 7.3     | 5.9          | 7.3          |
-| Python → Erlang | 5.3  | –       | 6.0          | 7.3          |
-| Swift → Go      | 124  | –       | 39           | 242          |
-| Swift → Rust    | 122  | –       | 72           | 257          |
-| Swift → Erlang  | 30   | –       | 79           | 197          |
+| Python → Erlang | 5.4  | –       | 5.9          | 7.3          |
+| Swift → Go      | 124  | –       | 44           | 242          |
+| Swift → Rust    | 123  | –       | 68           | 243          |
+| Swift → Erlang  | 32   | –       | 79           | 193          |
 
 `bidi`, 64 workers:
 
 | Client → server | gRPC | Connect | TrevRPC QUIC | TrevRPC QMux |
 | --------------- | ---- | ------- | ------------ | ------------ |
-| Go → Go         | 171  | 58      | 113          | 152          |
-| Go → Rust       | 70   | 56      | 74           | 161          |
-| Go → Erlang     | 15.3 | –       | 70           | 79           |
-| Rust → Go       | 82   | 72      | 122          | 166          |
-| Rust → Rust     | 77   | 79      | 134          | 182          |
-| Rust → Erlang   | 20   | –       | 91           | 90           |
-| Erlang → Go     | 15.7 | –       | 49           | 49           |
-| Erlang → Rust   | 17.7 | –       | 53           | 49           |
-| Erlang → Erlang | 14.9 | –       | 43           | 42           |
-| Python → Go     | 5.5  | 5.9     | 4.8          | 5.9          |
-| Python → Rust   | 5.3  | 6.1     | 4.7          | 5.8          |
-| Python → Erlang | 5.4  | –       | 4.6          | 5.7          |
+| Go → Go         | 172  | 58      | 113          | 151          |
+| Go → Rust       | 80   | 56      | 73           | 161          |
+| Go → Erlang     | 17.9 | –       | 70           | 79           |
+| Rust → Go       | 82   | 72      | 122          | 165          |
+| Rust → Rust     | 78   | 79      | 134          | 183          |
+| Rust → Erlang   | 21   | –       | 90           | 90           |
+| Erlang → Go     | 16.2 | –       | 48           | 49           |
+| Erlang → Rust   | 18.0 | –       | 53           | 49           |
+| Erlang → Erlang | 15.2 | –       | 43           | 42           |
+| Python → Go     | 5.5  | 5.9     | 4.8          | 5.8          |
+| Python → Rust   | 5.5  | 6.1     | 4.7          | 5.8          |
+| Python → Erlang | 5.5  | –       | 4.7          | 5.8          |
 | Swift → Go      | 57   | –       | 85           | 133          |
-| Swift → Rust    | 55   | –       | 87           | 142          |
-| Swift → Erlang  | 18.9 | –       | 69           | 88           |
+| Swift → Rust    | 56   | –       | 86           | 141          |
+| Swift → Erlang  | 18.8 | –       | 69           | 87           |
 
-- **The server can matter more than the protocol.** grpcbox's server holds every gRPC client to 4.7-8.4k unary calls per second with 64 workers and 22-46k `server-stream` messages, whatever the client's language, while the same clients run 29-57k unary calls against TrevRPC's Erlang server over QUIC (Python aside) and stream 145-388k messages over QUIC or QMux. Against the Go and Rust servers, grpc-go's and tonic's clients run 40-75k unary calls.
-- **Swift.** A Swift app calling a Rust server makes 17.4k unary calls per second with grpc-swift at 64 workers, 8.6k with AsyncHTTPClient over HTTP/2 and 37k over its HTTP/1.1 pool, and 46k with TrevRPC over QUIC and 76k over QMux; against the Go server the same columns read 17.4k, 7.8k, 31k, 46k and 61k. grpc-swift streams more from servers that send fast (477k messages from tonic) than TrevRPC's Swift client does over QUIC (110k, [#1107](https://trev.zip/llc/TrevRPC/issues/1107)), but not over QMux (1.14 million).
-- **REST over HTTP/1.1.** With 64 workers, a pool of 64 HTTP/1.1 connections, one per worker, runs more unary calls than one HTTP/2 connection carrying gRPC against the Rust server: 77k from Go's client against 40k over gRPC, and 103k from Rust's against 42k. Over one HTTP/2 connection, the same REST calls run 19-45k against the Rust server.
+- **The server can matter more than the protocol.** grpcbox's server holds every gRPC client to 4.7-8.4k unary calls per second with 64 workers and 23-49k `server-stream` messages, whatever the client's language, while the same clients run 29-58k unary calls against TrevRPC's Erlang server over QUIC and stream 144-385k messages over QUIC or QMux (Python aside). Against the Go and Rust servers, grpc-go's and tonic's clients run 42-76k unary calls.
+- **Swift.** A Swift app calling a Rust server makes 17.6k unary calls per second with grpc-swift at 64 workers, 8.6k with AsyncHTTPClient over HTTP/2 and 37k over its HTTP/1.1 pool, and 46k with TrevRPC over QUIC and 76k over QMux; against the Go server the same columns read 17.4k, 7.7k, 31k, 46k and 61k. grpc-swift streams more from servers that send fast (502k messages from tonic) than TrevRPC's Swift client does over QUIC (114k, [#1107](https://trev.zip/llc/TrevRPC/issues/1107)), but not over QMux (1.14 million).
+- **REST over HTTP/1.1.** With 64 workers, a pool of 64 HTTP/1.1 connections, one per worker, runs more unary calls than one HTTP/2 connection carrying gRPC against the Rust server: 78k from Go's client against 49k over gRPC, and 103k from Rust's against 42k. Over one HTTP/2 connection, the same REST calls run 19k and 45k.
 - **Python.** The client is the limit: grpcio, connect-py and TrevRPC's Python client run 3.8-4.8k unary calls with 64 workers against every server, and httpx 0.4-0.7k.
-- **Pairings that run slow.** grpc-go's client streams from tonic at a fraction of what it gets from its own server or what tonic's client gets: 231k messages per second with 64 workers, against 638k from grpc-go and tonic's own 1.21 million. With one worker, which the tables leave out, the same session measured 33k, against 194k and 217k, and a separate run with the `repeat` payload measured 79-93k with 100 and 1,000 messages per call, against 221-365k from grpc-go, so the gap is per message, not about the fields. grpcbox's client streams 28k messages per second from grpc-go with 64 workers, against 282k from tonic, and the same 28k with one worker (against 104k from tonic). Neither pairing fails a call, and their causes are not known yet.
-- **TrevRPC.** Every TrevRPC client runs against every server, and Rust's client runs the most unary calls against each: 86k per second against the Go server over QUIC, ahead of Go's own client (51k), and 57k against the Erlang server.
+- **Pairings that run slow.** grpcbox's client streams 29k messages per second from grpc-go's server, with 64 workers or one, against 274k (64 workers) and 103k (one) from tonic's. chatterbox, its HTTP/2 library, answers every DATA frame with a `WINDOW_UPDATE` of its own, and grpc-go sends each message in a frame of its own where tonic packs many into each, so the client does a write per message ([#1281](https://trev.zip/llc/TrevRPC/issues/1281)). grpc-go's client, which streamed from tonic at a fraction of its own server's rate in an earlier run of this table, now gets 1.03 million messages per second from it with 64 workers, against 621k from grpc-go: that run's Go → Rust, Go → Erlang and Python → Rust gRPC cells were gzipped, since grpc-go's client accepted every compressor its process had registered and grpcio's deflate and gzip, and tonic and grpcbox compress responses with any encoding a client accepts. Both clients now accept only their compression mode's encoding ([#1280](https://trev.zip/llc/TrevRPC/issues/1280)).
+- **TrevRPC.** Every TrevRPC client runs against every server, and Rust's client runs the most unary calls against each: 86k per second against the Go server over QUIC, ahead of Go's own client (51k), and 58k against the Erlang server.
 
 ## Browsers
 

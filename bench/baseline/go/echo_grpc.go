@@ -23,6 +23,7 @@ import (
 // compressors compression.go registers, and compresses each response with the
 // encoding of its request, as grpc-go does by default.
 func newGRPCServer(certificate tls.Certificate) *grpc.Server {
+	registerGRPCCompressors(compressions...)
 	srv := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&certificate)))
 	echopb.RegisterEchoServer(srv, echoServer{})
 	return srv

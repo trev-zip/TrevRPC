@@ -1,7 +1,8 @@
 """Runs the load client briefly against the Go baseline's servers: every scenario over every
 transport that runs it, each compression mode the transport has, and the metadata, slow and
 timeline options, checking the JSON line. Skipped unless TREVRPC_BENCH_BASELINE_GO names the Go
-baseline's executable, as the trevrpc-bench-baseline-python-smoke check does.
+baseline's executable, as the trevrpc-bench-baseline-python-smoke check does. It also checks,
+against an HTTP/2 server of its own, the encodings the gRPC client accepts.
 TREVRPC_BENCH_BASELINE_PYTHON names the client to run, by default this checkout's
 trevrpc_bench_baseline.py."""
 
@@ -9,12 +10,20 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import IO, cast, override
+
+import h2.config
+import h2.connection
+import h2.events
+import h2.exceptions
 
 from bench import COMPRESSED_SCENARIOS, COMPRESSIONS, STARVED, transport_scenarios
 
@@ -157,6 +166,77 @@ class SmokeTest(unittest.TestCase):
                 run = subprocess.run(command, capture_output=True, text=True, timeout=RUN_TIMEOUT)
                 self.assertEqual(run.returncode, 1)
                 self.assertIn("could not connect", run.stderr)
+
+
+class AcceptEncodingTest(unittest.TestCase):
+    """The gRPC client advertises only its compression mode's encoding in grpc-accept-encoding,
+    since servers such as tonic gzip their responses to any client that accepts gzip. grpcio's
+    servers hide the header from their handlers, so an HTTP/2 server of the test's own records it
+    and fails every call."""
+
+    def test_the_grpc_client_accepts_only_its_mode_s_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            certificate = generate_certificate(Path(directory))
+            context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            context.load_cert_chain(certificate.cert, certificate.key)
+            context.set_alpn_protocols(["h2"])
+            with socket.create_server(("127.0.0.1", 0)) as listener:
+                headers: list[str] = []
+                thread = threading.Thread(
+                    target=serve_failing_grpc, args=(listener, context, headers), daemon=True
+                )
+                thread.start()
+                client = (
+                    [CLIENT]
+                    if CLIENT
+                    else [sys.executable, str(HERE / "trevrpc_bench_baseline.py")]
+                )
+                for mode, want in (("none", "identity"), ("gzip", "identity, gzip")):
+                    with self.subTest(mode=mode):
+                        headers.clear()
+                        command = [
+                            *client, "bench", "--addr", f"127.0.0.1:{listener.getsockname()[1]}",
+                            "--ca", str(certificate.ca), "--transport", "grpc",
+                            "--scenario", "unary", "--compression", mode,
+                            "--duration", "0.1", "--warmup", "0",
+                        ]  # fmt: skip
+                        # Every call fails, so the run does too.
+                        _ = subprocess.run(command, capture_output=True, timeout=RUN_TIMEOUT)
+                        self.assertTrue(headers, "the client made no call")
+                        self.assertEqual(set(headers), {want})
+
+
+def serve_failing_grpc(
+    listener: socket.socket, context: ssl.SSLContext, headers: list[str]
+) -> None:
+    """Accepts HTTP/2 connections one at a time until the listener closes, notes each request's
+    grpc-accept-encoding in `headers`, and fails each call with UNIMPLEMENTED."""
+    while True:
+        try:
+            raw, _ = listener.accept()
+        except OSError:
+            return
+        try:
+            with context.wrap_socket(raw, server_side=True) as tls:
+                connection = h2.connection.H2Connection(
+                    h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+                )
+                connection.initiate_connection()
+                tls.sendall(connection.data_to_send())
+                while data := tls.recv(65536):
+                    for event in connection.receive_data(data):
+                        if isinstance(event, h2.events.RequestReceived):
+                            fields = dict(cast(list[tuple[str, str]], event.headers))
+                            headers.append(fields.get("grpc-accept-encoding", ""))
+                            connection.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc"),
+                                 ("grpc-status", "12")],
+                                end_stream=True,
+                            )  # fmt: skip
+                    tls.sendall(connection.data_to_send())
+        except OSError, h2.exceptions.H2Error:
+            continue
 
 
 if __name__ == "__main__":
