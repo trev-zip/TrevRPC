@@ -1,0 +1,85 @@
+--- a/src/chatterbox_h2_stream_set.erl
++++ b/src/chatterbox_h2_stream_set.erl
+@@ -17,6 +17,7 @@
+ -define(MY_ACTIVE_COUNT, 5).
+ -define(THEIR_ACTIVE_COUNT, 6).
+ -define(LAST_SEND_ALL_WE_CAN_STREAM_ID, 7).
++-define(SEND_LOCK, 8).
+ 
+ -record(
+    stream_set,
+@@ -24,7 +25,7 @@
+      %% Type determines which streams are mine, and which are theirs
+      type :: client | server,
+ 
+-     atomics = atomics:new(7, []),
++     atomics = atomics:new(8, []),
+ 
+      socket :: chatterbox_sock:socket(),
+ 
+@@ -931,6 +932,65 @@
+                          StreamSet :: stream_set()) ->
+                                 integer().
+ s_send_what_we_can(MFS, StreamId, StreamFun0, Streams) ->
++    %% Taking the bytes from the stream, settling the connection window and
++    %% handing the frames to the stream process happen under one lock. Without
++    %% it, two senders on one stream hand their frames over in the reverse of
++    %% the order they took them in, and a rollback writes back a stream that
++    %% another sender has since changed.
++    Atomics = Streams#stream_set.atomics,
++    Me = lock_holder(),
++    lock_send(Atomics, Me, 0),
++    try
++        s_send_what_we_can_locked(MFS, StreamId, StreamFun0, Streams)
++    after
++        atomics:compare_exchange(Atomics, ?SEND_LOCK, Me, 0)
++    end.
++
++%% The lock holds its holder's pid, as the two numbers of a local pid plus one
++%% (0 is free), so that a waiter can tell whether the holder still lives. A
++%% waiter spins for a moment, which is how long a holder takes in the common
++%% case, and then sleeps a millisecond between tries, so that many waiters do
++%% not take the schedulers from the holder. A holder killed while it holds the
++%% lock cannot release it, so a waiter that finds the holder dead takes the
++%% lock over.
++lock_send(Atomics, Me, Spins) ->
++    case atomics:compare_exchange(Atomics, ?SEND_LOCK, 0, Me) of
++        ok ->
++            ok;
++        _ when Spins < 20 ->
++            erlang:yield(),
++            lock_send(Atomics, Me, Spins + 1);
++        Holder ->
++            case is_process_alive(lock_holder_pid(Holder)) of
++                true ->
++                    receive after 1 -> ok end,
++                    lock_send(Atomics, Me, 0);
++                false ->
++                    case atomics:compare_exchange(Atomics, ?SEND_LOCK, Holder, Me) of
++                        ok -> ok;
++                        _ -> lock_send(Atomics, Me, 0)
++                    end
++            end
++    end.
++
++%% This process's pid as the lock holds it, which a process works out once. A
++%% local pid's number is below 2^28 and its serial below 2^32.
++lock_holder() ->
++    case get(chatterbox_send_lock_holder) of
++        undefined ->
++            {ok, [Number, Serial], ""} = io_lib:fread("<0.~d.~d>", pid_to_list(self())),
++            Holder = ((Number bsl 32) bor Serial) + 1,
++            put(chatterbox_send_lock_holder, Holder),
++            Holder;
++        Holder ->
++            Holder
++    end.
++
++lock_holder_pid(Holder) ->
++    Pid = Holder - 1,
++    list_to_pid("<0." ++ integer_to_list(Pid bsr 32) ++ "." ++ integer_to_list(Pid band 16#ffffffff) ++ ">").
++
++s_send_what_we_can_locked(MFS, StreamId, StreamFun0, Streams) ->
+     StreamFun = 
+     fun(#active_stream{queued_data=Data, trailers=undefined}=Stream) when is_atom(Data) ->
+             {Stream, {0, Stream, []}};

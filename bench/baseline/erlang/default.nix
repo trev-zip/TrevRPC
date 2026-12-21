@@ -19,13 +19,18 @@ let
   gpb = (deps ./generate/rebar.lock).deps.gpb;
 
   # chatterbox with chatterbox-rollback.patch, which stops a send that overdraws the connection's
-  # send window from queuing its body twice (see README.md). The executable loads it in place of
-  # the locked chatterbox, and the tests compile against it; grpcbox, compiled against the locked
-  # one, uses none of the patched code at compile time.
+  # send window from queuing its body twice, and chatterbox-send-lock.patch, which stops senders
+  # on one connection from delivering a stream's frames out of order or undoing each other's
+  # rollbacks (see README.md). The executable loads it in place of the locked chatterbox, and the
+  # tests compile against it; grpcbox, compiled against the locked one, uses none of the patched
+  # code at compile time.
   chatterboxSource = applyPatches {
     name = "ts_chatterbox-patched";
     src = lock.sources.chatterbox;
-    patches = [ ./chatterbox-rollback.patch ];
+    patches = [
+      ./chatterbox-rollback.patch
+      ./chatterbox-send-lock.patch
+    ];
   };
   chatterbox = lock.deps.chatterbox.overrideAttrs { src = chatterboxSource; };
   patched = dep: if dep.outPath == lock.deps.chatterbox.outPath then chatterbox else dep;
