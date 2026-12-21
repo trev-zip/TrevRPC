@@ -3,7 +3,8 @@
 A table names its options, which become the defaults of the command line (explicit flags still
 win), and a filter over the cells those options span. Tables refer to the packaged servers and
 clients by name: `go` and `rust` run against their own server only, `python` and `swift`, which
-have no server, against the Go server, and each language's baseline clients and servers are named
+have no server, against the Go server (but in `pairs`, which runs every client against every
+server), and each language's baseline clients and servers are named
 after the protocol and the language, as `grpc-go`, `connect-rust`, `rest-h1-erlang` or
 `grpc-python` (see `baseline_client`). Browsers are clients named after themselves, such as
 `chromium`, whose TrevRPC lanes run against every TrevRPC server and whose fetch lanes run against
@@ -47,6 +48,21 @@ BASELINE_CLIENTS: dict[str, tuple[str, ...]] = {
     "grpc-swift": ("gzip",),
     "rest-swift": ("gzip",),
     "rest-h1-swift": ("gzip",),
+}
+# Every baseline server, named after the transport its clients call it over, with the compression
+# modes its library has besides none: grpcbox has no zstd, and REST compresses with gzip only.
+BASELINE_SERVERS: dict[str, tuple[str, ...]] = {
+    "grpc-go": ("gzip", "zstd"),
+    "connect-go": ("gzip", "zstd"),
+    "rest-go": ("gzip",),
+    "rest-h1-go": ("gzip",),
+    "grpc-rust": ("gzip", "zstd"),
+    "connect-rust": ("gzip", "zstd"),
+    "rest-rust": ("gzip",),
+    "rest-h1-rust": ("gzip",),
+    "grpc-erlang": ("gzip",),
+    "rest-erlang": ("gzip",),
+    "rest-h1-erlang": ("gzip",),
 }
 
 
@@ -150,9 +166,10 @@ def runs(cell: Cell) -> bool:
 
 
 def refused(cell: Cell) -> bool:
-    """The cells a client refuses, which no table runs: only the clients of
+    """The cells a client or a server refuses, which no table runs: only the clients of
     CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
-    BASELINE_CLIENTS, each compressing only with its modes, only the clients of
+    BASELINE_CLIENTS and the baseline servers those of BASELINE_SERVERS, each compressing only
+    with its modes, only the clients of
     FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of FIRST_CALL_CLIENTS run the first-call
     scenarios, the structured payload runs only in STRUCTURED_SCENARIOS, and the Android client
     runs only ANDROID_SCENARIOS, over one connection, with the repeat or structured payload and
@@ -162,6 +179,11 @@ def refused(cell: Cell) -> bool:
     if baseline(cell.client) is not None and (
         cell.client not in BASELINE_CLIENTS
         or (cell.compression != "none" and cell.compression not in BASELINE_CLIENTS[cell.client])
+    ):
+        return True
+    if baseline(cell.server) is not None and (
+        cell.server not in BASELINE_SERVERS
+        or (cell.compression != "none" and cell.compression not in BASELINE_SERVERS[cell.server])
     ):
         return True
     if cell.compression == "stream-zstd" and cell.client not in FIELD_COMPRESSION_CLIENTS:
@@ -350,6 +372,13 @@ def first_call(cell: Cell) -> bool:
     return own_server(cell)
 
 
+def pairs(cell: Cell) -> bool:
+    """Every native TrevRPC client against every TrevRPC server over QUIC and QMux, and every
+    baseline client against every baseline server of its protocol, so that a client of one
+    language and a server of another read gRPC, Connect, REST and TrevRPC side by side."""
+    return cell.transport in ("quic", "tcp") or baseline(cell.client) is not None
+
+
 def browser_compression(cell: Cell) -> bool:
     """Chromium's TrevRPC lanes, and for reference the native TrevRPC clients over QUIC against
     their own server: bidi at every size over WebTransport and QUIC, the rest at 1 KiB."""
@@ -524,6 +553,20 @@ TABLES: dict[str, Table] = {
         # Every client's cells, since each runtime's field compression (stream against
         # stream-zstd) is what the structured payload's fields show.
         own_server_go_or_trevrpc,
+    ),
+    # The structured table's payload and calls, at 1 KiB (5 records), for every pair of a client
+    # and a server; the runner pairs the baselines' clients with every baseline server unless
+    # --baseline-pairs home.
+    "pairs": Table(
+        "Every client against every server",
+        {
+            **LOOPBACK,
+            "payload": "structured",
+            "scenarios": ["unary", "server-stream", "client-stream", "bidi"],
+            "sizes": [1024],
+            "concurrency": [1, 64],
+        },
+        pairs,
     ),
     "link": Table(
         "Compression over a 100 Mbit/s link with a 20 ms round trip",

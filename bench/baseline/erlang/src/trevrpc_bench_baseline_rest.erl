@@ -57,10 +57,17 @@ connect(#{protocol := Protocol, connections := Connections, timeout := Timeout} 
     %% times, 5 seconds apart, so that connecting would time out instead of
     %% failing, and a connection that drops during the run would be reopened
     %% quietly instead of failing its calls.
+    %% tcp_opts: gun opens its socket without nodelay, so over HTTP/2, where
+    %% it writes a request's HEADERS and DATA frames separately, Nagle's
+    %% algorithm held the DATA frame behind the server's delayed ACK: against
+    %% the Go and Rust servers, which wait for the end of the request, every
+    %% call took 40 ms. The send timeouts are gun's defaults, which tcp_opts
+    %% replaces.
     Opts = #{
         transport => tls,
         protocols => [Protocol],
         retry => 0,
+        tcp_opts => [{nodelay, true}, {send_timeout, 15000}, {send_timeout_close, true}],
         tls_opts => [
             {verify, verify_peer},
             {cacertfile, Ca},

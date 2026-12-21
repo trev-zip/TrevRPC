@@ -18,7 +18,9 @@ nix run .#trevrpc-bench -- --table comparison --repeat 3 --tolerance 3
 nix run .#trevrpc-bench -- --scenarios unreliable-paced --concurrency 64 --rates 100,1000,10000
 nix run .#trevrpc-bench -- --table browser --repeat 3 --tolerance 3
 nix run .#trevrpc-bench -- --table validation --repeat 3 --tolerance 3
-bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...] [--browser NAME...]
+nix run .#trevrpc-bench -- --table pairs --repeat 3 --tolerance 3
+bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...]
+             [--baseline-pairs all|home] [--browser NAME...]
              [--table NAME]
              [--scenarios LIST] [--sizes LIST] [--concurrency LIST] [--connections LIST]
              [--metadata-sizes LIST] [--metadata-scopes LIST] [--payload repeat|records|structured]
@@ -34,9 +36,9 @@ bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-tri
 
 The packaged `trevrpc-bench` runs the packaged Go and Rust servers and clients,
 the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the Go, Rust, Python and Swift [baselines](baseline/README.md), and on Linux Chromium's lanes, unless the command line names any
-`--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. Each baseline runs its gRPC client
-against its gRPC server, its Connect client against its Connect server and its REST clients against its REST server, and the Python and Swift baselines, which have
-no server, run against the Go baseline's, which `--baseline go=CMD` must then name. Baseline clients and servers are named
+`--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. Every baseline's gRPC client
+runs against every baseline's gRPC server, its Connect client against every Connect server and its REST clients against every REST server, as the TrevRPC clients run against every TrevRPC server: so grpc-swift runs against tonic and grpcbox as well as grpc-go, and connect-rust's client against connect-go. A client skips the compression modes the server's library does not have, as grpcbox has no zstd. With `--baseline-pairs home`, which the flake check runs, each baseline's clients run against its own server only, and the Python and Swift baselines, which have
+no server, against the Go baseline's, which `--baseline go=CMD` must then name; otherwise a baseline without a server needs any baseline with one. Baseline clients and servers are named
 after the protocol and the language, as `grpc-go`, `connect-rust` or `rest-h1-erlang`. The Erlang baseline (`trevrpc-bench-baseline-erlang`)
 is not packaged in either, so name it as `--baseline erlang=trevrpc-bench-baseline-erlang`.
 The Erlang interop executable (the `trevrpc-erlang-interop` package's
@@ -87,7 +89,7 @@ cells take two runs and noisy ones up to N.
 reads, with that table's options (scenarios, sizes, concurrency, payload,
 compression modes, netem profiles, messages, pause, duration) as defaults; explicit
 flags still override them. The tables are in [`tables.py`](tables.py):
-`comparison`, `compression`, `structured`, `structured-compression`, `link`, `lossy`, `metadata`, `datagrams`,
+`comparison`, `compression`, `structured`, `structured-compression`, `pairs`, `link`, `lossy`, `metadata`, `datagrams`,
 `validation`, `browser`, `browser-compression`, `browser-structured`, `browser-lossy`, `access`, `coverage`, `priority`, `live`, `video`, `burst` and `first-call`.
 `burst` runs `burst-stream` with `--pause 1` and `--messages 100`, for 20 s after 2 s of warmup
 (see [`burst-stream`](#client)).
@@ -95,7 +97,10 @@ They refer to the packaged servers and clients
 by name (`go`, `rust`, `python`, `swift`, the baselines' `grpc-go`, `connect-go`, `grpc-rust` and so on, and
 `chromium`) and run each native TrevRPC client against its own runtime's server only, and the Python and Swift
 clients against the Go server, and the baselines likewise. `comparison` and `lossy` run every language's
-baselines, `link` Go's and Rust's, and the other tables Go's only. The Android client, `android` when named, also runs against
+baselines, `link` Go's and Rust's, and the other tables Go's only. `pairs` is the exception: it runs
+every native TrevRPC client against every TrevRPC server over QUIC and QMux, and every baseline client against
+every baseline server of its protocol, on the `structured` table's payload and calls at 1 KiB with 1 and 64
+workers, so that a client of one language and a server of another read gRPC, Connect, REST and TrevRPC side by side. The Android client, `android` when named, also runs against
 the Go server, and only the cells it runs. Nothing in CI gates on these numbers: the flake
 check runs a very short matrix only to keep the tool working.
 

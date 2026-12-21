@@ -1,7 +1,9 @@
-# Keeps the packaged load benchmark working with a very short matrix; the timings it records are
-# not meaningful. Every row starts a client process, and for a browser lane a browser, so the
-# matrix is what this check costs: it keeps every server, client, lane, compression mode and rule
-# set, and leaves out the dimensions that only repeat them. What a scenario does at each
+# Keeps the packaged load benchmark working with a very short matrix; the timings it records are not
+# meaningful. Every row starts a client process, and for a browser lane a browser, so the matrix is
+# what this check costs: it keeps every server, client, lane, compression mode and rule set, and
+# leaves out the dimensions that only repeat them: the baselines' clients run against their home
+# server only (--baseline-pairs home), since pairing each with every baseline server would multiply
+# their cells, which `--table pairs` runs on the bench host. What a scenario does at each
 # concurrency and with each kind of call is tested where the benchmark clients are.
 {
   lib,
@@ -44,23 +46,23 @@ runCommand "trevrpc-bench-check"
   ''
     export HOME=$TMPDIR
     # Every scenario over every lane, with several workers.
-    trevrpc-bench --out "$out/plain" --duration 0.2 --warmup 0 --concurrency 4 --messages 10 --pause 0.05
+    trevrpc-bench --baseline-pairs home --out "$out/plain" --duration 0.2 --warmup 0 --concurrency 4 --messages 10 --pause 0.05
     # The first-call scenarios, which the default matrix leaves out. The early-data relay holds
     # back the server's answer to each first-call-early connection, so that its calls go early on
     # a busy builder too, which loses the race to the handshake over loopback. Each worker's first
     # connection, which has no session to resume, falls in the warmup: through the relay its full
     # handshake can take two holds, as the Go client's does.
-    trevrpc-bench --out "$out/first-call" --duration 1 --warmup 1 --concurrency 2 \
+    trevrpc-bench --baseline-pairs home --out "$out/first-call" --duration 1 --warmup 1 --concurrency 2 \
       --scenarios first-call,first-call-resumed,first-call-early --early-hold 0.25
     # Every compression mode, on a unary and a streaming scenario.
-    trevrpc-bench --out "$out/compression" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
+    trevrpc-bench --baseline-pairs home --out "$out/compression" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
       --scenarios unary,bidi --payload records \
       --compressions none,gzip,zstd,dictionary,stream,stream-dictionary
     # The structured payload, on the four calls that carry it, uncompressed and stream-compressed.
-    trevrpc-bench --out "$out/structured" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
+    trevrpc-bench --baseline-pairs home --out "$out/structured" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
       --scenarios unary,server-stream,client-stream,bidi --payload structured --compressions none,stream
     # The rule sets; the run above already has the validation scenarios without rules.
-    trevrpc-bench --out "$out/validation" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
+    trevrpc-bench --baseline-pairs home --out "$out/validation" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
       --scenarios validation-unary,validation-client-stream --validations standard,cel
     ${checkUsage}
   ''

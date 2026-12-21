@@ -14,7 +14,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast, override
+from typing import ClassVar, cast, override
 
 import run
 import tables
@@ -1127,44 +1127,163 @@ class TableTest(unittest.TestCase):
             with self.subTest(table=table):
                 self.assertEqual({}, cells(table))
 
-    def test_baselines_run_against_their_own_server_or_their_home_one(self) -> None:
-        baselines = [
-            NamedCommand(name, [name]) for name in ("go", "rust", "erlang", "python", "swift")
+    BASELINES: ClassVar[list[NamedCommand]] = [
+        NamedCommand(name, [name]) for name in ("go", "rust", "erlang", "python", "swift")
+    ]
+
+    def baseline_runs(
+        self, language: str, ports: dict[str, int], pairs: str = "all"
+    ) -> list[tuple[str, str, str]]:
+        return [
+            (client, server, transport)
+            for client, server, _, transport in run.baseline_runs(
+                language, PortsServer(ports), self.BASELINES, pairs
+            )
         ]
 
-        def runs(language: str, ports: dict[str, int]) -> list[tuple[str, str, str]]:
-            return [
-                (client, server, transport)
-                for client, server, _, transport in run.baseline_runs(
-                    language, PortsServer(ports), baselines
-                )
-            ]
-
+    def test_baselines_run_against_their_own_server_or_their_home_one(self) -> None:
         # Both REST transports call the rest port. The clients without a REST transport refuse
         # its cells (see tables.refused).
         self.assertEqual(
             [(f"{transport}-{client}", f"{transport}-go", transport)
              for client in ("go", "python", "swift")
              for transport in ("grpc", "connect", "rest", "rest-h1")],
-            runs("go", {"grpc": 1, "connect": 2, "connect_h3": 2, "rest": 3}),
+            self.baseline_runs("go", {"grpc": 1, "connect": 2, "connect_h3": 2, "rest": 3}, "home"),
         )  # fmt: skip
         self.assertEqual(
             [("grpc-rust", "grpc-rust", "grpc"), ("connect-rust", "connect-rust", "connect")],
-            runs("rust", {"grpc": 1, "connect": 2}),
+            self.baseline_runs("rust", {"grpc": 1, "connect": 2}, "home"),
         )
         # A server runs only the protocols it reports.
-        self.assertEqual([("grpc-erlang", "grpc-erlang", "grpc")], runs("erlang", {"grpc": 1}))
+        self.assertEqual(
+            [("grpc-erlang", "grpc-erlang", "grpc")],
+            self.baseline_runs("erlang", {"grpc": 1}, "home"),
+        )
         self.assertEqual(
             [("grpc-erlang", "grpc-erlang", "grpc"), ("rest-erlang", "rest-erlang", "rest"),
              ("rest-h1-erlang", "rest-h1-erlang", "rest-h1")],
-            runs("erlang", {"grpc": 1, "rest": 2}),
+            self.baseline_runs("erlang", {"grpc": 1, "rest": 2}, "home"),
         )  # fmt: skip
 
-    def test_a_baseline_without_a_server_needs_its_home_baseline(self) -> None:
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            _ = run.parse_args(["--baseline", "python=py"])
+    def test_baselines_run_against_every_baseline_server_of_their_protocol(self) -> None:
+        # Every language's clients, over each protocol the server reports, by default.
+        self.assertEqual(
+            [(f"{transport}-{client}", f"{transport}-rust", transport)
+             for client in ("go", "rust", "erlang", "python", "swift")
+             for transport in ("grpc", "connect")],
+            self.baseline_runs("rust", {"grpc": 1, "connect": 2}),
+        )  # fmt: skip
+        self.assertEqual(
+            [(f"{transport}-{client}", f"{transport}-erlang", transport)
+             for client in ("go", "rust", "erlang", "python", "swift")
+             for transport in ("grpc", "rest", "rest-h1")],
+            self.baseline_runs("erlang", {"grpc": 1, "rest": 2}),
+        )  # fmt: skip
+        self.assertEqual("all", run.parse_args(["--baseline", "go=b"]).baseline_pairs)
+        # The matrix runs a client of another language as it runs the server's own, and a client
+        # refuses the cells of a protocol its language has no library for: Erlang has no Connect.
+        matrix = run.build_matrix(run.parse_args(["--baseline", "go=b"]))
+        own = matrix.cells("grpc-rust", "grpc-rust", "grpc", None)
+        swift = matrix.cells("grpc-swift", "grpc-rust", "grpc", None)
+        self.assertEqual(len(own), len(swift))
+        self.assertGreater(len(swift), 0)
+        self.assertEqual([], matrix.cells("connect-erlang", "connect-go", "connect", None))
+
+    def test_a_cross_language_cell_skips_what_the_server_does_not_compress_with(self) -> None:
+        # grpcbox has no zstd, so neither the Go nor the Rust gRPC client runs zstd against the
+        # Erlang server, though both run it against each other's; REST has gzip only.
+        matrix = run.build_matrix(
+            run.parse_args(
+                ["--baseline", "go=b", "--payload", "records", "--scenarios", "unary",
+                 "--concurrency", "1", "--compressions", "none,gzip,zstd"]
+            )
+        )  # fmt: skip
+
+        def modes(client: str, server: str, transport: str) -> list[str]:
+            return [cell.compression for cell in matrix.cells(client, server, transport, None)]
+
+        self.assertEqual(["none", "gzip", "zstd"], modes("grpc-go", "grpc-rust", "grpc"))
+        self.assertEqual(["none", "gzip", "zstd"], modes("grpc-rust", "grpc-go", "grpc"))
+        self.assertEqual(["none", "gzip"], modes("grpc-go", "grpc-erlang", "grpc"))
+        self.assertEqual(["none", "gzip"], modes("grpc-rust", "grpc-erlang", "grpc"))
+        # A client without zstd skips it against any server.
+        self.assertEqual(["none", "gzip"], modes("grpc-erlang", "grpc-go", "grpc"))
+        self.assertEqual(
+            ["none", "gzip", "zstd"], modes("connect-python", "connect-rust", "connect")
+        )
+        self.assertEqual(["none", "gzip"], modes("rest-swift", "rest-erlang", "rest"))
+        # Every baseline server is in tables.BASELINE_SERVERS, with modes its transport has.
+        self.assertEqual(
+            {tables.baseline_client(transport, language)
+             for language in ("go", "rust", "erlang")
+             for transport in run.BASELINE_TRANSPORTS
+             if (language, transport) not in (("erlang", "connect"),)},
+            set(tables.BASELINE_SERVERS),
+        )  # fmt: skip
+        for server, compressions in tables.BASELINE_SERVERS.items():
+            transport, _ = cast(tuple[str, str], tables.baseline(server))
+            for compression in compressions:
+                with self.subTest(server=server, compression=compression):
+                    self.assertIn(transport, run.COMPRESSIONS[compression])
+
+    def test_a_baseline_without_a_server_needs_one(self) -> None:
+        # Its home baseline with --baseline-pairs home, and any baseline with a server else.
+        for argv in (
+            ["--baseline", "python=py"],
+            ["--baseline", "python=py", "--baseline", "swift=sw"],
+            ["--baseline", "python=py", "--baseline", "rust=rs", "--baseline-pairs", "home"],
+        ):
+            with (
+                self.subTest(argv=argv),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                _ = run.parse_args(argv)
         args = run.parse_args(["--baseline", "go=go", "--baseline", "python=py"])
         self.assertEqual(["go", "python"], [baseline.name for baseline in args.baseline])
+        args = run.parse_args(["--baseline", "rust=rs", "--baseline", "python=py"])
+        self.assertEqual(["rust", "python"], [baseline.name for baseline in args.baseline])
+
+    def test_the_bench_check_runs_the_baselines_against_their_home_server_only(self) -> None:
+        check = (Path(__file__).parent / "check.nix").read_text(encoding="utf-8")
+        runs = re.findall(r"^\s*trevrpc-bench .*$", check, re.MULTILINE)
+        self.assertGreater(len(runs), 0)
+        for line in runs:
+            with self.subTest(line=line):
+                self.assertIn("--baseline-pairs home", line)
+
+    def test_the_pairs_table_runs_every_client_against_every_server(self) -> None:
+        args = run.parse_args(["--table", "pairs", "--baseline", "go=b"])
+        self.assertEqual("structured", args.payload)
+        self.assertEqual("all", args.baseline_pairs)
+        matrix = run.build_matrix(args)
+        languages = ("go", "rust", "erlang", "python", "swift")
+        servers = ("go", "rust", "erlang")
+        # Four calls at one size with one and 64 workers, for TrevRPC over both transports.
+        for client in languages:
+            for server in servers:
+                for transport in run.NATIVE_TRANSPORTS:
+                    with self.subTest(client=client, server=server, transport=transport):
+                        self.assertEqual(8, len(matrix.cells(client, server, transport, None)))
+        # The same for every gRPC and Connect pair whose client and server exist, and REST's two
+        # calls, against every server of the protocol.
+        expected = {"grpc": 8, "connect": 8, "rest": 4, "rest-h1": 4}
+        for transport in run.BASELINE_TRANSPORTS:
+            for client in languages:
+                for server in servers:
+                    name = tables.baseline_client(transport, client)
+                    server_name = tables.baseline_client(transport, server)
+                    exists = (
+                        name in tables.BASELINE_CLIENTS and server_name in tables.BASELINE_SERVERS
+                    )
+                    with self.subTest(client=name, server=server_name):
+                        self.assertEqual(
+                            expected[transport] if exists else 0,
+                            len(matrix.cells(name, server_name, transport, None)),
+                        )
+        # Browsers have tables of their own.
+        self.assertEqual([], matrix.cells("chromium", "go", "webtransport", None))
+        self.assertEqual([], matrix.cells("chromium", "connect-go", "json", None))
 
     def test_tables_run_the_erlang_client_against_its_own_server(self) -> None:
         def cells(table: str) -> dict[str, int]:

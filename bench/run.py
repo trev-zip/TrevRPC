@@ -3,7 +3,7 @@
 language's gRPC, Connect and REST baselines and the browsers' lanes; see README.md.
 
     run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...]
-           [--browser NAME...]
+           [--baseline-pairs all|home] [--browser NAME...]
            [--table NAME]
            [--scenarios LIST] [--sizes LIST] [--metadata-sizes LIST] [--metadata-scopes LIST]
            [--concurrency LIST] [--connections LIST]
@@ -1143,12 +1143,20 @@ def native_transports(server: Server, client: str, tls: list[str]) -> list[tuple
     return found
 
 
+# Which baseline servers each baseline's clients run against: every one (all), or only their own
+# language's, or for a language without a server, their home server's (home; see
+# tables.HOME_SERVERS).
+BASELINE_PAIRS = ("all", "home")
+
+
 def baseline_runs(
-    language: str, server: Server, baselines: list[NamedCommand]
+    language: str, server: Server, baselines: list[NamedCommand], pairs: str = "all"
 ) -> list[tuple[str, str, list[str], str]]:
     """The client, server and transport names and the client's command of every baseline run
-    against LANGUAGE's baseline server: its own client's, and those of the languages without a
-    server whose home it is (see tables.HOME_SERVERS), over each protocol the server serves."""
+    against LANGUAGE's baseline server, over each protocol the server serves: every baseline's
+    clients, or with PAIRS `home`, its own client's and those of the languages without a server
+    whose home it is (see tables.HOME_SERVERS). A client of a protocol its language has no library
+    for refuses its cells (see tables.refused)."""
     return [
         (
             tables.baseline_client(transport, client.name),
@@ -1157,7 +1165,7 @@ def baseline_runs(
             transport,
         )
         for client in baselines
-        if tables.HOME_SERVERS.get(client.name, client.name) == language
+        if pairs == "all" or tables.HOME_SERVERS.get(client.name, client.name) == language
         for transport in BASELINE_TRANSPORTS
         if tables.baseline_port(transport) in server.ports
     ]
@@ -1290,8 +1298,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=[],
         metavar="LANGUAGE=CMD",
         help="a language's gRPC, Connect and REST baseline (see baseline/README.md): its clients "
-        "run against its own server, or for a language without one, as Python's, against the Go "
-        "baseline's",
+        "run against every baseline's server (see --baseline-pairs), and its server, if it has "
+        "one, serves every baseline's clients",
+    )
+    _ = parser.add_argument(
+        "--baseline-pairs",
+        choices=BASELINE_PAIRS,
+        default="all",
+        help="which baseline servers the baselines' clients run against: every one that serves "
+        "their protocol (all, the default), or only their own language's, or for a language "
+        "without a server, as Python's, the Go baseline's (home)",
     )
     _ = parser.add_argument(
         "--browser",
@@ -1467,13 +1483,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             args.netem = table_netem
         if (not args.server or not (args.client or args.browser)) and not args.baseline:
             parser.error("need at least one --server and one --client or --browser, or --baseline")
-        languages = {baseline.name for baseline in args.baseline}
-        for language in sorted(languages):
-            home = tables.HOME_SERVERS.get(language, language)
-            if home not in languages:
-                parser.error(
-                    f"--baseline {language} runs against --baseline {home}, which is missing"
-                )
+        check_baselines(parser, args)
     if unknown := set(args.metadata_scopes) - {"call", "connection"}:
         parser.error(f"unknown metadata scopes: {', '.join(sorted(unknown))}")
     if unknown := set(args.validations) - set(VALIDATIONS):
@@ -1485,6 +1495,26 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if args.payload == "repeat" and set(args.compressions) != {"none"}:
         parser.error("compression modes other than none need --payload records or structured")
     return args
+
+
+def check_baselines(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Exits with a usage error unless every baseline's clients have a server to run against: its
+    home baseline's with --baseline-pairs home, or else any baseline's with a server."""
+    languages = {baseline.name for baseline in args.baseline}
+    if args.baseline_pairs == "home":
+        for language in sorted(languages):
+            home = tables.HOME_SERVERS.get(language, language)
+            if home not in languages:
+                parser.error(
+                    f"--baseline {language} runs against --baseline {home}, which is missing, "
+                    "with --baseline-pairs home"
+                )
+    elif languages and not languages - set(tables.HOME_SERVERS):
+        language = min(languages)
+        parser.error(
+            f"--baseline {language} has no server: it needs the --baseline of a language with "
+            f"one, such as --baseline {tables.HOME_SERVERS[language]}"
+        )
 
 
 def check_remote(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -1692,7 +1722,7 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
                     link.serve(server.ports.values())
                 for profile in profiles:
                     for client, server_name, command, transport in baseline_runs(
-                        spec.name, server, baselines
+                        spec.name, server, baselines, args.baseline_pairs
                     ):
                         address = f"127.0.0.1:{server.port(tables.baseline_port(transport))}"
                         runner.run_matrix(
