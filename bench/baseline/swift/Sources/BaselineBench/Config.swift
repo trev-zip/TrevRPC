@@ -6,15 +6,25 @@ struct UsageError: Error, CustomStringConvertible {
     var description: String
 }
 
-/// The transports this client speaks: gRPC only, as connect-swift does not build on Linux (see
-/// README.md).
-let benchTransports = ["grpc"]
+/// The transports this client speaks: gRPC, and the JSON API over HTTP/2 (rest) and over HTTP/1.1
+/// (rest-h1), but not Connect, as connect-swift does not build on Linux (see README.md).
+let benchTransports = ["grpc", restTransport, restH1Transport]
+let restTransport = "rest"
+let restH1Transport = "rest-h1"
 /// Every scenario is an Echo call whose requests and responses carry the structured payload too.
 let benchScenarios = ["unary", "server-stream", "client-stream", "bidi"]
+/// The scenarios of the REST transports, whose JSON API has no request streams.
+let restScenarios = ["unary", "server-stream"]
+
+/// Whether `transport` is one of the REST transports.
+func isREST(_ transport: String) -> Bool {
+    transport == restTransport || transport == restH1Transport
+}
 /// The --payload values.
 let benchPayloads = ["repeat", "records", "structured"]
 /// The --compression modes grpc-swift has of bench/README.md's: it has gzip and deflate, but no
-/// zstd. Each compresses every message on its own.
+/// zstd. Each compresses every message on its own. The REST transports have the same two: gzip
+/// compresses every request and response body.
 let benchCompressions = ["none", "gzip"]
 /// The scenarios a compression mode other than none runs.
 let compressedScenarios = ["unary", "client-stream", "bidi"]
@@ -49,7 +59,7 @@ struct BenchConfig: Sendable, Equatable {
 
     static let usage = """
         usage: trevrpc-bench-baseline-swift bench --addr HOST:PORT --ca FILE [--server-name localhost]
-                                                  [--transport grpc] --scenario unary|server-stream|client-stream|bidi
+                                                  [--transport grpc|rest|rest-h1] --scenario unary|server-stream|client-stream|bidi
                                                   [--size BYTES] [--concurrency N] [--duration SECONDS]
                                                   [--warmup SECONDS] [--messages N] [--metadata-size BYTES]
                                                   [--payload repeat|records|structured] [--compression none|gzip]
@@ -118,7 +128,7 @@ struct BenchConfig: Sendable, Equatable {
         if addr.isEmpty || ca.isEmpty { return "bench needs --addr and --ca" }
         if transport == "connect" {
             return
-                "unsupported --transport connect: connect-swift does not build on Linux, so this binary speaks grpc only"
+                "unsupported --transport connect: connect-swift does not build on Linux, so this binary speaks grpc, rest and rest-h1"
         }
         if !benchTransports.contains(transport) {
             return
@@ -126,6 +136,9 @@ struct BenchConfig: Sendable, Equatable {
         }
         if !benchScenarios.contains(scenario) {
             return "--scenario must be one of \(benchScenarios.joined(separator: ", "))"
+        }
+        if isREST(transport) && !restScenarios.contains(scenario) {
+            return "--transport \(transport) does not run the \(scenario) scenario"
         }
         if size < 0 || concurrency < 1 || messages < 1 {
             return "--size must be >= 0, --concurrency and --messages >= 1"

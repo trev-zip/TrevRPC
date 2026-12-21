@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 )
 
@@ -88,10 +89,19 @@ func newRESTHandler() http.Handler {
 }
 
 // decodeJSONRequest reads r's body as a jsonRequest, or answers 400 and
-// reports false when it is not one.
+// reports false when it is not one. It reads the body to its end, past the
+// JSON value: over HTTP/2, a handler that answers before the request's
+// END_STREAM has arrived makes net/http reset the stream, twice once the
+// client's last frame lands, and a client that sends END_STREAM in a frame
+// of its own, as AsyncHTTPClient does, would then draw two resets for every
+// call, which swift-nio-http2 closes the connection over.
 func decodeJSONRequest(w http.ResponseWriter, r *http.Request) (jsonRequest, bool) {
 	var req jsonRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return req, false
+	}
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return req, false
 	}

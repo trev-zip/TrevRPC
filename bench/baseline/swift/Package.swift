@@ -1,8 +1,9 @@
 // swift-tools-version: 6.2
-// The grpc-swift baseline of TrevRPC's load benchmarks (see README.md): a load client for the
-// interop Echo service over gRPC with grpc-swift 2 on its HTTP/2 transport for swift-nio. It does
-// not depend on TrevRPC. The generated code in Sources/BaselineBench/gen comes from the
-// protoc-gen-swift and protoc-gen-grpc-swift-2 products of the dependencies (see generate.sh).
+// The grpc-swift and AsyncHTTPClient baseline of TrevRPC's load benchmarks (see README.md): a load
+// client for the interop Echo service over gRPC with grpc-swift 2 on its HTTP/2 transport for
+// swift-nio, and for its JSON API over REST with AsyncHTTPClient. It does not depend on TrevRPC.
+// The generated code in Sources/BaselineBench/gen comes from the protoc-gen-swift and
+// protoc-gen-grpc-swift-2 products of the dependencies (see generate.sh).
 
 import PackageDescription
 
@@ -19,6 +20,9 @@ let package = Package(
         .package(url: "https://github.com/grpc/grpc-swift-protobuf", from: "2.5.0"),
         .package(url: "https://github.com/apple/swift-protobuf", from: "1.44.0"),
         .package(url: "https://github.com/apple/swift-nio", from: "2.106.1"),
+        // The REST transports' HTTP client, on swift-nio, and the TLS it is configured with.
+        .package(url: "https://github.com/swift-server/async-http-client", from: "1.37.1"),
+        .package(url: "https://github.com/apple/swift-nio-ssl", from: "2.39.1"),
         // SHA-256 for the payload test, which grpc-swift's transport already depends on.
         .package(url: "https://github.com/apple/swift-crypto", from: "5.4.0"),
     ],
@@ -31,13 +35,23 @@ let package = Package(
                 .product(name: "GRPCProtobuf", package: "grpc-swift-protobuf"),
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
                 .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "NIOSSL", package: "swift-nio-ssl"),
+                .product(name: "AsyncHTTPClient", package: "async-http-client"),
+                "CZlib",
             ]
         ),
+        // zlib, which gzips the REST transports' request bodies; the HTTP client already links it
+        // to decompress responses.
+        .systemLibrary(name: "CZlib"),
         .testTarget(
             name: "BaselineBenchTests",
             dependencies: [
                 "BaselineBench",
+                "CZlib",
                 .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOEmbedded", package: "swift-nio"),
             ]
         ),
     ]

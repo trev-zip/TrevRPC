@@ -31,12 +31,22 @@ ERROR_BACKOFF = 0.001
 # The request metadata key of --metadata-size, and its largest size, which TrevRPC allows.
 PAD_KEY = "bench-pad"
 MAX_METADATA_SIZE = 8 * 1024
-TRANSPORTS = ("grpc", "connect")
+# rest and rest-h1 are the JSON API over httpx (see README.md), on HTTP/2 and on HTTP/1.1.
+REST_TRANSPORTS = ("rest", "rest-h1")
+TRANSPORTS = ("grpc", "connect", *REST_TRANSPORTS)
 SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
+# The scenarios the REST transports run: the JSON API has no request streams.
+REST_SCENARIOS = ("unary", "server-stream")
 # The scenarios the compression modes other than none run, in which every message differs.
 COMPRESSED_SCENARIOS = ("unary", "client-stream", "bidi")
-# The --compression modes each library has: grpcio has gzip (and deflate) but no zstd.
-COMPRESSIONS = {"grpc": ("none", "gzip"), "connect": ("none", "gzip", "zstd")}
+# The --compression modes each transport has: grpcio has gzip (and deflate) but no zstd, and the
+# REST transports gzip as HTTP does, with Content-Encoding.
+COMPRESSIONS = {
+    "grpc": ("none", "gzip"),
+    "connect": ("none", "gzip", "zstd"),
+    "rest": ("none", "gzip"),
+    "rest-h1": ("none", "gzip"),
+}
 # connect-py's zstd at level 1, the level TrevRPC compresses at, as the Go baseline's zstd runs at
 # klauspost's fastest level; gzip keeps each library's default level.
 ZSTD_LEVEL = 1
@@ -117,6 +127,11 @@ def parse_args(argv: Sequence[str]) -> Config:
     return config
 
 
+def transport_scenarios(transport: str) -> tuple[str, ...]:
+    """The scenarios `transport` runs."""
+    return REST_SCENARIOS if transport in REST_TRANSPORTS else SCENARIOS
+
+
 def config_problem(config: Config) -> str | None:
     """Why the configuration cannot run, or None."""
     if config.size < 0 or config.concurrency < 1 or config.messages < 1:
@@ -127,6 +142,8 @@ def config_problem(config: Config) -> str | None:
         return "--duration must be > 0 and --warmup >= 0"
     if config.slow_us < 0 or config.timeline_ms < 0:
         return "--slow-us and --timeline-ms must be >= 0"
+    if config.scenario not in transport_scenarios(config.transport):
+        return f"--transport {config.transport} does not run the {config.scenario} scenario"
     if config.compression not in COMPRESSIONS[config.transport]:
         modes = ", ".join(COMPRESSIONS[config.transport])
         return f"--transport {config.transport} has the compression modes {modes}"
@@ -230,6 +247,16 @@ class Response(Protocol):
     def records(self) -> Sized: ...
 
 
+class ResponseStream(Protocol):
+    """A server stream's responses. aclose ends the call, whether or not they were all read, so
+    that an operation that stops reading early leaves neither its HTTP/2 stream nor, over
+    rest-h1, its connection taken."""
+
+    def __aiter__(self) -> AsyncIterator[Response]: ...
+
+    async def aclose(self) -> None: ...
+
+
 class BidiCall(Protocol):
     async def receive(self) -> Response | None:
         """The next response, or None once the call ended with OK."""
@@ -239,8 +266,9 @@ class BidiCall(Protocol):
 
 
 class Transport(Protocol):
-    """The Echo API the scenario workers drive, over grpcio or connect-py. Every call carries the
-    bench-pad request metadata when --metadata-size is set."""
+    """The Echo API the scenario workers drive, over grpcio, connect-py or httpx's REST client,
+    which has no request streams. Every call carries the bench-pad request metadata when
+    --metadata-size is set."""
 
     def request(self, message: Message, count: int = 0) -> object: ...
 
@@ -250,7 +278,7 @@ class Transport(Protocol):
 
     async def unary(self, request: object) -> Response: ...
 
-    def server_stream(self, request: object) -> AsyncIterator[Response]: ...
+    def server_stream(self, request: object) -> ResponseStream: ...
 
     async def client_stream(self, requests: AsyncIterator[object]) -> Response: ...
 
@@ -262,14 +290,19 @@ class Transport(Protocol):
 class WireCounter:
     """The bytes the client's TCP connections to the server have carried both ways, TLS records
     and HTTP/2 framing included, as the kernel's TCP_INFO counts them: the analogue of the Go
-    baseline's counting net.Conn, read without changing either library's transport. It finds the
+    baseline's counting net.Conn, read without changing any library's transport. It finds the
     connections among the process's sockets by their peer address. Linux only; elsewhere, and
     where the kernel's tcp_info has no byte counts, it counts nothing."""
 
     def __init__(self, peers: set[tuple[str, int]]) -> None:
         self.peers: set[tuple[str, int]] = peers
-        # How many connections the last count found.
-        self.connections: int = 0
+        # The local addresses of the connections the last count found.
+        self.sockets: frozenset[tuple[str, int]] = frozenset()
+
+    @property
+    def connections(self) -> int:
+        """How many connections the last count found."""
+        return len(self.sockets)
 
     @classmethod
     def of(cls, addr: str) -> WireCounter | None:
@@ -284,7 +317,7 @@ class WireCounter:
 
     def total(self) -> int | None:
         total = 0
-        connections = 0
+        sockets: set[tuple[str, int]] = set()
         for name in os.listdir("/proc/self/fd"):
             fd = int(name)
             try:
@@ -296,6 +329,7 @@ class WireCounter:
                         continue
                     if endpoint(sock.getpeername()) not in self.peers:
                         continue
+                    local = endpoint(sock.getsockname())
                     info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, TCP_INFO_SIZE)
             except OSError:
                 continue
@@ -303,10 +337,10 @@ class WireCounter:
                 return None
             acked, received = struct.unpack_from("=QQ", info, TCP_INFO_BYTES)
             total += acked + received
-            connections += 1
-        self.connections = connections
+            sockets.add(local)
+        self.sockets = frozenset(sockets)
         # No connection, or none any more: its bytes are unknown.
-        return total if connections else None
+        return total if sockets else None
 
 
 def endpoint(address: tuple[object, ...]) -> tuple[str, int]:
@@ -364,27 +398,34 @@ class WireSampler:
         self.start: float = start
         self.end: float = end
         self.at: list[tuple[int | None, int] | None] = [None, None]
+        # The connections each sample counted.
+        self.sockets: list[frozenset[tuple[str, int]]] = [frozenset(), frozenset()]
 
     def observe(self, now: float) -> None:
         """Takes the sample of each boundary that has now passed, unless it is already taken."""
         if now < self.start:
             return
         if self.at[0] is None:
-            self.at[0] = self.snapshot()
+            self.at[0] = self.snapshot(0)
         if now >= self.end and self.at[1] is None:
-            self.at[1] = self.snapshot()
+            self.at[1] = self.snapshot(1)
 
-    def snapshot(self) -> tuple[int | None, int]:
-        wire = None if self.counter is None else self.counter.total()
+    def snapshot(self, boundary: int) -> tuple[int | None, int]:
+        wire = None
+        if self.counter is not None:
+            wire = self.counter.total()
+            self.sockets[boundary] = self.counter.sockets
         return wire, sum(self.delivered)
 
     def sample(self) -> tuple[int | None, int]:
         """The bytes and the messages between the two samples, once both are taken; the bytes
-        are None where the connections' bytes cannot be counted."""
+        are None where the connections' bytes cannot be counted, and when the connections
+        changed in between, since a connection's bytes count from when it opened and stop
+        counting when it closes."""
         begin, end = self.at
         if begin is None or end is None:
             return None, 0
-        if begin[0] is None or end[0] is None:
+        if begin[0] is None or end[0] is None or self.sockets[0] != self.sockets[1]:
             return None, end[1] - begin[1]
         return end[0] - begin[0], end[1] - begin[1]
 
@@ -459,12 +500,14 @@ class ServerStreamOperation:
     async def run(self, moments: Moments) -> int:
         message = self.payload.next()
         received = 0
-        async for response in self.transport.server_stream(
-            self.transport.request(message, self.messages)
-        ):
-            message.check_echo(response)
-            received += 1
-            moments.moved()
+        stream = self.transport.server_stream(self.transport.request(message, self.messages))
+        try:
+            async for response in stream:
+                message.check_echo(response)
+                received += 1
+                moments.moved()
+        finally:
+            await stream.aclose()
         if received != self.messages:
             raise BenchError(f"received {received} responses, want {self.messages}")
         return received
@@ -756,7 +799,9 @@ async def run_bench(
                 raise failure
         report_errors(results)
         counter = sampler.counter
-        if counter is not None and counter.connections > 1:
+        # rest-h1 keeps a pool of up to a connection per worker; the others share one.
+        expected = config.concurrency if config.transport == "rest-h1" else 1
+        if counter is not None and counter.connections > expected:
             print(f"the workers used {counter.connections} connections", file=sys.stderr)
         start_unix_us = round((wall + config.warmup) * 1e6)
         return summarize(config, results, sampler.sample(), start_unix_us, request_bytes)

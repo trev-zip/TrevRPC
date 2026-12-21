@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
+import json
 import unittest
 from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass, field, replace
-from typing import cast
+from typing import cast, override
 
+import httpx
 from payload import GOLDEN_SHA256, STRUCTURED_GOLDEN_SHA256
+from trevrpc_bench_baseline import JSONResponse, RestRequest, RestTransport
 
 from bench import (
     STARVED,
@@ -20,8 +24,10 @@ from bench import (
     Message,
     Moments,
     RecordsPayload,
+    ServerStreamOperation,
     StructuredPayload,
     Timeline,
+    WireCounter,
     WireSampler,
     WorkerResult,
     config_problem,
@@ -125,12 +131,32 @@ def echo(message: str = "", records: int = 0, index: int = 0) -> Echo:
     return Echo(message, index, [object() for _ in range(records)])
 
 
+class FakeStream:
+    """A server stream of `echoes`, which notes whether it was closed."""
+
+    def __init__(self, echoes: list[Echo]) -> None:
+        self.echoes: list[Echo] = echoes
+        self.closed: bool = False
+
+    async def responses(self) -> AsyncIterator[Echo]:
+        for response in self.echoes:
+            yield response
+
+    def __aiter__(self) -> AsyncIterator[Echo]:
+        return self.responses()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 class FakeTransport:
     """A transport that encodes a request as its bytes of message and its records, one byte each,
-    and answers a client stream with what it carried, less `dropped` records."""
+    answers a client stream with what it carried, less `dropped` records, and a server stream with
+    `echoes`."""
 
-    def __init__(self, dropped: int = 0) -> None:
+    def __init__(self, dropped: int = 0, echoes: list[Echo] | None = None) -> None:
         self.dropped: int = dropped
+        self.stream: FakeStream = FakeStream(echoes or [])
 
     def request(self, message: Message, count: int = 0) -> object:
         return message
@@ -142,8 +168,8 @@ class FakeTransport:
     async def unary(self, request: object) -> Echo:
         raise NotImplementedError
 
-    def server_stream(self, request: object) -> AsyncIterator[Echo]:
-        raise NotImplementedError
+    def server_stream(self, request: object) -> FakeStream:
+        return self.stream
 
     async def client_stream(self, requests: AsyncIterator[object]) -> Echo:
         messages = [cast(Message, request) async for request in requests]
@@ -236,7 +262,36 @@ class StructuredOperationTest(unittest.IsolatedAsyncioTestCase):
             _ = await self.run_client_stream(FakeTransport(dropped=1))
 
 
+class ServerStreamOperationTest(unittest.IsolatedAsyncioTestCase):
+    async def run_server_stream(self, transport: FakeTransport) -> int:
+        operation = ServerStreamOperation(transport, new_payload("repeat", 3, 0), 2)
+        sampler = WireSampler(None, 1, 0.0, 1.0)
+        return await operation.run(Moments(sampler, 0, lambda: 0.0))
+
+    async def test_a_stream_read_to_its_end_is_closed(self) -> None:
+        transport = FakeTransport(echoes=[echo("xxx"), echo("xxx")])
+        self.assertEqual(await self.run_server_stream(transport), 2)
+        self.assertTrue(transport.stream.closed)
+
+    async def test_a_stream_left_after_a_wrong_echo_is_closed(self) -> None:
+        # Left open, its HTTP/2 stream, or its rest-h1 connection, would stay taken.
+        transport = FakeTransport(echoes=[echo("x"), echo("xxx")])
+        with self.assertRaisesRegex(BenchError, "1 bytes"):
+            _ = await self.run_server_stream(transport)
+        self.assertTrue(transport.stream.closed)
+
+
 class ConfigTest(unittest.TestCase):
+    def test_rest_runs_unary_and_server_stream_with_gzip_at_most(self) -> None:
+        for transport in ("rest", "rest-h1"):
+            rest = replace(BASE, transport=transport)
+            self.assertIsNone(config_problem(rest))
+            self.assertIsNone(config_problem(replace(rest, scenario="server-stream")))
+            self.assertIsNone(config_problem(replace(rest, compression="gzip")))
+            self.assertIsNotNone(config_problem(replace(rest, scenario="client-stream")))
+            self.assertIsNotNone(config_problem(replace(rest, scenario="bidi")))
+            self.assertIsNotNone(config_problem(replace(rest, compression="zstd")))
+
     def test_compression_modes_of_each_transport(self) -> None:
         self.assertIsNone(config_problem(replace(BASE, transport="grpc", compression="gzip")))
         self.assertIsNotNone(config_problem(replace(BASE, transport="grpc", compression="zstd")))
@@ -299,6 +354,37 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(percentile([], 0.5), 0.0)
 
 
+class FakeCounter(WireCounter):
+    """A counter whose counts are `counts`, each the total and the connections' local ports."""
+
+    def __init__(self, counts: list[tuple[int, set[int]]]) -> None:
+        super().__init__(set())
+        self.counts: list[tuple[int, set[int]]] = counts
+
+    @override
+    def total(self) -> int | None:
+        total, ports = self.counts.pop(0)
+        self.sockets = frozenset(("127.0.0.1", port) for port in ports)
+        return total
+
+
+class WireSamplerTest(unittest.TestCase):
+    def sample(self, counts: list[tuple[int, set[int]]]) -> tuple[int | None, int]:
+        sampler = WireSampler(FakeCounter(counts), 1, 1.0, 2.0)
+        sampler.observe(1.0)
+        sampler.delivered[0] = 4
+        sampler.observe(2.0)
+        return sampler.sample()
+
+    def test_the_bytes_of_the_same_connections(self) -> None:
+        self.assertEqual(self.sample([(100, {1, 2}), (1100, {1, 2})]), (1000, 4))
+
+    def test_no_bytes_when_the_connections_changed(self) -> None:
+        # A connection's bytes count from when it opened, and stop counting when it closes.
+        self.assertEqual(self.sample([(100, {1, 2}), (1100, {1, 3})]), (None, 4))
+        self.assertEqual(self.sample([(100, {1}), (1100, {1, 2})]), (None, 4))
+
+
 class SummaryTest(unittest.TestCase):
     def test_line(self) -> None:
         result = WorkerResult(latencies=[0.001, 0.002], msgs=2, slow=1)
@@ -330,6 +416,48 @@ class SummaryTest(unittest.TestCase):
         line = summarize(BASE, [WorkerResult(errors=3)], (None, 0), 0, 66.0)
         self.assertEqual(line["errors"], 3)
         self.assertNotIn("latency_us", line)
+
+
+class RestTransportTest(unittest.IsolatedAsyncioTestCase):
+    async def transport(self, compression: str = "none") -> RestTransport:
+        client = httpx.AsyncClient()
+        self.addAsyncCleanup(client.aclose)
+        config = replace(BASE, transport="rest", compression=compression, metadata_size=3)
+        return RestTransport(client, config)
+
+    async def test_requests_are_the_json_api_s(self) -> None:
+        transport = await self.transport()
+        request = cast(RestRequest, transport.request(Message("abc"), 5))
+        self.assertEqual(request.fields, {"message": "abc", "count": 5})
+        message = new_payload("structured", 256, 0).next()
+        fields = cast(RestRequest, transport.request(message)).fields
+        records = cast(list[dict[str, object]], fields["records"])
+        self.assertEqual(len(records), len(message.records))
+        self.assertEqual(records[0]["latency_ms"], message.records[0].latency_ms)
+        self.assertEqual(transport.headers["bench-pad"], "xxx")
+        self.assertEqual(transport.headers["accept-encoding"], "identity")
+        self.assertNotIn("content-encoding", transport.headers)
+        self.assertEqual(json.loads(transport.body(request)), request.fields)
+
+    async def test_payload_bytes_is_the_protobuf_size(self) -> None:
+        # The size of 64 letters in EchoRequest.message, as every other cell reports it.
+        self.assertEqual(payload_bytes(await self.transport(), "repeat", 64), 66.0)
+        self.assertEqual(payload_bytes(await self.transport(), "structured", 1024), 483.07)
+
+    async def test_gzip_compresses_the_body_and_asks_for_gzip(self) -> None:
+        transport = await self.transport("gzip")
+        request = cast(RestRequest, transport.request(Message("x" * 1000)))
+        body = transport.body(request)
+        self.assertLess(len(body), 100)
+        self.assertEqual(json.loads(gzip.decompress(body)), request.fields)
+        self.assertEqual(transport.headers["content-encoding"], "gzip")
+        self.assertEqual(transport.headers["accept-encoding"], "gzip")
+
+    def test_responses(self) -> None:
+        response = JSONResponse({"message": "ab", "index": 3, "records": [{}, {}]})
+        self.assertEqual((response.message, response.index, len(response.records)), ("ab", 3, 2))
+        response = JSONResponse({"message": ""})
+        self.assertEqual((response.index, len(response.records)), (0, 0))
 
 
 class EndpointTest(unittest.TestCase):

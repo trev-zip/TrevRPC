@@ -755,10 +755,10 @@ class MatrixTest(unittest.TestCase):
             compressions=("none", "gzip", "zstd"), keep=tables.runs,
         )  # fmt: skip
 
-        def cells(client: str, transport: str) -> list[tuple[str, str]]:
+        def cells(client: str, transport: str, server: str = "") -> list[tuple[str, str]]:
             return [
                 (cell.scenario, cell.compression)
-                for cell in matrix.cells(client, client, transport, None)
+                for cell in matrix.cells(client, server or client, transport, None)
             ]
 
         # A REST service streams no requests, compresses only with gzip, and as everywhere only
@@ -770,12 +770,17 @@ class MatrixTest(unittest.TestCase):
                      ("first-call", "none"), ("first-call-resumed", "none")],
                     cells(client, transport),
                 )  # fmt: skip
+        # Erlang, Python and Swift run no first calls; Python and Swift call Go's server.
         self.assertEqual(
             [("unary", "none"), ("unary", "gzip"), ("server-stream", "none")],
             cells("rest-erlang", "rest"),
         )
-        # Python and Swift have no REST client yet.
-        self.assertEqual([], cells("rest-python", "rest"))
+        for client, transport in (("rest-python", "rest"), ("rest-h1-swift", "rest-h1")):
+            with self.subTest(client=client):
+                self.assertEqual(
+                    [("unary", "none"), ("unary", "gzip"), ("server-stream", "none")],
+                    cells(client, transport, f"{transport}-go"),
+                )
 
     def test_rest_names_and_ports(self) -> None:
         self.assertEqual(("rest-h1", "go"), tables.baseline("rest-h1-go"))
@@ -1069,7 +1074,7 @@ class TableTest(unittest.TestCase):
 
     def test_tables_run_each_languages_baselines_where_they_compare_runtimes(self) -> None:
         # Each language's baselines, against their own server, or Python's and Swift's against
-        # Go's; Erlang and Swift have no Connect client, and Python and Swift no REST one yet.
+        # Go's; Erlang and Swift have no Connect client.
         peers = [
             (tables.baseline_client(transport, language),
              tables.baseline_client(transport, tables.HOME_SERVERS.get(language, language)),
@@ -1101,7 +1106,9 @@ class TableTest(unittest.TestCase):
                     grpc_go,
                 ),
                 **dict.fromkeys(
-                    ["rest-rust", "rest-h1-rust", "rest-erlang", "rest-h1-erlang"], rest_go
+                    ["rest-rust", "rest-h1-rust", "rest-erlang", "rest-h1-erlang", "rest-python",
+                     "rest-h1-python", "rest-swift", "rest-h1-swift"],
+                    rest_go,
                 ),
             },
             cells("comparison"),

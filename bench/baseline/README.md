@@ -7,8 +7,8 @@ The [load benchmarks](../README.md) compare each TrevRPC runtime with the stock 
 | [`go`](go/README.md)         | `trevrpc-bench-baseline-go`     | grpc-go                   | connect-go                            | `net/http` and `encoding/json` | its own                         |
 | [`rust`](rust/README.md)     | `trevrpc-bench-baseline-rust`   | tonic                     | connect-rust                          | axum and serde_json, reqwest   | its own                         |
 | [`erlang`](erlang/README.md) | `trevrpc-bench-baseline-erlang` | grpcbox                   | none: BEAM has no Connect             | cowboy, gun and OTP's `json`   | its own                         |
-| [`python`](python/README.md) | `trevrpc-bench-baseline-python` | grpcio (`grpc.aio`)       | connect-py                            | not yet                        | none: Go's, as TrevRPC Python's |
-| [`swift`](swift/README.md)   | `trevrpc-bench-baseline-swift`  | grpc-swift 2 (NIO HTTP/2) | none: connect-swift needs Apple's SDK | not yet                        | none: Go's, as TrevRPC Swift's  |
+| [`python`](python/README.md) | `trevrpc-bench-baseline-python` | grpcio (`grpc.aio`)       | connect-py                            | httpx and `json`               | none: Go's, as TrevRPC Python's |
+| [`swift`](swift/README.md)   | `trevrpc-bench-baseline-swift`  | grpc-swift 2 (NIO HTTP/2) | none: connect-swift needs Apple's SDK | AsyncHTTPClient and Codable    | none: Go's, as TrevRPC Swift's  |
 
 Python and Swift, whose TrevRPC runtimes have a client only and run against the Go server, have a client only too, and run against the Go baseline's servers.
 
@@ -37,7 +37,7 @@ The `rest` and `rest-h1` transports are plain JSON over HTTP, with no RPC framew
 
 - `POST /json/unary` answers its request body, `{"message":…}` for the `repeat` and `records` payloads or `{"records":[…]}` for `structured` (each record an object with the [records payload's](../README.md#payloads) keys), with `{"message":…,"index":0}`, plus the request's `records` when it has any.
 - `POST /json/server-stream` takes the same body with `"count":N` and answers with N such objects as newline-delimited JSON, with `index` from 0 to N-1, each line flushed as it is written.
-- Both decode the body into typed values (for `structured`, one record type) and encode their answer from them, as a REST service does.
+- Both read the whole body, to the end of the request, and decode it into typed values (for `structured`, one record type), then encode their answer from them, as a REST service does. A server that answers before the request has ended resets its HTTP/2 stream, which a client whose end of stream comes in a frame of its own, as AsyncHTTPClient's does, would see on every call.
 - A request whose `Content-Encoding` is `gzip` is decompressed, and the answer is gzipped when the request's `Accept-Encoding` takes gzip, each with the stack's usual middleware where it has one. Without `--compression gzip`, a client asks for no compression.
 - `--metadata-size N` sends a `bench-pad` request header of N `x` bytes with every call.
 

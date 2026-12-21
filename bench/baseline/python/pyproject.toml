@@ -1,7 +1,7 @@
 [project]
 name = "trevrpc-bench-baseline-python"
 version = "0.0.0"
-description = "grpcio and connect-py baselines for TrevRPC's load benchmarks"
+description = "grpcio, connect-py and httpx baselines for TrevRPC's load benchmarks"
 requires-python = ">=3.14"
 dependencies = [
   # grpc.aio, on gRPC's C core.
@@ -14,6 +14,8 @@ dependencies = [
   "protobuf-py>=0.7",
   # connect-py's zstd compression imports it.
   "zstandard>=0.23",
+  # The rest and rest-h1 transports, with h2 for HTTP/2.
+  "httpx[http2]>=0.28",
 ]
 
 [dependency-groups]

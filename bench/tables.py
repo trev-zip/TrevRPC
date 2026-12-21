@@ -42,7 +42,11 @@ BASELINE_CLIENTS: dict[str, tuple[str, ...]] = {
     "rest-h1-erlang": ("gzip",),
     "grpc-python": ("gzip",),
     "connect-python": ("gzip", "zstd"),
+    "rest-python": ("gzip",),
+    "rest-h1-python": ("gzip",),
     "grpc-swift": ("gzip",),
+    "rest-swift": ("gzip",),
+    "rest-h1-swift": ("gzip",),
 }
 
 

@@ -25,14 +25,29 @@ struct BenchMessage {
 
     /// Throws unless `response` echoes the payload: the same number of bytes of message and of
     /// records.
-    func checkEcho(_ response: EchoResponse) throws {
-        guard response.message.utf8.count == text.utf8.count, response.records.count == records.count else {
+    func checkEcho(_ response: some EchoedMessage) throws {
+        let (bytes, echoed) = (response.echoedBytes, response.echoedRecords)
+        guard bytes == text.utf8.count, echoed == records.count else {
             throw BenchFailure(
                 description:
-                    "response has \(response.message.utf8.count) bytes and \(response.records.count) records, want \(text.utf8.count) and \(records.count)"
+                    "response has \(bytes) bytes and \(echoed) records, want \(text.utf8.count) and \(records.count)"
             )
         }
     }
+}
+
+/// A response of either API, gRPC's EchoResponse or the JSON API's, which checkEcho compares with
+/// what was sent.
+protocol EchoedMessage {
+    /// The bytes of the echoed message.
+    var echoedBytes: Int { get }
+    /// How many records it echoed.
+    var echoedRecords: Int { get }
+}
+
+extension EchoResponse: EchoedMessage {
+    var echoedBytes: Int { message.utf8.count }
+    var echoedRecords: Int { records.count }
 }
 
 /// What requests carry, one request after another.

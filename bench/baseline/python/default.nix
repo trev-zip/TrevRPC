@@ -1,6 +1,6 @@
-# trevrpc-bench-baseline-python: the grpcio and connect-py baselines of the load benchmarks, a load
-# client only (see README.md). The scripts run on the locked dependencies, with the Echo bindings
-# generate.sh generates from interop.proto when the package builds.
+# trevrpc-bench-baseline-python: the grpcio, connect-py and httpx baselines of the load benchmarks,
+# a load client only (see README.md). The scripts run on the locked dependencies, with the Echo
+# bindings generate.sh generates from interop.proto when the package builds.
 {
   lib,
   makeWrapper,
@@ -90,7 +90,7 @@ trev.libs.mkUvPackage {
 
   meta = {
     mainProgram = "trevrpc-bench-baseline-python";
-    description = "grpcio and connect-py baselines for TrevRPC's load benchmarks";
+    description = "grpcio, connect-py and httpx baselines for TrevRPC's load benchmarks";
     license = lib.licenses.mit;
     homepage = "https://trev.zip/llc/TrevRPC";
   };

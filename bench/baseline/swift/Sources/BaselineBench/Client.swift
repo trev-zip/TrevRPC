@@ -1,5 +1,6 @@
 // The gRPC client and the scenario workers: grpc-swift 2 over its HTTP/2 transport for swift-nio
-// (HTTP2ClientTransport.Posix), with its defaults except where the README says otherwise.
+// (HTTP2ClientTransport.Posix), with its defaults except where the README says otherwise. The REST
+// transports' client is in REST.swift; the unary and server-stream workers drive either.
 
 import Foundation
 import GRPCCore
@@ -18,16 +19,31 @@ struct BenchFailure: Error, CustomStringConvertible {
     var description: String
 }
 
-/// Connects, runs the warmup and the measured window, and returns the result line. Every worker
-/// shares one GRPCClient, whose transport keeps one HTTP/2 connection to the one address.
+/// Connects, runs the warmup and the measured window, and returns the result line. Over gRPC,
+/// every worker shares one GRPCClient, whose transport keeps one HTTP/2 connection to the one
+/// address; over REST, one HTTPClient (see runRESTBench).
 func runBench(_ config: BenchConfig) async throws -> JSON {
+    if isREST(config.transport) { return try await runRESTBench(config) }
     let counter = WireCounter()
     let transport = try makeTransport(config, counter: counter)
     return try await withGRPCClient(transport: transport) { client in
         let echo = EchoClient(wrapping: client)
-        try await connect(echo, config)
-        return try await measure(echo, config, counter: counter)
+        let metadata = padMetadata(config)
+        try await connect(GRPCCalls(echo: echo, metadata: metadata), config)
+        return try await measure(config, counter: counter) { payload in
+            makeWorker(echo, config, metadata: metadata, payload: payload)
+        }
     }
+}
+
+/// The host and the port of `--addr`, HOST:PORT, the host without the brackets of an IPv6 address.
+func splitAddress(_ addr: String) throws -> (host: String, port: Int) {
+    guard let colon = addr.lastIndex(of: ":"), let port = Int(addr[addr.index(after: colon)...]) else {
+        throw BenchFailure(description: "--addr must be HOST:PORT, not \(addr)")
+    }
+    var host = String(addr[..<colon])
+    if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+    return (host, port)
 }
 
 /// The transport to `--addr`: TLS trusting `--ca`, with `--server-name` as the authority, which
@@ -35,13 +51,7 @@ func runBench(_ config: BenchConfig) async throws -> JSON {
 /// Go baseline's ServerName does. With gzip, it compresses every request and accepts compressed
 /// responses; otherwise it keeps its default, no compression.
 func makeTransport(_ config: BenchConfig, counter: WireCounter) throws -> HTTP2ClientTransport.Posix {
-    guard let colon = config.addr.lastIndex(of: ":"),
-        let port = Int(config.addr[config.addr.index(after: colon)...])
-    else {
-        throw BenchFailure(description: "--addr must be HOST:PORT, not \(config.addr)")
-    }
-    var host = String(config.addr[..<colon])
-    if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+    let (host, port) = try splitAddress(config.addr)
     let target: any ResolvableTarget =
         if host.contains(":") {
             .ipv6(address: host, port: port)
@@ -62,9 +72,7 @@ func makeTransport(_ config: BenchConfig, counter: WireCounter) throws -> HTTP2C
     transportConfig.http2.rateLimits.controlFrames = RateLimit(
         maxCount: Int(UInt16.max), window: .seconds(1))
     transportConfig.channelDebuggingCallbacks.onCreateTCPConnection = { channel in
-        channel.eventLoop.makeCompletedFuture {
-            try channel.pipeline.syncOperations.addHandler(ByteCountingHandler(counter), position: .first)
-        }
+        counter.count(channel)
     }
     let ca = config.ca
     return try HTTP2ClientTransport.Posix(
@@ -86,14 +94,21 @@ func padMetadata(_ config: BenchConfig) -> Metadata {
     return metadata
 }
 
-/// Establishes the connection the workers will share with one call, so that connecting is never
-/// part of a measurement. Like the Go baseline, says it could not connect when it fails, which
-/// run.py runs a cell again on.
-func connect(_ echo: EchoClient, _ config: BenchConfig) async throws {
-    var options = CallOptions.defaults
-    options.timeout = connectTimeout
+/// Establishes the connection the workers will share, or over rest-h1 the first of the pool's,
+/// with one empty unary call, so that connecting is never part of a measurement. Like the Go
+/// baseline, says it could not connect when it fails, which run.py runs a cell again on. The call
+/// gives up after connectTimeout.
+func connect(_ calls: some EchoCalls, _ config: BenchConfig) async throws {
     do {
-        _ = try await echo.unary(EchoRequest(), metadata: padMetadata(config), options: options)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { _ = try await calls.unary(BenchMessage()) }
+            group.addTask {
+                try await Task.sleep(for: connectTimeout)
+                throw BenchFailure(description: "timed out")
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
     } catch {
         throw BenchFailure(description: "could not connect to \(config.addr): \(error)")
     }
@@ -105,8 +120,12 @@ private enum Outcome: Sendable {
     case grace
 }
 
-/// Runs the workers over the warmup and the measured window and summarizes them.
-func measure(_ echo: EchoClient, _ config: BenchConfig, counter: WireCounter) async throws -> JSON {
+/// Runs the workers over the warmup and the measured window and summarizes them. `makeWorker`
+/// makes each worker from its payload.
+func measure(
+    _ config: BenchConfig, counter: WireCounter,
+    makeWorker: @escaping @Sendable (_ payload: any BenchPayload) -> any BenchWorker
+) async throws -> JSON {
     let start = Instant.now
     let wallNow = Date().timeIntervalSince1970
     let measureStart = start + duration(seconds: config.warmup)
@@ -114,14 +133,11 @@ func measure(_ echo: EchoClient, _ config: BenchConfig, counter: WireCounter) as
     let wallStart = Int64(
         ((wallNow + Double(micros(measureStart - start)) / 1e6) * 1e6).rounded(.down))
     let sampler = WireSampler(counter: counter, measureStart: measureStart, measureEnd: measureEnd)
-    let metadata = padMetadata(config)
 
     let results = await withTaskGroup(of: Outcome.self) { group in
         for index in 0..<config.concurrency {
             group.addTask {
-                let worker = makeWorker(
-                    echo, config, metadata: metadata,
-                    payload: newPayload(config.payload, size: config.size, worker: index))
+                let worker = makeWorker(newPayload(config.payload, size: config.size, worker: index))
                 defer { worker.close() }
                 let result = await runWorker(
                     worker, sampler: sampler,
@@ -163,18 +179,25 @@ func measure(_ echo: EchoClient, _ config: BenchConfig, counter: WireCounter) as
     return try summarize(config, results, wire: sampler.sample(), wallStart: wallStart)
 }
 
-/// The worker of the scenario. `payload` supplies its request messages, a new one for every
+/// The gRPC worker of the scenario. `payload` supplies its request messages, a new one for every
 /// request.
 func makeWorker(
     _ echo: EchoClient, _ config: BenchConfig, metadata: Metadata, payload: any BenchPayload
 ) -> any BenchWorker {
     switch config.scenario {
-    case "unary": UnaryWorker(echo: echo, metadata: metadata, payload: payload)
-    case "server-stream":
-        ServerStreamWorker(echo: echo, metadata: metadata, payload: payload, messages: config.messages)
     case "client-stream":
         ClientStreamWorker(echo: echo, metadata: metadata, payload: payload, messages: config.messages)
-    default: BidiWorker(echo: echo, metadata: metadata, payload: payload)
+    case "bidi": BidiWorker(echo: echo, metadata: metadata, payload: payload)
+    default: makeWorker(GRPCCalls(echo: echo, metadata: metadata), config, payload: payload)
+    }
+}
+
+/// The unary or server-stream worker of the scenario over `calls`.
+func makeWorker(_ calls: some EchoCalls, _ config: BenchConfig, payload: any BenchPayload) -> any BenchWorker {
+    if config.scenario == "server-stream" {
+        ServerStreamWorker(calls: calls, payload: payload, messages: config.messages)
+    } else {
+        UnaryWorker(calls: calls, payload: payload)
     }
 }
 
@@ -182,20 +205,18 @@ func makeWorker(
 // use while that task waits for the call, hence @unchecked Sendable.
 
 /// One unary call of a message from the payload, whose echo must carry as many bytes and records.
-final class UnaryWorker: BenchWorker, @unchecked Sendable {
-    let echo: EchoClient
-    let metadata: Metadata
+final class UnaryWorker<Calls: EchoCalls>: BenchWorker, @unchecked Sendable {
+    let calls: Calls
     var payload: any BenchPayload
 
-    init(echo: EchoClient, metadata: Metadata, payload: any BenchPayload) {
-        self.echo = echo
-        self.metadata = metadata
+    init(calls: Calls, payload: any BenchPayload) {
+        self.calls = calls
         self.payload = payload
     }
 
     func run(_ moments: Moments) async throws -> Int {
         let message = payload.next()
-        let response = try await echo.unary(message.echoRequest(), metadata: metadata)
+        let response = try await calls.unary(message)
         try message.checkEcho(response)
         return 1
     }
@@ -204,30 +225,22 @@ final class UnaryWorker: BenchWorker, @unchecked Sendable {
 }
 
 /// One server-streaming call asking for `messages` echoes, reading every one.
-final class ServerStreamWorker: BenchWorker, @unchecked Sendable {
-    let echo: EchoClient
-    let metadata: Metadata
+final class ServerStreamWorker<Calls: EchoCalls>: BenchWorker, @unchecked Sendable {
+    let calls: Calls
     var payload: any BenchPayload
     let messages: Int
 
-    init(echo: EchoClient, metadata: Metadata, payload: any BenchPayload, messages: Int) {
-        self.echo = echo
-        self.metadata = metadata
+    init(calls: Calls, payload: any BenchPayload, messages: Int) {
+        self.calls = calls
         self.payload = payload
         self.messages = messages
     }
 
     func run(_ moments: Moments) async throws -> Int {
         let message = payload.next()
-        let received = try await echo.serverStream(message.echoRequest(count: messages), metadata: metadata) {
-            response in
-            var received = 0
-            for try await echoed in response.messages {
-                try message.checkEcho(echoed)
-                received += 1
-                moments.moved()
-            }
-            return received
+        let received = try await calls.serverStream(message, count: messages) { echoed in
+            try message.checkEcho(echoed)
+            moments.moved()
         }
         guard received == messages else {
             throw BenchFailure(description: "received \(received) responses, want \(messages)")

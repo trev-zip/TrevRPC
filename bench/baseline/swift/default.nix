@@ -1,5 +1,5 @@
-# The grpc-swift baseline of the load benchmarks: its bench client, built for release as an app
-# would build it, and the protoc plugins of the generated check. The trevrpc-bench-baseline-swift
+# The grpc-swift and AsyncHTTPClient baseline of the load benchmarks: its bench client, built for
+# release as an app would build it, and the protoc plugins of the generated check. The trevrpc-bench-baseline-swift
 # checks run its tests, compare its generated code, and run it against the Go baseline's server.
 {
   lib,
@@ -63,7 +63,8 @@ trev.libs.mkSwiftPackage {
 
   inherit buildPhase;
 
-  # grpc-swift's HTTP/2 transport compresses with zlib, which it links. grpc-swift 2's APIs are
+  # grpc-swift's HTTP/2 transport and AsyncHTTPClient compress with zlib, which they link, as the
+  # REST transports' gzip request bodies do. grpc-swift 2's APIs are
   # available from the 15 releases of Apple's platforms, which nixpkgs' default SDK predates.
   buildInputs = [ zlib ] ++ lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_27 ];
 
@@ -115,13 +116,13 @@ trev.libs.mkSwiftPackage {
     "$out/bin/trevrpc-bench-baseline-swift" bench --addr 127.0.0.1:1 --ca ca.pem --scenario unary \
       --transport connect 2> connect.out || status=$?
     test "$status" = 2
-    grep -q 'speaks grpc only' connect.out
+    grep -q 'connect-swift does not build on Linux' connect.out
     runHook postInstallCheck
   '';
 
   meta = {
     mainProgram = "trevrpc-bench-baseline-swift";
-    description = "grpc-swift baseline for TrevRPC's load benchmarks";
+    description = "grpc-swift and AsyncHTTPClient baseline for TrevRPC's load benchmarks";
     homepage = "https://trev.zip/llc/TrevRPC";
     license = lib.licenses.mit;
   };

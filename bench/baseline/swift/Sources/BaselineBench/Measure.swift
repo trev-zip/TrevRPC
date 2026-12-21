@@ -99,7 +99,7 @@ struct WireSample: Sendable, Equatable {
     var msgs: UInt64
 }
 
-/// Samples the connection's byte total and the messages that moved at the start and at the end of
+/// Samples the connections' byte total and the messages that moved at the start and at the end of
 /// the measured window, so that the bytes are divided by the messages of the same interval.
 /// Whoever first sees a boundary pass takes its sample: the main task when its timer fires, or a
 /// worker about to start an operation. A message counts as delivered once it has moved, by when
@@ -111,7 +111,8 @@ final class WireSampler: Sendable {
     private let delivered = Atomic<UInt64>(0)
     /// How many of the two samples are taken, read without the lock once both are.
     private let taken = Atomic<Int>(0)
-    private let samples = Mutex<[WireSample]>([])
+    /// The samples, each with the connections the counter had then.
+    private let samples = Mutex<[(sample: WireSample, connections: Int)]>([])
 
     init(counter: WireCounter?, measureStart: Instant, measureEnd: Instant) {
         self.counter = counter
@@ -136,16 +137,24 @@ final class WireSampler: Sendable {
         }
     }
 
-    private func snapshot() -> WireSample {
-        WireSample(bytes: counter?.total() ?? 0, msgs: delivered.load(ordering: .relaxed))
+    private func snapshot() -> (sample: WireSample, connections: Int) {
+        (
+            WireSample(bytes: counter?.total() ?? 0, msgs: delivered.load(ordering: .relaxed)),
+            counter?.connections ?? 0
+        )
     }
 
-    /// What changed between the two samples, or nil before both are taken.
+    /// What changed between the two samples, or nil before both are taken, or when a connection
+    /// opened between them whose start the counter did not see.
     func sample() -> WireSample? {
         samples.withLock { samples in
             guard samples.count == 2 else { return nil }
+            let (begin, end) = (samples[0], samples[1])
+            if let counter, !counter.seesWholeConnections, end.connections != begin.connections {
+                return nil
+            }
             return WireSample(
-                bytes: samples[1].bytes - samples[0].bytes, msgs: samples[1].msgs - samples[0].msgs)
+                bytes: end.sample.bytes - begin.sample.bytes, msgs: end.sample.msgs - begin.sample.msgs)
         }
     }
 }

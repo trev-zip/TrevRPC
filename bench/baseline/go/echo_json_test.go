@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -58,6 +59,38 @@ func TestJSONEchoesStructuredRecords(t *testing.T) {
 		mux.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodPost, test.path, strings.NewReader(test.body)))
 		if recorder.Code != http.StatusOK || recorder.Body.String() != test.want {
 			t.Errorf("%s %s answered %d %q, want %q", test.path, test.body, recorder.Code, recorder.Body, test.want)
+		}
+	}
+}
+
+// eofReader is a request body that notes whether it was read to its end.
+type eofReader struct {
+	io.Reader
+
+	ended bool
+}
+
+func (r *eofReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		r.ended = true
+	}
+	return n, err
+}
+
+// TestJSONReadsTheWholeBody checks that both routes read the request body
+// to its end before they answer, so that net/http's HTTP/2 server does not
+// reset a stream whose END_STREAM has not arrived yet.
+func TestJSONReadsTheWholeBody(t *testing.T) {
+	mux := http.NewServeMux()
+	mountJSON(mux)
+	for _, path := range []string{jsonUnaryPath, jsonServerStreamPath} {
+		body := &eofReader{Reader: strings.NewReader(`{"message":"s","count":1}` + "\n")}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, body)
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK || !body.ended {
+			t.Errorf("%s: answered %d, read the body to its end: %t", path, recorder.Code, body.ended)
 		}
 	}
 }

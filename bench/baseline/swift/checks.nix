@@ -36,9 +36,10 @@ in
     '';
   };
 
-  # Every scenario, briefly, against the Go baseline's gRPC server, as bench/run.py runs the
-  # client: one JSON line with what each measured, and no failed call. A run that measured nothing
-  # or did not connect runs again up to twice, as run.py runs it.
+  # Every scenario, briefly, against the Go baseline's gRPC server, and the REST transports' two
+  # against its JSON API, as bench/run.py runs the client: one JSON line with what each measured,
+  # and no failed call. A run that measured nothing or did not connect runs again up to twice, as
+  # run.py runs it.
   smoke = {
     packages = [
       jq
@@ -60,11 +61,12 @@ in
         echo "the Go baseline server did not report its ports" >&2
         exit 1
       fi
-      port=$(jq -r .grpc <<< "$line")
+      addr="127.0.0.1:$(jq -r .grpc <<< "$line")"
+      rest="127.0.0.1:$(jq -r .rest <<< "$line")"
 
       bench() {
         for attempt in 0 1 2; do
-          if trevrpc-bench-baseline-swift bench --addr "127.0.0.1:$port" --ca cert.pem \
+          if trevrpc-bench-baseline-swift bench --addr "$addr" --ca cert.pem \
             --duration 0.5 --warmup 0.2 "$@" > result.json 2> bench.log; then
             cat result.json
             return
@@ -98,6 +100,34 @@ in
       jq -e '.errors == 0 and .ops > 0 and .compression == "gzip" and .metadata_size == 100
         and .slow == 0 and .timeline.bucket_ms == 100 and (.timeline.msgs | length) == 5
         and .payload == "records" and .payload_bytes == 1027 and .wire_bytes_per_msg < 1500' result.json
+
+      # The REST transports, whose payload_bytes is still the Protobuf size of the request. Each
+      # response must come over the transport's HTTP version, which the client checks.
+      addr=$rest
+      for transport in rest rest-h1; do
+        for scenario in unary server-stream; do
+          bench --transport "$transport" --scenario "$scenario" --concurrency 4 --messages 10
+          jq -e --arg transport "$transport" --arg scenario "$scenario" '.scenario == $scenario
+            and .transport == $transport and .errors == 0 and .ops > 0 and .msgs >= .ops
+            and .wire_bytes_per_msg > 0 and .payload == "repeat" and .payload_bytes == 66
+            and .compression == "none"' result.json
+
+          bench --transport "$transport" --scenario "$scenario" --concurrency 4 --messages 10 \
+            --size 1024 --payload structured
+          jq -e '.errors == 0 and .ops > 0 and .msgs >= .ops and .payload == "structured"
+            and .payload_bytes > 400 and .payload_bytes < 600' result.json
+        done
+
+        # gzip both ways: 1 KiB of records text each way would take over 2,000 bytes a call
+        # uncompressed.
+        bench --transport "$transport" --scenario unary --concurrency 4 --size 1024 \
+          --payload records --compression gzip --metadata-size 100 --slow-us 1000000 \
+          --timeline-ms 100
+        jq -e '.errors == 0 and .ops > 0 and .compression == "gzip" and .metadata_size == 100
+          and .slow == 0 and .timeline.bucket_ms == 100 and (.timeline.msgs | length) == 5
+          and .payload == "records" and .payload_bytes == 1027
+          and .wire_bytes_per_msg < 1600' result.json
+      done
 
       exec 3>&-
       wait
