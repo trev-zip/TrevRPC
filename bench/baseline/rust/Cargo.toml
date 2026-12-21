@@ -59,7 +59,7 @@ tonic = { version = "0.14", features = ["tls-aws-lc", "gzip", "zstd"] }
 tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
 # The REST server's gzip request decompression and response compression.
-tower-http = { version = "0.6", features = ["compression-gzip", "decompression-gzip"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "decompression-gzip"] }
 
 [build-dependencies]
 connectrpc-build = "0.10.0"
