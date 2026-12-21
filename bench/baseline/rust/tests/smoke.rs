@@ -1,9 +1,12 @@
 //! Runs the executable as `bench/run.py` does: its `server`, and its `bench` client against it in
-//! every scenario over both transports, checking the result lines.
+//! every scenario over every transport, checking the result lines.
 
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -12,6 +15,10 @@ use serde_json::Value;
 const BIN: &str = env!("CARGO_BIN_EXE_trevrpc-bench-baseline-rust");
 const TRANSPORTS: [&str; 2] = ["grpc", "connect"];
 const SCENARIOS: [&str; 4] = ["unary", "server-stream", "client-stream", "bidi"];
+/// The REST transports, which run the scenarios of `REST_SCENARIOS`, both on the server's `rest`
+/// port.
+const REST_TRANSPORTS: [&str; 2] = ["rest", "rest-h1"];
+const REST_SCENARIOS: [&str; 2] = ["unary", "server-stream"];
 /// How many more times a run in which no operation completed runs, as `run.py`'s `RETRIES`: a
 /// short window on a busy machine may not fit a single call.
 const RETRIES: usize = 2;
@@ -90,21 +97,31 @@ impl Server {
         }
     }
 
+    /// The address of the server's port for the transport: the REST transports share one.
     fn addr(&self, transport: &str) -> String {
-        format!("127.0.0.1:{}", self.ports[transport])
+        let port = if transport.starts_with("rest") {
+            "rest"
+        } else {
+            transport
+        };
+        format!("127.0.0.1:{}", self.ports[port])
     }
 
     /// Runs `bench` against the server's port for the transport, again up to `RETRIES` times when
     /// no operation completed, and returns its result line.
     fn bench(&self, transport: &str, args: &[&str]) -> Value {
-        let addr = self.addr(transport);
+        self.bench_at(&self.addr(transport), transport, args)
+    }
+
+    /// `bench`, against `addr`.
+    fn bench_at(&self, addr: &str, transport: &str, args: &[&str]) -> Value {
         let ca = self.certificates.path("ca.pem");
         for _ in 0..=RETRIES {
             let output = Command::new(BIN)
                 .args([
                     "bench",
                     "--addr",
-                    &addr,
+                    addr,
                     "--ca",
                     &ca,
                     "--transport",
@@ -136,11 +153,11 @@ impl Drop for Server {
 }
 
 #[test]
-fn server_prints_its_two_ports_and_exits_on_stdin_eof() {
+fn server_prints_its_three_ports_and_exits_on_stdin_eof() {
     let mut server = Server::start("eof");
     let mut names: Vec<_> = server.ports.keys().cloned().collect();
     names.sort();
-    assert_eq!(names, ["connect", "grpc"]);
+    assert_eq!(names, ["connect", "grpc", "rest"]);
     let mut stdin = server.stdin.take().unwrap();
     stdin.flush().unwrap();
     drop(stdin);
@@ -165,7 +182,12 @@ fn check(line: &Value, transport: &str, scenario: &str, concurrency: u64) {
     assert_eq!(line["errors"], 0, "{line}");
     assert!(line["msgs"].as_u64().unwrap() > 0, "{line}");
     assert!(line["msgs_per_sec"].as_f64().unwrap() > 0.0, "{line}");
-    assert!(line["wire_bytes_per_msg"].as_f64().unwrap() > 0.0, "{line}");
+    // reqwest makes its connections itself, so the REST client cannot count their bytes.
+    if transport.starts_with("rest") {
+        assert!(line.get("wire_bytes_per_msg").is_none(), "{line}");
+    } else {
+        assert!(line["wire_bytes_per_msg"].as_f64().unwrap() > 0.0, "{line}");
+    }
     if line["ops"].as_u64().unwrap() > 0 {
         for percentile in ["p50", "p90", "p99", "p999"] {
             assert!(
@@ -225,9 +247,9 @@ fn bench_runs_every_scenario_over_both_transports() {
 /// and no wire bytes are reported, since no connection outlives its call. The resumed one waits for
 /// its connection's session ticket before it closes it, which the server sends after the handshake.
 #[test]
-fn bench_runs_the_first_call_scenarios_over_both_transports() {
+fn bench_runs_the_first_call_scenarios_over_every_transport() {
     let server = Server::start("first-call");
-    for transport in TRANSPORTS {
+    for transport in TRANSPORTS.into_iter().chain(REST_TRANSPORTS) {
         for scenario in ["first-call", "first-call-resumed"] {
             for concurrency in [1, 4] {
                 let workers = concurrency.to_string();
@@ -442,7 +464,7 @@ fn bench_says_when_it_could_not_connect() {
         .local_addr()
         .unwrap()
         .port();
-    for transport in TRANSPORTS {
+    for transport in TRANSPORTS.into_iter().chain(REST_TRANSPORTS) {
         let output = Command::new(BIN)
             .args(["bench", "--addr", &format!("127.0.0.1:{port}")])
             .args([
@@ -481,6 +503,17 @@ fn bench_refuses_what_it_does_not_run() {
             "--payload",
             "structured",
         ],
+        // A REST service streams no requests, and has gzip only.
+        &["--transport", "rest", "--scenario", "client-stream"],
+        &["--transport", "rest-h1", "--scenario", "bidi"],
+        &[
+            "--transport",
+            "rest",
+            "--scenario",
+            "unary",
+            "--compression",
+            "zstd",
+        ],
     ] {
         let output = Command::new(BIN)
             .args(["bench", "--addr", "127.0.0.1:1", "--ca", "ca.pem"])
@@ -492,4 +525,169 @@ fn bench_refuses_what_it_does_not_run() {
     let output = Command::new(BIN).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("server|bench"));
+}
+
+/// A TCP relay in front of a server's port that counts the connections it accepts and the bytes
+/// it carries both ways: what the REST client, whose connections reqwest makes itself, cannot.
+struct Relay {
+    addr: String,
+    connections: Arc<AtomicU64>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl Relay {
+    fn start(target: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let connections = Arc::new(AtomicU64::new(0));
+        let bytes = Arc::new(AtomicU64::new(0));
+        let (accepted, carried) = (Arc::clone(&connections), Arc::clone(&bytes));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { return };
+                accepted.fetch_add(1, Ordering::Relaxed);
+                let server = TcpStream::connect(&target).unwrap();
+                for (from, to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    from.set_nodelay(true).unwrap();
+                    let carried = Arc::clone(&carried);
+                    std::thread::spawn(move || relay(from, to, &carried));
+                }
+            }
+        });
+        Self {
+            addr,
+            connections,
+            bytes,
+        }
+    }
+}
+
+/// Copies `from` to `to`, counting the bytes, until either ends.
+fn relay(mut from: TcpStream, mut to: TcpStream, bytes: &AtomicU64) {
+    let mut buffer = [0; 65536];
+    while let Ok(read @ 1..) = from.read(&mut buffer) {
+        bytes.fetch_add(read as u64, Ordering::Relaxed);
+        if to.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
+}
+
+/// Both REST transports run their scenarios with every payload they take, one worker and four,
+/// checking each response's HTTP version, and send the pad header.
+#[test]
+fn bench_runs_every_rest_scenario() {
+    let server = Server::start("rest");
+    for transport in REST_TRANSPORTS {
+        for scenario in REST_SCENARIOS {
+            for payload in ["repeat", "records", "structured"] {
+                for concurrency in [1, 4] {
+                    let workers = concurrency.to_string();
+                    let line = server.bench(
+                        transport,
+                        &[
+                            "--scenario",
+                            scenario,
+                            "--size",
+                            "1024",
+                            "--concurrency",
+                            &workers,
+                            "--messages",
+                            "10",
+                            "--payload",
+                            payload,
+                            "--metadata-size",
+                            "100",
+                            "--duration",
+                            "0.3",
+                            "--warmup",
+                            "0.05",
+                        ],
+                    );
+                    check(&line, transport, scenario, concurrency);
+                    assert_eq!(line["payload"], payload, "{line}");
+                    assert_eq!(line["metadata_size"], 100, "{line}");
+                }
+            }
+        }
+    }
+}
+
+/// `rest` runs every worker over one HTTP/2 connection, and `rest-h1` keeps a pool of HTTP/1.1
+/// connections. reqwest does not cap it: workers that call before their last connection is back
+/// in the pool open more, about two per worker in all, which then stay. A pool that churned,
+/// opening connections for most calls, would open hundreds in a window; four per worker is the
+/// most this allows.
+#[test]
+fn rest_connections() {
+    const WORKERS: u64 = 8;
+    let server = Server::start("rest-connections");
+    for (transport, most) in [("rest", 1), ("rest-h1", 4 * WORKERS)] {
+        let relay = Relay::start(server.addr(transport));
+        let workers = WORKERS.to_string();
+        let line = server.bench_at(
+            &relay.addr,
+            transport,
+            &[
+                "--scenario",
+                "unary",
+                "--concurrency",
+                &workers,
+                "--duration",
+                "0.5",
+                "--warmup",
+                "0.1",
+            ],
+        );
+        check(&line, transport, "unary", WORKERS);
+        let connections = relay.connections.load(Ordering::Relaxed);
+        assert!(
+            (1..=most).contains(&connections),
+            "{transport}: {connections} connections, want 1 to {most}"
+        );
+    }
+}
+
+/// gzip shrinks a unary call of 1 KiB records messages to less than 60% of its bytes: so much
+/// shows that the server gzips its answers too, not only that the client gzips its requests.
+#[test]
+fn rest_gzip_shrinks_both_directions() {
+    let server = Server::start("rest-gzip");
+    for transport in REST_TRANSPORTS {
+        let per_call: Vec<f64> = ["none", "gzip"]
+            .into_iter()
+            .map(|compression| {
+                let relay = Relay::start(server.addr(transport));
+                let line = server.bench_at(
+                    &relay.addr,
+                    transport,
+                    &[
+                        "--scenario",
+                        "unary",
+                        "--size",
+                        "1024",
+                        "--payload",
+                        "records",
+                        "--compression",
+                        compression,
+                        "--duration",
+                        "0.3",
+                        "--warmup",
+                        "0",
+                    ],
+                );
+                check(&line, transport, "unary", 1);
+                assert_eq!(line["compression"], compression, "{line}");
+                let calls = line["ops"].as_u64().unwrap();
+                #[allow(clippy::cast_precision_loss)]
+                let per_call = relay.bytes.load(Ordering::Relaxed) as f64 / calls as f64;
+                per_call
+            })
+            .collect();
+        assert!(per_call[1] < 0.6 * per_call[0], "{transport}: {per_call:?}");
+    }
 }

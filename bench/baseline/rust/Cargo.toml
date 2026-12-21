@@ -3,7 +3,7 @@ name = "trevrpc-bench-baseline-rust"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.95.0"
-description = "tonic and connect-rust baselines for TrevRPC's load benchmarks"
+description = "tonic, connect-rust and REST baselines for TrevRPC's load benchmarks"
 license = "MIT"
 publish = false
 
@@ -20,12 +20,24 @@ connectrpc = { version = "0.10.0", default-features = false, features = [
   "gzip",
   "zstd",
 ] }
+# The REST server's routes and JSON extractor; hyper-util serves them over TLS.
+axum = { version = "0.8", default-features = false, features = ["json"] }
 buffa = "0.9.2"
+# gzips the REST client's request bodies at flate2's default level, as Go's net/http client does
+# with compress/gzip.
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http = "1"
 http-body = "1"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service"] }
 prost = "0.14"
+# The REST client: HTTP/1.1 or HTTP/2 over rustls (with our own configuration, on aws-lc-rs), and
+# its gzip response decompression.
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls-no-provider",
+  "http2",
+  "gzip",
+] }
 # rustls' default crypto provider, aws-lc-rs, which tonic's tls-aws-lc and connect-rust's tls use.
 rustls = "0.23"
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +58,8 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14", features = ["tls-aws-lc", "gzip", "zstd"] }
 tonic-prost = "0.14"
 tower = { version = "0.5", features = ["util"] }
+# The REST server's gzip request decompression and response compression.
+tower-http = { version = "0.6", features = ["compression-gzip", "decompression-gzip"] }
 
 [build-dependencies]
 connectrpc-build = "0.10.0"

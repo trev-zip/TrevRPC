@@ -83,6 +83,7 @@ func (w *serverStreamWorker) do(ctx context.Context, moments *benchMoments) (int
 	if err != nil {
 		return 0, err
 	}
+	defer stream.Close()
 	received := 0
 	for {
 		resp, err := stream.Recv()

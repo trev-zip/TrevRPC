@@ -6,8 +6,9 @@ import (
 )
 
 // The routes of the JSON API, which the browser benchmark's json lanes call
-// with plain fetch: the way most web apps get data from their server, with no
-// RPC framework on either end.
+// with plain fetch and the rest and rest-h1 bench clients with net/http: the
+// way most web apps and services get data from a server, with no RPC framework
+// on either end.
 const (
 	jsonUnaryPath        = "/json/unary"
 	jsonServerStreamPath = "/json/server-stream"
@@ -73,6 +74,17 @@ func mountJSON(mux *http.ServeMux) {
 			}
 		}
 	})
+}
+
+// newRESTHandler returns the JSON API of the rest and rest-h1 transports
+// (see bench/baseline/README.md): mountJSON's routes, which also take and
+// answer gzip (see gzipContent). The browsers' JSON lanes call the same routes
+// on the Connect server, uncompressed, since a browser asks for gzip on every
+// fetch.
+func newRESTHandler() http.Handler {
+	mux := http.NewServeMux()
+	mountJSON(mux)
+	return gzipContent(mux)
 }
 
 // decodeJSONRequest reads r's body as a jsonRequest, or answers 400 and

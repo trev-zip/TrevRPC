@@ -47,6 +47,7 @@ func TestFirstCallWorkerResumesOnlyInFirstCallResumed(t *testing.T) {
 	echopbconnect.RegisterEchoHandler(server, connectEcho{})
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, server)
+	mountJSON(mux) // the REST transports' API, over HTTP/2 or HTTP/1.1
 	srv := httptest.NewUnstartedServer(mux)
 	srv.EnableHTTP2 = true
 	srv.TLS = &tls.Config{VerifyConnection: counter.verify}
@@ -63,7 +64,12 @@ func TestFirstCallWorkerResumesOnlyInFirstCallResumed(t *testing.T) {
 	}
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
-	addrs := map[string]string{"connect": srv.Listener.Addr().String(), "grpc": listener.Addr().String()}
+	addrs := map[string]string{
+		"connect":       srv.Listener.Addr().String(),
+		restTransport:   srv.Listener.Addr().String(),
+		restH1Transport: srv.Listener.Addr().String(),
+		"grpc":          listener.Addr().String(),
+	}
 
 	const operations = 4
 	for _, transport := range transports {

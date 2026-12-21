@@ -1,5 +1,5 @@
-# The grpcbox baseline of the load benchmarks (see README.md): an Erlang executable that does not
-# depend on TrevRPC, with grpcbox and its dependencies from rebar.lock.
+# The grpcbox and REST baselines of the load benchmarks (see README.md): an Erlang executable that
+# does not depend on TrevRPC, with grpcbox, cowboy, gun and their dependencies from rebar.lock.
 {
   lib,
   applyPatches,
@@ -13,7 +13,7 @@
 let
   inherit (beamMinimal29Packages) buildRebar3 erlang;
   deps = callPackage ../../../trevrpc-erlang/deps.nix { };
-  # grpcbox and what it needs, which rebar.lock holds.
+  # grpcbox, cowboy, gun and what they need, which rebar.lock holds.
   lock = deps ./rebar.lock;
   # gpb, which generate.sh compiles interop.proto with, from generate/rebar.lock.
   gpb = (deps ./generate/rebar.lock).deps.gpb;
@@ -121,7 +121,7 @@ stdenvNoCC.mkDerivation {
 
   meta = {
     mainProgram = "trevrpc-bench-baseline-erlang";
-    description = "grpcbox baseline for TrevRPC's load benchmarks";
+    description = "grpcbox and REST baselines for TrevRPC's load benchmarks";
     license = lib.licenses.mit;
     platforms = erlang.meta.platforms;
   };

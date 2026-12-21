@@ -6,9 +6,9 @@ import (
 )
 
 // firstCallScenarios are the scenarios of bench/README.md's First calls that
-// the baseline runs, each with whether it resumes the worker's previous TLS
-// session. Neither grpc-go nor net/http sends TLS early data, so
-// first-call-early has no baseline.
+// the baseline runs over every transport, each with whether it resumes the
+// worker's previous TLS session. Neither grpc-go nor net/http sends TLS early
+// data, so first-call-early has no baseline.
 var firstCallScenarios = map[string]bool{"first-call": false, "first-call-resumed": true}
 
 // firstCall reports whether the scenario opens a new connection for every
@@ -21,9 +21,10 @@ func firstCall(scenario string) bool {
 // firstCallWorker opens a new connection for every call: a new gRPC channel
 // or HTTP client, whose call connects, and closes it once the call is done.
 // Its latency runs from creating the client to the response, so it covers
-// the TCP, TLS and HTTP/2 handshakes. In first-call-resumed its connections
-// share the worker's session cache, and settle waits for each one's session
-// ticket before closing it, so that the next connection resumes.
+// the TCP, TLS and HTTP/2 handshakes (or for rest-h1, the TCP and TLS ones).
+// In first-call-resumed its connections share the worker's session cache,
+// and settle waits for each one's session ticket before closing it, so that
+// the next connection resumes.
 type firstCallWorker struct {
 	cfg       benchConfig
 	tlsConfig *tls.Config

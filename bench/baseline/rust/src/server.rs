@@ -1,7 +1,8 @@
 //! `server`: Echo over gRPC with tonic and over the Connect protocol with connect-rust, each over
-//! HTTP/2 with TLS on a listener of its own, with each library's defaults. Both decompress gzip and
-//! zstd requests and compress each response with an encoding the client accepts, which the bench
-//! client sets to its request's.
+//! HTTP/2 with TLS on a listener of its own, with each library's defaults, and the REST transports'
+//! JSON API (`rest.rs`) on a third. gRPC and Connect decompress gzip and zstd requests and compress
+//! each response with an encoding the client accepts, which the bench client sets to its
+//! request's.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -48,17 +49,22 @@ pub struct Config {
     host: String,
     grpc_port: u16,
     connect_port: u16,
+    rest_port: u16,
 }
 
 impl Config {
     pub fn parse(args: &[String]) -> Result<Self, BoxError> {
-        let flags = Flags::parse(args, &["cert", "key", "host", "port", "connect-port"])?;
+        let flags = Flags::parse(
+            args,
+            &["cert", "key", "host", "port", "connect-port", "rest-port"],
+        )?;
         let config = Self {
             cert: flags.string("cert", ""),
             key: flags.string("key", ""),
             host: flags.string("host", "127.0.0.1"),
             grpc_port: flags.number("port", 0)?,
             connect_port: flags.number("connect-port", 0)?,
+            rest_port: flags.number("rest-port", 0)?,
         };
         if config.cert.is_empty() || config.key.is_empty() {
             return Err("server needs --cert and --key".into());
@@ -67,8 +73,8 @@ impl Config {
     }
 }
 
-/// Serves both until stdin reaches EOF or a signal arrives. Once both listen it prints exactly one
-/// JSON line, `{"grpc":<port>,"connect":<port>}`, to stdout.
+/// Serves all three until stdin reaches EOF or a signal arrives. Once they listen it prints exactly
+/// one JSON line, `{"grpc":<port>,"connect":<port>,"rest":<port>}`, to stdout.
 pub async fn run(config: &Config) -> Result<(), BoxError> {
     let cert_pem = std::fs::read(&config.cert)?;
     let key_pem = std::fs::read(&config.key)?;
@@ -77,13 +83,17 @@ pub async fn run(config: &Config) -> Result<(), BoxError> {
         TcpIncoming::bind(format!("{}:{}", config.host, config.grpc_port).parse()?)?
             .with_nodelay(Some(true));
     let grpc_port = grpc_incoming.local_addr()?.port();
+    let tls = Arc::new(connect_tls(&cert_pem, &key_pem)?);
     let connect_server =
         connectrpc::Server::bind(format!("{}:{}", config.host, config.connect_port))
             .await?
-            .with_tls(Arc::new(connect_tls(&cert_pem, &key_pem)?))
+            .with_tls(Arc::clone(&tls))
             .with_http2_initial_stream_window_size(CONNECT_STREAM_WINDOW)
             .with_http2_initial_connection_window_size(CONNECT_CONNECTION_WINDOW);
     let connect_port = connect_server.local_addr()?.port();
+    let rest_listener =
+        tokio::net::TcpListener::bind(format!("{}:{}", config.host, config.rest_port)).await?;
+    let rest_port = rest_listener.local_addr()?.port();
 
     let (stop, stopped) = watch::channel(false);
     let signal = move || {
@@ -109,10 +119,11 @@ pub async fn run(config: &Config) -> Result<(), BoxError> {
         .with_compression_policy(every_message());
     let mut connect_task =
         tokio::spawn(connect_server.serve_with_service_and_shutdown(connect_service, signal()));
+    let mut rest_task = tokio::spawn(crate::rest::serve(rest_listener, tls, signal()));
 
     println!(
         "{}",
-        serde_json::json!({ "grpc": grpc_port, "connect": connect_port })
+        serde_json::json!({ "grpc": grpc_port, "connect": connect_port, "rest": rest_port })
     );
 
     let mut stdin = tokio::io::stdin();
@@ -124,11 +135,12 @@ pub async fn run(config: &Config) -> Result<(), BoxError> {
         result = &mut connect_task => {
             return Err(format!("Connect server stopped: {:?}", result?).into());
         }
+        result = &mut rest_task => return Err(format!("REST server stopped: {:?}", result?).into()),
     }
     let _ = stop.send(true);
-    // Both drain their calls in parallel; past the grace the process exits, closing them.
+    // All drain their calls in parallel; past the grace the process exits, closing them.
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, async {
-        let _ = tokio::join!(grpc_task, connect_task);
+        let _ = tokio::join!(grpc_task, connect_task, rest_task);
     })
     .await;
     Ok(())
@@ -140,7 +152,8 @@ pub fn every_message() -> CompressionPolicy {
     CompressionPolicy::default().with_min_size(0)
 }
 
-/// rustls' defaults with the certificate, offering HTTP/2 and HTTP/1.1 by ALPN.
+/// rustls' defaults with the certificate, offering HTTP/2 and HTTP/1.1 by ALPN: Connect's server
+/// and the REST server's.
 fn connect_tls(cert_pem: &[u8], key_pem: &[u8]) -> Result<rustls::ServerConfig, BoxError> {
     let certs = CertificateDer::pem_slice_iter(cert_pem).collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_slice(key_pem)?;

@@ -1,14 +1,15 @@
-//! `trevrpc-bench-baseline-rust`: the tonic and connect-rust baselines of TrevRPC's load
+//! `trevrpc-bench-baseline-rust`: the tonic, connect-rust and REST baselines of TrevRPC's load
 //! benchmarks (see `README.md`). Its `server` subcommand serves the interop Echo service over gRPC
-//! with tonic and over the Connect protocol with connect-rust (both HTTP/2 over TLS), and its
-//! `bench` subcommand is a load client with the same flags and JSON output as the other bench
-//! clients.
+//! with tonic and over the Connect protocol with connect-rust (both HTTP/2 over TLS), and the JSON
+//! API over REST with axum (HTTP/2 or HTTP/1.1 over TLS), and its `bench` subcommand is a load
+//! client with the same flags and JSON output as the other bench clients.
 
 mod bench;
 mod client;
 mod flags;
 mod payload;
 mod proto;
+mod rest;
 mod server;
 mod sessions;
 mod wire;

@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -96,21 +97,42 @@ func startServer(t *testing.T) *testServer {
 		t.Fatalf("read port line: %v", err)
 	}
 	var ports map[string]int
-	if err := json.Unmarshal(line, &ports); err != nil || len(ports) != len(transports)+1 {
-		t.Fatalf("port line %q is not {\"grpc\":<port>,\"connect\":<port>,\"connect_h3\":<port>}: %v", line, err)
+	if err := json.Unmarshal(line, &ports); err != nil || len(ports) != 4 {
+		t.Fatalf("port line %q is not {\"grpc\":<port>,\"connect\":<port>,\"connect_h3\":<port>,\"rest\":<port>}: %v", line, err)
 	}
 	if ports["connect_h3"] != ports["connect"] {
 		t.Fatalf("port line %q serves Connect over HTTP/3 on another port", line)
 	}
 	srv.addrs = make(map[string]string)
 	for _, transport := range transports {
-		if ports[transport] == 0 {
-			t.Fatalf("port line %q has no %s port", line, transport)
+		port := ports[serverPort(transport)]
+		if port == 0 {
+			t.Fatalf("port line %q has no %s port", line, serverPort(transport))
 		}
-		srv.addrs[transport] = net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[transport]))
+		srv.addrs[transport] = net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	}
 	t.Cleanup(func() { srv.stop(t) })
 	return srv
+}
+
+// serverPort returns the port of the server's line that transport calls:
+// rest-h1 calls the rest port, which serves HTTP/1.1 too.
+func serverPort(transport string) string {
+	if transport == restH1Transport {
+		return restTransport
+	}
+	return transport
+}
+
+// transportScenarios returns the scenarios of from that transport runs: all
+// of them, but over REST only restScenarios.
+func transportScenarios(transport string, from []string) []string {
+	if !isREST(transport) {
+		return from
+	}
+	return slices.DeleteFunc(slices.Clone(from), func(scenario string) bool {
+		return !slices.Contains(restScenarios, scenario)
+	})
 }
 
 // stop closes the server's stdin and checks that it exits.
@@ -184,7 +206,7 @@ func benchLine(t *testing.T, args ...string) []byte {
 func TestBenchScenarios(t *testing.T) {
 	srv := startServer(t)
 	for _, transport := range transports {
-		for _, scenario := range scenarios {
+		for _, scenario := range transportScenarios(transport, scenarios) {
 			for _, concurrency := range []int{1, 4} {
 				t.Run(transport+"/"+scenario+"/c"+strconv.Itoa(concurrency), func(t *testing.T) {
 					t.Parallel()
@@ -198,7 +220,7 @@ func TestBenchScenarios(t *testing.T) {
 				})
 			}
 		}
-		for _, scenario := range structuredScenarios {
+		for _, scenario := range transportScenarios(transport, structuredScenarios) {
 			t.Run(transport+"/"+scenario+"/structured", func(t *testing.T) {
 				t.Parallel()
 				args := []string{
@@ -289,9 +311,12 @@ func startPadCountingServer(t *testing.T, transport string, counter *padCounter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if transport == "connect" {
+	if transport == "connect" || isREST(transport) {
 		echo := newConnectHandler()
-		srv := newConnectServer(certificate, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isREST(transport) {
+			echo = newRESTHandler()
+		}
+		srv := newHTTPServer(certificate, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			counter.observe(r.Header.Values(padKey))
 			echo.ServeHTTP(w, r)
 		}))
@@ -378,7 +403,7 @@ func TestBenchLineRunsAStarvedBenchAgain(t *testing.T) {
 // has a server of its own and runs in parallel, as in TestBenchScenarios.
 func TestBenchMetadataSizeAddsOnePadEntryToEveryCall(t *testing.T) {
 	for _, transport := range transports {
-		for _, scenario := range scenarios {
+		for _, scenario := range transportScenarios(transport, scenarios) {
 			for _, size := range []int{0, 1, 4096} {
 				t.Run(transport+"/"+scenario+"/md"+strconv.Itoa(size), func(t *testing.T) {
 					t.Parallel()
@@ -646,7 +671,7 @@ func TestGRPCEchoSemantics(t *testing.T) {
 // the server compresses its responses with the request's encoding too.
 func TestBenchCompressionShrinksBothDirections(t *testing.T) {
 	srv := startServer(t)
-	for _, transport := range transports {
+	for _, transport := range []string{"grpc", "connect"} {
 		wire := make(map[string]float64)
 		for _, compression := range compressions {
 			args := []string{

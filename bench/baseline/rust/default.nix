@@ -73,7 +73,7 @@ trev.libs.mkRustPackage (final: {
 
   meta = {
     mainProgram = "trevrpc-bench-baseline-rust";
-    description = "tonic and connect-rust baselines for TrevRPC's load benchmarks";
+    description = "tonic, connect-rust and REST baselines for TrevRPC's load benchmarks";
     license = lib.licenses.mit;
     platforms = lib.platforms.all;
     homepage = "https://trev.zip/llc/TrevRPC";

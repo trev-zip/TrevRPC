@@ -2,7 +2,7 @@
 
 `bench/` measures end-to-end throughput and latency of every native client
 (Go, Rust, Erlang, Python and Swift) against every server over QUIC and QMux over TLS, plus each
-of those languages' stock gRPC and Connect libraries over HTTP/2 as [baselines](baseline/README.md), and the browser client in Chromium next to connect-web,
+of those languages' stock gRPC and Connect libraries over HTTP/2, and plain JSON over their usual HTTP/2 and HTTP/1.1 stacks (REST), as [baselines](baseline/README.md), and the browser client in Chromium next to connect-web,
 gRPC-Web and plain JSON over `fetch` ([Browsers](#browsers)). Per-function microbenchmarks live in each runtime (`go test -bench` in
 `trevrpc-go`, `cargo bench` in `trevrpc-rust`), which `bench/micro.py`
 (`nix run .#trevrpc-bench-micro`) runs and compares across commits with
@@ -35,9 +35,9 @@ bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-tri
 The packaged `trevrpc-bench` runs the packaged Go and Rust servers and clients,
 the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the Go, Rust, Python and Swift [baselines](baseline/README.md), and on Linux Chromium's lanes, unless the command line names any
 `--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. Each baseline runs its gRPC client
-against its gRPC server and its Connect client against its Connect server, and the Python and Swift baselines, which have
+against its gRPC server, its Connect client against its Connect server and its REST clients against its REST server, and the Python and Swift baselines, which have
 no server, run against the Go baseline's, which `--baseline go=CMD` must then name. Baseline clients and servers are named
-after the protocol and the language, as `grpc-go` or `connect-rust`. The Erlang baseline (`trevrpc-bench-baseline-erlang`)
+after the protocol and the language, as `grpc-go`, `connect-rust` or `rest-h1-erlang`. The Erlang baseline (`trevrpc-bench-baseline-erlang`)
 is not packaged in either, so name it as `--baseline erlang=trevrpc-bench-baseline-erlang`.
 The Erlang interop executable (the `trevrpc-erlang-interop` package's
 `trevrpc-interop-erlang`) is not packaged in, so name it, as in
@@ -110,7 +110,7 @@ every cell once per compression mode, on the transports that have it:
 | Mode                | Transports        | What compresses                                                                                                                                                                                                                                                    |
 | ------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `none`              | all               | nothing                                                                                                                                                                                                                                                            |
-| `gzip`              | `grpc`, `connect` | each message on its own, with the library's gzip                                                                                                                                                                                                                   |
+| `gzip`              | the baselines'    | each message on its own, with the library's gzip, or over REST each request and response body as `Content-Encoding`                                                                                                                                                |
 | `zstd`              | `grpc`, `connect` | each message on its own, with the library's zstd, or for Go a third-party codec (see [`baseline/go`](baseline/go/README.md))                                                                                                                                       |
 | `dictionary`        | TrevRPC           | each message on its own, with TrevRPC's [dictionary compression](../wiki/Compression.md) and a trained dictionary                                                                                                                                                  |
 | `stream`            | TrevRPC           | each streamed direction of a call with one zstd context ([stream compression](../wiki/Compression.md#stream-compression)), and every other message of 256 bytes or more on its own [without a dictionary](../wiki/Compression.md#compression-without-a-dictionary) |
@@ -306,12 +306,12 @@ connection has nothing to resume, so it falls in the warmup.
   tickets only with `early_data`, so its `first-call-resumed` turns early data on too, and calls
   `Echo.Unary`, which never goes early. Its `first-call-early` makes the call right after it
   starts the channel, which holds the call until its resumed connection takes it.
-- The Go and Rust baselines run `first-call` and `first-call-resumed` over `grpc` and `connect`.
-  Each operation is a new gRPC channel or HTTP client. Their session store is their TLS library's
+- The Go and Rust baselines run `first-call` and `first-call-resumed` over `grpc`, `connect`, `rest`
+  and `rest-h1`. Each operation is a new gRPC channel or HTTP client. Their session store is their TLS library's
   (`tls.ClientSessionCache` and rustls' `ClientSessionStore`). tonic builds its rustls config
   itself, with no way to give it a session store, so in these scenarios the Rust baseline's gRPC
-  client runs over the same tokio-rustls connector as its Connect client. The TLS libraries of the gRPC and
-  Connect clients send no early data, so `first-call-early` has no baseline. The other baselines,
+  client runs over the same tokio-rustls connector as its Connect client. The TLS libraries of the gRPC,
+  Connect and REST clients send no early data, so `first-call-early` has no baseline. The other baselines,
   and the Swift, Android and browser clients, run none of these scenarios.
 - They run with `--compression none`, either payload, and one channel per worker (`--connections
   1`), since every operation dials its own. `msgs` counts their calls, as `ops` does, and they
@@ -722,7 +722,8 @@ Servers are the interop executables' `server` subcommand (see
 started with `--dictionary` and the [trained dictionary](#compression).
 The [baselines](baseline/README.md) with a server, Go's, Rust's and Erlang's, follow the same
 contract: each serves the same `Echo` service over gRPC and, except Erlang's, over the Connect
-protocol (both HTTP/2 over TLS, on separate ports), prints its ports as `{"grpc":<port>,"connect":<port>}`
+protocol (both HTTP/2 over TLS, on separate ports), and a [JSON API](baseline/README.md#rest) over HTTP/2 or HTTP/1.1 with TLS on one more,
+prints its ports as `{"grpc":<port>,"connect":<port>,"rest":<port>}`
 once it is accepting, and exits when its stdin reaches EOF. It accepts its library's compressions and
 compresses its responses with the encoding of the request. Go's also serves Connect over HTTP/3 on the
 UDP port of the same number, which it reports as `connect_h3`, for browsers.
@@ -735,7 +736,7 @@ for the whole run.
 
 ```text
 <binary> bench --addr <host:port> [--tcp-addr <host:port>] --ca <cert.pem>
-               [--server-name localhost] --transport quic|tcp|grpc|connect
+               [--server-name localhost] --transport quic|tcp|grpc|connect|rest|rest-h1
                --scenario unary|server-stream|client-stream|bidi|unreliable-server-stream|unreliable-client-stream|paced|unreliable-paced|paced-bulk|paced-background|burst-stream|validation-unary|validation-client-stream|live|live-droppable|live-video|live-video-layers|live-video-urgent|first-call|first-call-resumed|first-call-early
                [--size BYTES] [--concurrency N] [--connections N] [--duration SECONDS]
                [--warmup SECONDS] [--messages N] [--rate N] [--pause SECONDS] [--metadata-size BYTES]
@@ -746,10 +747,15 @@ for the whole run.
 
 - `--transport quic` dials native QUIC at `--addr`. `--transport tcp` dials
   QMux over TLS at `--tcp-addr`. `--transport grpc` and `--transport connect`
-  are a baseline's gRPC and Connect clients at `--addr`. Every worker shares
+  are a baseline's gRPC and Connect clients at `--addr`, and `--transport rest`
+  and `--transport rest-h1` its [REST clients](baseline/README.md#rest), JSON
+  over HTTP/2 and over HTTP/1.1, which run `unary`, `server-stream` and the
+  first-call scenarios only. The Rust baseline's REST clients report no
+  `wire_B/msg`: reqwest dials its connections itself. Every worker shares
   one channel, which uses one connection, except that a TrevRPC client uses
   its runtime's defaults: the Rust, Erlang and Swift channels spread QUIC
-  calls over several connections (see the Rust guide).
+  calls over several connections (see the Rust guide), and `rest-h1` keeps
+  a pool of HTTP/1.1 connections, one for each worker's call in flight.
 - The Python client runs every worker as a task on one asyncio event loop,
   which also runs its connections: aioquic processes every QUIC packet in
   Python, so its cells measure what one Python thread carries. Its QUIC
@@ -797,7 +803,7 @@ for the whole run.
 - `--metadata-size` (default 0) adds one request metadata entry, `bench-pad`,
   with a value of that many bytes to every call, to measure the cost of
   per-call metadata such as a bearer token. The baselines send it as gRPC
-  metadata or as a Connect request header. With `0`, calls carry no metadata. The maximum is 8192, the
+  metadata or as a Connect or REST request header. With `0`, calls carry no metadata. The maximum is 8192, the
   TrevRPC per-value metadata limit.
 - `--metadata-scope` (default `call`) says where `bench-pad` goes: with
   `connection`, a TrevRPC client sets it as the channel's

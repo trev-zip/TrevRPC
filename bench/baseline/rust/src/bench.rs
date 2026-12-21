@@ -1,8 +1,8 @@
 //! `bench`: the load client of the client contract in `bench/README.md`, measuring as the Go
 //! baseline does (`bench/baseline/go/bench.go`). Every worker shares one connection and has one
 //! call in flight; operations count when they finish inside the measured window, and streamed
-//! messages when they move inside it. The first-call scenarios give every operation a connection
-//! of its own instead.
+//! messages when they move inside it. Over `rest-h1` the workers share a pool of connections, and
+//! the first-call scenarios give every operation a connection of its own instead.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -16,6 +16,7 @@ use crate::BoxError;
 use crate::client::{self, Bidi, Client, Redialer};
 use crate::flags::Flags;
 use crate::payload::Payload;
+use crate::rest;
 use crate::sessions::SignalledTickets;
 use crate::wire::WireCounter;
 
@@ -33,7 +34,7 @@ const MAX_METADATA_SIZE: usize = 8 * 1024;
 /// alone.
 const STORED_SERVERS: usize = 1;
 
-const TRANSPORTS: [&str; 2] = ["grpc", "connect"];
+const TRANSPORTS: [&str; 4] = ["grpc", "connect", rest::REST, rest::REST_H1];
 const SCENARIOS: [&str; 6] = [
     "unary",
     "server-stream",
@@ -168,12 +169,35 @@ impl Config {
             )
             .into());
         }
+        if rest::is_rest(&config.transport) {
+            if !rest::SCENARIOS.contains(&config.scenario.as_str()) {
+                return Err(format!(
+                    "--transport {} does not run the {} scenario",
+                    config.transport, config.scenario
+                )
+                .into());
+            }
+            if !rest::COMPRESSIONS.contains(&config.compression.as_str()) {
+                return Err(format!(
+                    "--transport {} does not have --compression {}",
+                    config.transport, config.compression
+                )
+                .into());
+            }
+        }
         Ok(config)
     }
 
     /// Whether the scenario dials a new connection for every operation.
     fn first_call(&self) -> bool {
         self.scenario.starts_with("first-call")
+    }
+
+    /// Whether the run counts its connection's bytes: not in the first-call scenarios, whose
+    /// connections do not outlive their call, nor over REST, whose reqwest client makes its TCP
+    /// connections itself, with no way to count their bytes below its TLS (see `README.md`).
+    fn counts_wire_bytes(&self) -> bool {
+        !self.first_call() && !rest::is_rest(&self.transport)
     }
 
     fn messages_u32(&self) -> u32 {
@@ -808,7 +832,7 @@ fn summarize(
             p99: percentile(&latencies, 0.99),
             p999: percentile(&latencies, 0.999),
         }),
-        wire_bytes_per_msg: (wire_msgs > 0 && !config.first_call())
+        wire_bytes_per_msg: (wire_msgs > 0 && config.counts_wire_bytes())
             .then(|| wire.bytes as f64 / wire_msgs as f64),
         payload: config.payload.clone(),
         payload_bytes: payload_bytes(&config.payload, config.size),

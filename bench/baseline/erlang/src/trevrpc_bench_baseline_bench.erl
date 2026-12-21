@@ -2,9 +2,12 @@
 -moduledoc """
 The `bench` subcommand: the load client of bench/baseline/README.md over
 gRPC, on one grpcbox channel whose one HTTP/2 connection every worker
-shares. It measures as the Go baseline does (bench/baseline/go/bench.go):
-an operation counts when it finishes inside the window, whenever it
-started; the messages of a stream count when they moved inside it.
+shares, or over REST with gun (see `m:trevrpc_bench_baseline_rest`): over
+`rest`, one HTTP/2 connection every worker shares, and over `rest-h1`, one
+HTTP/1.1 connection per worker. It measures as the Go baseline does
+(bench/baseline/go/bench.go): an operation counts when it finishes inside
+the window, whenever it started; the messages of a stream count when they
+moved inside it.
 
 Every call carries a deadline at the end of the window plus 10 s, as the
 TrevRPC Erlang client's calls do: grpcbox's own default is 5 s for a
@@ -12,8 +15,8 @@ unary call, which a lossy link can exceed. With `--compression gzip`, the
 channel compresses every request, and every call also sends
 `grpc-accept-encoding: gzip`, which grpcbox's client leaves out, so that
 the server compresses the responses too, as the other baselines' do.
-`wire_bytes_per_msg` counts the bytes of the channel's TCP connection,
-TLS records and HTTP/2 framing included.
+`wire_bytes_per_msg` counts the bytes of the client's TCP connections,
+TLS records and HTTP/2 or HTTP/1.1 framing included.
 """.
 
 -export([run/1, flags/0]).
@@ -48,6 +51,9 @@ TLS records and HTTP/2 framing included.
 %% The largest --metadata-size, the largest value TrevRPC metadata allows.
 -define(MAX_METADATA_SIZE, 8192).
 -define(SCENARIOS, ["unary", "server-stream", "client-stream", "bidi"]).
+-define(TRANSPORTS, ["grpc", "rest", "rest-h1"]).
+%% A REST service streams no requests.
+-define(REST_SCENARIOS, ["unary", "server-stream"]).
 -define(COMPRESSED_SCENARIOS, ["unary", "client-stream", "bidi"]).
 %% grpcbox compresses with gzip only: its frame encoder throws on the
 %% deflate and snappy it names.
@@ -59,6 +65,7 @@ TLS records and HTTP/2 framing included.
     port :: inet:port_number(),
     ca :: string(),
     server_name :: string(),
+    transport :: string(),
     scenario :: string(),
     size :: non_neg_integer(),
     concurrency :: pos_integer(),
@@ -102,7 +109,10 @@ TLS records and HTTP/2 framing included.
     delivered :: counters:counters_ref(),
     taken :: atomics:atomics_ref(),
     samples :: ets:tid(),
-    socket :: port() | undefined
+    %% The server's address, whose connections the wire samples count.
+    server :: {inet:ip_address(), inet:port_number()},
+    %% The REST connections: one over rest, one per worker over rest-h1.
+    conns = [] :: [pid()]
 }).
 
 -doc "The flags `bench` takes, without their `--`.".
@@ -158,6 +168,7 @@ config(Flags) ->
         port = Port,
         ca = Ca,
         server_name = maps:get("server-name", Flags, "localhost"),
+        transport = maps:get("transport", Flags, "grpc"),
         scenario = maps:get("scenario", Flags, ""),
         size = integer(Flags, "size", 64),
         concurrency = integer(Flags, "concurrency", 1),
@@ -182,16 +193,30 @@ config(Flags) ->
         slow_us = integer(Flags, "slow-us", 0),
         timeline_ms = integer(Flags, "timeline-ms", 0)
     },
-    case maps:get("transport", Flags, "grpc") of
-        "grpc" ->
+    case lists:member(Config#config.transport, ?TRANSPORTS) of
+        true ->
             ok;
-        Transport ->
-            throw({usage, "unsupported --transport " ++ Transport ++ " (this binary speaks grpc)"})
+        false ->
+            throw(
+                {usage,
+                    lists:flatten([
+                        "unsupported --transport ",
+                        Config#config.transport,
+                        " (this binary speaks ",
+                        lists:join(", ", ?TRANSPORTS),
+                        ")"
+                    ])}
+            )
     end,
     validate(Config).
 
-validate(#config{scenario = Scenario} = Config) ->
+validate(#config{scenario = Scenario, transport = Transport} = Config) ->
     Checks = [
+        {
+            Transport =:= "grpc" orelse not lists:member(Scenario, ?SCENARIOS) orelse
+                lists:member(Scenario, ?REST_SCENARIOS),
+            "--transport " ++ Transport ++ " does not run the " ++ Scenario ++ " scenario"
+        },
         {
             lists:member(Scenario, ?SCENARIOS),
             "--scenario must be one of " ++ lists:join(", ", ?SCENARIOS)
@@ -269,10 +294,44 @@ number(Flags, Name, Default) ->
             Default
     end.
 
-%% Starts the channel and waits until its connection is established, so
-%% that connecting is never part of a measurement. A channel has one
-%% subchannel, and so one HTTP/2 connection, per endpoint.
-connect(#config{host = Host, port = Port} = Config) ->
+%% Connects, and waits until the connections are established, so that
+%% connecting is never part of a measurement.
+connect(#config{transport = "grpc"} = Config) ->
+    connect_grpc(Config);
+connect(#config{host = Host, port = Port, transport = Transport} = Config) ->
+    {Protocol, Connections} =
+        case Transport of
+            "rest" -> {http2, 1};
+            "rest-h1" -> {http, Config#config.concurrency}
+        end,
+    Options = #{
+        host => Host,
+        port => Port,
+        ca => Config#config.ca,
+        server_name => Config#config.server_name,
+        protocol => Protocol,
+        connections => Connections,
+        timeout => ?CONNECT_TIMEOUT
+    },
+    case trevrpc_bench_baseline_rest:connect(Options) of
+        {ok, Conns} ->
+            (shared(Host, Port))#shared{conns = Conns};
+        {error, Why} ->
+            throw({error, io_lib:format("could not connect to ~s: ~p", [Config#config.addr, Why])})
+    end.
+
+shared(Host, Port) ->
+    {ok, Address} = inet:getaddr(Host, inet),
+    #shared{
+        delivered = counters:new(1, [write_concurrency]),
+        taken = atomics:new(2, []),
+        samples = ets:new(samples, [public, set]),
+        server = {Address, Port}
+    }.
+
+%% Starts the channel and waits until its connection is established. A
+%% channel has one subchannel, and so one HTTP/2 connection, per endpoint.
+connect_grpc(#config{host = Host, port = Port} = Config) ->
     {ok, _} = application:ensure_all_started([ssl, grpcbox]),
     SslOpts = [
         {verify, verify_peer},
@@ -296,30 +355,20 @@ connect(#config{host = Host, port = Port} = Config) ->
         end,
     case Result of
         {ok, _Conn, _Info} ->
-            #shared{
-                delivered = counters:new(1, [write_concurrency]),
-                taken = atomics:new(2, []),
-                samples = ets:new(samples, [public, set]),
-                socket = socket(Host, Port)
-            };
+            shared(Host, Port);
         {error, Why} ->
             throw({error, io_lib:format("could not connect to ~s: ~p", [Config#config.addr, Why])})
     end.
 
-%% The channel's TCP socket: the only one of this VM connected to the
-%% server's address, or undefined if there is none to count bytes of.
-socket(Host, Port) ->
-    {ok, Address} = inet:getaddr(Host, inet),
-    Sockets = [
+%% The client's TCP sockets: those of this VM connected to the server's
+%% address, the channel's one or the REST connections', in order.
+sockets({Address, Port}) ->
+    lists:sort([
         Socket
      || Socket <- erlang:ports(),
         erlang:port_info(Socket, name) =:= {name, "tcp_inet"},
         inet:peername(Socket) =:= {ok, {Address, Port}}
-    ],
-    case Sockets of
-        [Socket] -> Socket;
-        _ -> undefined
-    end.
+    ]).
 
 window(Config) ->
     %% The two clocks read together, so that the window's start by the wall
@@ -382,28 +431,30 @@ observe(#shared{}, #window{}, _Now) ->
 take(#shared{taken = Taken, samples = Samples} = Shared, Boundary) ->
     case atomics:compare_exchange(Taken, Boundary, 0, 1) of
         ok ->
+            Sockets = sockets(Shared#shared.server),
             ets:insert(
-                Samples, {Boundary, bytes(Shared), counters:get(Shared#shared.delivered, 1)}
+                Samples,
+                {Boundary, Sockets, bytes(Sockets), counters:get(Shared#shared.delivered, 1)}
             );
         _ ->
             true
     end.
 
-bytes(#shared{socket = undefined}) ->
-    0;
-bytes(#shared{socket = Socket}) ->
-    case inet:getstat(Socket, [recv_oct, send_oct]) of
-        {ok, Stats} -> lists:sum([Value || {_, Value} <- Stats]);
-        {error, _} -> 0
-    end.
+bytes(Sockets) ->
+    lists:sum([
+        Value
+     || Socket <- Sockets,
+        {ok, Stats} <- [inet:getstat(Socket, [recv_oct, send_oct])],
+        {_, Value} <- Stats
+    ]).
 
-%% The bytes the connection carried between the two samples and the messages
-%% delivered between them, or none without a socket to count.
-wire(#shared{socket = undefined}) ->
-    none;
+%% The bytes the connections carried between the two samples and the
+%% messages delivered between them, or none without a socket to count or
+%% when the connections changed in between: the bytes of one that closed
+%% are gone with it.
 wire(#shared{samples = Samples}) ->
     case {ets:lookup(Samples, 1), ets:lookup(Samples, 2)} of
-        {[{1, Bytes0, Messages0}], [{2, Bytes1, Messages1}]} ->
+        {[{1, [_ | _] = Sockets, Bytes0, Messages0}], [{2, Sockets, Bytes1, Messages1}]} ->
             {Bytes1 - Bytes0, Messages1 - Messages0};
         _ ->
             none
@@ -414,9 +465,23 @@ work(Config, Index, Window, Shared) ->
     Payload = trevrpc_bench_baseline_payload:new(
         Config#config.payload, Config#config.size, Index
     ),
-    Ctx = context(Config, Window),
-    State = init(Config, Ctx, #{payload => Payload, stream => undefined, next => 0}),
-    loop(operation(Config, Ctx, Window), State, {Window, Shared}, #tally{}).
+    State0 = #{payload => Payload, stream => undefined, next => 0},
+    {Operation, State} =
+        case Shared#shared.conns of
+            [] ->
+                Ctx = context(Config, Window),
+                {operation(Config, Ctx, Window), init(Config, Ctx, State0)};
+            Conns ->
+                %% Over rest every worker shares the one connection, and over
+                %% rest-h1 each has its own.
+                Conn = lists:nth(Index rem length(Conns) + 1, Conns),
+                Client = trevrpc_bench_baseline_rest:client(Conn, #{
+                    pad => Config#config.metadata,
+                    gzip => Config#config.compression =:= "gzip"
+                }),
+                {rest_operation(Config, Client, Window), State0}
+        end,
+    loop(Operation, State, {Window, Shared}, #tally{}).
 
 context(Config, #window{deadline = Deadline}) ->
     Native = erlang:convert_time_unit(Deadline, nanosecond, native),
@@ -613,6 +678,49 @@ operation(#config{scenario = "bidi"}, Ctx, #window{deadline = Deadline}) ->
             round_trip(State, Deadline)
     end.
 
+%% The operation of a REST scenario, as operation/3's.
+rest_operation(#config{scenario = "unary"}, Client, #window{deadline = Deadline}) ->
+    fun(#{payload := Payload} = State, _Delivered) ->
+        {Fields, Next} = trevrpc_bench_baseline_payload:request(Payload),
+        State1 = State#{payload := Next},
+        case trevrpc_bench_baseline_rest:unary(Client, Fields, Deadline) of
+            {ok, Response} ->
+                case check_echo(Response, trevrpc_bench_baseline_payload:shape(Fields)) of
+                    ok -> {ok, 1, [], State1};
+                    Error -> {error, Error, State1}
+                end;
+            Error ->
+                {error, Error, State1}
+        end
+    end;
+rest_operation(
+    #config{scenario = "server-stream", messages = Count}, Client, #window{deadline = Deadline}
+) ->
+    fun(#{payload := Payload} = State, Delivered) ->
+        {Fields, Next} = trevrpc_bench_baseline_payload:request(Payload),
+        State1 = State#{payload := Next},
+        Shape = trevrpc_bench_baseline_payload:shape(Fields),
+        Received = fun(Response, Moments) ->
+            case check_echo(Response, Shape) of
+                ok ->
+                    counters:add(Delivered, 1, 1),
+                    {ok, [erlang:monotonic_time(nanosecond) | Moments]};
+                Error ->
+                    Error
+            end
+        end,
+        case
+            trevrpc_bench_baseline_rest:server_stream(Client, Fields, Count, Deadline, Received, [])
+        of
+            {ok, Moments} when length(Moments) =:= Count ->
+                {ok, Count, lists:reverse(Moments), State1};
+            {ok, Moments} ->
+                {error, {received, length(Moments), want, Count}, State1};
+            Error ->
+                {error, Error, State1}
+        end
+    end.
+
 %% One request and its echo on the worker's Bidi stream, which a failure
 %% cancels, for the next operation to open another.
 round_trip(#{payload := Payload, stream := Stream, next := Index} = State, Deadline) ->
@@ -762,7 +870,7 @@ summarize(Config, Window, {Tallies, Wire}) ->
             MsgsPerSec = Messages / Seconds,
             Result = #{
                 scenario => list_to_binary(Config#config.scenario),
-                transport => <<"grpc">>,
+                transport => list_to_binary(Config#config.transport),
                 size => Config#config.size,
                 metadata_size => Config#config.metadata,
                 concurrency => Config#config.concurrency,

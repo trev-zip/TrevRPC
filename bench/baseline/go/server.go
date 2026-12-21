@@ -25,9 +25,9 @@ const (
 )
 
 type serverConfig struct {
-	cert, key             string
-	host                  string
-	grpcPort, connectPort int
+	cert, key                       string
+	host                            string
+	grpcPort, connectPort, restPort int
 }
 
 func parseServerFlags(args []string) (serverConfig, error) {
@@ -38,6 +38,7 @@ func parseServerFlags(args []string) (serverConfig, error) {
 	fs.StringVar(&cfg.host, "host", "127.0.0.1", "listen host")
 	fs.IntVar(&cfg.grpcPort, "port", 0, "gRPC listen port (0 picks a free port)")
 	fs.IntVar(&cfg.connectPort, "connect-port", 0, "Connect listen port (0 picks a free port)")
+	fs.IntVar(&cfg.restPort, "rest-port", 0, "REST (JSON over HTTP/2 or HTTP/1.1) listen port (0 picks a free port)")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
@@ -47,7 +48,7 @@ func parseServerFlags(args []string) (serverConfig, error) {
 	if cfg.cert == "" || cfg.key == "" {
 		return cfg, errors.New("server needs --cert and --key")
 	}
-	for _, port := range []int{cfg.grpcPort, cfg.connectPort} {
+	for _, port := range []int{cfg.grpcPort, cfg.connectPort, cfg.restPort} {
 		if port < 0 || port > 65535 {
 			return cfg, fmt.Errorf("invalid port %d", port)
 		}
@@ -56,11 +57,12 @@ func parseServerFlags(args []string) (serverConfig, error) {
 }
 
 // runServer serves Echo over gRPC (grpc-go) and over the Connect protocol
-// (connect-go on net/http), each on its own TLS listener, until stdin reaches
-// EOF or ctx is done. Connect is also served over HTTP/3, on the UDP port of
-// the same number. Once every listener is accepting it prints exactly one JSON
-// line, {"grpc":<port>,"connect":<port>,"connect_h3":<port>}, to stdout (which
-// is unbuffered when it is os.Stdout). No server logs per RPC.
+// (connect-go on net/http), and the JSON API over REST (net/http, HTTP/2 or
+// HTTP/1.1 by ALPN), each on its own TLS listener, until stdin reaches EOF or
+// ctx is done. Connect is also served over HTTP/3, on the UDP port of the same
+// number. Once every listener is accepting it prints exactly one JSON line,
+// {"grpc":<port>,"connect":<port>,"connect_h3":<port>,"rest":<port>}, to
+// stdout (which is unbuffered when it is os.Stdout). No server logs per RPC.
 func runServer(ctx context.Context, cfg serverConfig, stdin io.Reader, stdout io.Writer) error {
 	certificate, err := tls.LoadX509KeyPair(cfg.cert, cfg.key)
 	if err != nil {
@@ -76,20 +78,30 @@ func runServer(ctx context.Context, cfg serverConfig, stdin io.Reader, stdout io
 		_ = grpcLis.Close()
 		return err
 	}
+	restLis, err := lc.Listen(ctx, "tcp", net.JoinHostPort(cfg.host, strconv.Itoa(cfg.restPort)))
+	if err != nil {
+		_ = grpcLis.Close()
+		_ = connectLis.Close()
+		_ = connectUDP.Close()
+		return err
+	}
 	grpcSrv := newGRPCServer(certificate)
 	connectHandler := newConnectHandler()
-	connectSrv := newConnectServer(certificate, connectHandler)
+	connectSrv := newHTTPServer(certificate, connectHandler)
 	connectH3Srv := newConnectHTTP3Server(certificate, connectHandler)
+	restSrv := newHTTPServer(certificate, newRESTHandler())
 
-	serveErr := make(chan error, 3)
+	serveErr := make(chan error, 4)
 	go func() { serveErr <- grpcSrv.Serve(grpcLis) }()
 	go func() { serveErr <- connectSrv.ServeTLS(connectLis, "", "") }()
 	go func() { serveErr <- connectH3Srv.Serve(connectUDP) }()
+	go func() { serveErr <- restSrv.ServeTLS(restLis, "", "") }()
 	stop := func() {
 		grpcSrv.Stop()
 		_ = connectSrv.Close()
 		_ = connectH3Srv.Close()
 		_ = connectUDP.Close()
+		_ = restSrv.Close()
 	}
 
 	connectPort := connectLis.Addr().(*net.TCPAddr).Port
@@ -97,6 +109,7 @@ func runServer(ctx context.Context, cfg serverConfig, stdin io.Reader, stdout io
 		"grpc":       grpcLis.Addr().(*net.TCPAddr).Port,
 		"connect":    connectPort,
 		"connect_h3": connectPort,
+		"rest":       restLis.Addr().(*net.TCPAddr).Port,
 	})
 	if err != nil {
 		stop()
@@ -120,7 +133,7 @@ func runServer(ctx context.Context, cfg serverConfig, stdin io.Reader, stdout io
 		return err
 	}
 
-	// Both servers drain in-flight calls in parallel, and are closed outright
+	// The servers drain in-flight calls in parallel, and are closed outright
 	// once shutdownGrace has passed.
 	graceCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancel()
@@ -140,6 +153,11 @@ func runServer(ctx context.Context, cfg serverConfig, stdin io.Reader, stdout io
 	wg.Go(func() {
 		if connectSrv.Shutdown(graceCtx) != nil {
 			_ = connectSrv.Close()
+		}
+	})
+	wg.Go(func() {
+		if restSrv.Shutdown(graceCtx) != nil {
+			_ = restSrv.Close()
 		}
 	})
 	wg.Go(func() {

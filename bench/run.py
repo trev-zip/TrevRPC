@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs every load-benchmark client against every server over every native transport, plus each
-language's gRPC and Connect baselines and the browsers' lanes; see README.md.
+language's gRPC, Connect and REST baselines and the browsers' lanes; see README.md.
 
     run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...]
            [--browser NAME...]
@@ -132,9 +132,13 @@ VALIDATIONS = ("none", "standard", "cel")
 # them, as an application with client-side validation does, on top of the server's check. The
 # clients that do are tables.CLIENT_VALIDATION_CLIENTS.
 CLIENT_VALIDATIONS = ("off", "on")
-# The baselines' transports, each served on the port of the same name (see tables.py). They have
-# no datagram messages, so they skip the unreliable-* scenarios, and no paced, burst or live client.
+# The baselines' transports, each served on the port of tables.baseline_port. They have no
+# datagram messages, so they skip the unreliable-* scenarios, and no paced, burst or live client.
+# REST streams no requests, so its transports run tables.REST_SCENARIOS only.
 BASELINE_TRANSPORTS = tables.BASELINE_TRANSPORTS
+REST_TRANSPORTS = tables.REST_TRANSPORTS
+# The gRPC and Connect transports, which compress with zstd too.
+RPC_BASELINE_TRANSPORTS = ("grpc", "connect")
 # The baseline whose Connect server the browsers' fetch lanes call: the Go one, which also speaks
 # gRPC-Web, serves Connect over HTTP/3 and serves the JSON API.
 FETCH_BASELINE = "go"
@@ -180,7 +184,7 @@ PAYLOADS = ("repeat", "records", "structured")
 COMPRESSIONS = {
     "none": (*NATIVE_TRANSPORTS, *BASELINE_TRANSPORTS, *BROWSER_TRANSPORTS),
     "gzip": BASELINE_TRANSPORTS,
-    "zstd": BASELINE_TRANSPORTS,
+    "zstd": RPC_BASELINE_TRANSPORTS,
     "dictionary": (*NATIVE_TRANSPORTS, *TREVRPC_BROWSER_TRANSPORTS),
     "stream": (*NATIVE_TRANSPORTS, *TREVRPC_BROWSER_TRANSPORTS),
     "stream-zstd": NATIVE_TRANSPORTS,
@@ -762,6 +766,8 @@ def runs(compression: str, transport: str, scenario: str) -> bool:
         return False
     if scenario in FIRST_CALL_SCENARIOS and transport not in ("quic", *BASELINE_TRANSPORTS):
         return False
+    if transport in REST_TRANSPORTS and scenario not in tables.REST_SCENARIOS:
+        return False
     if scenario in VALIDATION_SCENARIOS and transport not in (
         *NATIVE_TRANSPORTS,
         *TREVRPC_BROWSER_TRANSPORTS,
@@ -1153,7 +1159,7 @@ def baseline_runs(
         for client in baselines
         if tables.HOME_SERVERS.get(client.name, client.name) == language
         for transport in BASELINE_TRANSPORTS
-        if transport in server.ports
+        if tables.baseline_port(transport) in server.ports
     ]
 
 
@@ -1268,7 +1274,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="trevrpc-bench",
         description="Runs every load-benchmark client against every server, plus each language's "
-        "gRPC and Connect baselines. Without --server, --client, or --baseline, the packaged "
+        "gRPC, Connect and REST baselines. Without --server, --client, or --baseline, the packaged "
         "runner uses the packaged ones.",
     )
     _ = parser.add_argument(
@@ -1283,8 +1289,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="append",
         default=[],
         metavar="LANGUAGE=CMD",
-        help="a language's gRPC and Connect baseline (see baseline/README.md): its clients run "
-        "against its own server, or for a language without one, as Python's, against the Go "
+        help="a language's gRPC, Connect and REST baseline (see baseline/README.md): its clients "
+        "run against its own server, or for a language without one, as Python's, against the Go "
         "baseline's",
     )
     _ = parser.add_argument(
@@ -1688,7 +1694,7 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
                     for client, server_name, command, transport in baseline_runs(
                         spec.name, server, baselines
                     ):
-                        address = f"127.0.0.1:{server.port(transport)}"
+                        address = f"127.0.0.1:{server.port(tables.baseline_port(transport))}"
                         runner.run_matrix(
                             client,
                             server_name,

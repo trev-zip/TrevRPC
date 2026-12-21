@@ -4,14 +4,13 @@ A table names its options, which become the defaults of the command line (explic
 win), and a filter over the cells those options span. Tables refer to the packaged servers and
 clients by name: `go` and `rust` run against their own server only, `python` and `swift`, which
 have no server, against the Go server, and each language's baseline clients and servers are named
-after the protocol and the language, as `grpc-go`, `connect-rust` or `grpc-python` (see
-`baseline_client`). Browsers are clients named after themselves, such as `chromium`, whose TrevRPC
-lanes run against every TrevRPC server and whose fetch lanes run against `connect-go`. The Erlang
-runtime, which the
-packaged runner leaves out, is `erlang` when named on the command line, as is its baseline, and
-the Android client,
-which runs on a device against a `--remote` server or on an emulator the runner boots, is
-`android`, with the Go server as its home server.
+after the protocol and the language, as `grpc-go`, `connect-rust`, `rest-h1-erlang` or
+`grpc-python` (see `baseline_client`). Browsers are clients named after themselves, such as
+`chromium`, whose TrevRPC lanes run against every TrevRPC server and whose fetch lanes run against
+`connect-go`. The Erlang runtime, which the packaged runner leaves out, is `erlang` when named on
+the command line, as is its baseline, and the Android client, which runs on a device against a
+`--remote` server or on an emulator the runner boots, is `android`, with the Go server as its home
+server.
 """
 
 from __future__ import annotations
@@ -19,16 +18,28 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-# The gRPC and Connect protocols of the baselines (see baseline/README.md).
-BASELINE_TRANSPORTS = ("grpc", "connect")
+# The REST transports of the baselines: JSON over HTTP/2 and over HTTP/1.1 (see
+# baseline/README.md#rest).
+REST_TRANSPORTS = ("rest", "rest-h1")
+# The protocols of the baselines: gRPC, Connect and REST (see baseline/README.md).
+BASELINE_TRANSPORTS = ("grpc", "connect", *REST_TRANSPORTS)
+# The scenarios the REST transports run: a REST service streams no requests.
+REST_SCENARIOS = ("unary", "server-stream", "first-call", "first-call-resumed")
 # Every baseline client, with the compression modes it has besides none. Erlang has no Connect
-# library, and connect-swift does not build on Linux, so neither has a Connect client.
+# library, and connect-swift does not build on Linux, so neither has a Connect client. REST
+# compresses with gzip only.
 BASELINE_CLIENTS: dict[str, tuple[str, ...]] = {
     "grpc-go": ("gzip", "zstd"),
     "connect-go": ("gzip", "zstd"),
+    "rest-go": ("gzip",),
+    "rest-h1-go": ("gzip",),
     "grpc-rust": ("gzip", "zstd"),
     "connect-rust": ("gzip", "zstd"),
+    "rest-rust": ("gzip",),
+    "rest-h1-rust": ("gzip",),
     "grpc-erlang": ("gzip",),
+    "rest-erlang": ("gzip",),
+    "rest-h1-erlang": ("gzip",),
     "grpc-python": ("gzip",),
     "connect-python": ("gzip", "zstd"),
     "grpc-swift": ("gzip",),
@@ -110,7 +121,8 @@ FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang")
 
 # The scenarios that open a new connection for every call (see README.md's First calls), and the
 # clients that run them: the TrevRPC clients that send 0-RTT early data, and the Go and Rust
-# baselines, whose TLS libraries send none, so that they do not run first-call-early (see run.runs).
+# baselines over all their transports, whose TLS libraries send none, so that they do not run
+# first-call-early (see run.runs).
 FIRST_CALL_SCENARIOS = ("first-call", "first-call-resumed", "first-call-early")
 FIRST_CALL_CLIENTS = (
     "go",
@@ -119,8 +131,12 @@ FIRST_CALL_CLIENTS = (
     "python",
     "grpc-go",
     "connect-go",
+    "rest-go",
+    "rest-h1-go",
     "grpc-rust",
     "connect-rust",
+    "rest-rust",
+    "rest-h1-rust",
 )
 
 
@@ -172,9 +188,15 @@ def baseline_client(transport: str, language: str) -> str:
 
 def baseline(name: str) -> tuple[str, str] | None:
     """The protocol and the language of a baseline client or server's name, or None for another
-    client."""
-    transport, _, language = name.partition("-")
+    client. Languages have no dash, and protocols may, as `rest-h1`."""
+    transport, _, language = name.rpartition("-")
     return (transport, language) if transport in BASELINE_TRANSPORTS and language else None
+
+
+def baseline_port(transport: str) -> str:
+    """The port of a baseline server's port line that a protocol's clients call: rest-h1's is
+    rest's, which serves HTTP/1.1 and HTTP/2 by ALPN."""
+    return "rest" if transport in REST_TRANSPORTS else transport
 
 
 def home_server(client: str) -> str:
@@ -212,7 +234,10 @@ def compression(cell: Cell) -> bool:
     if cell.size != 1024:
         return False
     if cell.scenario == "unary":
-        return cell.client in ("rust", "grpc-go") and cell.transport != "tcp"
+        # And gzip over REST, the only call REST compresses.
+        return (
+            cell.client in ("rust", "grpc-go", "rest-go", "rest-h1-go") and cell.transport != "tcp"
+        )
     return cell.client in ("rust", "grpc-go")
 
 

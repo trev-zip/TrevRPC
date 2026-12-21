@@ -516,7 +516,10 @@ type fakeResponses struct {
 	clock   *fakeClock
 	message string
 	left    int
+	closed  bool
 }
+
+func (s *fakeResponses) Close() { s.closed = true }
 
 func (s *fakeResponses) Recv() (*echopb.EchoResponse, error) {
 	if s.left == 0 {
@@ -563,5 +566,34 @@ func TestStreamingWorkersNoteWhenEachMessageMoved(t *testing.T) {
 				t.Errorf("msgs, moments, delivered = %d, %v, %d, want 3, %v, 3", msgs, moments.times, delivered.Load(), want)
 			}
 		})
+	}
+}
+
+// wrongEcho is an echo client whose server stream answers with messages of
+// the wrong size, so that the worker's check fails on the first response.
+type wrongEcho struct {
+	echoClient
+	responses *fakeResponses
+}
+
+func (c wrongEcho) ServerStream(context.Context, *echopb.EchoRequest) (responseStream, error) {
+	return c.responses, nil
+}
+
+// TestServerStreamClosesStreamsItStopsReading checks that a server-stream
+// call whose response fails its check closes the stream it stops reading,
+// which would otherwise hold its HTTP/2 stream, or its rest-h1 connection,
+// until the run ends.
+func TestServerStreamClosesStreamsItStopsReading(t *testing.T) {
+	clock := newFakeClock()
+	responses := &fakeResponses{clock: clock, message: "wrong", left: 3}
+	cfg := benchConfig{scenario: "server-stream", messages: 3}
+	w := newWorker(t.Context(), wrongEcho{responses: responses}, cfg, newBenchPayload("repeat", 8, 0))
+	var delivered atomic.Uint64
+	if _, err := w.do(t.Context(), &benchMoments{delivered: &delivered, now: clock.now}); err == nil {
+		t.Fatal("do succeeded on responses of the wrong size")
+	}
+	if !responses.closed || responses.left != 2 {
+		t.Errorf("closed, left = %t, %d, want true, 2", responses.closed, responses.left)
 	}
 }

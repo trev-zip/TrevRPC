@@ -1,6 +1,6 @@
 //! The Echo calls the scenario workers make, over tonic or over connect-rust, each on one HTTP/2
-//! connection with TLS that every worker shares, with the library's defaults except where
-//! `README.md` says otherwise.
+//! connection with TLS that every worker shares, or over REST (`rest.rs`), with the library's
+//! defaults except where `README.md` says otherwise.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +26,7 @@ use crate::BoxError;
 use crate::bench::{Config, Moments};
 use crate::payload::{Extent, Message, Payload, Record};
 use crate::proto::{connect, grpc};
+use crate::rest::{self, RestClient, RestResponses};
 use crate::server::every_message;
 use crate::sessions::SignalledTickets;
 use crate::wire::{CountingStream, WireCounter};
@@ -41,6 +42,8 @@ const STREAM_BUFFER: usize = 16;
 /// How many requests may wait at once for connect-rust's shared connection to take them, the
 /// bound its documentation suggests for one connection (`Http2Connection::shared`).
 const SHARED_BOUND: usize = 1024;
+/// The error of a REST client's request streams, which `Config::parse` keeps it from opening.
+const NO_REQUEST_STREAMS: &str = "REST has no request streams";
 
 type ConnectTransport = SharedHttp2Connection;
 type ConnectBody = <ConnectTransport as ClientTransport>::ResponseBody;
@@ -55,26 +58,48 @@ pub enum Client {
         pad: Option<AsciiMetadataValue>,
     },
     Connect(connect::EchoClient<ConnectTransport>),
+    /// reqwest's pool of connections: one HTTP/2 connection over `rest`, and up to one HTTP/1.1
+    /// connection per worker over `rest-h1`.
+    Rest(RestClient),
 }
 
-/// Connects over `config.transport` and returns the client and the connection's wire counter.
-/// Connecting is never part of a measurement, and a failure says it could not connect, which
-/// `run.py` runs a cell again on.
+/// Connects over `config.transport` and returns the client and the connection's wire counter,
+/// which counts nothing over REST (see `README.md`). Connecting is never part of a measurement,
+/// and a failure says it could not connect, which `run.py` runs a cell again on.
 pub async fn dial(config: &Config) -> Result<(Client, Arc<WireCounter>), BoxError> {
     let ca = std::fs::read(&config.ca)?;
     let counter = Arc::new(WireCounter::default());
     let client = dial_with(config, &ca, Arc::clone(&counter), None).await?;
+    if let Client::Rest(rest) = &client {
+        // One call establishes the connection the workers will share, or over rest-h1 the first
+        // of the pool's, whose others open during the warmup.
+        let empty = Message {
+            text: String::new(),
+            records: Vec::new(),
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, rest.unary(empty))
+            .await
+            .map_err(|err| could_not_connect(&config.addr, &err))?
+            .map_err(|err| could_not_connect(&config.addr, err.as_ref()))?;
+    }
     Ok((client, counter))
 }
 
-/// Connects over `config.transport`, with tonic's own TLS for gRPC, or with `tls` over our
-/// connector for either.
+/// A client of `config.transport`: with tonic's own TLS for gRPC, or with `tls` over our
+/// connector for either, connected; or over REST, with `tls`, not yet connected.
 async fn dial_with(
     config: &Config,
     ca: &[u8],
     counter: Arc<WireCounter>,
     tls: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<Client, BoxError> {
+    if rest::is_rest(&config.transport) {
+        let tls = match tls {
+            Some(tls) => Arc::unwrap_or_clone(tls),
+            None => tls_config(ca)?,
+        };
+        return Ok(Client::Rest(RestClient::new(config, tls)?));
+    }
     // gRPC metadata values must be printable ASCII, so the pad is made of 'x'.
     let pad = (config.metadata_size > 0).then(|| "x".repeat(config.metadata_size));
     if config.transport == "connect" {
@@ -91,10 +116,10 @@ async fn dial_with(
 /// Dials a new connection for every operation of the first-call scenarios, which measure what the
 /// first call on a connection costs (see "First calls" in `bench/README.md`).
 ///
-/// Both transports run over our TLS connector, whose session store the run controls: rustls'
-/// default store lives in the `ClientConfig`, which tonic builds itself and every clone of ours
-/// shares. The base configuration resumes nothing; an operation that resumes takes a copy with the
-/// worker's store.
+/// gRPC and Connect run over our TLS connector, and REST over reqwest with our rustls
+/// configuration, whose session store the run controls: rustls' default store lives in the
+/// `ClientConfig`, which tonic builds itself and every clone of ours shares. The base configuration
+/// resumes nothing; an operation that resumes takes a copy with the worker's store.
 pub struct Redialer {
     config: Config,
     ca: Vec<u8>,
@@ -372,6 +397,7 @@ impl Client {
                     index: view.index,
                 })
             }
+            Self::Rest(client) => client.unary(message).await,
         }
     }
 
@@ -390,6 +416,7 @@ impl Client {
                 let responses = client.server_stream(connect_echo(message, count)).await?;
                 Ok(Responses::Connect(responses))
             }
+            Self::Rest(client) => Ok(Responses::Rest(client.server_stream(message, count).await?)),
         }
     }
 
@@ -433,6 +460,7 @@ impl Client {
                 };
                 Ok((echo, sent))
             }
+            Self::Rest(_) => Err(NO_REQUEST_STREAMS.into()),
         }
     }
 
@@ -453,6 +481,7 @@ impl Client {
                 })
             }
             Self::Connect(client) => Ok(Bidi::Connect(Box::new(client.bidi().await?))),
+            Self::Rest(_) => Err(NO_REQUEST_STREAMS.into()),
         }
     }
 }
@@ -484,6 +513,7 @@ async fn feed<T>(
 pub enum Responses {
     Grpc(tonic::Streaming<grpc::EchoResponse>),
     Connect(ServerStream<ConnectBody, connect::EchoResponseView<'static>>),
+    Rest(RestResponses),
 }
 
 impl Responses {
@@ -501,6 +531,7 @@ impl Responses {
                     extent: Extent::new(response.message().len(), response.records().len()),
                     index: response.index(),
                 })),
+            Self::Rest(responses) => responses.next().await,
         }
     }
 }

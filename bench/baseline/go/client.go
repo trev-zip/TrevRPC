@@ -22,8 +22,9 @@ import (
 	"trev.zip/llc/trevrpc/bench/baseline/go/echopb/echopbconnect"
 )
 
-// echoClient is the Echo API the scenario workers drive, over grpc-go or
-// connect-go. Every call carries the bench-pad request metadata when
+// echoClient is the Echo API the scenario workers drive, over grpc-go,
+// connect-go or net/http's REST client (rest.go), which has no request
+// streams. Every call carries the bench-pad request metadata when
 // --metadata-size is set. Streams report their end with io.EOF, as grpc-go's
 // do.
 type echoClient interface {
@@ -33,8 +34,13 @@ type echoClient interface {
 	Bidi(ctx context.Context) (bidiStream, error)
 }
 
+// responseStream is a server stream's responses. Close releases the call
+// whether or not Recv reached its end, so that a worker that stops reading
+// early leaves neither its HTTP/2 stream nor, over rest-h1, its connection
+// taken until the run ends.
 type responseStream interface {
 	Recv() (*echopb.EchoResponse, error)
+	Close()
 }
 
 type requestStream interface {
@@ -63,6 +69,9 @@ type connection struct {
 func dial(ctx context.Context, cfg benchConfig, tlsConfig *tls.Config) (connection, error) {
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
+	if isREST(cfg.transport) {
+		return dialREST(ctx, cfg, tlsConfig)
+	}
 	if cfg.transport == "connect" {
 		return dialConnect(ctx, cfg.addr, tlsConfig, pad(cfg), connectClientOptions(cfg.compression))
 	}
@@ -72,6 +81,9 @@ func dial(ctx context.Context, cfg benchConfig, tlsConfig *tls.Config) (connecti
 // newConnection returns a client of cfg.transport that has not connected:
 // its first call connects, as an application's does.
 func newConnection(cfg benchConfig, tlsConfig *tls.Config) (connection, error) {
+	if isREST(cfg.transport) {
+		return newREST(cfg, tlsConfig), nil
+	}
 	if cfg.transport == "connect" {
 		return newConnect(cfg.addr, tlsConfig, pad(cfg), connectClientOptions(cfg.compression)), nil
 	}
@@ -79,7 +91,8 @@ func newConnection(cfg benchConfig, tlsConfig *tls.Config) (connection, error) {
 }
 
 // pad returns the bench-pad value of --metadata-size, or "" for none. gRPC
-// metadata values must be printable ASCII, so the pad is made of 'x'.
+// metadata values must be printable ASCII, so the pad is made of 'x'. Connect
+// and REST send it as a request header.
 func pad(cfg benchConfig) string {
 	return strings.Repeat("x", cfg.metadataSize)
 }
@@ -168,9 +181,26 @@ func (c grpcClient) Unary(ctx context.Context, req *echopb.EchoRequest) (*echopb
 	return c.client.Unary(c.outgoing(ctx), req, c.options...)
 }
 
+// ServerStream opens a ServerStream call under its own context, which Close
+// cancels: grpc-go frees a stream once Recv returns an error or io.EOF, or
+// once its context ends.
 func (c grpcClient) ServerStream(ctx context.Context, req *echopb.EchoRequest) (responseStream, error) {
-	return c.client.ServerStream(c.outgoing(ctx), req, c.options...)
+	ctx, cancel := context.WithCancel(c.outgoing(ctx))
+	stream, err := c.client.ServerStream(ctx, req, c.options...)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return grpcResponseStream{stream, cancel}, nil
 }
+
+type grpcResponseStream struct {
+	grpc.ServerStreamingClient[echopb.EchoResponse]
+
+	cancel context.CancelFunc
+}
+
+func (s grpcResponseStream) Close() { s.cancel() }
 
 func (c grpcClient) ClientStream(ctx context.Context) (requestStream, error) {
 	return c.client.ClientStream(c.outgoing(ctx), c.options...)
@@ -284,6 +314,9 @@ func (s connectResponseStream) Recv() (*echopb.EchoResponse, error) {
 	}
 	return nil, err
 }
+
+// Close closes the stream, which Recv has done already if it reached the end.
+func (s connectResponseStream) Close() { _ = s.stream.Close() }
 
 // connectRequestStream renames the generated stream's CloseAndReceive.
 type connectRequestStream struct {

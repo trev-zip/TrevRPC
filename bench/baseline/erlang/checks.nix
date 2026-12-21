@@ -1,4 +1,4 @@
-# The grpcbox baseline's checks, which the flake names trevrpc-bench-baseline-erlang-<name>.
+# The grpcbox and REST baselines' checks, which the flake names trevrpc-bench-baseline-erlang-<name>.
 {
   erlfmt,
   stdenv,

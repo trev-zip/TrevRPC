@@ -91,6 +91,57 @@ config_refuses_what_grpcbox_lacks_test() ->
     ?assertThrow({usage, _}, trevrpc_bench_baseline_bench:config(Flags#{"scenario" => "paced"})),
     ?assertThrow({usage, _}, trevrpc_bench_baseline_bench:config(Flags#{"payload" => "nope"})).
 
+config_refuses_what_rest_lacks_test() ->
+    Flags = #{"addr" => "127.0.0.1:1", "ca" => "ca.pem", "scenario" => "unary"},
+    lists:foreach(
+        fun(Transport) ->
+            Rest = Flags#{"transport" => Transport},
+            ?assertThrow(
+                {usage, _},
+                trevrpc_bench_baseline_bench:config(Rest#{"scenario" => "client-stream"})
+            ),
+            ?assertThrow(
+                {usage, _}, trevrpc_bench_baseline_bench:config(Rest#{"scenario" => "bidi"})
+            ),
+            ?assertThrow(
+                {usage, _}, trevrpc_bench_baseline_bench:config(Rest#{"compression" => "zstd"})
+            ),
+            ?assertThrow(
+                {usage, _},
+                trevrpc_bench_baseline_bench:config(Rest#{"scenario" => "first-call"})
+            ),
+            trevrpc_bench_baseline_bench:config(Rest#{"compression" => "gzip"}),
+            trevrpc_bench_baseline_bench:config(Rest#{"scenario" => "server-stream"})
+        end,
+        ["rest", "rest-h1"]
+    ).
+
+%% The JSON API's bodies, and what decoding refuses.
+json_round_trips_test() ->
+    {#{records := Records}, _} = trevrpc_bench_baseline_payload:request(
+        trevrpc_bench_baseline_payload:new(structured, 64, 0)
+    ),
+    ?assertEqual(
+        {ok, #{message => <<>>, count => 3, records => Records}},
+        trevrpc_bench_baseline_json:decode_request(
+            iolist_to_binary(
+                trevrpc_bench_baseline_json:encode_request(#{records => Records, count => 3})
+            )
+        )
+    ),
+    Line = iolist_to_binary(trevrpc_bench_baseline_json:encode_response(<<"m">>, 2, [])),
+    ?assertEqual($\n, binary:last(Line)),
+    ?assertEqual(
+        {ok, #{message => <<"m">>, index => 2, records => []}},
+        trevrpc_bench_baseline_json:decode_response(Line)
+    ),
+    ?assertMatch({error, _}, trevrpc_bench_baseline_json:decode_request(<<"[]">>)),
+    ?assertMatch({error, _}, trevrpc_bench_baseline_json:decode_request(<<"{\"message\":1}">>)),
+    ?assertMatch(
+        {error, _}, trevrpc_bench_baseline_json:decode_request(<<"{\"records\":[{\"ts\":1}]}">>)
+    ),
+    ?assertMatch({error, _}, trevrpc_bench_baseline_json:decode_response(<<"{">>)).
+
 smoke_test_() ->
     {setup, fun start/0, fun stop/1, fun(Server) ->
         lists:map(
@@ -131,9 +182,125 @@ smoke_test_() ->
                     )
                  || Scenario <- ["unary", "client-stream", "bidi"]
                 ] ++
-                [?_test(unconnected(Server))]
+                [
+                    ?_test(
+                        scenario(Server, Scenario, [
+                            "--transport", Transport, "--concurrency", Concurrency | Payload
+                        ])
+                    )
+                 || Transport <- ["rest", "rest-h1"],
+                    Scenario <- ["unary", "server-stream"],
+                    Concurrency <- ["1", "4"],
+                    Payload <- [[], ["--payload", "structured"]]
+                ] ++
+                [
+                    ?_test(
+                        scenario(Server, "unary", [
+                            "--transport",
+                            Transport,
+                            "--payload",
+                            "records",
+                            "--compression",
+                            "gzip",
+                            "--metadata-size",
+                            "64",
+                            "--slow-us",
+                            "1",
+                            "--timeline-ms",
+                            "100"
+                        ])
+                    )
+                 || Transport <- ["rest", "rest-h1"]
+                ] ++
+                [?_test(rest_gzip_shrinks_both_directions(Server, T)) || T <- ["rest", "rest-h1"]] ++
+                [?_test(unconnected(Server, T)) || T <- ["grpc", "rest"]]
         )
     end}.
+
+%% The REST transports' connections: rest runs every worker over one HTTP/2
+%% connection, and rest-h1 over one HTTP/1.1 connection per worker.
+rest_connections_test_() ->
+    {setup, fun start/0, fun stop/1, fun(Server) ->
+        [
+            client_timeout(?_test(rest_connections(Server, "rest", 'HTTP/2', 1))),
+            client_timeout(?_test(rest_connections(Server, "rest-h1", 'HTTP/1.1', 4)))
+        ]
+    end}.
+
+rest_connections(#{dir := Dir, ca := Ca}, Transport, Version, Connections) ->
+    Seen = ets:new(seen, [public, set]),
+    {ok, Ref} = trevrpc_bench_baseline_rest_server:start(
+        filename:join(Dir, "cert.pem"),
+        filename:join(Dir, "key.pem"),
+        {127, 0, 0, 1},
+        0,
+        #{
+            stream_handlers => [
+                cowboy_metrics_h, cowboy_decompress_h, cowboy_compress_h, cowboy_stream_h
+            ],
+            metrics_callback => fun
+                (#{pid := Pid, req := #{version := V}}) -> ets:insert(Seen, {{Pid, V}});
+                (_) -> ok
+            end
+        }
+    ),
+    try
+        Port = trevrpc_bench_baseline_rest_server:port(Ref),
+        {0, Output} = bench([
+            "--addr",
+            "127.0.0.1:" ++ integer_to_list(Port),
+            "--ca",
+            Ca,
+            "--transport",
+            Transport,
+            "--scenario",
+            "unary",
+            "--concurrency",
+            "4",
+            "--duration",
+            "0.3",
+            "--warmup",
+            "0.1"
+        ]),
+        ?assertMatch(#{<<"errors">> := 0}, json:decode(Output)),
+        Keys = [Key || {Key} <- ets:tab2list(Seen)],
+        ?assertEqual([Version], lists:usort([V || {_, V} <- Keys])),
+        ?assertEqual(Connections, length(lists:usort([Pid || {Pid, _} <- Keys])))
+    after
+        trevrpc_bench_baseline_rest_server:stop(Ref)
+    end.
+
+%% Unary calls of 1 KiB records messages with and without gzip. Compressing
+%% only the requests would leave more than 60% of the uncompressed bytes, so
+%% a smaller share shows that the server gzips its responses too.
+rest_gzip_shrinks_both_directions(#{rest := Addr, ca := Ca}, Transport) ->
+    Wire = fun(Compression) ->
+        {0, Output} = bench([
+            "--addr",
+            Addr,
+            "--ca",
+            Ca,
+            "--transport",
+            Transport,
+            "--scenario",
+            "unary",
+            "--size",
+            "1024",
+            "--payload",
+            "records",
+            "--compression",
+            Compression,
+            "--duration",
+            "0.3",
+            "--warmup",
+            "0.1"
+        ]),
+        #{<<"errors">> := 0, <<"wire_bytes_per_msg">> := Bytes} = json:decode(Output),
+        Bytes
+    end,
+    None = Wire("none"),
+    Gzip = Wire("gzip"),
+    ?assert(Gzip < 0.6 * None).
 
 %% Each test runs the bench client in a VM of its own, which on a loaded
 %% machine takes longer than eunit's 5 s default, so it gets longer than
@@ -141,12 +308,16 @@ smoke_test_() ->
 client_timeout(Test) ->
     {timeout, ?CLIENT_TIMEOUT_MS div 1000 + 30, Test}.
 
-%% Runs a scenario briefly and checks its JSON line.
-scenario(#{addr := Addr, ca := Ca}, Scenario, Extra) ->
+%% Runs a scenario briefly and checks its JSON line. `Extra` may name another
+%% --transport, which runs against the server's REST port, and another
+%% --concurrency than 2.
+scenario(#{ca := Ca} = Server, Scenario, Extra) ->
+    Transport = flag(Extra, "--transport", "grpc"),
+    Concurrency = list_to_integer(flag(Extra, "--concurrency", "2")),
     {0, Output} = bench(
         [
             "--addr",
-            Addr,
+            address(Server, Transport),
             "--ca",
             Ca,
             "--scenario",
@@ -166,14 +337,14 @@ scenario(#{addr := Addr, ca := Ca}, Scenario, Extra) ->
     Result = json:decode(Output),
     ?assertMatch(
         #{
-            <<"transport">> := <<"grpc">>,
             <<"errors">> := 0,
             <<"latency_us">> := #{<<"p50">> := _, <<"p99">> := _},
-            <<"size">> := 256,
-            <<"concurrency">> := 2
+            <<"size">> := 256
         },
         Result
     ),
+    ?assertEqual(list_to_binary(Transport), maps:get(<<"transport">>, Result)),
+    ?assertEqual(Concurrency, maps:get(<<"concurrency">>, Result)),
     ?assertEqual(list_to_binary(Scenario), maps:get(<<"scenario">>, Result)),
     ?assert(maps:get(<<"ops">>, Result) > 0),
     ?assert(maps:get(<<"msgs">>, Result) >= maps:get(<<"ops">>, Result)),
@@ -208,10 +379,26 @@ scenario(#{addr := Addr, ca := Ca}, Scenario, Extra) ->
             ?assertNot(maps:is_key(<<"timeline">>, Result))
     end.
 
-%% A client that cannot connect says so, as run.py retries it on.
-unconnected(#{ca := Ca}) ->
-    {Status, _} = bench(["--addr", "127.0.0.1:1", "--ca", Ca, "--scenario", "unary"]),
-    ?assertEqual(1, Status).
+%% The value of a flag in `Args`, or `Default`.
+flag(Args, Name, Default) ->
+    case lists:dropwhile(fun(Arg) -> Arg =/= Name end, Args) of
+        [Name, Value | _] -> Value;
+        _ -> Default
+    end.
+
+address(#{addr := Addr}, "grpc") -> Addr;
+address(#{rest := Addr}, _Rest) -> Addr.
+
+%% A client that cannot connect says so, as run.py retries it on, and fails
+%% at once rather than retrying until the bench's 10-second connect timeout.
+unconnected(#{ca := Ca}, Transport) ->
+    Start = erlang:monotonic_time(millisecond),
+    {Status, Output} = bench([
+        "--addr", "127.0.0.1:1", "--ca", Ca, "--transport", Transport, "--scenario", "unary"
+    ]),
+    ?assertEqual(1, Status),
+    ?assertEqual(<<>>, Output),
+    ?assert(erlang:monotonic_time(millisecond) - Start < 10000).
 
 %% Runs `bench Args` in a VM of its own with this one's code path, returning
 %% its exit status and stdout; its stderr is this VM's.
@@ -262,12 +449,23 @@ start() ->
     ok = file:write_file(
         CaFile, public_key:pem_encode([{'Certificate', Der, not_encrypted} || Der <- CaCerts])
     ),
-    {ok, Server} = trevrpc_bench_baseline_server:start(#{"cert" => CertFile, "key" => KeyFile}),
+    Flags = #{"cert" => CertFile, "key" => KeyFile},
+    {ok, Server} = trevrpc_bench_baseline_server:start(Flags),
     unlink(Server),
     Port = trevrpc_bench_baseline_server:port(Server),
-    #{server => Server, dir => Dir, ca => CaFile, addr => "127.0.0.1:" ++ integer_to_list(Port)}.
+    {ok, Rest} = trevrpc_bench_baseline_server:start_rest(Flags),
+    RestPort = trevrpc_bench_baseline_rest_server:port(Rest),
+    #{
+        server => Server,
+        rest_ref => Rest,
+        dir => Dir,
+        ca => CaFile,
+        addr => "127.0.0.1:" ++ integer_to_list(Port),
+        rest => "127.0.0.1:" ++ integer_to_list(RestPort)
+    }.
 
-stop(#{server := Server, dir := Dir}) ->
+stop(#{server := Server, rest_ref := Rest, dir := Dir}) ->
+    ok = trevrpc_bench_baseline_rest_server:stop(Rest),
     Monitor = monitor(process, Server),
     exit(Server, shutdown),
     receive

@@ -56,7 +56,7 @@ func parseBenchFlags(args []string) (benchConfig, error) {
 	fs.StringVar(&tcpAddr, "tcp-addr", "", "accepted and ignored; present for flag compatibility")
 	fs.StringVar(&cfg.ca, "ca", "", "CA certificate PEM file")
 	fs.StringVar(&cfg.serverName, "server-name", "localhost", "TLS server name")
-	fs.StringVar(&cfg.transport, "transport", "grpc", "grpc|connect")
+	fs.StringVar(&cfg.transport, "transport", "grpc", strings.Join(transports, "|"))
 	fs.StringVar(&cfg.scenario, "scenario", "", strings.Join(scenarios, "|"))
 	fs.IntVar(&cfg.size, "size", 64, "EchoRequest.message length in bytes")
 	fs.IntVar(&cfg.concurrency, "concurrency", 1, "number of workers")
@@ -65,7 +65,7 @@ func parseBenchFlags(args []string) (benchConfig, error) {
 	fs.IntVar(&cfg.messages, "messages", 100, "messages per streaming call")
 	fs.IntVar(&cfg.metadataSize, "metadata-size", 0, "bytes of the bench-pad request metadata entry sent with every call; 0 sends none")
 	fs.StringVar(&cfg.payload, "payload", "repeat", "what requests carry: repeat (x repeated in message), records (a new log-records message per request) or structured (new log records as EchoRequest.records)")
-	fs.StringVar(&cfg.compression, "compression", "none", "none, gzip or zstd")
+	fs.StringVar(&cfg.compression, "compression", "none", "none, gzip or zstd (none or gzip over REST)")
 	fs.IntVar(&cfg.slowUS, "slow-us", 0, "count the operations slower than this many microseconds as slow; 0 counts none")
 	fs.IntVar(&cfg.timelineMS, "timeline-ms", 0, "count the messages delivered in each interval of this many milliseconds of the window; 0 counts none")
 	if err := fs.Parse(args); err != nil {
@@ -99,12 +99,14 @@ func parseBenchFlags(args []string) (benchConfig, error) {
 		return cfg, fmt.Errorf("--compression must be one of %s", strings.Join(compressions, ", "))
 	case cfg.compression != "none" && !slices.Contains(compressedScenarios, cfg.scenario):
 		return cfg, fmt.Errorf("--compression %s does not run the %s scenario", cfg.compression, cfg.scenario)
+	case isREST(cfg.transport):
+		return cfg, checkRESTFlags(cfg)
 	}
 	return cfg, nil
 }
 
 var (
-	transports = []string{"grpc", "connect"}
+	transports = []string{"grpc", "connect", restTransport, restH1Transport}
 	scenarios  = []string{"unary", "server-stream", "client-stream", "bidi", "first-call", "first-call-resumed"}
 )
 

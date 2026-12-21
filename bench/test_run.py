@@ -749,6 +749,46 @@ class MatrixTest(unittest.TestCase):
             with self.subTest(client=client):
                 self.assertEqual([], scenarios(client, server, transport))
 
+    def test_rest_cells_run_unary_and_server_stream_with_gzip_at_most(self) -> None:
+        matrix = run.Matrix(
+            [*run.ECHO_SCENARIOS, *run.FIRST_CALL_SCENARIOS], [64], [0], [1], 0.2, 0, 10,
+            compressions=("none", "gzip", "zstd"), keep=tables.runs,
+        )  # fmt: skip
+
+        def cells(client: str, transport: str) -> list[tuple[str, str]]:
+            return [
+                (cell.scenario, cell.compression)
+                for cell in matrix.cells(client, client, transport, None)
+            ]
+
+        # A REST service streams no requests, compresses only with gzip, and as everywhere only
+        # unary calls; the Go and Rust baselines run the first calls without early data.
+        for client, transport in (("rest-go", "rest"), ("rest-h1-rust", "rest-h1")):
+            with self.subTest(client=client):
+                self.assertEqual(
+                    [("unary", "none"), ("unary", "gzip"), ("server-stream", "none"),
+                     ("first-call", "none"), ("first-call-resumed", "none")],
+                    cells(client, transport),
+                )  # fmt: skip
+        self.assertEqual(
+            [("unary", "none"), ("unary", "gzip"), ("server-stream", "none")],
+            cells("rest-erlang", "rest"),
+        )
+        # Python and Swift have no REST client yet.
+        self.assertEqual([], cells("rest-python", "rest"))
+
+    def test_rest_names_and_ports(self) -> None:
+        self.assertEqual(("rest-h1", "go"), tables.baseline("rest-h1-go"))
+        self.assertEqual(("rest", "erlang"), tables.baseline("rest-erlang"))
+        self.assertEqual(("grpc", "rust"), tables.baseline("grpc-rust"))
+        self.assertIsNone(tables.baseline("h1-go"))
+        self.assertEqual("rest-h1-go", tables.home_server("rest-h1-python"))
+        # Both REST transports call the one port that serves HTTP/2 and HTTP/1.1.
+        self.assertEqual(
+            ["grpc", "connect", "rest", "rest"],
+            [tables.baseline_port(transport) for transport in run.BASELINE_TRANSPORTS],
+        )
+
     def test_validation_cells_run_once_per_rule_set_on_trevrpc_only(self) -> None:
         matrix = run.Matrix(
             ["unary", "validation-unary"], [64], [0], [1], 0.2, 0, 10,
@@ -891,7 +931,10 @@ class TableTest(unittest.TestCase):
         for client in ("go", "rust")
         for server in ("go", "rust")
         for transport in ("quic", "tcp")
-    ] + [("grpc-go", "grpc-go", "grpc"), ("connect-go", "connect-go", "connect")]
+    ] + [
+        (tables.baseline_client(transport, "go"),) * 2 + (transport,)
+        for transport in run.BASELINE_TRANSPORTS
+    ]
     # And a browser's lanes: TrevRPC against each TrevRPC server, fetch against Connect.
     BROWSER_PAIRS = [
         ("chromium", server, transport)
@@ -920,23 +963,28 @@ class TableTest(unittest.TestCase):
     def test_tables_run_only_the_cells_their_wiki_table_reads(self) -> None:
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 12, ("rust", "quic"): 12, ("rust", "tcp"): 12,
-             ("grpc-go", "grpc"): 12, ("connect-go", "connect"): 12},
+             ("grpc-go", "grpc"): 12, ("connect-go", "connect"): 12,
+             ("rest-go", "rest"): 6, ("rest-h1-go", "rest-h1"): 6},
             self.cells("comparison"),
         )  # fmt: skip
-        # The TrevRPC lanes run five modes, stream-zstd among them, the baselines theirs.
+        # The TrevRPC lanes run five modes, stream-zstd among them, the baselines theirs, and
+        # REST unary calls with and without gzip.
         self.assertEqual(
             {("go", "quic"): 15, ("go", "tcp"): 5, ("rust", "quic"): 15, ("rust", "tcp"): 10,
-             ("grpc-go", "grpc"): 15, ("connect-go", "connect"): 9},
+             ("grpc-go", "grpc"): 15, ("connect-go", "connect"): 9,
+             ("rest-go", "rest"): 2, ("rest-h1-go", "rest-h1"): 2},
             self.cells("compression"),
         )  # fmt: skip
         self.assertEqual(
             {("rust", "quic"): 15, ("grpc-go", "grpc"): 9, ("connect-go", "connect"): 3},
             self.cells("link"),
         )
-        # Six cells per profile for Go over QUIC, five over TCP, four for gRPC.
+        # Six cells per profile for Go over QUIC, five over TCP, four for gRPC, two for REST.
         self.assertEqual(18, self.cells("lossy")[("go", "quic")])
         self.assertEqual(15, self.cells("lossy")[("go", "tcp")])
         self.assertEqual(12, self.cells("lossy")[("grpc-go", "grpc")])
+        self.assertEqual(6, self.cells("lossy")[("rest-go", "rest")])
+        self.assertEqual(6, self.cells("lossy")[("rest-h1-go", "rest-h1")])
         # The access networks run the same cells as the lossy links, over five profiles.
         lossy = self.cells("lossy")
         self.assertEqual(
@@ -946,10 +994,12 @@ class TableTest(unittest.TestCase):
             {("go", "quic"): 12, ("go", "tcp"): 3, ("rust", "quic"): 12, ("rust", "tcp"): 3},
             self.cells("datagrams"),
         )
-        # Poor coverage: three scenarios with one and four workers, on every lane.
+        # Poor coverage: three scenarios with one and four workers, on every lane, but REST has
+        # no client streams.
         self.assertEqual(
             {("go", "quic"): 6, ("go", "tcp"): 6, ("rust", "quic"): 6, ("rust", "tcp"): 6,
-             ("grpc-go", "grpc"): 6, ("connect-go", "connect"): 6},
+             ("grpc-go", "grpc"): 6, ("connect-go", "connect"): 6,
+             ("rest-go", "rest"): 4, ("rest-h1-go", "rest-h1"): 4},
             self.cells("coverage"),
         )  # fmt: skip
         # Browsers run in their own tables, with the native clients over QUIC and connect-go's
@@ -1006,24 +1056,26 @@ class TableTest(unittest.TestCase):
         # baselines, over two links.
         self.assertEqual(
             {("go", "quic"): 6, ("rust", "quic"): 6, ("grpc-go", "grpc"): 4,
-             ("connect-go", "connect"): 4},
+             ("connect-go", "connect"): 4, ("rest-go", "rest"): 4, ("rest-h1-go", "rest-h1"): 4},
             self.cells("first-call"),
         )  # fmt: skip
-        # Connection metadata runs with metadata, on TrevRPC only.
+        # Connection metadata runs with metadata, on TrevRPC only, and REST has no bidi.
         self.assertEqual(
             {("go", "quic"): 12, ("go", "tcp"): 12, ("rust", "quic"): 12, ("rust", "tcp"): 12,
-             ("grpc-go", "grpc"): 8, ("connect-go", "connect"): 8},
+             ("grpc-go", "grpc"): 8, ("connect-go", "connect"): 8,
+             ("rest-go", "rest"): 4, ("rest-h1-go", "rest-h1"): 4},
             self.cells("metadata"),
         )  # fmt: skip
 
     def test_tables_run_each_languages_baselines_where_they_compare_runtimes(self) -> None:
         # Each language's baselines, against their own server, or Python's and Swift's against
-        # Go's; Erlang and Swift have no Connect client.
+        # Go's; Erlang and Swift have no Connect client, and Python and Swift no REST one yet.
         peers = [
-            ("grpc-rust", "grpc-rust", "grpc"), ("connect-rust", "connect-rust", "connect"),
-            ("grpc-erlang", "grpc-erlang", "grpc"), ("connect-erlang", "connect-erlang", "connect"),
-            ("grpc-python", "grpc-go", "grpc"), ("connect-python", "connect-go", "connect"),
-            ("grpc-swift", "grpc-go", "grpc"), ("connect-swift", "connect-go", "connect"),
+            (tables.baseline_client(transport, language),
+             tables.baseline_client(transport, tables.HOME_SERVERS.get(language, language)),
+             transport)
+            for language in ("rust", "erlang", "python", "swift")
+            for transport in run.BASELINE_TRANSPORTS
         ]  # fmt: skip
 
         def cells(table: str) -> dict[str, int]:
@@ -1040,19 +1092,29 @@ class TableTest(unittest.TestCase):
 
         # The comparison and lossy tables run every one of them as they run Go's.
         grpc_go = self.cells("comparison")[("grpc-go", "grpc")]
+        rest_go = self.cells("comparison")[("rest-go", "rest")]
         self.assertEqual(
-            dict.fromkeys(
-                ["grpc-rust", "connect-rust", "grpc-erlang", "grpc-python", "connect-python",
-                 "grpc-swift"],
-                grpc_go,
-            ),
+            {
+                **dict.fromkeys(
+                    ["grpc-rust", "connect-rust", "grpc-erlang", "grpc-python", "connect-python",
+                     "grpc-swift"],
+                    grpc_go,
+                ),
+                **dict.fromkeys(
+                    ["rest-rust", "rest-h1-rust", "rest-erlang", "rest-h1-erlang"], rest_go
+                ),
+            },
             cells("comparison"),
         )  # fmt: skip
         self.assertEqual(self.cells("lossy")[("grpc-go", "grpc")], cells("lossy")["grpc-python"])
+        self.assertEqual(self.cells("lossy")[("rest-go", "rest")], cells("lossy")["rest-h1-erlang"])
         # The link table runs Rust's next to Go's, with the compression modes they have, and the
         # first-call table runs Rust's, whose TLS library, like Go's, resumes sessions.
         self.assertEqual({"grpc-rust": 9, "connect-rust": 3}, cells("link"))
-        self.assertEqual({"grpc-rust": 4, "connect-rust": 4}, cells("first-call"))
+        self.assertEqual(
+            {"grpc-rust": 4, "connect-rust": 4, "rest-rust": 4, "rest-h1-rust": 4},
+            cells("first-call"),
+        )
         # The other tables run Go's only.
         for table in ("compression", "access", "coverage", "metadata", "browser"):
             with self.subTest(table=table):
@@ -1071,11 +1133,13 @@ class TableTest(unittest.TestCase):
                 )
             ]
 
+        # Both REST transports call the rest port. The clients without a REST transport refuse
+        # its cells (see tables.refused).
         self.assertEqual(
-            [("grpc-go", "grpc-go", "grpc"), ("connect-go", "connect-go", "connect"),
-             ("grpc-python", "grpc-go", "grpc"), ("connect-python", "connect-go", "connect"),
-             ("grpc-swift", "grpc-go", "grpc"), ("connect-swift", "connect-go", "connect")],
-            runs("go", {"grpc": 1, "connect": 2, "connect_h3": 2}),
+            [(f"{transport}-{client}", f"{transport}-go", transport)
+             for client in ("go", "python", "swift")
+             for transport in ("grpc", "connect", "rest", "rest-h1")],
+            runs("go", {"grpc": 1, "connect": 2, "connect_h3": 2, "rest": 3}),
         )  # fmt: skip
         self.assertEqual(
             [("grpc-rust", "grpc-rust", "grpc"), ("connect-rust", "connect-rust", "connect")],
@@ -1083,6 +1147,11 @@ class TableTest(unittest.TestCase):
         )
         # A server runs only the protocols it reports.
         self.assertEqual([("grpc-erlang", "grpc-erlang", "grpc")], runs("erlang", {"grpc": 1}))
+        self.assertEqual(
+            [("grpc-erlang", "grpc-erlang", "grpc"), ("rest-erlang", "rest-erlang", "rest"),
+             ("rest-h1-erlang", "rest-h1-erlang", "rest-h1")],
+            runs("erlang", {"grpc": 1, "rest": 2}),
+        )  # fmt: skip
 
     def test_a_baseline_without_a_server_needs_its_home_baseline(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

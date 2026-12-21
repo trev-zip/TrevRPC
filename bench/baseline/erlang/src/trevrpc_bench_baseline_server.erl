@@ -1,29 +1,37 @@
 -module(trevrpc_bench_baseline_server).
 -moduledoc """
 The `server` subcommand: `trevrpc.interop.v1.Echo` over gRPC with grpcbox,
-over HTTP/2 with TLS. It prints `{"grpc":<port>}` once it accepts, and runs
-until its stdin reaches EOF.
+over HTTP/2 with TLS, and the REST transports' JSON API with cowboy, over
+HTTP/2 or HTTP/1.1 with TLS, each on a port of its own. It prints
+`{"grpc":<port>,"rest":<port>}` once both accept, and runs until its stdin
+reaches EOF.
 
-The server is grpcbox's, with its defaults, started as
+The gRPC server is grpcbox's, with its defaults, started as
 `grpcbox:start_server/1` starts one (`grpcbox_services_sup`'s children),
 except for the acceptor pool's TLS options: see
-`m:trevrpc_bench_baseline_tls_pool`.
+`m:trevrpc_bench_baseline_tls_pool`. The REST server is
+`m:trevrpc_bench_baseline_rest_server`.
 """.
 
 -behaviour(supervisor).
 
--export([run/1, flags/0, start/1, port/1, init/1]).
+-export([run/1, flags/0, start/1, start_rest/1, port/1, init/1]).
 
 -doc "The flags `server` takes, without their `--`.".
 -spec flags() -> [string()].
 flags() ->
-    ["cert", "key", "host", "port"].
+    ["cert", "key", "host", "port", "rest-port"].
 
 -doc "Serves until stdin reaches EOF.".
 -spec run(#{string() => string()}) -> 0.
 run(Flags) ->
     {ok, Server} = start(Flags),
-    io:format("~s~n", [json:encode(#{grpc => port(Server)})]),
+    {ok, Rest} = start_rest(Flags),
+    io:format("~s~n", [
+        json:encode(#{
+            grpc => port(Server), rest => trevrpc_bench_baseline_rest_server:port(Rest)
+        })
+    ]),
     wait_for_eof(),
     0.
 
@@ -42,14 +50,8 @@ Starts grpcbox and a server with `--cert` and `--key` on `--host`
 start(Flags) ->
     Cert = required(Flags, "cert"),
     Key = required(Flags, "key"),
-    {ok, Host} = inet:parse_address(maps:get("host", Flags, "127.0.0.1")),
-    Port =
-        try list_to_integer(maps:get("port", Flags, "0")) of
-            P when P >= 0, P =< 65535 -> P;
-            _ -> throw({usage, "--port must be between 0 and 65535"})
-        catch
-            error:badarg -> throw({usage, "--port must be a number"})
-        end,
+    Host = host(Flags),
+    Port = port_flag(Flags, "port"),
     {ok, _} = application:ensure_all_started([ssl, grpcbox]),
     ListenOpts = #{ip => Host, port => Port},
     GrpcOpts = #{
@@ -62,6 +64,30 @@ start(Flags) ->
         {alpn_preferred_protocols, [<<"h2">>]}
     ],
     supervisor:start_link(?MODULE, {ListenOpts, GrpcOpts, SslOpts}).
+
+-doc """
+Starts the REST server with `--cert` and `--key` on `--host` (127.0.0.1)
+and `--rest-port` (0, a free one), returning its listener's reference.
+""".
+-spec start_rest(#{string() => string()}) -> {ok, ranch:ref()} | {error, term()}.
+start_rest(Flags) ->
+    trevrpc_bench_baseline_rest_server:start(
+        required(Flags, "cert"), required(Flags, "key"), host(Flags), port_flag(Flags, "rest-port")
+    ).
+
+host(Flags) ->
+    case inet:parse_address(maps:get("host", Flags, "127.0.0.1")) of
+        {ok, Host} -> Host;
+        {error, _} -> throw({usage, "--host must be an IP address"})
+    end.
+
+port_flag(Flags, Name) ->
+    try list_to_integer(maps:get(Name, Flags, "0")) of
+        P when P >= 0, P =< 65535 -> P;
+        _ -> throw({usage, "--" ++ Name ++ " must be between 0 and 65535"})
+    catch
+        error:badarg -> throw({usage, "--" ++ Name ++ " must be a number"})
+    end.
 
 required(Flags, Name) ->
     case Flags of

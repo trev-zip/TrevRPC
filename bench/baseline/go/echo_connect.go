@@ -32,10 +32,11 @@ func newConnectHandler() http.Handler {
 	return allowCrossOrigin(mux)
 }
 
-// newConnectServer returns a net/http server for handler with net/http's
-// defaults. Served with TLS, it negotiates HTTP/2 with ALPN, which Connect
-// needs for bidirectional streams.
-func newConnectServer(certificate tls.Certificate, handler http.Handler) *http.Server {
+// newHTTPServer returns a net/http server for handler with net/http's
+// defaults. Served with TLS, it negotiates HTTP/2 or HTTP/1.1 with ALPN:
+// Connect needs HTTP/2 for bidirectional streams, and the REST server serves
+// whichever the client asks for.
+func newHTTPServer(certificate tls.Certificate, handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:   handler,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}},

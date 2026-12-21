@@ -1,11 +1,13 @@
 -module(trevrpc_bench_baseline).
 -moduledoc """
-The grpcbox baseline of TrevRPC's load benchmarks; see README.md.
+The grpcbox and REST baselines of TrevRPC's load benchmarks; see README.md.
 
 ```text
 trevrpc-bench-baseline-erlang server --cert <pem> --key <pem> [--host 127.0.0.1] [--port 0]
+                                     [--rest-port 0]
 trevrpc-bench-baseline-erlang bench  --addr <host:port> --ca <pem> [--server-name localhost]
-                                     [--transport grpc] --scenario <name> [--size N]
+                                     [--transport grpc|rest|rest-h1] --scenario <name>
+                                     [--size N]
                                      [--concurrency N] [--duration S] [--warmup S]
                                      [--messages N] [--metadata-size N]
                                      [--payload repeat|records|structured]
@@ -14,9 +16,10 @@ trevrpc-bench-baseline-erlang bench  --addr <host:port> --ca <pem> [--server-nam
 ```
 
 The `server` subcommand serves `trevrpc.interop.v1.Echo` over gRPC with
-grpcbox (see `m:trevrpc_bench_baseline_server`), and the `bench`
-subcommand is the load client of bench/baseline/README.md, on a grpcbox
-channel (see `m:trevrpc_bench_baseline_bench`).
+grpcbox, and the REST transports' JSON API with cowboy (see
+`m:trevrpc_bench_baseline_server`), and the `bench` subcommand is the load
+client of bench/baseline/README.md, on a grpcbox channel or gun
+connections (see `m:trevrpc_bench_baseline_bench`).
 """.
 
 -export([main/0, flags/2]).
