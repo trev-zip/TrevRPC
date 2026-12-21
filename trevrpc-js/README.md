@@ -64,7 +64,7 @@ npm test           # the tests alone, which read what npm run build generates
 npm run interop -- --browser chromium --url ... --cert-hash ...
 ```
 
-`nix build .#trevrpc-js` runs the same checks and installs the library, `protoc-gen-trevrpc-js`, and the wrapped `trevrpc-interop-browser` with matching Playwright browsers. The pinned `playwright` version must equal nixpkgs' `playwright-driver`; `nix run .#sync-playwright` updates it.
+`nix build .#trevrpc-js` runs the same checks and installs the library, `protoc-gen-trevrpc-js`, and the wrapped `trevrpc-interop-browser` with matching Playwright browsers. The pinned `playwright` version must equal nixpkgs' `playwright-driver`; `nix run .#sync-playwright` updates it. The adapters in `effect/` and `protovalidate/` link this package as `file:..`, so their locks copy its dependencies; after changing them in `package.json`, `nix run .#sync-js-adapter-locks` updates those copies (`sync-playwright` runs it too).
 
 Tests (`node --test`) cover the wire format against `testdata/wire-golden-vectors.txt` (frame bytes, and the frame reader against the shared byte streams), framing, the WebSocket fallback against a QMux server session, the `trevrpc.method` option, and the client — deadlines, cancellation, stream termination and reconnection — against in-memory fake servers, including a fake Echo server that runs all interop scenarios.
 

@@ -12,7 +12,8 @@
     "^nix run \\.#update-kotlin-deps$",
     "^nix run \\.#update-swift-deps( -- --update)?$",
     "^nix run \\.#sync-erlang-deps( -- [a-z]\\w*@\\d+(\\.\\d+)*[0-9A-Za-z.+-]*)?$",
-    "^nix run \\.#sync-playwright$"
+    "^nix run \\.#sync-playwright$",
+    "^nix run \\.#sync-js-adapter-locks$"
   ],
   "allowedUnsafeExecutions": ["gradleWrapper"],
   // Renovate sanitizes child environments, so configure this through its
@@ -89,8 +90,7 @@
         "bench/baseline/go/echopb/echopbconnect/*.connect.go",
         "trevrpc-js/package.json",
         "trevrpc-js/package-lock.json",
-        "trevrpc-js/effect/package-lock.json",
-        "trevrpc-js/protovalidate/package-lock.json",
+        "trevrpc-js/*/package-lock.json",
         "trevrpc-erlang/rebar.config",
         "trevrpc-erlang/rebar.lock",
         "trevrpc-erlang/interop/rebar.lock",
@@ -196,8 +196,7 @@
         "fileFilters": [
           "trevrpc-js/package.json",
           "trevrpc-js/package-lock.json",
-          "trevrpc-js/effect/package-lock.json",
-          "trevrpc-js/protovalidate/package-lock.json"
+          "trevrpc-js/*/package-lock.json"
         ],
         "executionMode": "branch"
       }
@@ -328,6 +327,20 @@
       "matchManagers": ["npm"],
       "rangeStrategy": "bump",
       "postUpdateOptions": ["npmInstallTwice"]
+    },
+
+    // the adapters next to trevrpc-js link it as "file:..", and their locks copy its dependencies,
+    // so sync them after an update of trevrpc-js/package.json. Lock file maintenance runs this
+    // through sync-playwright (see lockFileMaintenance)
+    {
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["!lockFileMaintenance"],
+      "matchFileNames": ["trevrpc-js/package.json"],
+      "postUpgradeTasks": {
+        "commands": ["nix run .#sync-js-adapter-locks"],
+        "fileFilters": ["trevrpc-js/*/package-lock.json"],
+        "executionMode": "branch"
+      }
     },
 
     // group quic-go across every go module that requires it: the trevrpc-go

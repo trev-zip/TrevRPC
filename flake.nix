@@ -378,12 +378,23 @@
                 --save-dev \
                 --save-exact \
                 "playwright@${pkgs.playwright-driver.version}"
+              ${self.apps.${system}.sync-js-adapter-locks.program}
+            '';
+          };
 
-              # these depend on trevrpc-js through "file:..", so their locks copy its
-              # dependencies, playwright among them, into their ".." entry
-              for package in effect protovalidate; do
+          # The adapters next to trevrpc-js, like effect/, depend on it through "file:..", so their
+          # locks copy its dependencies into their ".." entry. Renovate runs this after any change
+          # to trevrpc-js/package.json, which would otherwise leave that copy behind.
+          sync-js-adapter-locks = {
+            packages = [
+              pkgs.nodejs_26
+              pkgs.jq
+            ];
+            script = ''
+              for manifest in trevrpc-js/*/package.json; do
+                jq -e '(.dependencies + .devDependencies)["@trevrpc/trevrpc-js"] == "file:.."' "$manifest" >/dev/null || continue
                 npm install \
-                  --prefix "trevrpc-js/$package" \
+                  --prefix "$(dirname "$manifest")" \
                   --package-lock-only \
                   --ignore-scripts \
                   --no-audit \
