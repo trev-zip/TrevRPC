@@ -133,6 +133,48 @@ func TestStreamBadVectorsAreRejected(t *testing.T) {
 	}
 }
 
+// TestStreamChunksWithEmptyBlocksDecode checks that a chunk is any whole
+// blocks, including ones that hold no data: a sender may flush without any.
+func TestStreamChunksWithEmptyBlocksDecode(t *testing.T) {
+	// raw is a Raw_Block, and rle an RLE_Block of size zeros.
+	raw := func(data string, last byte) []byte {
+		return append([]byte{byte(len(data)<<3) | last, 0, 0}, data...)
+	}
+	rle := func(size byte) []byte { return []byte{size<<3 | 1<<1, 0, 0, 0} }
+	header := []byte{0x00, 0x30} // a 64 KiB window and no Dictionary_ID
+	chunk := func(size byte, blocks ...[]byte) []byte {
+		return append([]byte{size}, bytes.Join(blocks, nil)...)
+	}
+	hello, world, empty := raw("hello", 0), raw("world", 0), raw("", 0)
+	start := chunk(5, header, hello)
+	for name, test := range map[string]struct {
+		payloads [][]byte
+		want     []string
+	}{
+		"leading":           {[][]byte{chunk(5, header, empty, hello), chunk(5, world)}, []string{"hello", "world"}},
+		"between":           {[][]byte{chunk(10, header, hello, empty, rle(0), world)}, []string{"helloworld"}},
+		"trailing":          {[][]byte{chunk(5, header, hello, empty), chunk(5, world)}, []string{"hello", "world"}},
+		"several trailing":  {[][]byte{chunk(5, header, hello, empty, rle(0), empty), chunk(5, world)}, []string{"hello", "world"}},
+		"alone":             {[][]byte{start, chunk(0, empty), chunk(5, world)}, []string{"hello", "", "world"}},
+		"header alone":      {[][]byte{chunk(0, header), chunk(5, world)}, []string{"", "world"}},
+		"header and empty":  {[][]byte{chunk(0, header, empty), chunk(0, empty), chunk(5, world)}, []string{"", "", "world"}},
+		"last":              {[][]byte{chunk(5, header, hello, empty, raw("", 1)), start}, []string{"hello", "hello"}},
+		"only last":         {[][]byte{start, chunk(0, raw("", 1)), start}, []string{"hello", "", "hello"}},
+		"header, then last": {[][]byte{chunk(0, header), chunk(0, raw("", 1)), start}, []string{"", "", "hello"}},
+	} {
+		got, err := decodeSequence(t, nil, test.payloads)
+		if err != nil {
+			t.Errorf("%s: %v after %q", name, err, got)
+			continue
+		}
+		for i, want := range test.want {
+			if string(got[i]) != want {
+				t.Errorf("%s: message %d = %q, want %q", name, i, got[i], want)
+			}
+		}
+	}
+}
+
 // streamShape is what an encoder's parameters fix in a stream payload,
 // whichever libzstd version writes its blocks: the message size, whether the
 // chunk is empty, the frame header when the chunk starts a frame, and what the
@@ -151,9 +193,10 @@ func shapeOf(t testing.TB, payload []byte, atFrameStart bool) streamShape {
 	if err != nil {
 		t.Fatalf("%x: %v", payload, err)
 	}
+	info.dataEnd = 0 // depends on the blocks
 	shape := streamShape{size: size, empty: len(chunk) == 0, chunk: info}
 	if info.StartsFrame {
-		shape.header = fmt.Sprintf("%x", chunk[:2+[4]int{0, 1, 2, 4}[chunk[0]&0x03]])
+		shape.header = fmt.Sprintf("%x", chunk[:streamHeaderLen(chunk)])
 	}
 	return shape
 }

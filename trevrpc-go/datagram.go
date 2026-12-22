@@ -11,6 +11,8 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
 	"google.golang.org/protobuf/reflect/protoreflect"
+
+	"trev.zip/llc/trevrpc/trevrpc-go/internal/zstd"
 )
 
 // This file is the datagram half of the runtime (see "Datagram Messages" in
@@ -737,8 +739,7 @@ func newDatagramSink(maxMessage int) *datagramSink {
 // is dropped when the direction has ended, the queue is full, or the message is
 // larger than a frame may be.
 func (s *datagramSink) pushLocked(message []byte, arrived arrival) bool {
-	if s.closed || s.datagrams == datagramSinkMessages || len(message) > s.maxMessage ||
-		(s.datagrams > 0 && s.bytes+len(message) > datagramSinkBytes) {
+	if s.closed || !s.fits(s.datagrams, s.bytes, len(message)) {
 		return false
 	}
 	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message, arrival: arrived}
@@ -746,6 +747,13 @@ func (s *datagramSink) pushLocked(message []byte, arrived arrival) bool {
 	s.datagrams++
 	s.bytes += len(message)
 	return true
+}
+
+// fits reports whether a datagram message of size bytes may join a queue that
+// holds datagrams of them with bytes in all.
+func (s *datagramSink) fits(datagrams, bytes, size int) bool {
+	return size <= s.maxMessage && datagrams < datagramSinkMessages &&
+		(datagrams == 0 || bytes+size <= datagramSinkBytes)
 }
 
 // pushStream queues the message of a message stream that was read to its end,
@@ -798,39 +806,23 @@ func (s *datagramSink) failed() error {
 // the end of the direction: when the stream ends meanwhile, either all of its
 // messages are queued before the end or none.
 //
-// Compressed messages are decompressed first, outside the lock, and one that
-// is rejected drops the whole datagram. Every datagram counts as arrived.
+// Every datagram counts as arrived.
 func (s *datagramSink) pushFrames(frames []byte, at int64) {
 	compressed := false
 	walkDatagramFrames(frames, func(typ frameType, _ []byte, _ int) {
 		compressed = compressed || typ == frameTypeZstdMessage
 	})
-	var messages []sinkEntry
-	ok := true
+	var messages []datagramMessage
 	if compressed {
-		walkDatagramFrames(frames, func(typ frameType, payload []byte, size int) {
-			if !ok {
-				return
-			}
-			if typ == frameTypeZstdMessage {
-				var err error
-				if payload, err = inflateMessage(s.inflate, payload, s.maxMessage); err != nil {
-					ok = false
-					return
-				}
-			}
-			messages = append(messages, sinkEntry{message: payload, arrival: datagramArrival(at, size)})
-		})
+		messages = s.inflateFrames(frames, at)
 	}
 	queued := false
 	s.mu.Lock()
-	switch {
-	case !ok:
-	case compressed:
+	if compressed {
 		for _, message := range messages {
 			queued = s.pushLocked(message.message, message.arrival) || queued
 		}
-	default:
+	} else {
 		walkDatagramFrames(frames, func(_ frameType, message []byte, size int) {
 			queued = s.pushLocked(message, datagramArrival(at, size)) || queued
 		})
@@ -843,6 +835,82 @@ func (s *datagramSink) pushFrames(frames []byte, at int64) {
 	if reached != nil {
 		close(reached)
 	}
+}
+
+// datagramMessage is a message of a datagram that may be compressed: until it
+// is decompressed with dict, which is nil for one that is not compressed, the
+// entry holds its payload.
+type datagramMessage struct {
+	sinkEntry
+	dict   *zstd.Dict
+	header zstd.Header
+}
+
+// size is the size of the message, which a compressed one declares.
+func (m *datagramMessage) size() int {
+	if m.dict != nil {
+		return int(m.header.ContentSize)
+	}
+	return len(m.message)
+}
+
+// inflateFrames returns the messages of the frames of a datagram that holds
+// compressed ones, decompressed, for pushFrames, which calls it without the
+// lock. One that is rejected drops the whole datagram: inflateFrames then
+// returns none.
+//
+// Only the messages that the queue has room for, by the sizes they declare, are
+// decompressed and returned, so a datagram takes no more memory than the queue
+// may hold. The queue would drop the others, so of those only the header is
+// checked.
+func (s *datagramSink) inflateFrames(frames []byte, at int64) []datagramMessage {
+	var messages []datagramMessage
+	var err error
+	walkDatagramFrames(frames, func(typ frameType, payload []byte, size int) {
+		if err != nil {
+			return
+		}
+		message := datagramMessage{sinkEntry: sinkEntry{message: payload, arrival: datagramArrival(at, size)}}
+		if typ == frameTypeZstdMessage {
+			message.header, message.dict, err = checkCompressed(s.inflate, payload, s.maxMessage)
+		}
+		messages = append(messages, message)
+	})
+	if err != nil {
+		return nil
+	}
+	messages = s.fitting(messages)
+	for i := range messages {
+		message := &messages[i]
+		if message.dict == nil {
+			continue
+		}
+		if message.message, err = decompressChecked(message.dict, message.message, message.header); err != nil {
+			return nil
+		}
+	}
+	return messages
+}
+
+// fitting returns the messages the queue has room for now, reusing messages.
+// They still fit when they are pushed, unless the direction ends: the datagrams
+// of a call are pushed one at a time, and otherwise the queue only drains.
+func (s *datagramSink) fitting(messages []datagramMessage) []datagramMessage {
+	s.mu.Lock()
+	closed, datagrams, bytes := s.closed, s.datagrams, s.bytes
+	s.mu.Unlock()
+	if closed {
+		return nil
+	}
+	kept := messages[:0]
+	for _, message := range messages {
+		if size := message.size(); s.fits(datagrams, bytes, size) {
+			datagrams++
+			bytes += size
+			kept = append(kept, message)
+		}
+	}
+	return kept
 }
 
 // discard counts n datagrams of the call that deliver nothing.

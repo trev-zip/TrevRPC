@@ -26,6 +26,10 @@ const (
 	defaultStreamSendBuffer = 64 << 10
 	defaultCloseTimeout     = time.Second
 	defaultSendRecordSize   = 64 << 10
+	// drainTimeout is how long a closing session may take to send what it still
+	// can, beyond its CloseTimeout, before it gives up on a peer that does not
+	// read. The Rust runtime uses the same value.
+	drainTimeout = 10 * time.Second
 	// streamQuantum is how much one stream may send before the others get a
 	// turn.
 	streamQuantum = 16 << 10
@@ -53,7 +57,9 @@ type Config struct {
 	// accepts.
 	MaxSendRecordSize int
 	// CloseTimeout bounds how long a closing session waits for the peer to end
-	// the connection. It defaults to one second.
+	// the connection, once it has sent what it still can. Sending that may
+	// take 10 seconds more, after which the session gives up on a peer that
+	// does not read. It defaults to one second.
 	CloseTimeout time.Duration
 }
 
@@ -96,8 +102,14 @@ type incomingStreams struct {
 	// rose since the last MAX_STREAMS.
 	max     uint64
 	sendMax bool
-	accept  []*Stream
-	notify  notifier
+	// ended and framed count the released streams that max does not count yet
+	// (see releaseStreamLocked). The last frames of those in ended may still
+	// be in the control queue; those of the ones in framed are in the last
+	// record built, at the latest.
+	ended  uint64
+	framed uint64
+	accept []*Stream
+	notify notifier
 }
 
 // Session is a QMux connection carrying streams and datagrams.
@@ -130,6 +142,8 @@ type Session struct {
 	closeErr   error
 	mode       closeMode
 	closeFrame []byte
+	// giveUp closes the connection of a session that takes too long to close.
+	giveUp *time.Timer
 
 	streams  map[uint64]*Stream
 	outgoing [2]outgoingStreams
@@ -282,6 +296,8 @@ func (s *Session) accept(ctx context.Context, dir int) (*Stream, error) {
 			stream := in.accept[0]
 			in.accept[0] = nil
 			in.accept = in.accept[1:]
+			stream.accepted = true
+			s.releaseStreamLocked(stream)
 			s.mu.Unlock()
 			return stream, nil
 		}
@@ -466,7 +482,8 @@ func (s *Session) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 // closeWith ends the session with err unless it has already ended. frame
-// encodes the CONNECTION_CLOSE to send in modeClose.
+// encodes the CONNECTION_CLOSE to send in modeClose. The writer ends the
+// connection, unless a peer that does not read keeps it from doing so in time.
 func (s *Session) closeWith(err error, frame func([]byte) []byte, mode closeMode) {
 	s.mu.Lock()
 	if s.closeErr != nil {
@@ -482,6 +499,9 @@ func (s *Session) closeWith(err error, frame func([]byte) []byte, mode closeMode
 	for dir := range s.incoming {
 		s.incoming[dir].notify.notify()
 		s.outgoing[dir].notify.notify()
+	}
+	if mode != modeAbort {
+		s.giveUp = time.AfterFunc(s.closeWait+drainTimeout, func() { _ = s.conn.Close() })
 	}
 	s.datagramNotify.notify()
 	s.datagramsOut = nil
@@ -856,15 +876,52 @@ func (s *Session) consumedLocked(n uint64) {
 	}
 }
 
-// streamCompletedLocked forgets a stream whose both directions have ended,
-// granting the peer a new stream when it opened it.
+// streamCompletedLocked forgets a stream whose both directions have ended.
 func (s *Session) streamCompletedLocked(stream *Stream) {
 	delete(s.streams, stream.id)
-	if !s.isLocal(stream.id) {
-		in := &s.incoming[streamDir(stream.id)]
-		in.max++
-		in.sendMax = true
-		s.wakeWriter()
+	s.releaseStreamLocked(stream)
+}
+
+// releaseStreamLocked grants the peer a new stream for one it opened, once
+// that one has ended, was accepted and had its last frames written. Until then
+// the stream counts toward the limit, which so bounds the accept queue and the
+// control frames that wait for a peer that does not read.
+func (s *Session) releaseStreamLocked(stream *Stream) {
+	if s.isLocal(stream.id) || !stream.removed || !stream.accepted {
+		return
+	}
+	in := &s.incoming[streamDir(stream.id)]
+	if len(s.control) > 0 {
+		in.ended++
+	} else {
+		in.framed++
+	}
+	s.wakeWriter()
+}
+
+// raiseStreamLimitsLocked grants the peer the streams whose last frames were in
+// the records built so far. A record is only built once the previous one was
+// written.
+func (s *Session) raiseStreamLimitsLocked() {
+	for dir := range s.incoming {
+		if in := &s.incoming[dir]; in.framed > 0 {
+			in.max += in.framed
+			in.framed = 0
+			in.sendMax = true
+		}
+	}
+}
+
+// controlFramedLocked notes that the record being built holds the last of the
+// control queue, and has another one built after it for the streams that waited
+// for that.
+func (s *Session) controlFramedLocked() {
+	for dir := range s.incoming {
+		if in := &s.incoming[dir]; in.ended > 0 {
+			in.framed += in.ended
+			in.ended = 0
+			s.wakeWriter()
+		}
 	}
 }
 
@@ -874,7 +931,14 @@ func (s *Session) queueControlLocked(frame []byte) {
 }
 
 func (s *Session) writeLoop() {
-	defer close(s.writerDone)
+	defer func() {
+		s.mu.Lock()
+		if s.giveUp != nil {
+			s.giveUp.Stop()
+		}
+		s.mu.Unlock()
+		close(s.writerDone)
+	}()
 	record := make([]byte, 0, s.recordSize)
 	for {
 		select {
@@ -887,7 +951,7 @@ func (s *Session) writeLoop() {
 			s.mu.Unlock()
 			if len(frames) > 0 {
 				if err := s.conn.WriteRecord(frames); err != nil {
-					s.closeWith(fmt.Errorf("%w: %w", ErrConnectionLost, err), nil, modeAbort)
+					s.writeFailed(err)
 					return
 				}
 				s.lastSent.Store(time.Now().UnixNano())
@@ -901,10 +965,17 @@ func (s *Session) writeLoop() {
 			}
 		}
 		if err := s.conn.Flush(); err != nil {
-			s.closeWith(fmt.Errorf("%w: %w", ErrConnectionLost, err), nil, modeAbort)
+			s.writeFailed(err)
 			return
 		}
 	}
+}
+
+// writeFailed releases the connection after a failed write. closeWith leaves
+// that to the writer when the session was closing already.
+func (s *Session) writeFailed(err error) {
+	s.closeWith(fmt.Errorf("%w: %w", ErrConnectionLost, err), nil, modeAbort)
+	_ = s.conn.Close()
 }
 
 // finish ends the connection once the session has stopped sending.
@@ -936,6 +1007,7 @@ func (s *Session) buildRecordLocked(b []byte) (frames []byte, full bool, mode cl
 		return nil, false, modeQuiet
 	}
 
+	s.raiseStreamLimitsLocked()
 	sent := 0
 	for _, frame := range s.control {
 		if len(b)+len(frame) > limit {
@@ -949,6 +1021,7 @@ func (s *Session) buildRecordLocked(b []byte) (frames []byte, full bool, mode cl
 	if len(s.control) > 0 {
 		return b, true, modeOpen
 	}
+	s.controlFramedLocked()
 	b = s.appendFlowControlLocked(b, limit)
 	// While both wait, datagrams and stream data take turns at the front of
 	// the record, so that neither can crowd the other out.

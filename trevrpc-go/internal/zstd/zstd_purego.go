@@ -317,9 +317,14 @@ func (d *StreamDecoder) Decode(dst, chunk []byte, info StreamChunk, dict *Dict, 
 			return dst, err
 		}
 	}
-	if len(chunk) == 0 {
+	if info.dataEnd == 0 {
 		if size != 0 {
 			return dst, ErrInvalid
+		}
+		if info.StartsFrame {
+			// The decoder would read past the chunk for the first block, so
+			// the header waits for it.
+			d.in.pre = slices.Concat(frameMagic, chunk[:streamHeaderLen(chunk)])
 		}
 		return dst, nil
 	}
@@ -328,9 +333,10 @@ func (d *StreamDecoder) Decode(dst, chunk []byte, info StreamChunk, dict *Dict, 
 	}
 	// The decoder reads a block only when it needs output, and Read decodes
 	// at most one block once it has some, so it never reads past the chunk
-	// while blocks are left in it. One spare byte shows a chunk holding more
-	// than size bytes.
-	d.in.b = chunk
+	// while blocks are left in it. Empty blocks at the end of the chunk, which
+	// change nothing, would have it do so, and are left out. One spare byte
+	// shows a chunk holding more than size bytes.
+	d.in.b = chunk[:info.dataEnd]
 	dst = slices.Grow(dst, size+1)
 	out := dst[len(dst) : len(dst)+size+1]
 	got := 0
@@ -341,8 +347,8 @@ func (d *StreamDecoder) Decode(dst, chunk []byte, info StreamChunk, dict *Dict, 
 			return dst, ErrInvalid
 		}
 		if err != nil {
-			// Blocks without output at the end of the chunk are read past,
-			// which is only the end of the stream when the frame ended there.
+			// The end of the chunk is only the end of the stream when the
+			// frame ended there.
 			if err != io.EOF || len(d.in.b) > 0 || !info.EndsFrame {
 				return dst, ErrInvalid
 			}

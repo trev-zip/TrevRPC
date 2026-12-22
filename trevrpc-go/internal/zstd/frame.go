@@ -117,6 +117,10 @@ func nextBlock(data []byte, pos int) (next int, last bool, ok bool) {
 	return pos + size, bh&1 != 0, true
 }
 
+// emptyBlock reports whether the block whose header starts at pos, which
+// nextBlock checked, has a Block_Size of zero.
+func emptyBlock(data []byte, pos int) bool { return data[pos]>>3|data[pos+1]|data[pos+2] == 0 }
+
 // StreamWindowLog is the window, as a base-2 logarithm, that TrevRPC's stream
 // compression contexts use and the largest its receivers decode: the wire
 // format fixes it at 64 KiB.
@@ -132,7 +136,15 @@ type StreamChunk struct {
 	// EndsFrame reports that the chunk's last block ends the frame, so the
 	// next chunk starts a new one.
 	EndsFrame bool
+	// dataEnd is where the last block that has a size or ends the frame ends,
+	// zero for a chunk without one. Only empty blocks follow it.
+	dataEnd int
 }
+
+// streamHeaderLen is the length of the frame header of a chunk that starts a
+// frame: the Frame_Header_Descriptor, the Window_Descriptor and the
+// Dictionary_ID.
+func streamHeaderLen(chunk []byte) int { return 2 + [4]int{0, 1, 2, 4}[chunk[0]&0x03] }
 
 // ParseStreamChunk validates chunk, the zstd data of a ZSTD_STREAM_MESSAGE
 // (see the "Stream Compression" section of the wire format). atFrameStart
@@ -160,13 +172,12 @@ func ParseStreamChunk(chunk []byte, atFrameStart bool, maxWindowLog int) (Stream
 		if base+base/8*uint64(wd&7) > uint64(1)<<maxWindowLog {
 			return StreamChunk{}, ErrInvalid
 		}
-		didSize := [4]int{0, 1, 2, 4}[fhd&0x03]
-		pos = 2 + didSize
+		pos = streamHeaderLen(chunk)
 		if len(chunk) < pos {
 			return StreamChunk{}, ErrInvalid
 		}
-		for i := range didSize {
-			result.DictID |= uint32(chunk[2+i]) << (8 * i)
+		for i, b := range chunk[2:pos] {
+			result.DictID |= uint32(b) << (8 * i)
 		}
 		result.StartsFrame = true
 	}
@@ -174,6 +185,9 @@ func ParseStreamChunk(chunk []byte, atFrameStart bool, maxWindowLog int) (Stream
 		next, last, ok := nextBlock(chunk, pos)
 		if !ok || (last && next != len(chunk)) {
 			return StreamChunk{}, ErrInvalid
+		}
+		if last || !emptyBlock(chunk, pos) {
+			result.dataEnd = next
 		}
 		pos = next
 		result.EndsFrame = last

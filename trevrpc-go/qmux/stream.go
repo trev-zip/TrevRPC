@@ -47,7 +47,10 @@ type Stream struct {
 	writeDeadline time.Time
 	writeNotify   notifier
 	inReady       bool
-	removed       bool
+	// removed says both directions have ended, and accepted that the
+	// application took a stream the peer opened.
+	removed  bool
+	accepted bool
 	// urgency and incremental are the stream's priority; order numbers it
 	// among the non-incremental streams. See SetPriority.
 	urgency     uint8
@@ -285,9 +288,9 @@ func (st *Stream) sendDone() bool { return st.finSent || st.resetSent }
 func (st *Stream) recvDone() bool { return st.finalKnown && st.read == st.finalSize }
 
 // markReadyLocked queues the stream for the writer, which may have data, a FIN
-// or new credit to act on.
+// or new credit to act on, unless the stream has nothing left to send.
 func (st *Stream) markReadyLocked() {
-	if st.resetSent {
+	if st.sendDone() {
 		return
 	}
 	if !st.inReady {

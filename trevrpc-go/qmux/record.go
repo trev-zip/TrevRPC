@@ -22,7 +22,7 @@ type RecordConn interface {
 	Flush() error
 	// CloseWrite gracefully ends the sending direction.
 	CloseWrite() error
-	// Close releases the connection.
+	// Close releases the connection. A read or write in progress fails.
 	Close() error
 }
 

@@ -100,10 +100,11 @@ func TestEmptyFrameOnReleasedStreamIsIgnored(t *testing.T) {
 // machines of every stream, and the credit accounting that ties them to the
 // session. The caller holds s.mu. initialMaxRemote holds the stream limits
 // the session advertised at the start, by direction; each peer stream that
-// completes raises its direction's limit by one.
+// completes raises its direction's limit by one, once it was accepted and its
+// last frames were written.
 func checkStreamInvariantsLocked(s *Session, streams []*Stream, initialMaxRemote [2]uint64) error {
 	var unread uint64
-	var removedRemote [2]uint64
+	var releasedRemote [2]uint64
 	for _, st := range streams {
 		switch {
 		case st.finSent && st.resetSent:
@@ -131,8 +132,8 @@ func checkStreamInvariantsLocked(s *Session, streams []*Stream, initialMaxRemote
 		case st.inReady && !s.queue.contains(st):
 			return fmt.Errorf("stream %d: inReady but not queued", st.id)
 		}
-		if !s.isLocal(st.id) && st.removed {
-			removedRemote[streamDir(st.id)]++
+		if !s.isLocal(st.id) && st.removed && st.accepted {
+			releasedRemote[streamDir(st.id)]++
 		}
 		unread += st.received - st.read
 	}
@@ -140,8 +141,10 @@ func checkStreamInvariantsLocked(s *Session, streams []*Stream, initialMaxRemote
 		return fmt.Errorf("connection credit: received-consumed = %d, but streams hold %d unread bytes", got, unread)
 	}
 	for dir := range s.incoming {
-		if got, want := s.incoming[dir].max, initialMaxRemote[dir]+removedRemote[dir]; got != want {
-			return fmt.Errorf("incoming stream limit (direction %d) = %d, want %d + %d completed", dir, got, initialMaxRemote[dir], removedRemote[dir])
+		in := &s.incoming[dir]
+		if got, want := in.max+in.ended+in.framed, initialMaxRemote[dir]+releasedRemote[dir]; got != want {
+			return fmt.Errorf("incoming stream limit (direction %d) = %d + %d ended + %d framed, want %d + %d released",
+				dir, in.max, in.ended, in.framed, initialMaxRemote[dir], releasedRemote[dir])
 		}
 	}
 	for _, st := range s.streams {
@@ -150,6 +153,165 @@ func checkStreamInvariantsLocked(s *Session, streams []*Stream, initialMaxRemote
 		}
 	}
 	return nil
+}
+
+// manualSession is a server session with neither a reader nor a writer, whose
+// peer has sent params: the test hands it records and builds its own, so a
+// record that is not built is one that a peer that does not read holds up.
+func manualSession(t *testing.T, local, peer Parameters) *Session {
+	t.Helper()
+	session := newSessionState(nopRecordConn{}, RoleServer, Config{Parameters: local})
+	t.Cleanup(func() { session.cancel(nil) })
+	handle(t, session, appendTransportParameters(nil, &Draft02, peer))
+	return session
+}
+
+// handle has session process a record of the peer.
+func handle(t *testing.T, session *Session, record []byte) {
+	t.Helper()
+	if err := session.handleRecord(record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// buildFrames builds the next record of session, as its writer does once the
+// one before was written, and returns its frames.
+func buildFrames(t *testing.T, session *Session) []frame {
+	t.Helper()
+	session.mu.Lock()
+	record, _, _ := session.buildRecordLocked(make([]byte, 0, defaultSendRecordSize))
+	session.mu.Unlock()
+	var frames []frame
+	for parser := (frameParser{buf: record, version: session.version}); parser.more(); {
+		f, err := parser.next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, f)
+	}
+	return frames
+}
+
+// maxStreams returns the bidirectional stream limit frames raise, or 0.
+func maxStreams(frames []frame) uint64 {
+	for _, f := range frames {
+		if f.typ == frameTypeMaxStreamsBidi {
+			return f.maximum
+		}
+	}
+	return 0
+}
+
+// TestEndedStreamsCountUntilTheirLastFramesAreWritten checks that a peer that
+// opens streams and has them reset gets no new ones for them before the resets
+// were written, so the control frames that wait for a peer that does not read
+// are bounded by the stream limit.
+func TestEndedStreamsCountUntilTheirLastFramesAreWritten(t *testing.T) {
+	const limit = 4
+	local := testParameters()
+	local.InitialMaxStreamsBidi = limit
+	session := manualSession(t, local, testParameters())
+	churn := func(num uint64) *TransportError {
+		id := num << 2
+		return session.handleRecord(appendResetStream(appendStopSending(nil, id, 1), id, 1, 0))
+	}
+	for num := range uint64(limit) {
+		if err := churn(num); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.AcceptStream(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := session.incoming[dirBidi].max; got != limit {
+		t.Fatalf("stream limit = %d with every reset still queued, want %d", got, limit)
+	}
+	if got := len(session.control); got != limit {
+		t.Fatalf("%d control frames queued, want %d resets", got, limit)
+	}
+	resets := buildFrames(t, session)
+	if len(resets) != limit || maxStreams(resets) != 0 {
+		t.Fatalf("first record holds %+v, want the resets alone", resets)
+	}
+	// Nothing says that the record was written until the next one is built.
+	if got := session.incoming[dirBidi].max; got != limit {
+		t.Fatalf("stream limit = %d while the resets are being written, want %d", got, limit)
+	}
+	if got := maxStreams(buildFrames(t, session)); got != 2*limit {
+		t.Fatalf("MAX_STREAMS = %d after the resets were written, want %d", got, 2*limit)
+	}
+	for num := range uint64(limit) {
+		if err := churn(limit + num); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := churn(2 * limit); err == nil || err.ErrorCode != StreamLimitError {
+		t.Fatalf("stream beyond the limit: %v, want %s", err, StreamLimitError)
+	}
+}
+
+// TestEndedStreamsCountUntilAccepted checks that streams that ended before the
+// application accepted them stay in the peer's limit, which bounds the accept
+// queue.
+func TestEndedStreamsCountUntilAccepted(t *testing.T) {
+	session := manualSession(t, testParameters(), testParameters())
+	limit := testParameters().InitialMaxStreamsBidi
+	handle(t, session, appendResetStream(appendStopSending(nil, 0, 1), 0, 1, 0))
+	for range 3 {
+		if got := maxStreams(buildFrames(t, session)); got != 0 {
+			t.Fatalf("MAX_STREAMS = %d for a stream nobody accepted", got)
+		}
+	}
+	if _, err := session.AcceptStream(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := maxStreams(buildFrames(t, session)); got != limit+1 {
+		t.Fatalf("MAX_STREAMS = %d after the stream was accepted, want %d", got, limit+1)
+	}
+}
+
+// TestFinishedStreamGrantsANewOne checks that a stream that ends with FINs is
+// granted again once the FIN was written.
+func TestFinishedStreamGrantsANewOne(t *testing.T) {
+	session := manualSession(t, testParameters(), testParameters())
+	limit := testParameters().InitialMaxStreamsBidi
+	handle(t, session, appendStreamFrame(nil, 0, 0, nil, true))
+	stream, err := session.AcceptStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if frames := buildFrames(t, session); len(frames) != 1 || !frames[0].fin || session.incoming[dirBidi].max != limit {
+		t.Fatalf("first record holds %+v with stream limit %d, want a FIN and %d", frames, session.incoming[dirBidi].max, limit)
+	}
+	if got := maxStreams(buildFrames(t, session)); got != limit+1 {
+		t.Fatalf("MAX_STREAMS = %d after the FIN was written, want %d", got, limit+1)
+	}
+}
+
+// TestFinIsSentOnce checks that stream credit that arrives after the FIN was
+// sent does not send it again.
+func TestFinIsSentOnce(t *testing.T) {
+	session := manualSession(t, testParameters(), testParameters())
+	stream, err := session.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if frames := buildFrames(t, session); len(frames) != 1 || !frames[0].fin {
+		t.Fatalf("first record holds %+v, want the data and the FIN", frames)
+	}
+	handle(t, session, appendMaxStreamData(nil, stream.id, 1<<30))
+	if frames := buildFrames(t, session); len(frames) != 0 {
+		t.Fatalf("stream credit after the FIN sent %+v", frames)
+	}
 }
 
 // TestStreamStateMachineInvariants drives one session with random peer frames
@@ -313,6 +475,18 @@ func TestStreamStateMachineInvariants(t *testing.T) {
 					if opened, err := session.OpenStreamSync(cancelled); err == nil {
 						note("local open id=%d", opened.id)
 						track(opened)
+					}
+				}
+				if rng.IntN(5) == 0 {
+					if accepted, err := session.AcceptStream(cancelled); err == nil {
+						note("local accept id=%d", accepted.id)
+						track(accepted)
+					}
+				}
+				if rng.IntN(5) == 0 {
+					if accepted, err := session.AcceptUniStream(cancelled); err == nil {
+						note("local accept id=%d", accepted.StreamID())
+						track(accepted.st)
 					}
 				}
 				if rng.IntN(5) == 0 {

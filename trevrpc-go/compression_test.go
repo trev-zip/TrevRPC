@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -608,5 +610,60 @@ func TestDatagramSinkDecompresses(t *testing.T) {
 	none.pushFrames(vectors["zstd_message.small.frame"], 0)
 	if got, ok := none.pop(); ok {
 		t.Fatalf("sink without dictionaries popped %x", got)
+	}
+}
+
+// corruptCompressedFrame returns a ZSTD_MESSAGE frame that declares a message of
+// size bytes in a valid header, but does not decompress.
+func corruptCompressedFrame(size int) []byte {
+	// Single_Segment_flag, and a Frame_Content_Size of 4 bytes.
+	payload := binary.LittleEndian.AppendUint32([]byte{2<<6 | 1<<5}, uint32(size))
+	// The last block, a Compressed_Block of 4 bytes.
+	payload = append(payload, 4<<3|2<<1|1, 0, 0, 0xff, 0xff, 0xff, 0xff)
+	return append(appendFrameHeader(nil, frameTypeZstdMessage, len(payload)), payload...)
+}
+
+// TestDatagramSinkDecompressesOnlyWhatFits checks that the compressed messages
+// of a datagram count toward the queue's limits before they are decompressed,
+// by the sizes they declare. One that does not decompress drops its datagram
+// whole, so the others are only queued if it was not tried.
+func TestDatagramSinkDecompressesOnlyWhatFits(t *testing.T) {
+	config, err := newCompressionConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := encodePayload(make([]byte, DefaultMaxFrameSize), config.plain).frame
+	const smallSize = datagramSinkBytes/2 + 1
+	small := encodePayload(make([]byte, smallSize), config.plain).frame
+	hi := append(appendFrameHeader(nil, frameTypeMessage, 2), "hi"...)
+	corruptLarge, corruptSmall := corruptCompressedFrame(DefaultMaxFrameSize), corruptCompressedFrame(smallSize)
+
+	for _, test := range []struct {
+		name   string
+		frames []byte
+		want   []int // the sizes of the queued messages
+	}{
+		// An empty queue takes one message of any size.
+		{"over the byte limit", slices.Concat(large, corruptLarge, corruptSmall), []int{DefaultMaxFrameSize}},
+		{"up to the byte limit", slices.Concat(small, corruptSmall, hi, corruptLarge, hi), []int{smallSize, 2, 2}},
+		{"corrupt with room", slices.Concat(hi, corruptSmall), nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			sink := newDatagramSink(DefaultMaxFrameSize)
+			sink.inflate = config
+			sink.pushFrames(test.frames, 0)
+			for _, want := range test.want {
+				got, ok := sink.pop()
+				if !ok || len(got) != want {
+					t.Fatalf("popped %d bytes, %v; want %d", len(got), ok, want)
+				}
+			}
+			if got, ok := sink.pop(); ok {
+				t.Fatalf("popped another message of %d bytes", len(got))
+			}
+			if got := sink.arrivedCount(); got != 1 {
+				t.Fatalf("%d datagrams arrived, want 1", got)
+			}
+		})
 	}
 }
