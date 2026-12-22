@@ -67,7 +67,7 @@ races any two dialers as every TrevRPC channel races QUIC against its TCP fallba
 or at once if the primary fails, the first to connect wins, and once the fallback won, reconnects use it directly for
 5 minutes before racing again.
 
-The QMux implementation is in-tree, as in the other runtimes but Rust, and checked against the shared
+The QMux implementation is in-tree, as in the other runtimes, and checked against the shared
 `testdata/qmux-golden-vectors.txt`. Streams send by their call's priority, a write waits while a stream has more than
 64 KiB unsent, and stream credit follows what the call has read.
 

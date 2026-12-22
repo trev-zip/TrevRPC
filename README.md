@@ -21,7 +21,7 @@
 [![pypi](https://shields.trev.zip/pypi/v/trevrpc?logo=pypi&logoColor=%23bac2de&labelColor=%23313244&color=%233776AB)](https://pypi.org/project/trevrpc/)
 [![crates.io](https://shields.trev.zip/crates/v/trevrpc?labelColor=%23313244&color=%23D34516)](https://crates.io/crates/trevrpc)
 
-Protobuf RPC over QUIC, HTTP/3 & WebTransport, with TCP fallbacks, for Go, Rust, JavaScript, Kotlin, Erlang, and Python
+Protobuf RPC over QUIC, HTTP/3 & WebTransport, with TCP fallbacks, for Go, Rust, JavaScript, Kotlin, Erlang, Python, and Swift
 
 TrevRPC is an RPC framework like gRPC, but built on QUIC instead of HTTP/2. Write a protobuf service, generate
 typed clients and servers, and call it from native apps, browsers, and Android. Each RPC gets its own QUIC
@@ -51,7 +51,9 @@ messages as QUIC datagrams.
   negotiated per connection
 - one UDP port for native QUIC, HTTP/3, and WebTransport, and one TCP port for every fallback
 - reconnecting client channels that race QUIC against TCP and fall back when UDP is blocked; RPCs are never
-  retried, and a handler never runs twice for one call
+  retried, and a handler runs at most once for a call, unless its method opts into
+  [0-RTT early data](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle#tls-resumption-and-0-rtt), which an
+  attacker can replay
 - server limits, authorization hooks, interceptors, metrics, diagnostics, and graceful shutdown
 - a [rate-limit interceptor](https://trev.zip/llc/TrevRPC/wiki/Operations-Limits-and-Security#rate-limiting)
   for every server, with IPv6 clients grouped by prefix, whose rejections carry a `google.rpc.RetryInfo` delay
@@ -79,7 +81,7 @@ and browsers without WebTransport.
 | [Kotlin](trevrpc-kotlin) (Android)              | —                                                         | HTTP/3       | HTTP/2 (Cronet's built-in fallback) |
 | [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
 | [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS                       |
-| [Swift](trevrpc-swift) (iOS, early)             | —                                                         | native QUIC  | QMux over TLS                       |
+| [Swift](trevrpc-swift) (iOS, early)             | —                                                         | native QUIC  | QMux over TLS (`FallbackDialer`)    |
 
 The browser client is supported on Chromium, Firefox, and Safari with every server. See
 [TCP fallback](https://trev.zip/llc/TrevRPC/wiki/TCP-Fallback) for how the fallbacks are served and chosen.

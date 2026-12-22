@@ -104,28 +104,29 @@ The Go interop executable is a module of its own, `trevrpc-go/cmd/trevrpc-intero
 ```sh
 cargo install --path trevrpc-rust/crates/protoc-gen-trevrpc-rust
 (cd trevrpc-go && go install ./cmd/protoc-gen-trevrpc-go)
-(cd trevrpc-js && npm ci && npm link)
+(cd trevrpc-js/protoc-gen-trevrpc-js && npm ci && npm link)
 (cd trevrpc-kotlin && ./gradlew :protoc-gen-trevrpc-kotlin:installDist)
 (cd trevrpc-erlang/protoc-gen-trevrpc-erlang && rebar3 escriptize)
 (cd trevrpc-erlang/protoc-gen-trevrpc-gleam && rebar3 escriptize)
 (cd trevrpc-erlang/protoc-gen-trevrpc-elixir && rebar3 escriptize)
 (cd trevrpc-py/protoc-gen-trevrpc-py && uv sync)
+(cd trevrpc-swift && swift build -c release --product protoc-gen-trevrpc-swift)
 ```
 
-The Erlang escripts are under each plugin's `_build/default/bin/`. The Python plugin is `trevrpc-py/protoc-gen-trevrpc-py/.venv/bin/protoc-gen-trevrpc-py`; after changing it or `interop/proto`, `trevrpc-py/interop/generate.sh` regenerates the Python interop bindings, and the bindings of the protovalidate tests from `trevrpc-py/tests/proto`, which the `trevrpc-py-generated` check compares. The Kotlin executable is under `trevrpc-kotlin/protoc-gen-trevrpc-kotlin/build/install/protoc-gen-trevrpc-kotlin/bin/`.
+The Erlang escripts are under each plugin's `_build/default/bin/`. The Python plugin is `trevrpc-py/protoc-gen-trevrpc-py/.venv/bin/protoc-gen-trevrpc-py`; after changing it or `interop/proto`, `trevrpc-py/interop/generate.sh` regenerates the Python interop bindings, and the bindings of the protovalidate tests from `trevrpc-py/tests/proto`, which the `trevrpc-py-generated` check compares. The Kotlin executable is under `trevrpc-kotlin/protoc-gen-trevrpc-kotlin/build/install/protoc-gen-trevrpc-kotlin/bin/`, and the Swift one under `trevrpc-swift/.build/release/`.
 
 ## Format, Check, and Build
 
 ```sh
-nix fmt                         # treefmt: rustfmt, golangci-lint fmt, nixfmt, ktlint, buf, ruff, oxfmt, erlfmt, gleam format
+nix fmt                         # treefmt: rustfmt, golangci-lint fmt, nixfmt, ktlint, buf, ruff, oxfmt, erlfmt, gleam format, swift-format
 nix flake check                 # all checks
-nix build .#trevrpc-rust        # also .#trevrpc-go, .#trevrpc-js, .#trevrpc-kotlin, .#trevrpc-erlang, .#trevrpc-py
+nix build .#trevrpc-rust        # also .#trevrpc-go, .#trevrpc-js, .#trevrpc-kotlin, .#trevrpc-erlang, .#trevrpc-py, .#trevrpc-swift
 nix build .#checks.x86_64-linux.trevrpc-rust-test  # the Go, Rust and rebar3 packages' tests, which their builds don't run
 ```
 
 The flake defines no default package. Documentation in this wiki is formatted with `oxfmt`. Its pages live in the repository's `wiki/` directory, so pull requests change them alongside the code they describe; the `wiki` workflow publishes them here when they reach `main`. Edit them there rather than in the wiki's web editor: the workflow stops publishing, rather than overwrite a page, until such an edit is brought into `wiki/`.
 
-Each runtime has a linter that `nix flake check` enforces with zero warnings, in a `<package>-lint` check of its own (`trevrpc-rust-lint`, `trevrpc-go-lint`, `trevrpc-js-lint`, `trevrpc-kotlin-lint`, `trevrpc-erlang-lint`), apart from the package's build and tests. The Go, Rust and rebar3 packages only build; their tests are `<package>-test` checks (`trevrpc-rust-test`, `trevrpc-go-test`, `trevrpc-erlang-test`), so that the interop and bench checks don't wait for them. Python's lint is the repository-wide `python-lint` check, which also covers the interop and bench harnesses, and `trevrpc-py-typecheck` runs strict pyrefly with the client's locked dependencies:
+Each runtime but Swift has a linter that `nix flake check` enforces with zero warnings, in a `<package>-lint` check of its own (`trevrpc-rust-lint`, `trevrpc-go-lint`, `trevrpc-js-lint`, `trevrpc-kotlin-lint`, `trevrpc-erlang-lint`), apart from the package's build and tests. The Go, Rust and rebar3 packages only build; their tests are `<package>-test` checks (`trevrpc-rust-test`, `trevrpc-go-test`, `trevrpc-erlang-test`), so that the interop and bench checks don't wait for them. Python's lint is the repository-wide `python-lint` check, which also covers the interop and bench harnesses, and `trevrpc-py-typecheck` runs strict pyrefly with the client's locked dependencies. Swift has no lint check: `nix fmt` formats it with swift-format, which `nix flake check` does not enforce:
 
 | Runtime    | Linter                                                            | Configuration                                                                                                 | Run locally                                                                                               |
 | ---------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |

@@ -2,16 +2,17 @@
 
 Every client runtime exposes a long-lived channel: create one, share it between generated clients, and close it on shutdown.
 
-| Runtime    | Channel                                                                  | Transport                                         | Readiness                 |
-| ---------- | ------------------------------------------------------------------------ | ------------------------------------------------- | ------------------------- |
-| Go         | `trevrpc.Dial(ctx, addr, options)` returning `*trevrpc.Channel`          | Native QUIC, falling back to QMux over TLS        | `WaitUntilReady(ctx)`     |
-| Rust       | `trevrpc::client::Channel::builder(url)?.connect()`                      | Native QUIC, falling back to QMux over TLS        | `wait_until_ready()`      |
-| JavaScript | `connect(url, options)` or `createChannel(url, options)`                 | WebTransport, falling back to QMux over WebSocket | `waitUntilReady()`        |
-| Kotlin     | `CronetRpcChannel.create(...)` returning `RpcChannel`                    | Cronet HTTP/3, falling back to HTTP/2             | Ready until closed        |
-| Erlang     | `trevrpc_channel:connect(Options, Timeout)`                              | Native QUIC, falling back to QMux over TLS        | `wait_until_ready/2`      |
-| Python     | `trevrpc.Channel(address, ...)` or `await trevrpc.connect(address, ...)` | Native QUIC, falling back to QMux over TLS        | `await channel.connect()` |
+| Runtime    | Channel                                                                  | Transport                                                                         | Readiness                     |
+| ---------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------- | ----------------------------- |
+| Go         | `trevrpc.Dial(ctx, addr, options)` returning `*trevrpc.Channel`          | Native QUIC, falling back to QMux over TLS                                        | `WaitUntilReady(ctx)`         |
+| Rust       | `trevrpc::client::Channel::builder(url)?.connect()`                      | Native QUIC, falling back to QMux over TLS                                        | `wait_until_ready()`          |
+| JavaScript | `connect(url, options)` or `createChannel(url, options)`                 | WebTransport, falling back to QMux over WebSocket                                 | `waitUntilReady()`            |
+| Kotlin     | `CronetRpcChannel.create(...)` returning `RpcChannel`                    | Cronet HTTP/3, falling back to HTTP/2                                             | Ready until closed            |
+| Erlang     | `trevrpc_channel:connect(Options, Timeout)`                              | Native QUIC, falling back to QMux over TLS                                        | `wait_until_ready/2`          |
+| Python     | `trevrpc.Channel(address, ...)` or `await trevrpc.connect(address, ...)` | Native QUIC, falling back to QMux over TLS                                        | `await channel.connect()`     |
+| Swift      | `try Channel(address:dialer:options:)`                                   | The dialer's: with a `FallbackDialer`, native QUIC, falling back to QMux over TLS | `try await channel.connect()` |
 
-Go, Rust, Erlang, and JavaScript channels reconnect on their own. The Python channel connects at its first call, or at `connect()`, and opens a new connection when a call needs one after the last one ended, rather than in the background. The Kotlin channel delegates connection pooling and recovery to Cronet. Go, Rust, Erlang, and JavaScript `connect`/`Dial` wait for the first ready connection; bound that wait with the runtime's normal context, timeout, or abort mechanism. JavaScript `createChannel` instead returns the channel at once and connects in the background: calls started before the first connection is ready wait for that attempt, within their own deadline, and fail with its error if it fails. Erlang's `trevrpc_channel:start_link/1` also returns at once, but its calls fail with `Unavailable` until the first connection is ready, so call `wait_until_ready/2` first.
+Go, Rust, Erlang, and JavaScript channels reconnect on their own. The Python and Swift channels connect at their first call, or at `connect()`, and open a new connection when a call needs one after the last one ended, rather than in the background. The Kotlin channel delegates connection pooling and recovery to Cronet. Go, Rust, Erlang, and JavaScript `connect`/`Dial` wait for the first ready connection; bound that wait with the runtime's normal context, timeout, or abort mechanism. JavaScript `createChannel` instead returns the channel at once and connects in the background: calls started before the first connection is ready wait for that attempt, within their own deadline, and fail with its error if it fails. Erlang's `trevrpc_channel:start_link/1` also returns at once, but its calls fail with `Unavailable` until the first connection is ready, so call `wait_until_ready/2` first.
 
 ## Call Contract
 
@@ -21,7 +22,7 @@ For a reconnecting channel, each ready connection is a **generation**. A new RPC
 - If the generation dies, every in-flight RPC on it fails through the normal transport error path.
 - TrevRPC never retries, resumes, or moves a call to a later generation. The one replay is transparent and stays on the generation: a client replays an optimistic stream-compression call that the server refused before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)).
 - The channel reconnects in the background for future calls.
-- A call made while the channel is reconnecting fails immediately with `Unavailable`. Wait for readiness first when waiting is intended. The one exception is an Erlang channel with [0-RTT early data](#tls-resumption-and-0-rtt) that holds a session ticket: while it dials a connection that resumes the session, it holds every call made meanwhile, those that may go early until the connection can take them, the others until its handshake completes. A held call fails with `deadline_exceeded` at its deadline, or with `unavailable` if the reconnect ends without a connection, which with no deadline only the connect timeouts of its attempts bound. The Go and Rust channels fail such calls at once, as at any other point of a reconnect.
+- A call made while the channel is reconnecting fails immediately with `Unavailable`. Wait for readiness first when waiting is intended. The one exception is an Erlang channel with [0-RTT early data](#tls-resumption-and-0-rtt) that holds a session ticket: while it dials a connection that resumes the session, it holds every call made meanwhile, those that may go early until the connection can take them, the others until its handshake completes. A held call fails with `deadline_exceeded` at its deadline, or with `unavailable` if the reconnect ends without a connection, which with no deadline only the connect timeouts of its attempts bound. The Go and Rust channels fail such calls at once, as at any other point of a reconnect. Python and Swift channels, which do not reconnect in the background, are never in that state: a call made without a connection dials one and waits for it.
 - A remote `Unavailable` status never triggers a reconnect or replay.
 - Closing a channel is terminal and stops reconnection.
 
@@ -128,12 +129,12 @@ How closely the times follow the network depends on where the message travels:
 
 ## Transport Fallback
 
-Go, Rust, Erlang, Python, and JavaScript channels race a primary transport (QUIC or WebTransport) against a TCP fallback (QMux over TLS or QMux over WebSocket); Kotlin leaves HTTP/3 versus HTTP/2 to Cronet. See [TCP Fallback](TCP-Fallback.md) for the full policy.
+Go, Rust, Erlang, Python, and JavaScript channels, and Swift ones with a `FallbackDialer`, race a primary transport (QUIC or WebTransport) against a TCP fallback (QMux over TLS or QMux over WebSocket); Kotlin leaves HTTP/3 versus HTTP/2 to Cronet. See [TCP Fallback](TCP-Fallback.md) for the full policy.
 
 - The primary starts first. The fallback starts after the **fallback delay** (300 ms), or immediately when the primary fails or is missing. The first transport to become ready becomes the generation and the loser is closed.
 - If the fallback won, reconnects use it directly until the **reprobe interval** (5 minutes) has passed since the primary was lost, then race again. A healthy fallback connection is never migrated back to QUIC.
-- Rust only races when the channel has a TCP fallback, which `Channel::builder` enables by default and `connect_with_config` takes from `with_tcp_fallback`; otherwise it is QUIC only. `TransportPolicy`, Go's `DialOptions.Transport`, and Erlang's and Python's `transport` can pin one transport.
-- The winning transport is observable: Go `Channel.Transport()` and `ChannelEvent.Transport`, Rust `Channel::transport()` and `ChannelEvent::Ready { transport }`, Erlang `trevrpc_channel:transport/1`, Gleam `channel.transport`, Python and JavaScript `channel.transport`, and JavaScript `ChannelStateChange.transport`. Servers tell handlers which transport each call arrived over; see [Which Transport Is in Use](TCP-Fallback.md#which-transport-is-in-use).
+- Rust only races when the channel has a TCP fallback, which `Channel::builder` enables by default and `connect_with_config` takes from `with_tcp_fallback`; otherwise it is QUIC only. Swift races only when the channel's dialer is a `FallbackDialer`; a `QUICDialer` or `QMuxDialer` alone uses that one transport. `TransportPolicy`, Go's `DialOptions.Transport`, and Erlang's and Python's `transport` can pin one transport.
+- The winning transport is observable: Go `Channel.Transport()` and `ChannelEvent.Transport`, Rust `Channel::transport()` and `ChannelEvent::Ready { transport }`, Erlang `trevrpc_channel:transport/1`, Gleam `channel.transport`, Python, Swift and JavaScript `channel.transport`, and JavaScript `ChannelStateChange.transport`. Servers tell handlers which transport each call arrived over; see [Which Transport Is in Use](TCP-Fallback.md#which-transport-is-in-use).
 
 ## TLS Resumption and 0-RTT
 

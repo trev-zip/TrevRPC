@@ -256,7 +256,8 @@ early does not end the call: use the call as an `async with` block, or call `acl
 
 Below the read-ahead, a call holds at most one frame of unread data, since a message is read whole:
 `max_frame_size` plus 16 bytes. The bound is per call, not per connection, so a connection holds
-up to that much for each open call, which the server's stream limit caps (often 100 or 128: up to
-512 MiB at the default 4 MiB). A connection-wide limit would hold back data that some call needs
-to finish its message, and stall every call on the connection. Lower `max_frame_size` to lower the
-bound.
+up to that much for each open call, which the server's stream limit caps: a TrevRPC server runs 64
+calls of a connection at once by default, and lets a client open four times as many streams, so up
+to 256 MiB for the calls it runs and 1 GiB in all at the default 4 MiB. A connection-wide limit
+would hold back data that some call needs to finish its message, and stall every call on the
+connection. Lower `max_frame_size` to lower the bound.

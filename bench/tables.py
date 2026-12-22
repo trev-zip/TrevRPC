@@ -135,8 +135,9 @@ CLIENT_VALIDATION_CLIENTS = (
 # carry its records.
 STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 
-# The clients that implement field compression, which the stream-zstd mode turns off: for every
-# other client it would be the stream mode again.
+# The clients whose load client has the stream-zstd mode, which turns off the field compression that
+# every runtime implements: Swift's does not have it, and runs the stream mode with field
+# compression only.
 FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang")
 
 # The scenarios that open a new connection for every call (see README.md's First calls), and the

@@ -6,20 +6,21 @@ It is not a Connect or gRPC compatibility layer: it speaks its own small protobu
 
 ## Support Matrix
 
-| Runtime                                      | Server                                                                                   | Client                                      | Notes                                                            |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------- |
-| [Go](Go-Guide.md)                            | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | quic-go, webtransport-go, and an in-tree QMux                    |
-| [Rust](Rust-Guide.md)                        | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | Quinn, `trev-h3` (an h3 fork), h2, and its own QMux              |
-| [JavaScript](JavaScript-Guide.md)            | none                                                                                     | WebTransport; fallback: QMux over WebSocket | Browser only; Chromium, Firefox, and Safari                      |
-| [Kotlin](Kotlin-Guide.md)                    | none                                                                                     | HTTP/3; fallback: HTTP/2                    | Android only, through Cronet                                     |
-| [Python](Python-Guide.md)                    | none                                                                                     | native QUIC; fallback: QMux over TLS        | asyncio, Python 3.14+; aioquic and an in-tree QMux               |
-| [Erlang, Gleam, and Elixir](Erlang-Guide.md) | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | erlang_quic, erlang-webtransport, erlang_h2, and an in-tree QMux |
+| Runtime                                                             | Server                                                                                   | Client                                      | Notes                                                                              |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------- | ---------------------------------------------------------------------------------- |
+| [Go](Go-Guide.md)                                                   | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | quic-go, webtransport-go, and an in-tree QMux                                      |
+| [Rust](Rust-Guide.md)                                               | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | Quinn, `trev-h3` (an h3 fork), h2, and its own QMux                                |
+| [JavaScript](JavaScript-Guide.md)                                   | none                                                                                     | WebTransport; fallback: QMux over WebSocket | Browser only; Chromium, Firefox, and Safari                                        |
+| [Kotlin](Kotlin-Guide.md)                                           | none                                                                                     | HTTP/3; fallback: HTTP/2                    | Android only, through Cronet                                                       |
+| [Python](Python-Guide.md)                                           | none                                                                                     | native QUIC; fallback: QMux over TLS        | asyncio, Python 3.14+; aioquic and an in-tree QMux                                 |
+| [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) | none                                                                                     | native QUIC; fallback: QMux over TLS        | iOS 27 and macOS 27 or later, and Linux; early; swift-nio-quic and an in-tree QMux |
+| [Erlang, Gleam, and Elixir](Erlang-Guide.md)                        | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | erlang_quic, erlang-webtransport, erlang_h2, and an in-tree QMux                   |
 
 - Servers serve QUIC on **one UDP port** and dispatch on the negotiated ALPN: `trevrpc/1` for native QUIC, `h3` for HTTP/3 and WebTransport.
 - They also serve the TCP fallbacks on **one TCP port** (the same number as the UDP port in Go and Erlang), dispatching on the TLS ALPN: `qmux-02.trevrpc-1` for native QMux over TLS, `h2` for HTTP/2, and `http/1.1` for QMux over WebSocket. See [TCP Fallback](TCP-Fallback.md).
-- Each client prefers QUIC and falls back to TCP when UDP is blocked or WebTransport is unavailable. See [HTTP/3 and HTTP/2](HTTP3.md) for Android and [WebTransport](WebTransport.md) for browsers.
+- Each client prefers QUIC and can fall back to TCP when UDP is blocked or WebTransport is unavailable. All do on their own but two: a Swift channel needs a `FallbackDialer`, and a Rust one made with `connect_with_config` needs `with_tcp_fallback`. See [TCP Fallback](TCP-Fallback.md), and [HTTP/3 and HTTP/2](HTTP3.md) for Android and [WebTransport](WebTransport.md) for browsers.
 - Every client is tested against every server over every transport it speaks by the [interop suite](Local-Development.md#interop-tests).
-- Servers can be written in Go, Rust, or Erlang (and Gleam or Elixir on top of it); JavaScript, Kotlin and Python are client runtimes.
+- Servers can be written in Go, Rust, or Erlang (and Gleam or Elixir on top of it); JavaScript, Kotlin, Python and Swift are client runtimes.
 
 ## Documentation
 
@@ -34,6 +35,7 @@ Runtimes:
 - [JavaScript Guide](JavaScript-Guide.md)
 - [Kotlin Guide](Kotlin-Guide.md)
 - [Python Guide](Python-Guide.md)
+- [Swift README](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift/README.md)
 - [Erlang, Gleam, and Elixir Guide](Erlang-Guide.md)
 
 Transports and behavior:
@@ -58,5 +60,5 @@ Production and project:
 - Unary, client-streaming, server-streaming, and bidirectional-streaming RPCs.
 - Per-call deadlines, request and response metadata, and canonical status codes.
 - Optional message compression with zstd and trained dictionaries, negotiated per connection.
-- Reconnecting client channels that fall back to TCP when UDP is blocked. Each RPC is pinned to one connection, is never retried, and never runs its handler twice.
+- Reconnecting client channels that fall back to TCP when UDP is blocked. Each RPC is pinned to one connection and is never retried, and its handler runs at most once, unless its method opts into [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt), which an attacker can replay.
 - Server limits, authorization hooks, metrics, and graceful shutdown.

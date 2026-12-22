@@ -138,7 +138,8 @@ samples for the run's payload, `records` text or, for `structured`, the Protobuf
 is the same on every run), starts every TrevRPC server with `--dictionary`, and
 passes it to the `dictionary` modes' clients. `wire_bytes_per_msg` is the
 number to compare across modes: it counts what the client's connection actually
-carried, framing and TLS included.
+carried, framing and TLS included, in both directions, so an echoed message
+counts twice, there and back (see [Client](#client)).
 
 ## Validation
 
@@ -444,7 +445,8 @@ one table per profile, and each JSON record carries the profile as `netem`.
   `limit` in the profile overrides it, which matters with `rate`: a queue
   that deep in front of a slow rate adds seconds of delay.
 - Both directions share one queue, so a `rate` caps what they carry
-  together, as on Wi-Fi, where they share the medium. A profile splits them
+  together, as on Wi-Fi, where they share the medium: `client-stream`, whose
+  response returns every request, fills it with each message twice. A profile splits them
   with sections that add arguments for one direction, after the shared ones:
   `delay 30ms up rate 5mbit limit 450 down rate 20mbit limit 1700` is a
   60 ms round trip with 5 Mbit/s from client to server and 20 Mbit/s back,
@@ -995,7 +997,10 @@ non-zero if it could not connect or measure:
   the window; `ops` is then 0.
 - `wire_bytes_per_msg` is the bytes the client's connection sent and received
   during the measured window (UDP payload for QUIC), divided by the messages
-  of the same interval. The bytes are sampled at the start and the end of the
+  of the same interval. Both directions count: a `unary` or `bidi` message is
+  the request and its echo, a `client-stream` one is the request and its share
+  of the response, which returns them all, and only a `server-stream` one
+  crosses the network once. The bytes are sampled at the start and the end of the
   window, which a busy machine can delay, so the messages are those that moved
   between the same two samples, whether or not their operation succeeded, not
   `msgs`, unless none did, when `msgs` is the only count there is. For the paced

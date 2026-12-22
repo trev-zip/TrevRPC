@@ -2,7 +2,7 @@
 
 Certificates from an ACME certificate authority, such as [Let's Encrypt](https://letsencrypt.org), for TLS servers on the BEAM, validated through the TLS-ALPN-01 challenge ([RFC 8737](https://www.rfc-editor.org/rfc/rfc8737)) of the server that presents them and renewed before they expire, as Go's [`autocert`](https://pkg.go.dev/golang.org/x/crypto/acme/autocert) and Rust's [`rustls-acme`](https://crates.io/crates/rustls-acme) do. It needs nothing but OTP 29 or later (`ssl`, `public_key`, `crypto`, `inets` and `json`); `gleam_stdlib` is for its Gleam binding. It lives in the [TrevRPC](https://trev.zip/llc/TrevRPC) repository but does not depend on TrevRPC.
 
-> **Versioning:** this package follows TrevRPC's release numbers, but depends on no TrevRPC package.
+> **Versioning:** this package has a version of its own, apart from TrevRPC's, and depends on no TrevRPC package.
 
 ```erlang
 %% rebar.config

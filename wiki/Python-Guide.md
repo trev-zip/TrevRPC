@@ -41,7 +41,7 @@ plugins:
     out: gen
 ```
 
-For each file with services, the plugin writes `greeter_trevrpc.py` next to `protoc-gen-py`'s `greeter_pb.py`. It holds a `GreeterClient(channel)` class whose methods are the snake_case names of the RPCs, and a `Method` descriptor per RPC, such as `GREETER_SAY_HELLO`, which carries the method's path, kind, message types, and its [`trevrpc.method` options](Getting-Started.md#schema-options): `request_delivery`, `response_delivery`, and `compression`. It imports the messages from the `_pb.py` module beside it. The plugin has no options.
+For each file with services, the plugin writes `greeter_trevrpc.py` next to `protoc-gen-py`'s `greeter_pb.py`. It holds a `GreeterClient(channel)` class whose methods are the snake_case names of the RPCs, and a `Method` descriptor per RPC, such as `GREETER_SAY_HELLO`, which carries the method's path, kind, message types, and its [`trevrpc.method` options](Getting-Started.md#schema-options): `request_delivery`, `response_delivery`, and `compression`. It imports the messages from the `_pb.py` module beside it. The plugin has no options of its own, but takes those of protobuf-py's plugin framework, such as `map_imports`, which `protoc-gen-py` takes too: give both plugins the same ones ([Plugin options](Getting-Started.md#plugin-options)).
 
 ### Method paths
 
@@ -216,7 +216,7 @@ channel.set_connection_metadata({"authorization": f"Bearer {refreshed}"})  # for
 
 ### Compressed messages
 
-Messages travel compressed with zstd where the server agrees; see [Compression](Compression.md#python). The codec is the standard library's `compression.zstd`, so there is no extra dependency; on a Python built without zstd, the client compresses and offers nothing.
+Messages travel compressed with zstd where the server agrees; see [Compression](Compression.md#python). The codec is the standard library's `compression.zstd`, so there is no extra dependency; on a Python built without zstd, the client neither compresses with zstd nor offers to take it, and still offers [field compression](Compression.md#field-compression), which needs none.
 
 ```python
 compression = trevrpc.Compression(
@@ -293,7 +293,7 @@ With `early_data=True`, a resumed connection that may send 0-RTT early data coun
 ## Limitations
 
 - **Client only**, on asyncio. There is no server, no thread-based API, and no support for Python before 3.14.
-- **Throughput.** aioquic processes every packet in Python, so this client is much slower than the others; it is not part of the [benchmarks](Benchmarks.md). It suits scripts, tools, tests, and services where Python's speed is acceptable anyway.
+- **Throughput.** aioquic processes every packet in Python, so this client is much slower than the others on a fast network: it runs at 5-38% of Go's client over QUIC on loopback, and keeps up on slower links, where the link is the limit ([Benchmarks](Benchmarks.md#python)). It suits scripts, tools, tests, and services where Python's speed is acceptable anyway.
 - **aioquic internals.** aioquic hands received data to the application as it arrives, and returns its flow-control credit then. To keep a slow reader from buffering everything the server sends, the client holds that credit back until the call has read the data, through aioquic 1.10's private flow-control state, which is why `trevrpc` requires `aioquic>=1.10,<1.11`. The credit for the server's message streams and the server's `MAX_STREAMS` for the client's use the same private state, because aioquic has no event for a grant of stream credit. An API for this is proposed upstream in [aiortc/aioquic#875](https://github.com/aiortc/aioquic/issues/875). aioquic also has no stream priorities ([aiortc/aioquic#897](https://github.com/aiortc/aioquic/issues/897)), so the client builds its packets itself, through aioquic 1.10's private packet-building methods, to send its streams by priority.
 - **No response limits** by message count, total size, or idle time; only deadlines and the frame size bound a call.
 

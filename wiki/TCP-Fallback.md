@@ -1,6 +1,6 @@
 # TCP Fallback
 
-QUIC runs over UDP. Some networks block or throttle UDP, and some browsers have no WebTransport. TrevRPC therefore gives every client a TCP fallback. QUIC stays the primary transport; the fallback is tried automatically and costs nothing when QUIC works.
+QUIC runs over UDP. Some networks block or throttle UDP, and some browsers have no WebTransport. TrevRPC therefore gives every client a TCP fallback. QUIC stays the primary transport, and the fallback costs nothing when QUIC works. Clients try it on their own, with two exceptions that ask for it: a Swift channel has one only when its dialer is a `FallbackDialer`, and a Rust channel made with `connect_with_config`, rather than `Channel::builder`, only when its configuration has `with_tcp_fallback`.
 
 ## The Three Fallbacks
 
@@ -43,7 +43,7 @@ With an [HTTP fallback](HTTP3.md#serving-other-http-content), HTTP/2 and HTTP/1.
 
 ## Racing and Memory
 
-Go, Rust, Erlang, Python, Swift, and JavaScript channels use the same policy:
+Go, Rust, Erlang, Python, and JavaScript channels, and Swift ones with a `FallbackDialer`, use the same policy:
 
 1. Start the primary transport (QUIC or WebTransport).
 2. Start the fallback after the **fallback delay** (300 ms), or immediately if the primary fails or is missing (for example no `WebTransport` API).
