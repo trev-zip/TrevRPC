@@ -253,16 +253,13 @@ class WireCodecTest {
                 assertThrows(TrevRpcException::class.java) { WireCodec.decodeRequest(bytes) }.status.code,
             )
         }
-        listOf(byteArrayOf(0x08), byteArrayOf(0x12, 0x01, 0xff.toByte())).forEach { bytes ->
-            assertEquals(
-                Code.INVALID_ARGUMENT,
-                assertThrows(TrevRpcException::class.java) { WireCodec.decodeStatus(bytes) }.status.code,
-            )
+        // In a response, the same faults are the server's.
+        for (type in listOf(FrameType.ANSWER, FrameType.HEADERS, FrameType.STATUS)) {
+            malformed.forEach { bytes ->
+                val error = assertThrows(TrevRpcException::class.java) { WireCodec.decodeResponseFrame(Frame(type, bytes)) }
+                assertEquals(Code.INTERNAL, error.status.code, "frame type $type")
+            }
         }
-        assertEquals(
-            Code.INVALID_ARGUMENT,
-            assertThrows(TrevRpcException::class.java) { WireCodec.decodeHeaders(byteArrayOf(0x0a, 0x05, 0x01)) }.status.code,
-        )
     }
 
     @Test
@@ -283,7 +280,7 @@ class WireCodecTest {
                     ),
                 )
             }
-        assertEquals(Code.INVALID_ARGUMENT, invalidMetadata.status.code)
+        assertEquals(Code.INTERNAL, invalidMetadata.status.code)
         assertTrue(invalidMetadata.status.message.startsWith("invalid metadata:"))
 
         val invalidHeaders =
@@ -292,13 +289,19 @@ class WireCodecTest {
                     Frame(FrameType.HEADERS, byteArrayOf(0x0a, 0x0d, 0x0a, 0x09, *"trevrpc-x".encodeToByteArray(), 0x12, 0x00)),
                 )
             }
-        assertEquals(Code.INVALID_ARGUMENT, invalidHeaders.status.code)
+        assertEquals(Code.INTERNAL, invalidHeaders.status.code)
+
+        val invalidRequest =
+            assertThrows(TrevRpcException::class.java) {
+                WireCodec.decodeRequest(byteArrayOf(0x12, 0x0d, 0x0a, 0x09, *"trevrpc-x".encodeToByteArray(), 0x12, 0x00))
+            }
+        assertEquals(Code.INVALID_ARGUMENT, invalidRequest.status.code)
 
         val malformedKey =
             assertThrows(TrevRpcException::class.java) {
                 WireCodec.decodeStatus(byteArrayOf(0x1a, 0x03, 0x0a, 0x01, 0xff.toByte()))
             }
-        assertEquals(Code.INVALID_ARGUMENT, malformedKey.status.code)
+        assertEquals(Code.INTERNAL, malformedKey.status.code)
         assertFalse(malformedKey.status.message.startsWith("invalid metadata:"))
     }
 

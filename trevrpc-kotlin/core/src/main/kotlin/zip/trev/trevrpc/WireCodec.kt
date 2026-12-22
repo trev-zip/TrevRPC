@@ -76,20 +76,33 @@ object WireCodec {
     /** Decodes an RpcPriority: an absent urgency is 3, and urgencies above 7 count as 7. */
     fun decodePriority(bytes: ByteArray): Priority = Reader(bytes).priorityFields(null)
 
+    /**
+     * Runs [decode] on the payload of a response frame. One that does not decode, or that holds
+     * invalid metadata, is an `Internal` protocol error, as every other on a response stream. The
+     * same fault in a request is `InvalidArgument`, which is what the reader and [Metadata] throw.
+     */
+    private inline fun <T> responsePayload(decode: () -> T): T =
+        try {
+            decode()
+        } catch (error: TrevRpcException) {
+            throw TrevRpcException(Status.internal(error.status.message), error)
+        }
+
     fun encode(headers: RpcHeaders): ByteArray = Writer().apply { metadata(1, headers.metadata) }.toByteArray()
 
-    fun decodeHeaders(bytes: ByteArray): RpcHeaders {
-        val reader = Reader(bytes)
-        val metadata = linkedMapOf<String, ByteArray>()
-        while (reader.hasRemaining) {
-            val tag = reader.tag()
-            when (tag.field) {
-                1 -> reader.mapEntry(tag, metadata)
-                else -> reader.skip(tag)
+    fun decodeHeaders(bytes: ByteArray): RpcHeaders =
+        responsePayload {
+            val reader = Reader(bytes)
+            val metadata = linkedMapOf<String, ByteArray>()
+            while (reader.hasRemaining) {
+                val tag = reader.tag()
+                when (tag.field) {
+                    1 -> reader.mapEntry(tag, metadata)
+                    else -> reader.skip(tag)
+                }
             }
+            RpcHeaders(Metadata.fromWire(metadata))
         }
-        return RpcHeaders(Metadata.fromWire(metadata))
-    }
 
     fun encode(answer: RpcAnswer): ByteArray =
         Writer()
@@ -101,26 +114,27 @@ object WireCodec {
                 bool(5, answer.fieldCompression)
             }.toByteArray()
 
-    fun decodeAnswer(bytes: ByteArray): RpcAnswer {
-        val reader = Reader(bytes)
-        val dictionaries = mutableListOf<DictionaryInfo>()
-        var streamCompression = false
-        var connectionMetadataId = 0u
-        var messageStreams = false
-        var fieldCompression = false
-        while (reader.hasRemaining) {
-            val tag = reader.tag()
-            when (tag.field) {
-                1 -> dictionaries += reader.dictionaryInfo(tag)
-                2 -> streamCompression = reader.bool(tag)
-                3 -> connectionMetadataId = reader.uint32(tag)
-                4 -> messageStreams = reader.bool(tag)
-                5 -> fieldCompression = reader.bool(tag)
-                else -> reader.skip(tag)
+    fun decodeAnswer(bytes: ByteArray): RpcAnswer =
+        responsePayload {
+            val reader = Reader(bytes)
+            val dictionaries = mutableListOf<DictionaryInfo>()
+            var streamCompression = false
+            var connectionMetadataId = 0u
+            var messageStreams = false
+            var fieldCompression = false
+            while (reader.hasRemaining) {
+                val tag = reader.tag()
+                when (tag.field) {
+                    1 -> dictionaries += reader.dictionaryInfo(tag)
+                    2 -> streamCompression = reader.bool(tag)
+                    3 -> connectionMetadataId = reader.uint32(tag)
+                    4 -> messageStreams = reader.bool(tag)
+                    5 -> fieldCompression = reader.bool(tag)
+                    else -> reader.skip(tag)
+                }
             }
+            RpcAnswer(dictionaries, streamCompression, connectionMetadataId, messageStreams, fieldCompression)
         }
-        return RpcAnswer(dictionaries, streamCompression, connectionMetadataId, messageStreams, fieldCompression)
-    }
 
     fun encode(status: RpcStatus): ByteArray =
         Writer()
@@ -132,26 +146,27 @@ object WireCodec {
                 details(5, status.details)
             }.toByteArray()
 
-    fun decodeStatus(bytes: ByteArray): RpcStatus {
-        val reader = Reader(bytes)
-        var code = 0u
-        var message = ""
-        val metadata = linkedMapOf<String, ByteArray>()
-        var refusedStreamCompression = false
-        val details = mutableListOf<StatusDetail>()
-        while (reader.hasRemaining) {
-            val tag = reader.tag()
-            when (tag.field) {
-                1 -> code = reader.uint32(tag)
-                2 -> message = reader.string(tag, "status message")
-                3 -> reader.mapEntry(tag, metadata)
-                4 -> refusedStreamCompression = reader.bool(tag)
-                5 -> details += reader.detail(tag)
-                else -> reader.skip(tag)
+    fun decodeStatus(bytes: ByteArray): RpcStatus =
+        responsePayload {
+            val reader = Reader(bytes)
+            var code = 0u
+            var message = ""
+            val metadata = linkedMapOf<String, ByteArray>()
+            var refusedStreamCompression = false
+            val details = mutableListOf<StatusDetail>()
+            while (reader.hasRemaining) {
+                val tag = reader.tag()
+                when (tag.field) {
+                    1 -> code = reader.uint32(tag)
+                    2 -> message = reader.string(tag, "status message")
+                    3 -> reader.mapEntry(tag, metadata)
+                    4 -> refusedStreamCompression = reader.bool(tag)
+                    5 -> details += reader.detail(tag)
+                    else -> reader.skip(tag)
+                }
             }
+            RpcStatus(code, message, Metadata.fromWire(metadata), refusedStreamCompression, details)
         }
-        return RpcStatus(code, message, Metadata.fromWire(metadata), refusedStreamCompression, details)
-    }
 
     /**
      * Decodes a DATAGRAM_COUNT payload, which must be exactly one QUIC varint in any encoding; any
