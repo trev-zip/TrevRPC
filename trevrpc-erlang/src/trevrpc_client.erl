@@ -655,7 +655,7 @@ offer(
         Fields1 andalso
             (Decoder =/= undefined orelse
                 (StreamRequests andalso
-                    trevrpc_zstd_stream:has_room(Budget, trevrpc_zstd_stream:field_step()))),
+                    trevrpc_budget:has_room(Budget, trevrpc_zstd_stream:field_step()))),
     case Decoder =/= refused andalso (StreamRequests orelse StreamResponses) of
         false ->
             State;
@@ -663,7 +663,7 @@ offer(
             Offer =
                 case
                     StreamRequests andalso Optimistic andalso
-                        trevrpc_zstd_stream:has_room(Budget, trevrpc_zstd_stream:encoder_cost())
+                        trevrpc_budget:has_room(Budget, trevrpc_zstd_stream:encoder_cost())
                 of
                     true -> optimistic;
                     false -> enabled

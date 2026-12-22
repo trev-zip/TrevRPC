@@ -107,6 +107,29 @@ sixteen_streams_are_read_at_a_time_test() ->
     ?assertEqual(3, consumed(2 + 4 * 16)),
     ?assertEqual(0, consumed(2 + 4 * 17)).
 
+%% A stream that waits starts once, when a stream being read is reset, and not
+%% each time the call looks for a message.
+a_reset_makes_room_once_test() ->
+    Part = fun(N, From, Length) -> binary:part(stream_bytes(<<N>>), From, Length) end,
+    Event = fun(Next, Acc) ->
+        {ok, Reader} = trevrpc_message_stream_reader:event(Next, infinity, Acc),
+        Reader
+    end,
+    Full = lists:foldl(
+        fun(N, Acc) -> Event({data, 2 + 4 * N, Part(N, 0, 3), false}, Acc) end,
+        reader(),
+        lists:seq(0, 16)
+    ),
+    ?assertEqual(0, consumed(2 + 4 * 16)),
+    Room = Event({reset, 2}, Full),
+    ?assertEqual([], all(Room)),
+    ?assertEqual([], all(Room)),
+    ?assertEqual(3, consumed(2 + 4 * 16)),
+    Size = byte_size(stream_bytes(<<16>>)),
+    Done = Event({data, 2 + 4 * 16, Part(16, 3, Size - 3), true}, Room),
+    ?assertEqual([{{message, <<16>>}, 1}], all(Done)),
+    ?assertEqual(Size - 3, consumed(2 + 4 * 16)).
+
 taken(Reader) ->
     {ok, {message, Message}, Charged, Next} = trevrpc_message_stream_reader:take(infinity, Reader),
     {ok, Message, Charged, Next}.

@@ -137,7 +137,8 @@ arrives. Unlike over QUIC, one that is sent arrives, in order.
     send_max :: non_neg_integer(),
     fin_requested = false :: boolean(),
     fin_sent = false :: boolean(),
-    reset_sent = false :: boolean(),
+    %% Our sending side was reset: nothing more is written.
+    reset = false :: boolean(),
     %% Receiving: the offset received, our limit and window, the offset
     %% consumed, and the final size once known.
     received = 0 :: non_neg_integer(),
@@ -150,8 +151,19 @@ arrives. Unlike over QUIC, one that is sent arrives, in order.
     %% The owner was given the stream's end: FIN or reset.
     recv_ended = false :: boolean(),
     %% The owner stopped reading: later data is consumed at once.
-    read_stopped = false :: boolean()
+    read_stopped = false :: boolean(),
+    %% The frames about the stream that wait for room in the writer, the
+    %% latest first. While there are any, the stream is in the session's
+    %% control queue, and has not completed.
+    due = [] :: [due()]
 }).
+
+%% A frame about a stream, made as it is sent: MAX_STREAM_DATA then grants
+%% the latest limit, however often that was raised while it waited.
+-type due() ::
+    max_stream_data
+    | {stop_sending, non_neg_integer()}
+    | {reset_stream, non_neg_integer()}.
 
 %% The streams of one direction: those we opened and may open, and whether
 %% the owner waits for more; those the peer opened and may open, and
@@ -205,9 +217,12 @@ arrives. Unlike over QUIC, one that is sent arrives, in order.
     conn_received = 0 :: non_neg_integer(),
     conn_consumed = 0 :: non_neg_integer(),
     send_max_data = false :: boolean(),
-    %% Frames to send before stream data, oldest first, and the streams
-    %% with data or a FIN to send, by priority.
-    control = [] :: [iodata()],
+    %% Our QX_TRANSPORT_PARAMETERS, until they are sent.
+    hello :: [iodata()],
+    %% The streams with frames that go before stream data (`due`), oldest
+    %% first, each once, and the streams with data or a FIN to send, by
+    %% priority.
+    control = queue:new() :: queue:queue(non_neg_integer()),
     sched = qmux_sched:new() :: qmux_sched:t(),
     %% DATAGRAM frames to send, and how many; and whether stream data goes
     %% before them in the next record, as the two take turns.
@@ -241,6 +256,9 @@ arrives. Unlike over QUIC, one that is sent arrives, in order.
 -define(DATAGRAM_QUEUE, 128).
 %% Milliseconds before withheld credit is looked at again.
 -define(CREDIT_RETRY, 10).
+%% The longest a session waits before it looks at its timeouts, 49 days: the
+%% peer may ask for an idle timeout of up to 2^62 ms, which no timer takes.
+-define(MAX_TICK, 16#FFFFFFFF).
 
 %%% API
 
@@ -500,7 +518,7 @@ init({Transport, Role, Owner, Queue, Opts}) ->
         send_timeout = maps:get(send_timeout, Opts, 30000),
         last_received = Now,
         last_sent = Now,
-        control = [qmux_frame:transport_parameters(Local)]
+        hello = [qmux_frame:transport_parameters(Local)]
     }}.
 
 -spec handle_call(term(), gen_server:from(), #state{}) ->
@@ -879,7 +897,7 @@ frame({stop_sending, Id, Code}, State) ->
             {ok, S};
         (#stream{fin_sent = true}, S) ->
             {ok, S};
-        (#stream{reset_sent = true}, S) ->
+        (#stream{reset = true}, S) ->
             {ok, S};
         (Stream, S) ->
             S#state.owner ! {qmux, self(), {stop_sending, Id, Code}},
@@ -889,7 +907,7 @@ frame({max_data, Max}, #state{conn_send_max = Current} = State) when Max > Curre
     %% Streams that stopped for lack of connection credit may go on.
     Blocked = [
         Id
-     || Id := #stream{reset_sent = false, fin_sent = false} = Stream <- State#state.streams,
+     || Id := #stream{reset = false, fin_sent = false} = Stream <- State#state.streams,
         Stream#stream.send_size > 0 orelse Stream#stream.fin_requested
     ],
     {ok, lists:foldl(fun ready/2, State#state{conn_send_max = Max}, Blocked)};
@@ -1177,20 +1195,18 @@ consumed(Bytes, #stream{read = Read, received = Received} = Stream, State) ->
     Taken = min(Bytes, Received - Read),
     NewRead = Read + Taken,
     Window = Stream#stream.recv_window,
-    {Updated, Control} =
+    Updated =
         case
             Stream#stream.final_size =:= undefined andalso
                 Stream#stream.recv_max - NewRead =< Window div 2
         of
             true ->
-                Max = NewRead + Window,
-                {Stream#stream{read = NewRead, recv_max = Max}, [
-                    qmux_frame:max_stream_data(Stream#stream.id, Max)
-                ]};
+                Granted = Stream#stream{read = NewRead, recv_max = NewRead + Window},
+                due(max_stream_data, Granted, State);
             false ->
-                {Stream#stream{read = NewRead}, []}
+                store(Stream#stream{read = NewRead}, State)
         end,
-    connection_consumed(Taken, store(Updated, queue_control(Control, State))).
+    connection_consumed(Taken, Updated).
 
 connection_consumed(
     Bytes, #state{conn_consumed = Consumed, conn_recv_max = Max, conn_recv_window = Window} = State
@@ -1212,11 +1228,11 @@ connection_consumed(
 %% reset.
 reset_send(_Code, #stream{fin_sent = true}, State) ->
     State;
-reset_send(_Code, #stream{reset_sent = true}, State) ->
+reset_send(_Code, #stream{reset = true}, State) ->
     State;
-reset_send(Code, #stream{id = Id, sent = Sent, send_size = Size} = Stream, State) ->
-    Reset = Stream#stream{reset_sent = true, send_buf = queue:new(), send_size = 0},
-    Next = queue_control([qmux_frame:reset_stream(Id, Code, Sent)], store(Reset, State)),
+reset_send(Code, #stream{send_size = Size} = Stream, State) ->
+    Reset = Stream#stream{reset = true, send_buf = queue:new(), send_size = 0},
+    Next = due({reset_stream, Code}, Reset, State),
     unqueue(Size, Next),
     maybe_send_ready(Next).
 
@@ -1230,15 +1246,28 @@ stop_reading(
 ) ->
     consumed(Final, Stream#stream{read_stopped = true}, State);
 stop_reading(Code, #stream{id = Id, received = Received, read = Read} = Stream, State) ->
-    Stopped = Stream#stream{read_stopped = true},
-    consumed(
-        Received - Read, Stopped, queue_control([qmux_frame:stop_sending(Id, Code)], State)
-    ).
+    Next = due({stop_sending, Code}, Stream#stream{read_stopped = true}, State),
+    #{Id := Stopped} = Next#state.streams,
+    consumed(Received - Read, Stopped, Next).
+
+%% Queues a frame about a stream, to go before stream data, unless it waits
+%% already, and stores the stream.
+due(Frame, #stream{id = Id, due = []} = Stream, #state{control = Control} = State) ->
+    store(Stream#stream{due = [Frame]}, State#state{control = queue:in(Id, Control)});
+due(Frame, #stream{due = Due} = Stream, State) ->
+    case lists:member(Frame, Due) of
+        true -> store(Stream, State);
+        false -> store(Stream#stream{due = [Frame | Due]}, State)
+    end.
 
 %% Stores a stream, or removes it once all its sides ended: a completed
 %% peer stream gives its stream credit back to the peer, and data received
 %% and never consumed counts as consumed, so it does not hold back the
 %% connection's window.
+%%
+%% A stream whose last frames still wait for the writer has not completed: a
+%% peer that stopped reading then gets no credit for more streams, so the
+%% frames that wait are bounded by the streams it may have open.
 store(#stream{id = Id} = Stream, #state{streams = Streams} = State) ->
     case done(Stream) of
         false ->
@@ -1264,13 +1293,14 @@ store(#stream{id = Id} = Stream, #state{streams = Streams} = State) ->
 
 done(#stream{
     fin_sent = FinSent,
-    reset_sent = ResetSent,
+    reset = Reset,
     recv_ended = Ended,
     final_size = Final,
     received = Received,
-    read_stopped = Stopped
+    read_stopped = Stopped,
+    due = Due
 }) ->
-    SendDone = FinSent orelse ResetSent,
+    SendDone = (FinSent orelse Reset) andalso Due =:= [],
     RecvDone = (Ended orelse Stopped) andalso Final =/= undefined andalso Received =:= Final,
     SendDone andalso RecvDone.
 
@@ -1320,7 +1350,7 @@ stream_id(Number, Direction, Role) ->
 %% one to a stream that is gone, reset, finished or receive-only is dropped.
 write(Id, Bin, Fin, #state{streams = Streams} = State) ->
     case Streams of
-        #{Id := #stream{reset_sent = false, fin_requested = false} = Stream} ->
+        #{Id := #stream{reset = false, fin_requested = false} = Stream} ->
             #stream{send_buf = Buf, send_size = Size} = Stream,
             Updated = Stream#stream{
                 send_buf =
@@ -1349,11 +1379,6 @@ mark_closed(#state{send_queue = {Ref, _}}) ->
 
 ready(Id, #state{sched = Sched} = State) ->
     State#state{sched = qmux_sched:push(Id, Sched)}.
-
-queue_control([], State) ->
-    State;
-queue_control(Frames, #state{control = Control} = State) ->
-    State#state{control = Control ++ Frames}.
 
 %% Hands the writer everything that can go: control frames, flow control
 %% updates, datagrams and stream data as credit allows, in records the peer
@@ -1420,15 +1445,18 @@ datagram_limit(#state{peer = Peer} = State) ->
     end.
 
 %% One record's frames, and the state after sending them.
-build(#state{peer = undefined, control = Control} = State) ->
+build(#state{peer = undefined, hello = Hello} = State) ->
     %% Before the peer's parameters, only ours may go.
-    {Control, State#state{control = []}};
+    {Hello, State#state{hello = []}};
 build(State) ->
     %% Stream data fills a record up to the window; control frames and
     %% datagrams, which cannot be split, up to the largest record.
     Limit = record_limit(State),
     DataLimit = stream_limit(State),
-    {Control, Size1, State1} = take_control(State#state.control, Limit, [], 0, State),
+    #state{hello = Hello} = State,
+    {Control, Size1, State1} = take_control(
+        Limit, Hello, iolist_size(Hello), State#state{hello = []}
+    ),
     {Flow, Size2, State2} = flow_control(Size1, Limit, State1),
     %% While both wait, datagrams and stream data take turns at the front of
     %% a record, so neither starves the other.
@@ -1449,14 +1477,38 @@ build(State) ->
         streams_first = State3#state.streams_first xor BothWait
     }}.
 
-take_control([Frame | Rest], Limit, Acc, Size, State) ->
-    FrameSize = iolist_size(Frame),
-    case Size + FrameSize =< Limit of
-        true -> take_control(Rest, Limit, [Frame | Acc], Size + FrameSize, State);
-        false -> {lists:reverse(Acc), Size, State#state{control = [Frame | Rest]}}
-    end;
-take_control([], _Limit, Acc, Size, State) ->
-    {lists:reverse(Acc), Size, State#state{control = []}}.
+%% The frames due about streams that fit in the record, oldest stream first.
+%% A stream they were the last of completes with them.
+take_control(Limit, Acc, Size, #state{control = Control, streams = Streams} = State) ->
+    case queue:out(Control) of
+        {empty, _} ->
+            {lists:reverse(Acc), Size, State};
+        {{value, Id}, Rest} ->
+            #{Id := #stream{due = Due} = Stream} = Streams,
+            Frames = [due_frame(Frame, Stream) || Frame <- lists:reverse(Due)],
+            case iolist_size(Frames) of
+                FrameSize when Size + FrameSize > Limit ->
+                    {lists:reverse(Acc), Size, State};
+                FrameSize ->
+                    Sent = store(Stream#stream{due = []}, State#state{control = Rest}),
+                    Taken =
+                        case FrameSize of
+                            0 -> Acc;
+                            _ -> [Frames | Acc]
+                        end,
+                    take_control(Limit, Taken, Size + FrameSize, Sent)
+            end
+    end.
+
+due_frame(max_stream_data, #stream{id = Id, final_size = undefined, recv_max = Max}) ->
+    qmux_frame:max_stream_data(Id, Max);
+due_frame(max_stream_data, #stream{}) ->
+    %% The peer sent all it will.
+    [];
+due_frame({stop_sending, Code}, #stream{id = Id}) ->
+    qmux_frame:stop_sending(Id, Code);
+due_frame({reset_stream, Code}, #stream{id = Id, sent = Sent}) ->
+    qmux_frame:reset_stream(Id, Code, Sent).
 
 flow_control(Size, Limit, State) when Size + 60 > Limit ->
     {[], Size, State};
@@ -1543,14 +1595,15 @@ stream_data(Size, Limit, #state{sched = Sched} = State) ->
     {[Frame || {_, Frame} <- lists:reverse(Acc)], Sent, S#state{sched = Next}}.
 
 %% One STREAM frame of stream Id, of at most Quantum bytes, and what it did
-%% (see qmux_sched:result()). A stream that is gone or reset, has nothing to
-%% send, or is blocked on credit leaves the queue: it comes back when more
-%% is written or credit arrives.
+%% (see qmux_sched:result()). A stream that is gone, finished or reset, has
+%% nothing to send, or is blocked on credit leaves the queue: it comes back
+%% when more is written or credit arrives, which for a stream that sent its
+%% FIN changes nothing.
 send_stream(_Id, _Quantum, Limit, Acc, Size, State) when Limit - Size < 32 ->
     {no_room, {Acc, Size, State}};
 send_stream(Id, Quantum, Limit, Acc, Size, #state{streams = Streams} = State) ->
     case Streams of
-        #{Id := #stream{reset_sent = false} = Stream} ->
+        #{Id := #stream{reset = false, fin_sent = false} = Stream} ->
             Pending = Stream#stream.send_size,
             Credit = min(
                 Stream#stream.send_max - Stream#stream.sent,
@@ -1625,7 +1678,7 @@ maybe_send_ready(State) ->
 schedule_tick(#state{idle_timeout = infinity, keep_alive = infinity}) ->
     ok;
 schedule_tick(#state{idle_timeout = Idle, keep_alive = KeepAlive}) ->
-    Tick = lists:min([T || T <- [quarter(Idle), half(KeepAlive)], is_integer(T)]),
+    Tick = lists:min([?MAX_TICK, quarter(Idle), half(KeepAlive)]),
     erlang:send_after(max(10, Tick), self(), tick),
     ok.
 

@@ -505,7 +505,7 @@ handle_call({admit, Id, Ref, Admission}, {Pid, _}, #state{streams = Streams} = S
 handle_call({reserve, Id, Ref, Cost}, _From, #state{streams = Streams, config = Config} = State) ->
     case Streams of
         #{Id := #entry{state = running, ref = Ref, reserved = Reserved} = Entry} ->
-            case trevrpc_zstd_stream:reserve(maps:get(stream_budget, Config), Cost) of
+            case trevrpc_budget:reserve(maps:get(stream_budget, Config), Cost) of
                 true ->
                     Reserving = Entry#entry{reserved = Reserved + Cost},
                     {reply, true, State#state{streams = Streams#{Id := Reserving}}};
@@ -556,7 +556,7 @@ handle_cast({release, Id, Ref, Cost}, #state{streams = Streams, config = Config}
     case Streams of
         #{Id := #entry{ref = Ref, reserved = Reserved} = Entry} ->
             Given = min(Cost, Reserved),
-            trevrpc_zstd_stream:release(maps:get(stream_budget, Config), Given),
+            trevrpc_budget:release(maps:get(stream_budget, Config), Given),
             {noreply, State#state{
                 streams = Streams#{Id := Entry#entry{reserved = Reserved - Given}}
             }};
@@ -726,7 +726,7 @@ terminate(_Reason, #state{streams = Streams, sessions = Sessions} = State) ->
     _ = [exit(Pid, kill) || #entry{pid = Pid} <- maps:values(Streams)],
     Budget = maps:get(stream_budget, State#state.config),
     _ = [
-        trevrpc_zstd_stream:release(Budget, Reserved)
+        trevrpc_budget:release(Budget, Reserved)
      || #entry{reserved = Reserved} <- maps:values(Streams)
     ],
     ok.
@@ -1450,22 +1450,25 @@ idle(Id, #entry{idle = {Activity, Timeout}} = Entry, #state{streams = Streams} =
 
 %%% Admission
 
-%% Whether the server takes the call: a slot in its request limit, the
-%% datagram flow the call asks for, and the memory to decode its requests
-%% if it streams them compressed.
+%% Whether the server takes the call: a slot in its request limit, which a
+%% call that is taken holds from now on, the datagram flow the call asks for,
+%% and the memory to decode its requests if it streams them compressed.
 admission(
     #{flow := Flow, kind := Kind, offer := Offer, fields := Fields, requests := Requests}, State
 ) ->
-    #state{config = #{requests := Counter, max_concurrent_requests := Max} = Config} = State,
-    case counters:get(Counter, 1) >= Max of
-        true ->
-            {error, trevrpc_status:new(unavailable, <<"too many concurrent RPCs">>)};
+    #state{config = #{requests := Slots, stream_budget := Budget}} = State,
+    case trevrpc_budget:reserve(Slots, 1) of
         false ->
+            {error, trevrpc_status:new(unavailable, <<"too many concurrent RPCs">>)};
+        true ->
             maybe
                 {ok, Taken} ?= flow(Flow, State),
-                {ok, Decode} ?=
-                    stream_requests(Offer, Fields, Requests, Kind, maps:get(stream_budget, Config)),
+                {ok, Decode} ?= stream_requests(Offer, Fields, Requests, Kind, Budget),
                 {ok, Taken, Decode}
+            else
+                {error, _} = Refused ->
+                    ok = trevrpc_budget:release(Slots, 1),
+                    Refused
             end
     end.
 
@@ -1481,14 +1484,14 @@ stream_requests(Offer, Fields, Requests, Kind, Budget) ->
     Takes = Requests =:= stream andalso trevrpc_wire:streams_requests(Kind),
     Zstd =
         Takes andalso Offer =/= none andalso
-            trevrpc_zstd_stream:reserve(Budget, trevrpc_zstd_stream:decoder_cost()),
+            trevrpc_budget:reserve(Budget, trevrpc_zstd_stream:decoder_cost()),
     Field =
         Takes andalso Fields andalso
-            trevrpc_zstd_stream:reserve(Budget, trevrpc_fields:decoder_memory()),
+            trevrpc_budget:reserve(Budget, trevrpc_fields:decoder_memory()),
     case {Zstd, Offer} of
         {false, optimistic} ->
             case Field of
-                true -> trevrpc_zstd_stream:release(Budget, trevrpc_fields:decoder_memory());
+                true -> trevrpc_budget:release(Budget, trevrpc_fields:decoder_memory());
                 false -> ok
             end,
             {error, (trevrpc_status:new(
@@ -1530,8 +1533,7 @@ admitted(Id, #entry{ref = Ref, pid = Pid} = Entry, Admission, Flow, Decode, Stat
             #{} ->
                 {undefined, undefined, undefined}
         end,
-    #state{config = #{requests := Requests}, flows = Flows} = State,
-    counters:add(Requests, 1, 1),
+    #state{flows = Flows} = State,
     %% The call's flow is its own from now on: the datagrams that arrived
     %% for it before its REQUEST go to it now. It reads the message streams
     %% of its flow if its client asked for them and it reads requests.
@@ -1762,7 +1764,7 @@ release(Id, #entry{counted = false} = Entry, State) ->
     State#state{streams = (State#state.streams)#{Id => Entry}};
 release(Id, #entry{admitted = Admitted} = Entry, #state{active = Active, config = Config} = State) ->
     case Admitted of
-        true -> counters:sub(maps:get(requests, Config), 1, 1);
+        true -> trevrpc_budget:release(maps:get(requests, Config), 1);
         false -> ok
     end,
     State#state{
@@ -1776,7 +1778,7 @@ remove(Id, #state{streams = Streams, config = Config, flows = Flows} = State) ->
     Released =
         case Streams of
             #{Id := #entry{reserved = Reserved, flow = Flow}} ->
-                trevrpc_zstd_stream:release(maps:get(stream_budget, Config), Reserved),
+                trevrpc_budget:release(maps:get(stream_budget, Config), Reserved),
                 case Flow of
                     undefined -> Flows;
                     _ -> trevrpc_datagram_flows:release(Flow, Flows)

@@ -104,11 +104,17 @@ stopped, and the reader must read no more.
 """.
 -spec event(event(), non_neg_integer() | infinity, reader()) ->
     {ok, reader()} | {error, failure(), reader()}.
-event({data, Id, Bin, Fin}, Budget, Reader) ->
+event(Event, Budget, Reader) ->
+    case handle(Event, Budget, Reader) of
+        {ok, Next} -> pump(Budget, Next);
+        {error, _, _} = Error -> Error
+    end.
+
+handle({data, Id, Bin, Fin}, Budget, Reader) ->
     data(Id, Bin, Fin, undefined, Budget, Reader);
-event({data, Id, Bin, Fin, At}, Budget, Reader) ->
+handle({data, Id, Bin, Fin, At}, Budget, Reader) ->
     data(Id, Bin, Fin, At, Budget, Reader);
-event({reset, Id}, _Budget, #reader{} = Reader) ->
+handle({reset, Id}, _Budget, #reader{} = Reader) ->
     {ok, forget(Id, Reader)}.
 
 %% The bytes of stream `Id`, which arrived at `At` if the call reads when they
@@ -213,19 +219,13 @@ take(Budget, #reader{ready = Ready} = Reader) ->
                 {error, Failure, Failed} -> {error, Failure, Failed}
             end;
         {empty, _} ->
-            case pump(Budget, Reader) of
-                {ok, #reader{ready = Pumped} = Next} ->
-                    case queue:is_empty(Pumped) of
-                        true -> none;
-                        false -> take(Budget, Next)
-                    end;
-                {error, _, _} = Error ->
-                    Error
-            end
+            none
     end.
 
 %% Starts the streams that waited, oldest first, while there is room and no
-%% message is waiting for the call.
+%% message is waiting for the call. It runs after everything that can make
+%% room, a message taken and any event, such as the reset of a stream that was
+%% being read.
 pump(Budget, #reader{done = false, active = Active, waiting = Waiting, ready = Ready} = Reader) ->
     case
         map_size(Active) < ?ACTIVE andalso queue:is_empty(Ready) andalso

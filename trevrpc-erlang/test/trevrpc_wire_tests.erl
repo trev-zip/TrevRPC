@@ -559,6 +559,56 @@ request_skips_unknown_fields_test() ->
     ]),
     ?assertMatch({ok, #{method := <<"/svc/m">>}}, trevrpc_wire:decode_request(Bin)).
 
+%% A field may be a group, which no control message has, as a peer built from
+%% a later schema could send: it is skipped with all it holds, in a message
+%% and in the messages in it.
+unknown_groups_are_skipped_test() ->
+    Method = <<16#0A, 2, "/a">>,
+    %% Field 100 as a group: a varint, a string that looks like its end, fixed
+    %% values, an empty group and one that holds a field of its own number.
+    Inner =
+        <<8, 1, 16#12, 2, 16#A4, 6, 16#19, 0:64, 16#25, 0:32, 16#2B, 16#2C, 16#33, 8, 1, 16#34>>,
+    Group = <<16#A3, 6, Inner/binary, 16#A4, 6>>,
+    Plain = trevrpc_wire:decode_request(Method),
+    ?assertMatch({ok, #{method := <<"/a">>}}, Plain),
+    ?assertEqual(Plain, trevrpc_wire:decode_request(<<Group/binary, Method/binary, Group/binary>>)),
+    %% A known field number as a group is as unknown as another wire type is.
+    ?assertEqual(Plain, trevrpc_wire:decode_request(<<Method/binary, 16#0B, 8, 1, 16#0C>>)),
+    %% In a map entry, and in the other control messages.
+    Entry = <<Group/binary, 16#0A, 1, "k", 16#12, 1, "v">>,
+    Metadata = #{<<"k">> => <<"v">>},
+    ?assertEqual(
+        {ok, #{metadata => Metadata}},
+        trevrpc_wire:decode_headers(<<16#0A, (byte_size(Entry)), Entry/binary>>)
+    ),
+    ?assertEqual(
+        trevrpc_wire:decode_status(<<8, 5>>), trevrpc_wire:decode_status(<<8, 5, Group/binary>>)
+    ),
+    ?assertEqual(trevrpc_wire:decode_answer(<<>>), trevrpc_wire:decode_answer(Group)),
+    ?assertEqual(
+        {ok, #{urgency => 1, incremental => false}},
+        trevrpc_wire:decode_priority(<<8, 1, Group/binary>>)
+    ).
+
+%% Groups that do not nest, and those that nest past the limit.
+malformed_groups_test() ->
+    Decode = fun trevrpc_wire:decode_priority/1,
+    ?assertEqual(error, Decode(<<16#1B>>)),
+    ?assertEqual(error, Decode(<<16#1B, 8, 1>>)),
+    ?assertEqual(error, Decode(<<16#1C>>)),
+    %% Another number's end, field number 0, a truncated field, an unknown wire
+    %% type.
+    ?assertEqual(error, Decode(<<16#1B, 16#24>>)),
+    ?assertEqual(error, Decode(<<16#1B, 0, 1, 16#1C>>)),
+    ?assertEqual(error, Decode(<<16#1B, 16#12, 9, 16#1C>>)),
+    ?assertEqual(error, Decode(<<16#1B, 16#0E, 16#1C>>)),
+    Nested = fun(Depth) ->
+        <<(binary:copy(<<16#1B>>, Depth))/binary, (binary:copy(<<16#1C>>, Depth))/binary>>
+    end,
+    ?assertMatch({ok, _}, Decode(Nested(100))),
+    ?assertEqual(error, Decode(Nested(101))),
+    ?assertEqual(error, Decode(Nested(1 bsl 20))).
+
 request_wrong_wire_type_is_unknown_test() ->
     %% method (field 1) as a varint is an unknown field, as protobuf-go treats it.
     Bin = request([trevrpc_pb:varint_field(1, 5), <<16#0a, 2, "/x">>]),

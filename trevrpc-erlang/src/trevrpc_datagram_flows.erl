@@ -10,7 +10,9 @@
 %% process's mailbox has no bound, so each flow has a credit, a `counters`
 %% array the owner and the reader share: the owner adds the messages and
 %% bytes it sends, the reader takes them off as it reads them, and a
-%% datagram that would take the flow past 128 messages or 64 KiB is dropped.
+%% message that would take the flow past 128 messages or 64 KiB is dropped,
+%% unless it is the only one. A compressed message counts at the size it
+%% decompresses to when the reader takes it.
 %% The reader also closes the credit once its direction ended, after which
 %% nothing more is sent. Receiving never blocks the owner.
 %%
@@ -308,36 +310,66 @@ dispatch(Flow, Messages, Size, Now, #flows{flows = Live} = Flows) ->
             end
     end.
 
-%% Sends a datagram's messages to the flow's call, if it reads them and its
-%% credit has room.
+%% Sends a datagram's messages to the flow's call, if it reads them: those its
+%% credit has room for. A datagram with a compressed message that is not one is
+%% dropped whole.
 deliver(_Messages, #flow{receives = false} = Record) ->
     Record;
-deliver([], Record) ->
-    Record;
 deliver(Messages, #flow{pid = Pid, ref = Ref, credit = Credit, timed = Timed} = Record) ->
-    Count = length(Messages),
-    Bytes = lists:sum([byte_size(Payload) || {_, Payload} <- Messages]),
-    Queued = counters:get(Credit, ?QUEUED),
-    case
-        counters:get(Credit, ?CLOSED) =:= 0 andalso Queued + Count =< ?SINK_MESSAGES andalso
-            (Queued =:= 0 orelse counters:get(Credit, ?QUEUED_BYTES) + Bytes =< ?SINK_BYTES)
-    of
-        true ->
+    case counters:get(Credit, ?CLOSED) =:= 0 andalso fit(Messages, Credit) of
+        {[_ | _] = Fitting, Count, Bytes} ->
             counters:add(Credit, ?QUEUED, Count),
             counters:add(Credit, ?QUEUED_BYTES, Bytes),
             ok =
                 case Timed of
                     true ->
                         trevrpc_stream:deliver_datagram(
-                            Pid, Ref, Messages, Bytes, erlang:monotonic_time(microsecond)
+                            Pid, Ref, Fitting, Bytes, erlang:monotonic_time(microsecond)
                         );
                     false ->
-                        trevrpc_stream:deliver_datagram(Pid, Ref, Messages, Bytes)
+                        trevrpc_stream:deliver_datagram(Pid, Ref, Fitting, Bytes)
                 end,
             Record;
-        false ->
+        _ ->
             Record
     end.
+
+%% The messages the credit has room for, with their number and what they
+%% count. What the call has to check of the compressed ones without room goes
+%% before them, and counts as one more message.
+fit(Messages, Credit) ->
+    Queued = counters:get(Credit, ?QUEUED),
+    case fit(Messages, Queued, counters:get(Credit, ?QUEUED_BYTES), [], 0, 0, none) of
+        {[_ | _] = Fitting, Count, Bytes, {_, _} = Unopened} ->
+            {[{without_room, Unopened} | Fitting], Count + 1, Bytes};
+        {Fitting, Count, Bytes, _} ->
+            {Fitting, Count, Bytes};
+        malformed ->
+            malformed
+    end.
+
+fit([], _Queued, _QueuedBytes, Acc, Count, Bytes, Unopened) ->
+    {lists:reverse(Acc), Count, Bytes, Unopened};
+fit([Message | Rest], Queued, QueuedBytes, Acc, Count, Bytes, Unopened) ->
+    case trevrpc_datagram:message_size(Message) of
+        error ->
+            malformed;
+        {ok, Size, _DictId} when
+            Queued + Count < ?SINK_MESSAGES,
+            Queued + Count =:= 0 orelse QueuedBytes + Bytes + Size =< ?SINK_BYTES
+        ->
+            %% One larger than the queue fills it, however large it says it is.
+            Counted = Bytes + min(Size, ?SINK_BYTES),
+            fit(Rest, Queued, QueuedBytes, [Message | Acc], Count + 1, Counted, Unopened);
+        {ok, _Size, raw} ->
+            fit(Rest, Queued, QueuedBytes, Acc, Count, Bytes, Unopened);
+        {ok, Size, DictId} ->
+            Next = unopened(DictId, Size, Unopened),
+            fit(Rest, Queued, QueuedBytes, Acc, Count, Bytes, Next)
+    end.
+
+unopened(DictId, Size, none) -> {[DictId], Size};
+unopened(DictId, Size, {DictIds, Largest}) -> {lists:umerge([DictId], DictIds), max(Size, Largest)}.
 
 %% Counts `N` datagrams of the flow, and tells a reader waiting for them
 %% once enough arrived.

@@ -215,24 +215,14 @@ default_budgets_hold_busy_calls_test_() ->
             trevrpc_zstd_stream:encoder_cost() + trevrpc_zstd_stream:field_step(),
     [
         {atom_to_list(Owner), fun() ->
-            Budget = trevrpc_zstd_stream:budget(trevrpc_zstd_stream:default_memory(Owner)),
+            Budget = trevrpc_budget:new(trevrpc_zstd_stream:default_memory(Owner)),
             [
-                ?assertEqual({N, true}, {N, trevrpc_zstd_stream:reserve(Budget, Call)})
+                ?assertEqual({N, true}, {N, trevrpc_budget:reserve(Budget, Call)})
              || N <- lists:seq(1, Calls)
             ]
         end}
      || {Owner, Calls} <- [{channel, 64}, {server, 4 * 64}]
     ].
-
-budgets_reserve_and_release_test() ->
-    ?assertEqual(undefined, trevrpc_zstd_stream:budget(0)),
-    ?assertNot(trevrpc_zstd_stream:reserve(undefined, 1)),
-    Budget = trevrpc_zstd_stream:budget(1000),
-    ?assert(trevrpc_zstd_stream:reserve(Budget, 600)),
-    ?assertNot(trevrpc_zstd_stream:reserve(Budget, 600)),
-    ok = trevrpc_zstd_stream:release(Budget, 600),
-    ?assert(trevrpc_zstd_stream:reserve(Budget, 1000)),
-    ?assertNot(trevrpc_zstd_stream:reserve(Budget, 1)).
 
 %%% Field compression
 
@@ -355,18 +345,18 @@ field_senders_reserve_what_their_state_holds_in_steps_test() ->
     %% compression when the state outgrows the step, and gives back what the
     %% direction reserved. The message that crossed still goes out as a field
     %% message, and the ones after it go another way.
-    Budget = trevrpc_zstd_stream:budget(Step + trevrpc_zstd_stream:encoder_cost()),
+    Budget = trevrpc_budget:new(Step + trevrpc_zstd_stream:encoder_cost()),
     Spent = fun
-        (reserve, Cost) -> trevrpc_zstd_stream:reserve(Budget, Cost);
-        (release, Cost) -> trevrpc_zstd_stream:release(Budget, Cost) =:= ok
+        (reserve, Cost) -> trevrpc_budget:reserve(Budget, Cost);
+        (release, Cost) -> trevrpc_budget:release(Budget, Cost) =:= ok
     end,
     {Stopped, _} = field_round_trip(fields_sender(true), Messages, Spent),
     ?assertMatch([field | _], Stopped),
     Fields = length([Kind || Kind <- Stopped, Kind =:= field orelse Kind =:= zstd_field]),
     ?assert(Fields > 0 andalso Fields < length(Messages)),
     %% What it gave back is what it held: the zstd context's cost remains.
-    ?assert(trevrpc_zstd_stream:reserve(Budget, Step)),
-    ?assertNot(trevrpc_zstd_stream:reserve(Budget, 1)).
+    ?assert(trevrpc_budget:reserve(Budget, Step)),
+    ?assertNot(trevrpc_budget:reserve(Budget, 1)).
 
 field_gate_tries_zstd_again_every_32_messages_test() ->
     Yes = account(fun(_) -> true end),

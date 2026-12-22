@@ -615,7 +615,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
     FieldResponses =
         maps:get(field_compression, Request) andalso maps:get(field_compression, Config) andalso
             Responses =:= stream andalso trevrpc_wire:streams_responses(Kind) andalso
-            trevrpc_zstd_stream:has_room(
+            trevrpc_budget:has_room(
                 maps:get(stream_budget, Config), trevrpc_zstd_stream:field_step()
             ),
     %% A request that is a single message is bounded by the frame size

@@ -144,7 +144,14 @@ before the reader waits.
     %% The credit of the call's flow while its datagrams are read, and the
     %% datagrams read and not taken yet, as `{Messages, Bytes}`.
     credit :: trevrpc_datagram_flows:credit() | undefined,
-    datagrams = queue:new() :: queue:queue({[trevrpc_datagram:message()], non_neg_integer()}),
+    datagrams = queue:new() :: queue:queue({
+        [
+            trevrpc_datagram:message()
+            | trevrpc_datagram:timed_message()
+            | trevrpc_datagram:without_room()
+        ],
+        non_neg_integer()
+    }),
     %% The call's message streams while they are read: their reader, the
     %% credit of the flow that ends them, and whether reading waits (for the
     %% headers of a client's response).
@@ -277,7 +284,13 @@ finished at a frame boundary.
 """.
 -spec next_frame(stream(), deadline()) ->
     {ok, trevrpc_frame:frame(), stream()}
-    | {datagram, [trevrpc_datagram:message() | trevrpc_datagram:timed_message()], stream()}
+    | {datagram,
+        [
+            trevrpc_datagram:message()
+            | trevrpc_datagram:timed_message()
+            | trevrpc_datagram:without_room()
+        ],
+        stream()}
     | {stream_message, trevrpc_datagram:message() | trevrpc_datagram:timed_message(), stream()}
     | {eof, stream()}
     | {error, read_error(), stream()}.
@@ -471,10 +484,16 @@ fail_stream(Reason, Stream) ->
 
 -doc """
 Sends the process reading the stream `Ref`, `Pid`, the messages of
-a datagram of its call's flow, `Bytes` long, which `next_frame/2`
-returns once `datagrams/2` enabled them.
+a datagram of its call's flow, which count `Bytes` against the flow's
+credit (see `m:trevrpc_datagram_flows`), and which `next_frame/2` returns
+once `datagrams/2` enabled them.
 """.
--spec deliver_datagram(pid(), reference(), [trevrpc_datagram:message()], non_neg_integer()) -> ok.
+-spec deliver_datagram(
+    pid(),
+    reference(),
+    [trevrpc_datagram:message() | trevrpc_datagram:without_room()],
+    non_neg_integer()
+) -> ok.
 deliver_datagram(Pid, Ref, Messages, Bytes) ->
     Pid ! {trevrpc_stream, Ref, {datagram, Messages, Bytes}},
     ok.
@@ -485,7 +504,11 @@ its messages arrived: `At` is when the datagram did, in
 `erlang:monotonic_time(microsecond)` units.
 """.
 -spec deliver_datagram(
-    pid(), reference(), [trevrpc_datagram:message()], non_neg_integer(), integer()
+    pid(),
+    reference(),
+    [trevrpc_datagram:message() | trevrpc_datagram:without_room()],
+    non_neg_integer(),
+    integer()
 ) -> ok.
 deliver_datagram(Pid, Ref, Messages, Bytes, At) ->
     Pid ! {trevrpc_stream, Ref, {datagram, Messages, Bytes, At}},
@@ -526,7 +549,17 @@ end_datagrams(Flow, Count, Until, #stream{credit = Credit, ref = Ref, router = R
 Takes the messages of every datagram read and not taken yet, in
 order: those of a direction whose datagrams ended.
 """.
--spec take_datagrams(stream()) -> {[[trevrpc_datagram:message()]], stream()}.
+-spec take_datagrams(stream()) ->
+    {
+        [
+            [
+                trevrpc_datagram:message()
+                | trevrpc_datagram:timed_message()
+                | trevrpc_datagram:without_room()
+            ]
+        ],
+        stream()
+    }.
 take_datagrams(#stream{datagrams = Datagrams, credit = undefined} = Stream) ->
     {[Messages || {Messages, _Bytes} <- queue:to_list(Datagrams)], Stream#stream{
         datagrams = queue:new()
@@ -581,14 +614,16 @@ event({datagram, _Messages, _Bytes, _At}, #stream{credit = undefined} = Stream) 
     Stream;
 event({datagram, Messages, Bytes, At}, #stream{datagrams = Datagrams} = Stream) ->
     %% The messages of a datagram arrived at once.
-    Timed = [
-        {Type, Payload, trevrpc_arrival:datagram(At, Type, Payload)}
-     || {Type, Payload} <- Messages
-    ],
+    Timed = [timed(At, Message) || Message <- Messages],
     Stream#stream{datagrams = queue:in({Timed, Bytes}, Datagrams)};
 event(datagrams_arrived, Stream) ->
     %% A late answer to a wait that timed out.
     Stream.
+
+timed(_At, {without_room, _} = Unopened) ->
+    Unopened;
+timed(At, {Type, Payload}) ->
+    {Type, Payload, trevrpc_arrival:datagram(At, Type, Payload)}.
 
 %% The frames the bytes of a data event completed, after any not taken yet,
 %% which only hand_over/1 leaves.

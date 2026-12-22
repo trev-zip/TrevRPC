@@ -36,6 +36,7 @@ tests() ->
     [
         {"stream data across records", fun data_across_records/1},
         {"sending waits for the peer's credit", fun send_credit/1},
+        {"a finished stream sends its FIN once", fun one_fin/1},
         {"writes queued together share a record", fun coalesced_writes/1},
         {"writers see the send queue fill and the session end", fun send_queue/1},
         {"concurrent writers overshoot the limit by one write", fun concurrent_writers/1},
@@ -58,6 +59,7 @@ tests() ->
         {"a session that only sends stays open while the peer sends nothing back",
             fun one_way_sender/1},
         {"an idle session closes after the idle timeout", fun idle_timeout/1},
+        {"a peer may ask for the longest idle timeout", fun longest_idle_timeout/1},
         {"keep-alives keep an idle session open", fun keep_alive/1},
         {"a writer blocked at the close holds it until the send timeout", fun blocked_close/1},
         {"auto streams return credit as data is delivered", fun auto_credit/1},
@@ -264,6 +266,25 @@ send_credit(Credentials) ->
     qmux:close(Session, 0).
 
 is_stream(Frame) -> element(1, Frame) =:= stream.
+
+%% Credit that comes for a stream which sent its FIN, and still receives,
+%% leaves it as it is: the next STREAM frames are those of the write after.
+one_fin(Credentials) ->
+    Local = maps:merge(?PARAMETERS, #{initial_max_streams_bidi => 2}),
+    {Session, Socket} = connected(Credentials, Local, #{}),
+    send(Socket, [qmux_frame:stream(0, 0, [<<"go">>], false)]),
+    ?assertEqual({stream_opened, 0}, event(Session)),
+    ?assertMatch({stream_data, 0, <<"go">>, false}, event(Session)),
+    ok = send_data(Session, 0, <<"done">>, true),
+    ?assertEqual({stream, 0, 0, <<"done">>, true}, await(Socket, fun is_stream/1)),
+    send(Socket, [qmux_frame:max_stream_data(0, 200), qmux_frame:max_data(2000)]),
+    send(Socket, [qmux_frame:max_stream_data(0, 300)]),
+    send(Socket, [qmux_frame:stream(4, 0, [<<"go">>], false)]),
+    ?assertEqual({stream_opened, 4}, event(Session)),
+    ?assertMatch({stream_data, 4, <<"go">>, false}, event(Session)),
+    ok = send_data(Session, 4, <<"next">>, false),
+    ?assertEqual({stream, 4, 0, <<"next">>, false}, await(Socket, fun is_stream/1)),
+    qmux:close(Session, 0).
 
 %% Writes queued while the session is busy go out together, in one record
 %% and one STREAM frame.
@@ -751,6 +772,14 @@ longest_gap([Latest | Earlier]) ->
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
+%% An idle timeout of the largest value a parameter takes, which no Erlang
+%% timer does, leaves the session up.
+longest_idle_timeout(Credentials) ->
+    {Session, Socket} = connected(Credentials, #{max_idle_timeout => qmux_varint:max()}),
+    send(Socket, [qmux_frame:stream(0, 0, [<<"up">>], true)]),
+    ?assertEqual(<<"up">>, received(Session, 0)),
+    qmux:close(Session, 0).
+
 %% A session idle in both directions closes once the idle timeout passes.
 idle_timeout(Credentials) ->
     {Session, _Socket} = connected(
@@ -1181,7 +1210,14 @@ window_test_() ->
             {"the writer holds a window, in records of stream data no larger",
                 {timeout, 30, fun window_caps_writer/0}},
             {"a datagram larger than the window goes whole",
-                {timeout, 30, fun datagram_past_window/0}}
+                {timeout, 30, fun datagram_past_window/0}},
+            {"a stream that was reset completes once its reset is sent",
+                {timeout, 30, fun reset_completes/0}},
+            {"a peer that does not read gets no credit for the streams it resets",
+                {timeout, 30, fun unread_resets/0}},
+            {"a peer that does not read gets no credit for the streams we stopped",
+                {timeout, 30, fun unread_stops/0}},
+            {"a stream's credit waits for the writer in one frame", {timeout, 30, fun one_credit/0}}
         ]}.
 
 -define(LEAST_WINDOW, 16384).
@@ -1235,6 +1271,90 @@ datagram_past_window() ->
     ok = qmux_held_transport:release(Gate),
     ?assertEqual({datagram, Datagram}, await(Socket, is_frame(datagram))),
     qmux:close(Session, 0).
+
+-define(TWO_STREAMS, #{
+    initial_max_data => 1000,
+    initial_max_stream_data_bidi_local => 100,
+    initial_max_stream_data_bidi_remote => 100,
+    initial_max_stream_data_uni => 100,
+    initial_max_streams_bidi => 2,
+    initial_max_streams_uni => 1
+}).
+
+%% The peer opens stream 4, stops it and resets it, while the writer is held.
+opened_and_reset(Session, Socket) ->
+    send(Socket, [qmux_frame:stop_sending(4, 1), qmux_frame:reset_stream(4, 1, 0)]),
+    ?assertEqual({stream_opened, 4}, event(Session)),
+    ?assertEqual({stop_sending, 4, 1}, event(Session)),
+    ?assertEqual({stream_reset, 4, 1}, event(Session)),
+    ok.
+
+%% The stream is there until the RESET_STREAM that answers the peer's
+%% STOP_SENDING goes to the writer, and gives its credit back with it.
+reset_completes() ->
+    {Session, Socket, Gate} = held_connected(?TWO_STREAMS, ?WIDE),
+    _ = least_window(Session, Gate),
+    ok = opened_and_reset(Session, Socket),
+    ?assertMatch({ok, _}, qmux:get_stream_priority(Session, 4)),
+    ok = qmux_held_transport:release(Gate),
+    ?assertEqual(
+        [{reset_stream, 4, 1, 0}, {max_streams, bidi, 3}], control_frames(Socket, max_streams)
+    ),
+    ?assertEqual({error, unknown_stream}, qmux:get_stream_priority(Session, 4)),
+    qmux:close(Session, 0).
+
+%% A peer whose window of writes is full, and that resets the streams it
+%% opens, gets no more than its limit: their resets wait, and would pile up.
+unread_resets() ->
+    {Session, Socket, Gate} = held_connected(?TWO_STREAMS, ?WIDE),
+    _ = least_window(Session, Gate),
+    ok = opened_and_reset(Session, Socket),
+    send(Socket, [qmux_frame:stop_sending(8, 1), qmux_frame:reset_stream(8, 1, 0)]),
+    ?assertMatch({closed, {transport_error, stream_limit, _}}, event(Session)),
+    ok = qmux_held_transport:release(Gate).
+
+%% So does one whose unidirectional streams the owner stops, for their
+%% STOP_SENDING frames.
+unread_stops() ->
+    {Session, Socket, Gate} = held_connected(?TWO_STREAMS, ?WIDE),
+    _ = least_window(Session, Gate),
+    send(Socket, [qmux_frame:stream(2, 0, [<<"uni">>], false)]),
+    ?assertEqual({stream_opened, 2}, event(Session)),
+    ?assertEqual({stream_data, 2, <<"uni">>, false}, event(Session)),
+    ok = qmux:stop_sending(Session, 2, 1),
+    send(Socket, [qmux_frame:reset_stream(2, 1, 3), qmux_frame:reset_stream(6, 1, 0)]),
+    ?assertMatch({closed, {transport_error, stream_limit, _}}, event(Session)),
+    ok = qmux_held_transport:release(Gate).
+
+%% However often a stream's limit is raised while the writer is held, one
+%% MAX_STREAM_DATA goes out, with the latest.
+one_credit() ->
+    {Session, Socket, Gate} = held_connected(?TWO_STREAMS, ?WIDE),
+    _ = least_window(Session, Gate),
+    _ = [
+        begin
+            send(Socket, [qmux_frame:stream(4, (N - 1) * 60, [binary:copy(<<"a">>, 60)], false)]),
+            N =:= 1 andalso ?assertEqual({stream_opened, 4}, event(Session)),
+            ?assertMatch({stream_data, 4, _, false}, event(Session)),
+            ok = qmux:consume(Session, 4, 60)
+        end
+     || N <- lists:seq(1, 3)
+    ],
+    ok = qmux:stop_sending(Session, 4, 1),
+    ok = qmux_held_transport:release(Gate),
+    ?assertEqual(
+        [{max_stream_data, 4, 280}, {stop_sending, 4, 1}], control_frames(Socket, stop_sending)
+    ),
+    qmux:close(Session, 0).
+
+%% The frames from the session that are not stream data, up to the record with
+%% the first of type Last.
+control_frames(Socket, Last) ->
+    Frames = [Frame || Frame <- next(Socket), not is_stream(Frame)],
+    case lists:keymember(Last, 1, Frames) of
+        true -> Frames;
+        false -> Frames ++ control_frames(Socket, Last)
+    end.
 
 %% The bytes of stream 0 in each record from the session, from Offset until
 %% the FIN. A record may carry several frames of the stream: one for each of

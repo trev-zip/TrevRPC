@@ -455,18 +455,17 @@ cooperates.
     validators := #{binary() => trevrpc_validator:validate()},
     max_frame_size := pos_integer(),
     max_streams_per_connection := pos_integer(),
-    max_concurrent_requests := pos_integer(),
     max_stream_messages := pos_integer() | infinity,
     max_stream_body_size := pos_integer() | infinity,
     initial_request_timeout := timeout(),
     stream_idle_timeout := pos_integer() | infinity,
     graceful_shutdown_timeout := non_neg_integer(),
-    %% Index 1: requests running on the whole server.
-    requests := counters:counters_ref(),
+    %% The slots left for requests running on the whole server.
+    requests := trevrpc_budget:budget() | undefined,
     compression := trevrpc_zstd:config(),
     %% What stream compression contexts and field compression state may hold
     %% on the whole server, and whether field compression is on.
-    stream_budget := trevrpc_zstd_stream:budget() | undefined,
+    stream_budget := trevrpc_budget:budget() | undefined,
     field_compression := boolean(),
     %% Whether routes marked early_data run from 0-RTT early data.
     early_data := boolean(),
@@ -517,15 +516,16 @@ cooperates.
 -record(state, {
     name :: atom(),
     config :: config(),
-    %% Index 1: connections; index 2: 1 once shutdown started.
-    counters :: counters:counters_ref(),
+    door :: door(),
     connections = #{} :: #{reference() => pid()},
     %% The TCP listener, unless TCP is off.
     tcp :: pid() | undefined
 }).
 
--define(CONNECTIONS, 1).
--define(STOPPING, 2).
+%% What decides whether a new connection comes in: the slots left for
+%% connections, and an atomic that is 1 once shutdown started.
+-type door() :: {trevrpc_budget:budget() | undefined, atomics:atomics_ref()}.
+
 -define(TLS_HANDSHAKE_TIMEOUT, 10000).
 -define(HTTP_PATH, <<"/trevrpc">>).
 -define(H3, <<"h3">>).
@@ -817,14 +817,11 @@ priority_route(Route) ->
     Route.
 
 listen(Opts, Credentials, Compression, Validators) ->
-    Counters = counters:new(2, [write_concurrency]),
+    Door = {trevrpc_budget:new(maps:get(max_connections, Opts, 256)), atomics:new(1, [])},
     Config = config(Opts, Compression, Validators),
-    MaxConnections = maps:get(max_connections, Opts, 256),
     Streams = maps:get(max_streams_per_connection, Config),
     Start = fun(Conn) ->
-        admit(
-            fun() -> trevrpc_server_conn:start(Conn, Config) end, Config, Counters, MaxConnections
-        )
+        admit(fun() -> trevrpc_server_conn:start(Conn, Config) end, Config, Door)
     end,
     QuicOpts0 = maps:merge(
         trevrpc_quic:transport_opts(
@@ -858,9 +855,9 @@ listen(Opts, Credentials, Compression, Validators) ->
     case start_listeners(maps:get(port, Opts, 0), Listeners, QuicOpts) of
         {ok, Name} ->
             {ok, UdpPort} = quic:get_server_port(Name),
-            State = #state{name = Name, config = alt_svc(Config, UdpPort), counters = Counters},
+            State = #state{name = Name, config = alt_svc(Config, UdpPort), door = Door},
             schedule_udp_sweep(Config),
-            case listen_tcp(Opts, Credentials, State, MaxConnections) of
+            case listen_tcp(Opts, Credentials, State) of
                 {ok, Tcp} ->
                     {ok, State#state{tcp = Tcp}};
                 {error, Reason} ->
@@ -1078,16 +1075,14 @@ alt_svc(#{http := Http} = Config, UdpPort) ->
 
 %% The TCP listener for QMux over TLS, by default on the UDP socket's port
 %% number, or any free port if that one is taken and none was asked for.
-listen_tcp(#{tcp := false}, _Credentials, _State, _MaxConnections) ->
+listen_tcp(#{tcp := false}, _Credentials, _State) ->
     {ok, undefined};
-listen_tcp(
-    Opts, Credentials, #state{name = Name, config = Config, counters = Counters}, MaxConnections
-) ->
+listen_tcp(Opts, Credentials, #state{name = Name, config = Config, door = Door}) ->
     %% Each serves a connection whose TLS handshake completed, which counts
     %% against the server's connections from then on.
     Serve = fun(Start) ->
         fun(Socket, Peer, Tcp) ->
-            case admit(fun() -> Start(Socket, Peer, Tcp) end, Config, Counters, MaxConnections) of
+            case admit(fun() -> Start(Socket, Peer, Tcp) end, Config, Door) of
                 {ok, _Pid} -> ok;
                 {error, _} = Error -> Error
             end
@@ -1131,7 +1126,7 @@ config(Opts, Compression, Validators) ->
     #{
         validators => Validators,
         compression => Compression,
-        stream_budget => trevrpc_zstd_stream:budget(
+        stream_budget => trevrpc_budget:new(
             maps:get(stream_compression_memory, Opts, trevrpc_zstd_stream:default_memory(server))
         ),
         field_compression => maps:get(field_compression, Opts, true),
@@ -1143,13 +1138,12 @@ config(Opts, Compression, Validators) ->
         ),
         max_frame_size => maps:get(max_frame_size, Opts, trevrpc:default_max_frame_size()),
         max_streams_per_connection => maps:get(max_streams_per_connection, Opts, 64),
-        max_concurrent_requests => maps:get(max_concurrent_requests, Opts, 1024),
         max_stream_messages => maps:get(max_stream_messages, Opts, infinity),
         max_stream_body_size => maps:get(max_stream_body_size, Opts, infinity),
         initial_request_timeout => maps:get(initial_request_timeout, Opts, 10000),
         stream_idle_timeout => maps:get(stream_idle_timeout, Opts, infinity),
         graceful_shutdown_timeout => maps:get(graceful_shutdown_timeout, Opts, 30000),
-        requests => counters:new(1, [write_concurrency]),
+        requests => trevrpc_budget:new(maps:get(max_concurrent_requests, Opts, 1024)),
         qmux => qmux_options(Opts),
         http => http_options(Opts),
         webtransport => webtransport_options(Opts),
@@ -1277,31 +1271,21 @@ qmux_options(Opts) ->
 %% Runs for every new connection, in the QUIC listener or in a TLS
 %% handshake's process: refuses it when the server is full or stopping,
 %% otherwise starts the process that will own it.
-admit(Start, #{server := Server}, Counters, MaxConnections) ->
-    case room(Counters, MaxConnections) of
-        ok ->
-            counters:add(Counters, ?CONNECTIONS, 1),
+admit(Start, #{server := Server}, {Slots, Stopping}) ->
+    case atomics:get(Stopping, 1) =:= 0 andalso trevrpc_budget:reserve(Slots, 1) of
+        true ->
             case Start() of
                 {ok, Pid} ->
                     gen_server:cast(Server, {connection, Pid}),
                     {ok, Pid};
                 Error ->
-                    counters:sub(Counters, ?CONNECTIONS, 1),
+                    ok = trevrpc_budget:release(Slots, 1),
                     Error
             end;
-        {error, _} = Error ->
-            Error
-    end.
-
-%% Whether the server takes another connection now.
-room(Counters, MaxConnections) ->
-    case counters:get(Counters, ?STOPPING) of
-        1 ->
-            {error, shutting_down};
-        0 ->
-            case counters:get(Counters, ?CONNECTIONS) >= MaxConnections of
-                true -> {error, too_many_connections};
-                false -> ok
+        false ->
+            case atomics:get(Stopping, 1) of
+                1 -> {error, shutting_down};
+                0 -> {error, too_many_connections}
             end
     end.
 
@@ -1336,7 +1320,8 @@ handle_cast({connection, Pid}, #state{connections = Connections} = State) ->
 handle_info({'DOWN', Monitor, process, _Pid, _Reason}, #state{connections = Connections} = State) ->
     case maps:take(Monitor, Connections) of
         {_, Rest} ->
-            counters:sub(State#state.counters, ?CONNECTIONS, 1),
+            {Slots, _} = State#state.door,
+            ok = trevrpc_budget:release(Slots, 1),
             {noreply, State#state{connections = Rest}};
         error ->
             {noreply, State}
@@ -1368,12 +1353,12 @@ terminate(_Reason, State) ->
 %% Stops new connections, has every connection cancel its calls and close,
 %% and waits for them, then for the QUIC connections to drain, and stops
 %% the listener.
-shutdown(#state{counters = Counters, connections = Connections, name = Name} = State) ->
-    case counters:get(Counters, ?STOPPING) of
+shutdown(#state{door = {_, Stopping}, connections = Connections, name = Name} = State) ->
+    case atomics:get(Stopping, 1) of
         1 ->
             State;
         0 ->
-            counters:put(Counters, ?STOPPING, 1),
+            ok = atomics:put(Stopping, 1, 1),
             case State#state.tcp of
                 undefined -> ok;
                 Tcp -> trevrpc_tcp_listener:stop(Tcp)

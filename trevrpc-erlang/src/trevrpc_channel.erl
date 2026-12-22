@@ -180,7 +180,7 @@ only: a server takes each ticket once.
     %% The channel's stream compression budget, whether its calls offer
     %% field compression, and whether calls on the connection compress their
     %% requests optimistically.
-    stream_budget := trevrpc_zstd_stream:budget() | undefined,
+    stream_budget := trevrpc_budget:budget() | undefined,
     field_compression := boolean(),
     optimistic := boolean(),
     %% The stream's datagram flow and its credit, when the calling process
@@ -309,7 +309,7 @@ only: a server takes each ticket once.
     %% Stream compression: the channel's budget, whether the connection's
     %% calls are optimistic (until its server refuses one, and again once a
     %% call is answered), and what each stream holds from the budget.
-    stream_budget :: trevrpc_zstd_stream:budget() | undefined,
+    stream_budget :: trevrpc_budget:budget() | undefined,
     field_compression = true :: boolean(),
     optimistic = true :: boolean(),
     reserved = #{} :: #{key() => non_neg_integer()},
@@ -871,7 +871,7 @@ init(Opts, Compression) ->
         max_frame_size = MaxFrame,
         connect_timeout = maps:get(connect_timeout, Opts, 10000),
         compression = Compression,
-        stream_budget = trevrpc_zstd_stream:budget(
+        stream_budget = trevrpc_budget:new(
             maps:get(stream_compression_memory, Opts, trevrpc_zstd_stream:default_memory(channel))
         ),
         field_compression = maps:get(field_compression, Opts, true),
@@ -1109,7 +1109,7 @@ handle_call({register_stream, _Generation, _Conn, _Id, _Opener}, _From, State) -
 handle_call({reserve, Id, Ref, Cost}, _From, State) ->
     case stream_key(Id, Ref, State) of
         {ok, Key} ->
-            case trevrpc_zstd_stream:reserve(State#state.stream_budget, Cost) of
+            case trevrpc_budget:reserve(State#state.stream_budget, Cost) of
                 true ->
                     Reserved = State#state.reserved,
                     {reply, true, State#state{
@@ -1143,7 +1143,7 @@ handle_cast({release, Id, Ref, Cost}, #state{reserved = Reserved} = State) ->
         {ok, Key} when is_map_key(Key, Reserved) ->
             Held = map_get(Key, Reserved),
             Given = min(Cost, Held),
-            trevrpc_zstd_stream:release(State#state.stream_budget, Given),
+            trevrpc_budget:release(State#state.stream_budget, Given),
             {noreply, State#state{reserved = Reserved#{Key := Held - Given}}};
         _ ->
             {noreply, State}
@@ -2403,7 +2403,7 @@ pending(Pending, #state{counters = Counters} = State) ->
 %% budget, its datagram flow, and its place on its connection.
 forget({Conn, _Id} = Key, #state{streams = Streams, reserved = Reserved} = State) ->
     {_Pid, Ref, Monitor, _Timed} = maps:get(Key, Streams),
-    trevrpc_zstd_stream:release(State#state.stream_budget, maps:get(Key, Reserved, 0)),
+    trevrpc_budget:release(State#state.stream_budget, maps:get(Key, Reserved, 0)),
     {Flows, StreamFlows} =
         case maps:take(Key, State#state.stream_flows) of
             {Flow, Rest} -> {trevrpc_datagram_flows:release(Flow, State#state.flows), Rest};

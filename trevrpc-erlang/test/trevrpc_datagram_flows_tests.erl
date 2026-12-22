@@ -155,6 +155,86 @@ credit_test() ->
     _ = ?F:dispatch(datagram(5, [<<"m">>]), 0, Room),
     ?assertEqual([], received(Ref)).
 
+%% A flow's credit counts compressed messages at the size they decompress to,
+%% whether they came in one datagram or in several: 64 KiB of them wait at
+%% once, or a single larger one.
+compressed_credit_test() ->
+    Config = trevrpc_zstd:plain(),
+    Zstd = fun(Size) ->
+        {ok, Payload} = trevrpc_zstd:compress(Config, 0, binary:copy(<<"z">>, Size)),
+        {zstd_message, Payload}
+    end,
+    {Ref, Credit, Flows} = reg(5, ?F:new(server, 8)),
+    Quarter = Zstd(16384),
+    Next = ?F:dispatch(frames(5, [Quarter || _ <- lists:seq(1, 6)]), 0, Flows),
+    Unopened = {without_room, {[0], 16384}},
+    ?assertEqual([{[Unopened, Quarter, Quarter, Quarter, Quarter], 65536}], queued(Ref)),
+    Full = ?F:dispatch(frames(5, [{message, <<"m">>}]), 0, Next),
+    ?assertEqual([], queued(Ref)),
+    ok = ?F:take(Credit, 5, 65536),
+    %% A message larger than the queue goes alone, and the smaller ones of its
+    %% datagram find no room.
+    Large = Zstd(1 bsl 20),
+    Room = ?F:dispatch(frames(5, [Large, Quarter, Large]), 0, Full),
+    ?assertEqual([{[{without_room, {[0], 1 bsl 20}}, Large], 65536}], queued(Ref)),
+    ok = ?F:take(Credit, 2, 65536),
+    %% A message that finds no room is not decompressed, so one whose body is
+    %% corrupt, behind a header that is not, leaves the others alone.
+    Corrupt =
+        {zstd_message, <<2:2, 1:1, 0:5, 16384:32/little, ((3 bsl 3) bor 5):24/little, 0, 0, 0>>},
+    ?assertMatch({ok, 0, 16384}, trevrpc_zstd:parse_header(element(2, Corrupt))),
+    ?assertMatch(drop, trevrpc_datagram:messages([Corrupt], Config, all, 1 bsl 20)),
+    Whole = [{message, binary:copy(<<"w">>, 60000)}],
+    Room1 = ?F:dispatch(frames(5, Whole ++ [Corrupt]), 0, Room),
+    [{Delivered, 60000}] = queued(Ref),
+    ?assertEqual([Unopened | Whole], Delivered),
+    ?assertMatch({ok, [{_, raw}]}, trevrpc_datagram:messages(Delivered, Config, all, 1 bsl 20)),
+    %% The call still drops the datagram if the header is reason to: its message
+    %% is larger than a frame may be, or its dictionary is not accepted.
+    ?assertEqual(drop, trevrpc_datagram:messages(Delivered, Config, [], 1 bsl 20)),
+    ?assertEqual(drop, trevrpc_datagram:messages(Delivered, Config, none, 1 bsl 20)),
+    ?assertEqual(
+        drop,
+        trevrpc_datagram:messages(
+            [{without_room, {[0], 1001}}, {message, <<"m">>}], Config, all, 1000
+        )
+    ),
+    ok = ?F:take(Credit, 2, 60000),
+    %% One without a declared size drops its datagram.
+    Last = ?F:dispatch(frames(5, [{message, <<"a">>}, {zstd_message, <<0, 0>>}]), 0, Room1),
+    ?assertEqual([], queued(Ref)),
+    _ = ?F:dispatch(frames(5, [{message, <<"b">>}]), 0, Last),
+    ?assertEqual([{[{message, <<"b">>}], 1}], queued(Ref)).
+
+%% A call that reads when its messages arrived gets what it has to check of the
+%% messages without room as any other call does.
+timed_without_room_test() ->
+    Credit = ?F:credit(),
+    Stream = trevrpc_stream:datagrams(
+        Credit,
+        trevrpc_stream:new({qmux, self()}, 0, make_ref(), self(), trevrpc_frame:reader(1024))
+    ),
+    Unopened = {without_room, {[1], 5}},
+    Read = trevrpc_stream:event({datagram, [Unopened, {message, <<"m">>}], 1, 0}, Stream),
+    ?assertMatch(
+        {datagram, [Unopened, {message, <<"m">>, _Arrival}], _}, trevrpc_stream:next_frame(Read, 0)
+    ).
+
+frames(Flow, Messages) ->
+    iolist_to_binary(
+        trevrpc_datagram:encode(Flow, [
+            trevrpc_frame:encode(Type, Payload)
+         || {Type, Payload} <- Messages
+        ])
+    ).
+
+%% The datagrams the test process got for `Ref`, with what they count.
+queued(Ref) ->
+    receive
+        {trevrpc_stream, Ref, {datagram, Messages, Bytes}} -> [{Messages, Bytes} | queued(Ref)]
+    after 0 -> []
+    end.
+
 %% A call that reads no stream in the direction only counts its datagrams.
 not_receiving_test() ->
     {Ref, _Credit, Flows} = reg(5, false, ?F:new(server, 8)),

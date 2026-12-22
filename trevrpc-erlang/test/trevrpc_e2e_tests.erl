@@ -2444,10 +2444,12 @@ golden_stream_test(Env) ->
     trevrpc_channel:close(Channel).
 
 spent_budget_test(#{credentials := Credentials}) ->
-    Server = start_server(Credentials, #{stream_compression_memory => 1000}),
+    Server = start_server(Credentials, #{
+        stream_compression_memory => 1000, max_concurrent_requests => 1
+    }),
     Channel = compressed_channel(#{credentials => Credentials, server => Server}),
-    %% No room to decode: the optimistic call is refused and replayed, and
-    %% the replay goes per message.
+    %% No room to decode: the optimistic call is refused, which leaves the
+    %% server's only slot free, and replayed, and the replay goes per message.
     {Response, Trailers} = upload(Channel, ?STREAM_CLIENT_STREAM, eight()),
     ?assertEqual(iolist_to_binary(eight()), Response),
     ?assertEqual(<<"0">>, maps:get(<<"x-stream">>, Trailers)),

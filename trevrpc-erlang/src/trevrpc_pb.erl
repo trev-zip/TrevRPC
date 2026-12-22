@@ -27,14 +27,19 @@ through here; they are opaque bytes to the runtime.
 
 -define(MAX_FIELD_NUMBER, 16#1FFFFFFF).
 -define(UINT64_MASK, 16#FFFFFFFFFFFFFFFF).
+%% How deep the groups of an unknown field may nest, as deep as protobuf's own
+%% decoders let messages nest by default.
+-define(MAX_GROUP_DEPTH, 100).
 
 %% A decoded field value by wire type: a varint, a length-delimited payload,
-%% or the raw bytes of a fixed-width value.
+%% the raw bytes of a fixed-width value, or a group. No message decoded here
+%% has a group, so its content is skipped.
 -type field_value() ::
     {varint, non_neg_integer()}
     | {bytes, binary()}
     | {fixed64, binary()}
-    | {fixed32, binary()}.
+    | {fixed32, binary()}
+    | group.
 
 -doc "Encodes a base-128 varint. Values are unsigned 64-bit.".
 -spec encode_varint(non_neg_integer()) -> binary().
@@ -78,27 +83,34 @@ bytes_field(Number, Payload) ->
     ].
 
 -doc """
-Decodes the field at the start of `Bin`. Groups (wire types 3 and
-4), field number 0 and truncated fields are malformed.
+Decodes the field at the start of `Bin`, a group whole. Field number 0,
+truncated fields, a group without its end or an end without its group, and
+groups that nest more than 100 deep are malformed.
 """.
 -spec decode_field(binary()) ->
     {pos_integer(), field_value(), binary()} | error.
 decode_field(Bin) ->
+    case decode_tag(Bin) of
+        {Number, Type, Rest} -> decode_value(Number, Type, Rest, ?MAX_GROUP_DEPTH);
+        error -> error
+    end.
+
+decode_tag(Bin) ->
     case decode_varint(Bin) of
         {Tag, Rest} when Tag bsr 3 >= 1, Tag bsr 3 =< ?MAX_FIELD_NUMBER ->
-            decode_value(Tag bsr 3, Tag band 7, Rest);
+            {Tag bsr 3, Tag band 7, Rest};
         _ ->
             error
     end.
 
-decode_value(Number, 0, Bin) ->
+decode_value(Number, 0, Bin, _Depth) ->
     case decode_varint(Bin) of
         {Value, Rest} -> {Number, {varint, Value}, Rest};
         error -> error
     end;
-decode_value(Number, 1, <<Value:8/binary, Rest/binary>>) ->
+decode_value(Number, 1, <<Value:8/binary, Rest/binary>>, _Depth) ->
     {Number, {fixed64, Value}, Rest};
-decode_value(Number, 2, Bin) ->
+decode_value(Number, 2, Bin, _Depth) ->
     case decode_varint(Bin) of
         {Length, Rest} when byte_size(Rest) >= Length ->
             <<Value:Length/binary, Next/binary>> = Rest,
@@ -106,10 +118,27 @@ decode_value(Number, 2, Bin) ->
         _ ->
             error
     end;
-decode_value(Number, 5, <<Value:4/binary, Rest/binary>>) ->
+decode_value(Number, 3, Bin, Depth) when Depth > 0 ->
+    skip_group(Number, Bin, Depth - 1);
+decode_value(Number, 5, <<Value:4/binary, Rest/binary>>, _Depth) ->
     {Number, {fixed32, Value}, Rest};
-decode_value(_, _, _) ->
+decode_value(_, _, _, _) ->
     error.
+
+%% Skips the fields of group `Number`, up to the end tag of that number.
+%% `Depth` is how much deeper groups in it may nest.
+skip_group(Number, Bin, Depth) ->
+    case decode_tag(Bin) of
+        {Number, 4, Rest} ->
+            {Number, group, Rest};
+        {Inner, Type, Rest} ->
+            case decode_value(Inner, Type, Rest, Depth) of
+                {_, _, Next} -> skip_group(Number, Next, Depth);
+                error -> error
+            end;
+        error ->
+            error
+    end.
 
 -doc """
 Decodes a message field by field: `Field(Number, Value, Acc)` folds

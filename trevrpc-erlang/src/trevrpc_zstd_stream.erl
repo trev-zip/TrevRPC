@@ -23,7 +23,7 @@ message the field encoder declines goes as a ZSTD_STREAM_MESSAGE or a plain
 frame, and leaves the field state alone.
 
 Contexts and field state cost memory for as long as the call lasts, so each
-server and channel has a budget (`budget/1`); the process that owns the
+server and channel has a budget (`m:trevrpc_budget`); the process that owns the
 connection reserves from it for its streams and gives the reservations
 back when they end. A direction's field encoder reserves what its state holds
 in steps as it grows, and stops field-compressing, giving the memory back,
@@ -35,11 +35,7 @@ when the budget has no room for the next step.
 -endif.
 
 -export([
-    budget/1,
     default_memory/1,
-    reserve/2,
-    has_room/2,
-    release/2,
     encoder_cost/0,
     decoder_cost/0,
     field_step/0,
@@ -59,7 +55,7 @@ when the budget has no room for the next step.
     next/5
 ]).
 
--export_type([budget/0, encoder/0, decoder/0, sender/0, account/0, frame/0]).
+-export_type([encoder/0, decoder/0, sender/0, account/0, frame/0]).
 
 %% The steps in which a field sender reserves memory for what its state holds.
 -define(FIELD_STEP, 32768).
@@ -67,10 +63,6 @@ when the budget has no room for the next step.
 %% and tries it again every this many messages while it does not.
 -define(GATE_START, 16).
 -define(GATE_PROBE_EVERY, 32).
-
-%% The bytes a server's or channel's stream compression contexts may still
-%% take.
--type budget() :: atomics:atomics_ref().
 
 -record(encoder, {
     context :: zstd:context(),
@@ -154,18 +146,6 @@ when the budget has no room for the next step.
 %%% Memory
 
 -doc """
-A budget of `Bytes`, or `undefined` for zero, which turns stream
-compression off.
-""".
--spec budget(non_neg_integer()) -> budget() | undefined.
-budget(0) ->
-    undefined;
-budget(Bytes) when is_integer(Bytes), Bytes > 0 ->
-    Budget = atomics:new(1, [{signed, true}]),
-    atomics:put(Budget, 1, Bytes),
-    Budget.
-
--doc """
 The default memory of a channel's or a server's budget, in bytes: room for 64
 calls on a channel, and for four times as many on a server, that compress both
 directions with zstd and field compression, which hold about 1.2 MiB each.
@@ -174,30 +154,6 @@ Every runtime has the same defaults.
 -spec default_memory(channel | server) -> pos_integer().
 default_memory(channel) -> 96 * 1024 * 1024;
 default_memory(server) -> 384 * 1024 * 1024.
-
--doc "Takes `Cost` bytes from `Budget`, if it has that many left.".
--spec reserve(budget() | undefined, non_neg_integer()) -> boolean().
-reserve(undefined, _Cost) ->
-    false;
-reserve(Budget, Cost) ->
-    Available = atomics:get(Budget, 1),
-    Available >= Cost andalso
-        (atomics:compare_exchange(Budget, 1, Available, Available - Cost) =:= ok orelse
-            reserve(Budget, Cost)).
-
--doc "Whether `Budget` has `Cost` bytes left now, without taking them.".
--spec has_room(budget() | undefined, non_neg_integer()) -> boolean().
-has_room(undefined, _Cost) -> false;
-has_room(Budget, Cost) -> atomics:get(Budget, 1) >= Cost.
-
--doc "Gives `Cost` bytes back to `Budget`.".
--spec release(budget() | undefined, non_neg_integer()) -> ok.
-release(undefined, _Cost) ->
-    ok;
-release(_Budget, 0) ->
-    ok;
-release(Budget, Cost) ->
-    atomics:add(Budget, 1, Cost).
 
 -doc "What one direction's compressing context costs.".
 -spec encoder_cost() -> pos_integer().

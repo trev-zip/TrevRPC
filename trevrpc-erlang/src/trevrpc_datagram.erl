@@ -11,13 +11,19 @@ it as a session datagram after the session's quarter stream ID.
 
 -export([encode/2, encode_messages/2, decode/1, parse/1]).
 -export([check_delivery/1, effective/2, unordered/2, compression/2]).
--export([messages/4, count_wait/1]).
+-export([message_size/1, messages/4, count_wait/1]).
 
--export_type([message/0, timed_message/0, delivery/0, directions/0]).
+-export_type([message/0, timed_message/0, without_room/0, delivery/0, directions/0]).
 
 %% A message of the call: a MESSAGE payload, or a ZSTD_MESSAGE payload the
 %% receiver still has to decompress.
 -type message() :: {message | zstd_message, binary()}.
+
+%% The compressed messages of a datagram that its call had no room for, which
+%% are not decompressed: the dictionaries their headers name, and the largest
+%% size they declare. The call, which knows what it accepts, checks them (see
+%% `messages/4`).
+-type without_room() :: {without_room, {[non_neg_integer()], non_neg_integer()}}.
 
 %% A message of a call that reads when its messages arrived, with its arrival.
 -type timed_message() :: {message | zstd_message, binary(), trevrpc_arrival:arrival()}.
@@ -198,15 +204,34 @@ count_wait(Deadline) ->
     min(Deadline, erlang:monotonic_time(millisecond) + ?COUNT_WAIT).
 
 -doc """
+What a message counts towards a limit, the bytes of a MESSAGE, and the size a
+ZSTD_MESSAGE declares, past which `messages/4` does not decompress it, with
+the dictionary that names, or `raw`. `error` for a ZSTD_MESSAGE that is not a
+frame that declares its size.
+""".
+-spec message_size(message()) -> {ok, non_neg_integer(), non_neg_integer() | raw} | error.
+message_size({message, Message}) ->
+    {ok, byte_size(Message), raw};
+message_size({zstd_message, Payload}) ->
+    case trevrpc_zstd:parse_header(Payload) of
+        {ok, DictId, Size} -> {ok, Size, DictId};
+        error -> error
+    end.
+
+-doc """
 The messages of a datagram, ZSTD_MESSAGE payloads decompressed with
 the dictionaries `Accept` allows, each with the dictionary it used (0 for
 none) or `raw`. A message that would be larger than `Max`, the frame size
 limit, is dropped; a ZSTD_MESSAGE that cannot be decompressed drops the
-whole datagram (`drop`). A message with an arrival (`t:timed_message/0`) keeps
+whole datagram (`drop`), and so does one that found no room (`t:without_room/0`)
+if its header alone is reason to. A message with an arrival (`t:timed_message/0`) keeps
 it as the third element of its result.
 """.
 -spec messages(
-    [message() | timed_message()], trevrpc_zstd:config(), trevrpc_zstd:accept(), pos_integer()
+    [message() | timed_message() | without_room()],
+    trevrpc_zstd:config(),
+    trevrpc_zstd:accept(),
+    pos_integer()
 ) ->
     {ok, [
         {binary(), non_neg_integer() | raw}
@@ -218,6 +243,12 @@ messages(Messages, Compression, Accept, Max) ->
 
 messages([], _Compression, _Accept, _Max, Acc) ->
     {ok, lists:reverse(Acc)};
+messages([{without_room, {DictIds, Size}} | Rest], Compression, Accept, Max, Acc) ->
+    Accepted = fun(Id) -> trevrpc_zstd:accepted(Compression, Accept, Id) end,
+    case Size =< Max andalso lists:all(Accepted, DictIds) of
+        true -> messages(Rest, Compression, Accept, Max, Acc);
+        false -> drop
+    end;
 messages([{message, Message} | Rest], Compression, Accept, Max, Acc) when
     byte_size(Message) > Max
 ->
