@@ -295,7 +295,7 @@ frames  one or more TrevRPC frames (see Frame Encoding), to the end of the datag
 
 Native QUIC carries this as the payload of a DATAGRAM frame. WebTransport carries it as a session datagram, after the session's quarter stream ID.
 
-Each MESSAGE or ZSTD_MESSAGE frame in a datagram is one message of the call. Receivers skip every other frame type, known or not, so later versions can add datagram frames, except ZSTD_STREAM_MESSAGE, which needs the ordered delivery of a stream. A datagram whose frames do not exactly fill it (a truncated frame, a length past the end), that holds a ZSTD_MESSAGE the receiver must reject (see [Receiving compressed messages](#receiving-compressed-messages)), or that holds a ZSTD_STREAM_MESSAGE, is dropped whole; a malformed datagram never fails the call or the connection.
+Each MESSAGE or ZSTD_MESSAGE frame in a datagram is one message of the call. Receivers skip every other frame type, known or not, so later versions can add datagram frames, except ZSTD_STREAM_MESSAGE, which needs the ordered delivery of a stream. A datagram whose frames do not exactly fill it (a truncated frame, a length past the end), that holds a ZSTD_MESSAGE the receiver must reject (see [Receiving compressed messages](#receiving-compressed-messages)), or that holds a ZSTD_STREAM_MESSAGE, is dropped whole; a malformed datagram never fails the call or the connection. A receiver need not decompress a message that it has no room for: it may check only the header and the size it declares, and then a corrupt body in that message does not drop the rest of the datagram.
 
 ### Sending
 

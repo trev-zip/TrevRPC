@@ -276,6 +276,7 @@ class BidirectionalStreamingCall {
   #flow;
   /** What the flow delivers into: the datagrams and the message streams of the responses. */
   #sink = {
+    fitsDatagram: (size, messages, bytes) => this.#fitsDatagram(size, messages, bytes),
     datagram: (payload, arrival) => this.#onDatagram(payload, arrival),
     stream: (payload, arrival) => this.#onStreamMessage(payload, arrival),
   };
@@ -996,17 +997,25 @@ class BidirectionalStreamingCall {
   }
 
   /**
+   * Whether the queue would take a datagram message of `size` bytes after `messages` more of
+   * `bytes` in all.
+   */
+  #fitsDatagram(size, messages = 0, bytes = 0) {
+    return (
+      this.#terminal === undefined &&
+      this.#failure === undefined &&
+      size <= this.#call.maxFrameSize &&
+      this.#queue.length + messages < ReadAheadFrames &&
+      this.#queuedBytes + bytes + size <= ReadAheadBytes
+    );
+  }
+
+  /**
    * Queues a response message that arrived as a datagram, in arrival order with the stream's
    * messages. It never blocks: a message is dropped when the call ended or its queue is full.
    */
   #onDatagram(payload, arrival) {
-    if (
-      this.#terminal !== undefined ||
-      this.#failure !== undefined ||
-      payload.byteLength > this.#call.maxFrameSize ||
-      this.#queue.length >= ReadAheadFrames ||
-      this.#queuedBytes + payload.byteLength > ReadAheadBytes
-    ) {
+    if (!this.#fitsDatagram(payload.byteLength)) {
       return;
     }
     this.#queue.push(payload);

@@ -1,5 +1,6 @@
 import { deferred } from "./async.js";
 import {
+  checkCompressed,
   encodeMessage,
   mayCompress,
   receivedMessage,
@@ -359,6 +360,7 @@ export class Call {
         receive: Boolean((messageStreams ?? datagrams).receive),
         send: Boolean(messageStreams?.send),
         inflate: (frame) => this.receivedMessage(frame),
+        check: (payload) => checkCompressed(this.#accept, payload, this.#maxFrameSize),
         maxFrameSize: this.#maxFrameSize,
         // Message streams open with the priority the call has when they open, or the urgency of
         // their own message.

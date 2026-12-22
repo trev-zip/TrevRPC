@@ -11,11 +11,12 @@ import {
   inflateMessage,
   sessionCompression,
 } from "../src/compression.js";
-import { encodeDatagram } from "../src/datagram.js";
+import { encodeDatagram, messageFrameSize } from "../src/datagram.js";
 import {
   DefaultMaxFrameSize,
   FrameType,
   decodeWireMessage,
+  encodeDatagramCountFrame,
   encodeOutgoingFrame,
   encodeWireMessage,
   marshalMessage,
@@ -25,6 +26,7 @@ import { Code } from "../src/status.js";
 import { createCompression } from "../src/zstd.js";
 import {
   compressible,
+  deferred,
   fakeDatagrams,
   fakeTransport,
   fromHex,
@@ -465,6 +467,101 @@ test("compressed response datagrams are decompressed, and an invalid one drops i
   }
   assert.deepEqual(received, [compressible(0), "end"]);
 });
+
+/**
+ * A ZSTD_MESSAGE that declares a message of `size` bytes in a valid header, but does not
+ * decompress.
+ */
+function corruptMessage(size) {
+  const payload = new Uint8Array(13);
+  // A Frame_Content_Size of 4 bytes, Single_Segment_flag, and a Dictionary_ID of 1 byte.
+  payload.set([(2 << 6) | (1 << 5) | 1, dictionary.id]);
+  new DataView(payload.buffer).setUint32(2, size, true);
+  // The last block, a Compressed_Block of 4 bytes.
+  payload.set([(4 << 3) | (2 << 1) | 1, 0, 0, 0xff, 0xff, 0xff, 0xff], 6);
+  return { type: FrameType.ZstdMessage, payload, size };
+}
+
+test(
+  "only the compressed messages of a datagram that the call has room for are decompressed",
+  { timeout: 5000 },
+  async (t) => {
+    // A datagram that did not count would leave its call waiting for it for ever.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const response = (message, compressor) =>
+      encodeMessage(marshalMessage(EchoResponseSchema, { message }), compressor);
+    const hi = response("hi");
+    const half = response("x".repeat(1 << 19), dictionary);
+    assert.equal(half.type, FrameType.ZstdMessage);
+    const many = (count) => Array(count).fill(hi);
+    // A message that is tried and does not decompress drops its datagram whole, so the others
+    // arrive only if it was not tried. The queue holds 32 messages, and 1 MiB.
+    const cases = {
+      "past the byte limit": [
+        [half, corruptMessage(half.size), hi, corruptMessage(DefaultMaxFrameSize), hi],
+        [half, hi, hi],
+      ],
+      "more than the queue ever holds": [
+        [corruptMessage(DefaultMaxFrameSize), hi, half],
+        [hi, half],
+      ],
+      "past the message limit": [[...many(32), corruptMessage(9)], many(32)],
+      "corrupt with room": [[...many(31), corruptMessage(9)], []],
+      // The header of every message is checked, whether or not there is room for it.
+      "above the frame size limit": [[...many(32), corruptMessage(DefaultMaxFrameSize + 1)], []],
+      "a dictionary the call does not accept": [
+        [
+          ...many(32),
+          {
+            type: FrameType.ZstdMessage,
+            payload: fromHex(vectors.get("bad.unknown_dictionary.payload")),
+          },
+        ],
+        [],
+      ],
+    };
+    for (const [name, [messages, expected]] of Object.entries(cases)) {
+      // Messages wait with the flow until HEADERS arrive, and with the call after that.
+      for (const early of [true, false]) {
+        const datagrams = fakeDatagrams();
+        // The call takes datagrams from the flow just after its client read HEADERS.
+        const taking = deferred();
+        const transport = compressedTransport(async (stream) => {
+          const request = await stream.readRequest();
+          if (!early) {
+            await stream.writeHeaders();
+            await taking.promise;
+          }
+          datagrams.push(encodeDatagram(Number(request.datagramFlow), messages));
+          await turn(5);
+          if (early) {
+            await stream.writeHeaders();
+          }
+          await stream.write(encodeDatagramCountFrame(1));
+          await stream.writeStatus();
+          await stream.finish();
+        });
+        transport.datagrams = datagrams;
+        const call = await createClient(UnreliableEcho, transport).bidi({ messageTiming: true });
+        if (!early) {
+          await call.headers;
+          taking.resolve();
+        }
+        await call.status;
+        const received = [];
+        for (let next; (next = await call.recvTimed()) !== undefined;) {
+          received.push([next.message.message.length, next.timing.wireSize]);
+        }
+        // Each message comes with the size of its own frame, whichever others were left out.
+        assert.deepEqual(
+          received,
+          expected.map((message) => [message === half ? 1 << 19 : 2, messageFrameSize(message)]),
+          `${name}, ${early ? "before" : "after"} HEADERS`,
+        );
+      }
+    }
+  },
+);
 
 /**
  * A CompressedEcho.Plain server that decodes messages without a dictionary: it answers the query

@@ -166,12 +166,21 @@ export function receivedMessage({ type, payload }, accept, maxSize) {
 }
 
 /**
- * Decompresses the payload of a ZSTD_MESSAGE frame received on a response. `accept` maps the
- * dictionary IDs the call accepts to their dictionaries, 0 for compression without one, or is
- * undefined for none. A message above maxSize is ResourceExhausted, found before decompressing;
- * every other fault is Internal.
+ * Decompresses the payload of a ZSTD_MESSAGE frame received on a response: checkCompressed(), then
+ * decompressChecked().
  */
 export function inflateMessage(accept, payload, maxSize) {
+  return decompressChecked(checkCompressed(accept, payload, maxSize));
+}
+
+/**
+ * Checks everything about the payload of a ZSTD_MESSAGE frame received on a response that takes no
+ * decompressing, and returns `{ payload, dictionary, size }` for decompressChecked(), where `size`
+ * is the size of the message it declares. `accept` maps the dictionary IDs the call accepts to
+ * their dictionaries, 0 for compression without one, or is undefined for none. A message above
+ * maxSize is ResourceExhausted; every other fault is Internal.
+ */
+export function checkCompressed(accept, payload, maxSize) {
   if (accept === undefined || accept.size === 0) {
     throw internal("compressed message where no dictionary is accepted");
   }
@@ -189,13 +198,18 @@ export function inflateMessage(accept, payload, maxSize) {
         : `compressed message uses dictionary ${header.dictionaryId}, which is not accepted`,
     );
   }
+  return { payload, dictionary, size: header.contentSize };
+}
+
+/** Decompresses the message that checkCompressed() returned; one that does not is Internal. */
+export function decompressChecked({ payload, dictionary, size }) {
   let message;
   try {
-    message = dictionary.decompress(payload, header.contentSize);
+    message = dictionary.decompress(payload, size);
   } catch {
     // Caught below as a failure; the codec's own error says nothing more.
   }
-  if (message?.byteLength !== header.contentSize) {
+  if (message?.byteLength !== size) {
     throw internal("invalid ZSTD_MESSAGE payload");
   }
   return message;
