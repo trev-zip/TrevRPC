@@ -81,6 +81,12 @@ jobs:
           udid=$(.forgejo/scripts/ios-simulator.sh boot "$SIMULATOR")
           echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
 
+      # A booted simulator still spends minutes starting up, starving every other process on the
+      # VM, and cells run then miss their deadlines (#1285). The interop client's --help, which
+      # launches in about 0.2 s once that is over, tells when it is.
+      - name: Wait for the simulator to settle
+        run: .forgejo/scripts/ios-simulator.sh settle "$SIMULATOR" "$SWIFT_CLIENT" client --help
+
       # simctl spawn runs the client inside the simulator, which shares the host's network and
       # files, with its arguments, output and exit status. It forwards SIGQUIT and SIGTERM to the
       # client, so a cell that times out stops its client with the first signal the runner sends.

@@ -402,7 +402,9 @@ the tests, on Linux and on macOS, where it builds against nixpkgs' macOS 27 SDK.
 `ios` workflow (`.forgejo/workflows/ios.yaml`) shows how to run the interop client in the iOS Simulator from the
 `interop` dev shell: `swift build --triple arm64-apple-ios-simulator` with the simulator SDK, and `xcrun simctl spawn`
 as the client command, which passes its arguments, output and exit status through and shares the Mac's network and
-files.
+files. A newly booted simulator keeps starting up for minutes after `simctl bootstatus` returns, and on a small VM it
+starves every other process meanwhile, so the workflow waits until the simulator launches the client quickly
+(`.forgejo/scripts/ios-simulator.sh settle`) before it runs any cell.
 
 The Nix package builds from the dependencies `Package.resolved` pins, each fetched by the commit it pins (trevpkgs'
 `mkSwiftPackage`), so `Package.resolved` is the only lock file and there is no hash to update with it. Renovate
