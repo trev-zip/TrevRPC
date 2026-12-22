@@ -2,6 +2,7 @@
 
 import NIOCore
 import NIOEmbedded
+import TestSupport
 import Testing
 import TrevRPC
 
@@ -324,5 +325,56 @@ struct SessionTests {
         try await peer.send(maxDataFrame(25))
         let rest = try #require(try await peer.receive().first { $0.type & ~0x07 == FrameCode.stream })
         #expect(rest.offset == 10 && Array(rest.data) == Array(data[10...]) && rest.fin)
+    }
+
+    @Test func stoppingAStreamEndsItsWaitingReadAndLaterOnes() async throws {
+        let peer = try await Peer.make()
+        try await peer.handshake(server)
+        let stream = try await peer.session.openStream(priority: nil)
+        try await stream.write([1], end: false)
+        _ = try await peer.receive()
+        let reading = Attempt { try await stream.read() }
+        try await until { stream.isReading }
+        // What a call that ends early does with its stream.
+        stream.resetSend(code: 1)
+        stream.stopReceiving(code: 1)
+        stream.close()
+        let stopped = StreamError.connectionClosed("the receive side was stopped")
+        let read = try #require(await reading.result)
+        #expect(throws: stopped) { try read.get() }
+        let stop = try #require(try await peer.receive(until: FrameCode.stopSending).last)
+        #expect(stop.streamID == stream.id && stop.code == 1)
+        // The server's data on its way, and its answer to the stop, change nothing.
+        try await peer.send(streamFrame(0, [2, 3]))
+        try await peer.send(resetStreamFrame(0, code: 1, finalSize: 2))
+        let later = try #require(await Attempt { try await stream.read() }.result)
+        #expect(throws: stopped) { try later.get() }
+    }
+
+    @Test func stoppingAStreamDropsWhatItsCallHasNotRead() async throws {
+        let peer = try await Peer.make()
+        try await peer.handshake(server)
+        let stream = try await peer.session.openStream(priority: nil)
+        try await stream.write([1], end: false)
+        _ = try await peer.receive()
+        try await peer.send(streamFrame(0, [2, 3], fin: true))
+        stream.stopReceiving(code: 1)
+        // Not the end of the stream, which would pass for a complete response.
+        let read = try #require(await Attempt { try await stream.read() }.result)
+        #expect(throws: StreamError.connectionClosed("the receive side was stopped")) { try read.get() }
+    }
+
+    @Test func stoppingAStreamReadToItsEndChangesNothing() async throws {
+        let peer = try await Peer.make()
+        try await peer.handshake(server)
+        let stream = try await peer.session.openStream(priority: nil)
+        try await stream.write([1], end: false)
+        _ = try await peer.receive()
+        try await peer.send(streamFrame(0, [2, 3], fin: true))
+        #expect(try await stream.read() == [2, 3])
+        #expect(try await stream.read() == nil)
+        stream.stopReceiving(code: 1)
+        let read = try #require(await Attempt { try await stream.read() }.result)
+        #expect(try read.get() == nil)
     }
 }

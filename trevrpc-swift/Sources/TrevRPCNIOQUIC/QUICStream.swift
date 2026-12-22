@@ -115,6 +115,9 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         var stopped: UInt64?
         /// Why the stream cannot be read: the peer reset it, or the connection closed.
         var failure: StreamError?
+        /// The call stopped reading: the read that waited failed, and so do later ones. The send
+        /// side goes on.
+        var readStopped = false
         /// The stack recycled the stream: its handle no longer reaches it.
         var closed = false
         /// The call gave up on the stream before the stack opened it.
@@ -148,6 +151,9 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
     /// How many reads waiting readers asked the event loop for, rather than finding the bytes the
     /// stream took on its own.
     var readsAsked: Int { state.withLock { $0.readsAsked } }
+
+    /// Whether a read waits for the stream, for tests.
+    var isReading: Bool { state.withLock { $0.reader != nil } }
 
     /// Has `observer` told, on the event loop, how many bytes the stream holds after each read
     /// from the stack (`leftInStack` false), and each time it left bytes there (true).
@@ -315,7 +321,8 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
         let (reader, observer, held) = state.withLock {
             state -> (CheckedContinuation<Void, Never>?, (@Sendable (Int, Bool) -> Void)?, Int) in
             state.unread = false
-            if buffer.readableBytes > 0 {
+            // Nobody reads what arrives after the call stopped the stream.
+            if buffer.readableBytes > 0 && !state.readStopped {
                 state.received.append(contentsOf: buffer.readableBytesView)
                 if state.timed {
                     state.reads.append(ArrivedRead(size: buffer.readableBytes, at: .now))
@@ -426,6 +433,7 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
                 case wait
             }
             let next = state.withLock { state -> Next in
+                if state.readStopped { return .failure(.connectionClosed("the receive side was stopped")) }
                 if !state.received.isEmpty {
                     defer {
                         state.received = []
@@ -445,7 +453,9 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     enum Wait { case ready, event, read }
                     let wait = state.withLock { state -> Wait in
-                        if !state.received.isEmpty || state.fin || state.failure != nil { return .ready }
+                        if !state.received.isEmpty || state.fin || state.failure != nil || state.readStopped {
+                            return .ready
+                        }
                         state.reader = continuation
                         // Bytes that arrive later come with a `readable` event, and only those the
                         // stream left in the stack need a read.
@@ -476,6 +486,16 @@ final class QUICClientStream: ClientStream, @unchecked Sendable {
     }
 
     func stopReceiving(code: UInt64) {
+        // Without the peer's answer, which may never come while the connection stays up.
+        let reader = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            // The call read the stream to its end: there is nothing left to stop.
+            if state.fin && state.received.isEmpty { return nil }
+            state.readStopped = true
+            state.received = []
+            state.reads = []
+            return state.reader.take()
+        }
+        reader?.resume()
         guard let code = QUICApplicationErrorCode(code) else { return }
         onStream(.stopSending(code))
     }

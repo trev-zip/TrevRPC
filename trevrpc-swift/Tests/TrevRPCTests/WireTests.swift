@@ -189,6 +189,14 @@ func check(_ name: String, _ type: FrameType, _ payload: [UInt8]) {
         #expect(details.details == [StatusDetail(type: "x.Y", value: hex("0801"))])
     }
 
+    @Test func groupsAreSkippedHoweverMany() throws {
+        // Field 15, which no message has, as 200,000 empty groups in a row, then the code.
+        var payload: [UInt8] = []
+        for _ in 0..<200_000 { payload += [0x7b, 0x7c] }
+        payload += [0x08, 0x05]
+        #expect(try RpcStatus.decode(payload).code == 5)
+    }
+
     /// The names of the byte streams a receiver reads as frames: `stream.*`, not message streams.
     static let streams = golden.keys.filter { $0.hasPrefix("stream.") && $0.hasSuffix(".stream") }.sorted()
 

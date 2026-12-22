@@ -19,6 +19,9 @@ final class QMuxClientStream: ClientStream, @unchecked Sendable {
         var reads: [ArrivedRead] = []
         var fin = false
         var failure: StreamError?
+        /// The call stopped reading: the read that waited failed, and so do later ones.
+        var readStopped = false
+        /// The code the server stopped the send side with, if it did.
         var stopped: UInt64?
         var reader: CheckedContinuation<Void, Never>?
     }
@@ -35,10 +38,15 @@ final class QMuxClientStream: ClientStream, @unchecked Sendable {
     /// The code the server stopped the send side with, if it did.
     var stoppedCode: UInt64? { state.withLock { $0.stopped } }
 
+    /// Whether a read waits for the stream, for tests.
+    var isReading: Bool { state.withLock { $0.reader != nil } }
+
     // MARK: From the session, on its event loop
 
     func received(_ data: [UInt8], fin: Bool) {
-        let reader = state.withLock { state in
+        let reader = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            // Nobody reads it: the session returns its credit once it hears of the stop.
+            guard !state.readStopped else { return nil }
             state.received.append(contentsOf: data)
             if state.timed && !data.isEmpty {
                 state.reads.append(ArrivedRead(size: data.count, at: session.arrivalTime()))
@@ -98,6 +106,7 @@ final class QMuxClientStream: ClientStream, @unchecked Sendable {
                 case wait
             }
             let next = state.withLock { state -> Next in
+                if state.readStopped { return .failure(.connectionClosed("the receive side was stopped")) }
                 if !state.received.isEmpty {
                     defer {
                         state.received = []
@@ -118,7 +127,9 @@ final class QMuxClientStream: ClientStream, @unchecked Sendable {
             case .wait:
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     let ready = state.withLock { state -> Bool in
-                        if !state.received.isEmpty || state.fin || state.failure != nil { return true }
+                        if !state.received.isEmpty || state.fin || state.failure != nil || state.readStopped {
+                            return true
+                        }
                         state.reader = continuation
                         return false
                     }
@@ -133,6 +144,17 @@ final class QMuxClientStream: ClientStream, @unchecked Sendable {
     }
 
     func stopReceiving(code: UInt64) {
+        // Here rather than on the event loop, and without the server's answer, which the session
+        // ignores for a stream nobody reads.
+        let reader = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            // The call read the stream to its end: there is nothing left to stop.
+            if state.fin && state.received.isEmpty { return nil }
+            state.readStopped = true
+            state.received = []
+            state.reads = []
+            return state.reader.take()
+        }
+        reader?.resume()
         session.eventLoop.execute { [session, id] in session.stopReceiving(id, code: code) }
     }
 

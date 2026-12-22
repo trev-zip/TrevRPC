@@ -150,42 +150,44 @@ struct ProtoReader {
     }
 
     mutating func next() throws(WireError) -> ProtoField? {
-        guard offset < data.count else { return nil }
-        let key = try uvarint()
-        let number = key >> 3
-        let wireType = key & 7
-        guard number != 0 else { throw WireError("field number 0") }
-        guard number <= UInt64(UInt32.max >> 3) else { throw WireError("field number out of range") }
-        let fieldNumber = UInt32(number)
-        switch wireType {
-        case 0:
-            return ProtoField(number: fieldNumber, value: .varint(try uvarint()))
-        case 1:
-            guard data.count - offset >= 8 else { throw WireError("truncated fixed64") }
-            var value: UInt64 = 0
-            for i in (0..<8).reversed() { value = value << 8 | UInt64(data[offset + i]) }
-            offset += 8
-            return ProtoField(number: fieldNumber, value: .fixed64(value))
-        case 2:
-            let length = try uvarint()
-            guard length <= UInt64(data.count - offset) else {
-                throw WireError("truncated length-delimited field")
+        // A loop, since a message may hold any number of groups to skip.
+        while offset < data.count {
+            let key = try uvarint()
+            let number = key >> 3
+            let wireType = key & 7
+            guard number != 0 else { throw WireError("field number 0") }
+            guard number <= UInt64(UInt32.max >> 3) else { throw WireError("field number out of range") }
+            let fieldNumber = UInt32(number)
+            switch wireType {
+            case 0:
+                return ProtoField(number: fieldNumber, value: .varint(try uvarint()))
+            case 1:
+                guard data.count - offset >= 8 else { throw WireError("truncated fixed64") }
+                var value: UInt64 = 0
+                for i in (0..<8).reversed() { value = value << 8 | UInt64(data[offset + i]) }
+                offset += 8
+                return ProtoField(number: fieldNumber, value: .fixed64(value))
+            case 2:
+                let length = try uvarint()
+                guard length <= UInt64(data.count - offset) else {
+                    throw WireError("truncated length-delimited field")
+                }
+                let end = offset + Int(length)
+                defer { offset = end }
+                return ProtoField(number: fieldNumber, value: .bytes(data[offset..<end]))
+            case 5:
+                guard data.count - offset >= 4 else { throw WireError("truncated fixed32") }
+                var value: UInt32 = 0
+                for i in (0..<4).reversed() { value = value << 8 | UInt32(data[offset + i]) }
+                offset += 4
+                return ProtoField(number: fieldNumber, value: .fixed32(value))
+            case 3:
+                try skipGroup(fieldNumber)
+            default:
+                throw WireError("invalid wire type \(wireType)")
             }
-            let end = offset + Int(length)
-            defer { offset = end }
-            return ProtoField(number: fieldNumber, value: .bytes(data[offset..<end]))
-        case 5:
-            guard data.count - offset >= 4 else { throw WireError("truncated fixed32") }
-            var value: UInt32 = 0
-            for i in (0..<4).reversed() { value = value << 8 | UInt32(data[offset + i]) }
-            offset += 4
-            return ProtoField(number: fieldNumber, value: .fixed32(value))
-        case 3:
-            try skipGroup(fieldNumber)
-            return try next()
-        default:
-            throw WireError("invalid wire type \(wireType)")
         }
+        return nil
     }
 
     private mutating func uvarint() throws(WireError) -> UInt64 {
@@ -246,11 +248,10 @@ extension ProtoField.Value {
     }
 
     func integer() throws(WireError) -> UInt64 {
-        switch self {
-        case .varint(let value), .fixed64(let value): return value
-        case .fixed32(let value): return UInt64(value)
-        case .bytes: throw WireError("integer field with a length-delimited wire type")
+        guard case .varint(let value) = self else {
+            throw WireError("integer field with a non-varint wire type")
         }
+        return value
     }
 
     func uint32() throws(WireError) -> UInt32 {

@@ -238,6 +238,9 @@ final class FakeStream: ClientStream {
 
     private func receive() async throws -> TimedBytes? {
         let result: Result<TimedBytes?, StreamError> = await wait { state in
+            if state.clientStopped != nil {
+                return .failure(.connectionClosed("the receive side was stopped"))
+            }
             if !state.toClient.isEmpty {
                 defer {
                     state.toClient = []

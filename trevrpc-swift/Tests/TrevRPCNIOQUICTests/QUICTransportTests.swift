@@ -548,6 +548,58 @@ struct QUICTransportTests {
         let received = server.side.streams.first?.bytes
         #expect(received == sent)
     }
+
+    @Test func stoppingAStreamEndsItsReadsAndLeavesItsSendSide() async throws {
+        let server = try await TestServer(certificates: certificates)
+        defer { server.channel.close(promise: nil) }
+        try await server.side.startReading()
+        let connection = try await connect(server)
+        defer { connection.close() }
+        let stream = try #require(try await connection.openStream() as? QUICClientStream)
+        try await stream.write([1], end: false)
+        await server.side.wait { $0.first?.bytes == [1] }
+        let reading = Attempt { try await stream.read() }
+        try await until { stream.isReading }
+        stream.stopReceiving(code: 1)
+        // The stop itself ends the reads, not the server's answer to it.
+        let stopped = StreamError.connectionClosed("the receive side was stopped")
+        let read = try #require(await reading.result)
+        #expect(throws: stopped) { try read.get() }
+        await server.side.wait { $0.first?.stopSendingCode == 1 }
+        let later = try #require(await Attempt { try await stream.read() }.result)
+        #expect(throws: stopped) { try later.get() }
+        try await stream.write([2], end: true)
+        await server.side.wait { $0.first?.bytes == [1, 2] && $0.first?.fin == true }
+    }
+
+    @Test func aCancelledCallIsReleasedBeforeTheServerAnswers() async throws {
+        let server = try await TestServer(certificates: certificates)
+        defer { server.channel.close(promise: nil) }
+        let channel = try Channel(
+            address: "127.0.0.1:\(server.port)",
+            dialer: QUICDialer(serverName: "localhost", trustRootsPath: certificates.ca))
+        defer { channel.close() }
+        let method = MethodDescriptor<Google_Protobuf_StringValue, Google_Protobuf_StringValue>(
+            path: "/test.Echo/Bidi", kind: .bidiStreaming)
+        // Keeps the event loop busy from the cancel on, so nothing of the server's gets through.
+        let busy = DispatchSemaphore(value: 0)
+        defer { busy.signal() }
+        weak var core: CallCore?
+        do {
+            let call = channel.bidiStream(method)
+            core = call.core
+            try await call.send(Google_Protobuf_StringValue("hi"))
+            await server.side.wait { $0.first?.readable == true }
+            // The task that reads the responses waits for the first of them.
+            try await until { (call.core.state.withLock { $0.stream } as? QUICClientStream)?.isReading == true }
+            let transport = call.core.state.withLock { $0.connection }?.transport
+            let connection = try #require(transport as? QUICClientConnection)
+            connection.connection.eventLoop.execute { busy.wait() }
+            call.cancel()
+        }
+        // The task holds the call for as long as it reads, so the call goes once its read ended.
+        try await until { core == nil }
+    }
 }
 
 extension Sequence where Element: Sendable {

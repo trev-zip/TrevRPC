@@ -112,7 +112,10 @@ public protocol ClientStream: AnyObject, Sendable {
     func read() async throws -> [UInt8]?
     /// Resets the send side (QUIC RESET_STREAM) with `code`, unless it has ended.
     func resetSend(code: UInt64)
-    /// Stops the receive side (QUIC STOP_SENDING) with `code`, unless it has ended.
+    /// Stops the receive side (QUIC STOP_SENDING) with `code`, unless it has ended. What was
+    /// received but not read is dropped, and a read that waits throws ``StreamError`` at once, as
+    /// later ones do, whether or not the peer answers: a call that ends early is let go only once
+    /// its read ends.
     func stopReceiving(code: UInt64)
     /// Releases the stream once the call is done with it.
     func close()
