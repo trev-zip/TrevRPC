@@ -190,7 +190,7 @@ export function createFirstCallScene(): Scene {
         );
         const doing = row.flights[lane.flight]?.doing ?? "";
         drawText(view, doing, layout.left, y + layout.half + 15, {
-          color: palette.foregroundFaint,
+          color: palette.foregroundSubtle,
           size,
         });
 

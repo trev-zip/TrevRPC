@@ -184,7 +184,7 @@ export function createFallbackScene(): Scene {
         }
 
         let status = "";
-        let color = palette.foregroundFaint;
+        let color = palette.foregroundSubtle;
         if (active) {
           status = "connected: carrying the calls";
           color = palette.foreground;

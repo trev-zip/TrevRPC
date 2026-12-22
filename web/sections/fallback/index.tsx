@@ -20,7 +20,7 @@ export function Fallback() {
       aside={
         <figure class="flex flex-col gap-2 rounded-xl border border-line-subtle bg-surface p-3 text-sm">
           <table class="w-full text-left">
-            <thead class="text-xs text-foreground-faint">
+            <thead class="text-xs text-foreground-subtle">
               <tr>
                 <th class="pb-1 font-medium">Client</th>
                 <th class="pb-1 font-medium">First</th>
@@ -39,7 +39,7 @@ export function Fallback() {
               </For>
             </tbody>
           </table>
-          <figcaption class="text-xs text-foreground-faint">
+          <figcaption class="text-xs text-foreground-subtle">
             One TCP port serves every fallback.{" "}
             <a href={wikiPage("TCP-Fallback")} class="text-link hover:underline">
               TCP fallback
@@ -60,6 +60,12 @@ export function Fallback() {
         first and, if it isn't ready 300 ms later, race a TCP fallback beside it; on Android, Cronet
         makes that choice. Whichever connects first carries the calls. The hollow ball is the
         handshake.
+      </p>
+      <p>
+        Most clients do this on their own. A Swift channel needs a{" "}
+        <code class="font-mono">FallbackDialer</code> for it, and a Rust one made with{" "}
+        <code class="font-mono">connect_with_config</code> needs{" "}
+        <code class="font-mono">with_tcp_fallback</code>.
       </p>
       <p>
         Services, statuses and limits are the same over either: only the transport underneath

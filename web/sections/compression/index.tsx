@@ -25,14 +25,14 @@ export function Compression() {
             value: `${lane.value.toFixed(1)}${compression.uploadUnit}`,
             trevrpc: lane.trevrpc,
           }))}
-          caption="Uploading 1 KiB log records on 64 streams over a 100 Mbit/s link with a 20 ms round trip, where the link is the bottleneck. TrevRPC's Rust runtime; gRPC and Connect in Go."
+          caption="1 KiB log records uploaded on 64 streams and returned in each call's response, so that every record crosses the link twice: 100 Mbit/s, shared by both directions, with a 20 ms round trip. The link is the bottleneck. TrevRPC's Rust runtime; gRPC and Connect in Go."
           source={compression.source}
         />
       }
       visual={
         <Stage
           scene={createCompressionScene()}
-          label={`Five equal pipes, each packed full of log records whose area is their size on the wire. TrevRPC's records are small enough that its pipes carry ${leads.join(" to ")} times as many as uncompressed gRPC's.`}
+          label={`Five equal pipes, each packed full of log records whose area is the bytes they take on the wire, there and back. TrevRPC's records are small enough that its pipes carry ${leads.join(" to ")} times as many as uncompressed gRPC's.`}
           class={band("h-[32rem] md:h-[38rem]")}
         />
       }
@@ -44,8 +44,8 @@ export function Compression() {
       </p>
       <p>
         Each pipe below is the same constrained link, packed as full as it can be. Every ball is one
-        256-byte log record, with as much area as it has bytes on the wire, so the smaller they get,
-        the more of them fit through.{" "}
+        256-byte log record, with as much area as the bytes it takes on the wire to be sent and
+        echoed back, so the smaller they get, the more of them fit through.{" "}
         <a href={wikiPage("Compression")} class="text-link hover:underline">
           How compression works
         </a>

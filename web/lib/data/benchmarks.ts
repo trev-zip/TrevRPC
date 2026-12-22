@@ -89,9 +89,12 @@ export const caveats = [
 ];
 
 /**
- * Compressing log records. `wireBytes` is what each takes on the wire for one 256-byte log record,
- * which the compression section draws them by; `upload` is the records a second each uploads over a
- * 100 Mbit/s link with a 20 ms round trip, on 64 streams, where the link is the bottleneck.
+ * Compressing log records. `wireBytes` is what each takes on the wire for one 256-byte log record
+ * that is sent and echoed back, both ways together, so about twice what sending it takes: the wiki's
+ * figures come from its `bidi` benchmark. The compression section draws the records by them, in
+ * proportion to each other. `upload` is the records a second each uploads on 64 streams over a 100
+ * Mbit/s link with a 20 ms round trip, where the link is the bottleneck. Its calls end with a
+ * response that returns every record, and both directions share the link, so it carries each twice.
  */
 export const compression = {
   wireBytes: [

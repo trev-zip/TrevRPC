@@ -99,7 +99,7 @@ export function createLossyScene(options: LossyOptions): Scene {
         for (const ball of line.balls) {
           drawBall(view, x(ball.at), laneY(ball.stream), radius, {
             fill: ball.held ? palette.messageStale : palette.message,
-            edge: ball.held ? palette.foregroundFaint : palette.messageEdge,
+            edge: ball.held ? palette.mark : palette.messageEdge,
             alpha: 1,
           });
         }
@@ -138,7 +138,7 @@ export function createLossyScene(options: LossyOptions): Scene {
               : "nothing held up";
         drawText(view, note, layout.right, y + half + 18, {
           align: "right",
-          color: held > 0 ? palette.blocked : palette.foregroundFaint,
+          color: held > 0 ? palette.blocked : palette.foregroundSubtle,
           weight: held > 0 ? 600 : 500,
           size: compact ? 11 : 12,
         });

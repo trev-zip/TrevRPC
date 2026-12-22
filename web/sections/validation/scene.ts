@@ -123,7 +123,9 @@ export function createValidationScene(): Scene {
       const radius = layout.half * 0.42;
       // A bad request is marked with a cross and a red ring, and the status it fails with is red.
       const request = (message: Message<Request>, base: BallStyle): BallStyle =>
-        message.data.valid ? base : { ...base, ring: palette.lost, label: "✕", text: palette.lost };
+        message.data.valid
+          ? base
+          : { ...base, ring: palette.lost, label: "✕", text: palette.messageForeground };
       const ease = (t: number) => t * t * (3 - 2 * t);
 
       rows.forEach((row, index) => {
@@ -147,7 +149,7 @@ export function createValidationScene(): Scene {
           ctx.restore();
           drawText(view, name, x, y + layout.half + 16, {
             align: "center",
-            color: palette.foregroundFaint,
+            color: palette.foregroundSubtle,
             size: compact ? 10 : 12,
           });
         };
@@ -185,8 +187,9 @@ export function createValidationScene(): Scene {
             edge: mix(palette.messageEdge, palette.lost, turned),
             alpha: 1,
             ring: turned < 0.5 ? palette.lost : undefined,
-            label: turned < 0.5 ? "✕" : undefined,
-            text: palette.lost,
+            // The cross goes before the ball is too red for it to show.
+            label: turned < 0.3 ? "✕" : undefined,
+            text: palette.messageForeground,
           });
         }
 

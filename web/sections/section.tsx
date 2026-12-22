@@ -31,7 +31,7 @@ export function Section(props: SectionProps) {
     <section id={props.id} aria-labelledby={titleId()} class="scroll-mt-14 py-12 md:py-20">
       <div class="mx-auto grid max-w-6xl grid-cols-[minmax(0,1fr)] gap-6 px-4 md:grid-cols-[minmax(0,1fr)_minmax(0,24rem)] md:gap-12 md:px-8">
         <div class="flex max-w-prose flex-col gap-3">
-          <p class="text-xs font-semibold tracking-widest text-foreground-faint uppercase">
+          <p class="text-xs font-semibold tracking-widest text-foreground-subtle uppercase">
             {props.eyebrow}
           </p>
           <Show
@@ -90,7 +90,7 @@ export function Figures(props: { figures: Figure[]; caption: string; source: str
           )}
         </For>
       </dl>
-      <figcaption class="text-xs text-foreground-faint">
+      <figcaption class="text-xs text-foreground-subtle">
         {props.caption}{" "}
         <a href={props.source} class="text-link hover:underline" target="_blank" rel="noopener">
           Benchmarks

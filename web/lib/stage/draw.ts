@@ -1,7 +1,8 @@
 import type { Effect, Link, Message } from "$lib/sim";
 
+import { mix } from "./color";
 import { gap, QueuedLine } from "./line";
-import type { Palette } from "./palette";
+import type { Palette } from "./tokens";
 
 /**
  * What a scene draws on: a canvas context in CSS pixels, its size, how many device pixels the
@@ -14,6 +15,11 @@ export type View = {
   ratio: number;
   palette: Palette;
 };
+
+/** The color behind a stage: that of the page's band it fills, the surface at 60% over the background. */
+export function bandColor(palette: Palette): string {
+  return mix(palette.background, palette.surface, 0.6);
+}
 
 const fontFamily = 'ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji"';
 
@@ -358,7 +364,7 @@ export function drawLink<T>(view: View, link: Link<T>, drawing: LinkDrawing<T>):
         drawBall(view, x(start), at + 70 * age * age, r, {
           ...style(message),
           fill: palette.messageStale,
-          edge: palette.foregroundFaint,
+          edge: palette.mark,
           alpha: 1 - age,
         });
         break;

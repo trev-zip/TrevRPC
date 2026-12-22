@@ -1,25 +1,21 @@
-import { readFileSync } from "node:fs";
-
 import solidPlugin from "@solidjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vitest/config";
 
 import { highlightPlugin } from "./vite/highlight.ts";
+import { darkOverrides, themes, type Tokens } from "./vite/theme.ts";
 
 // The pre-paint styles and theme-color meta tags in index.html need literal colors before any CSS
 // loads, so they are read from the theme instead of repeated.
-const theme = readFileSync(new URL("theme.css", import.meta.url), "utf8");
-const [lightTheme = "", darkTheme = ""] = theme.split(":root.dark");
-
-function themeColor(block: string, name: string) {
-  const value = block.match(new RegExp(`--color-${name}:\\s*([^;]+);`))?.[1]?.trim();
+function themeColor(tokens: Tokens, name: string) {
+  const value = tokens[`--color-${name}`];
   if (!value) throw new Error(`theme.css does not set --color-${name} for every theme`);
   return value;
 }
 
 const themeColors = {
-  THEME_LIGHT_BACKGROUND: themeColor(lightTheme, "background"),
-  THEME_DARK_BACKGROUND: themeColor(darkTheme, "background"),
+  THEME_LIGHT_BACKGROUND: themeColor(themes.light, "background"),
+  THEME_DARK_BACKGROUND: themeColor(darkOverrides, "background"),
 };
 
 export default defineConfig({

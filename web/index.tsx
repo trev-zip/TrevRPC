@@ -36,7 +36,7 @@ function App() {
         <Start />
       </main>
       <footer class="border-t border-line-subtle">
-        <div class="mx-auto flex max-w-6xl flex-wrap gap-x-6 gap-y-2 px-4 py-8 text-sm text-foreground-faint md:px-8">
+        <div class="mx-auto flex max-w-6xl flex-wrap gap-x-6 gap-y-2 px-4 py-8 text-sm text-foreground-subtle md:px-8">
           <span>TrevRPC is MIT licensed.</span>
           <a href={wiki} class="hover:text-foreground">
             Documentation

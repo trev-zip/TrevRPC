@@ -116,7 +116,7 @@ export function createCallsScene(): Scene {
         drawRowLabel(view, layout, y, call.name);
         drawRowLabel(view, layout, y, call.shape, {
           side: "right",
-          color: view.palette.foregroundFaint,
+          color: view.palette.foregroundSubtle,
           weight: 500,
           size: compact ? 10 : 12,
         });

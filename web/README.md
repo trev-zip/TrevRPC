@@ -18,7 +18,7 @@ the page.
 | `loss`        | the same losses over TCP, which holds up every call, and over QUIC, which holds up one stream         |
 | `fallback`    | a client racing QUIC and the TCP fallback, on an open network and behind a firewall that drops UDP    |
 | `first-call`  | the handshakes before a first call over gRPC, Connect, TrevRPC, and TrevRPC with 0-RTT early data     |
-| `compression` | pipes packed with log records, each as big as it is on the wire, so smaller ones fit more of them     |
+| `compression` | pipes packed with log records, each as big as its bytes there and back, so smaller ones fit more      |
 | `droppable`   | live frames over a link that congests: a stream's send queue grows, a droppable call drops stale ones |
 | `datagrams`   | the same losses on a stream, which holds up what follows, and as datagrams, which just lose the one   |
 | `priority`    | a call's stream and a backup's joining one connection: taking turns, or the call going first          |
@@ -64,7 +64,9 @@ to those still queued, and none passes the one ahead of it: one that catches up 
 and one whose place moves forward at once, as in a queue whose head leaves, glides there; a scene
 that draws a queue of its own lines it up the same way with [`QueuedLine`](lib/stage/line.ts). A
 link's lane can bend, as two streams' lanes do where they join one connection. Its colors are the theme's,
-read from [`theme.css`](theme.css), and follow the theme switch.
+read from [`theme.css`](theme.css), and follow the theme switch. Every color that text is written in has a
+contrast of at least 4.5:1 with what is behind it, on the canvases and in the page, which the tests
+of the theme and of the scenes' text check.
 
 Every stage runs on one shared animation loop, at no more than 60 to 75 frames a second, and draws
 on an opaque canvas, which composites faster than a transparent one. Balls are drawn one path each:
@@ -88,7 +90,8 @@ import greeter from "./greeter.proto?highlight";
 ```
 
 [`vite/highlight.ts`](vite/highlight.ts) highlights it with [Shiki](https://shiki.style/) when the
-site is built, in Catppuccin Latte and Mocha to match the theme, so the page gets only the tokens
+site is built, in Catppuccin Latte and Mocha to match the theme, with the colors that are too light
+to read made darker, so the page gets only the tokens
 and none of the highlighter. The language comes from the file's extension: `.proto`, `.go`, `.rs`,
 `.ts`, `.js`, `.kt`, `.py`, `.swift`, `.erl`, `.ex`, `.gleam`, `.toml`, and `.shell` for commands
 to type (`.sh` files are shellchecked as scripts). Add others to `languages` there. Snippets are

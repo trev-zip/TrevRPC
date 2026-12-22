@@ -59,7 +59,7 @@ export function Start() {
       <p>
         Write a protobuf service, generate code with the <code class="font-mono">trevrpc</code> CLI,
         and serve it from Go, Rust or Erlang. Clients in any of the supported languages call it over
-        QUIC, and fall back to TCP on their own where UDP is blocked.
+        QUIC, with a TCP fallback for networks that block UDP.
       </p>
       <p>
         TrevRPC is early: it speaks its own protocol rather than gRPC's, and only runtimes of the

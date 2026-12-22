@@ -5,6 +5,7 @@ import {
   drawPipe,
   drawRowLabel,
   drawText,
+  gap,
   isCompact,
   layoutRows,
   mix,
@@ -142,7 +143,7 @@ export function createDroppableScene(): Scene {
           style: (message: Message<Frame>, base: BallStyle) => ({
             ...base,
             fill: mix(palette.message, palette.messageStale, wait(message)),
-            edge: mix(palette.messageEdge, palette.foregroundFaint, wait(message)),
+            edge: mix(palette.messageEdge, palette.mark, wait(message)),
             label: String(message.data.number % 100),
             text: palette.messageForeground,
           }),
@@ -165,14 +166,17 @@ export function createDroppableScene(): Scene {
 
         const size = compact ? 10 : 12;
         const waiting = lane.network.queue.length;
+        // A superseded frame falls from the head of the queue, just before the handoff, so the
+        // labels under the pipe leave its column free.
+        const column = handoff - gap - 2 * radius;
         drawText(
           view,
           waiting === 0 ? "send queue empty" : `${waiting} queued to send`,
-          handoff - 8,
+          column - 8,
           y + full + 17,
           {
             align: "right",
-            color: waiting > 2 ? palette.blocked : palette.foregroundFaint,
+            color: waiting > 2 ? palette.blocked : palette.foregroundSubtle,
             size,
             weight: waiting > 2 ? 600 : 500,
           },
@@ -182,7 +186,7 @@ export function createDroppableScene(): Scene {
           isCongested ? `congested: ${congestedCapacity} frames/s` : `link: ${capacity} frames/s`,
           handoff + 8,
           y + full + 17,
-          { color: isCongested ? palette.blocked : palette.foregroundFaint, size },
+          { color: isCongested ? palette.blocked : palette.foregroundSubtle, size },
         );
         // How far the viewer is behind live: how old its frame is, less the time any frame takes
         // to cross the animation.

@@ -22,5 +22,6 @@ export {
 } from "./draw";
 export { gap, QueuedLine } from "./line";
 export { reducedMotion } from "./motion";
-export { onPaletteChange, palette, type Palette } from "./palette";
+export { onPaletteChange, palette } from "./palette";
 export { Stage, type Scene } from "./stage";
+export type { Palette } from "./tokens";

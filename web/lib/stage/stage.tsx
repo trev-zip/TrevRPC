@@ -1,7 +1,6 @@
 import { createEffect, createSignal, onSettled, untrack } from "solid-js";
 
-import { mix } from "./color";
-import type { View } from "./draw";
+import { bandColor, type View } from "./draw";
 import { reducedMotion } from "./motion";
 import { onPaletteChange, palette } from "./palette";
 import { onTick } from "./ticker";
@@ -63,13 +62,13 @@ export function Stage(props: StageProps) {
 
   const draw = () => {
     // An opaque canvas composites faster than a transparent one, so it paints the band's color
-    // itself: the section's band is the surface color at 60% over the page's background.
+    // itself.
     const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx || width === 0 || height === 0) return;
     const ratio = pixelRatio();
     const colors = palette();
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    ctx.fillStyle = mix(colors.background, colors.surface, 0.6);
+    ctx.fillStyle = bandColor(colors);
     ctx.fillRect(0, 0, width, height);
     scene.draw({ ctx, width, height, ratio, palette: colors });
   };

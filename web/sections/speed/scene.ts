@@ -82,7 +82,7 @@ export function createSpeedScene(comparison: Comparison): Scene {
         });
         drawRowLabel(view, layout, y, `${comparison.format(lane.value)} ${comparison.unit}`, {
           side: "right",
-          color: lane.trevrpc ? palette.foreground : palette.foregroundFaint,
+          color: lane.trevrpc ? palette.foreground : palette.foregroundSubtle,
           weight: lane.trevrpc ? 700 : 500,
           size: compact ? 10 : 12,
         });
@@ -94,7 +94,7 @@ export function createSpeedScene(comparison: Comparison): Scene {
           y + half + 8,
           barWidth,
           link.delivered / finish,
-          lane.trevrpc ? palette.message : palette.foregroundFaint,
+          lane.trevrpc ? palette.message : palette.mark,
         );
         // Once the race is won, the winner's lane says by how much.
         if (finishedAt !== null && lane.trevrpc) {

@@ -336,7 +336,7 @@ export function createPriorityScene(): Scene {
           weight: 600,
         });
         drawText(view, "the backup's stream", layout.left, y + fork.spread + branchHalf + 15, {
-          color: palette.foregroundFaint,
+          color: palette.foregroundSubtle,
           size: compact ? 10 : 12,
         });
 

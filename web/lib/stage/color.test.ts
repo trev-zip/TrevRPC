@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { mix } from "./color";
+import { contrast, mix } from "./color";
+
+describe("contrast", () => {
+  it("is WCAG's ratio, whichever color comes first", () => {
+    expect(contrast("#000000", "#ffffff")).toBeCloseTo(21);
+    expect(contrast("#ffffff", "#000000")).toBeCloseTo(21);
+    expect(contrast("#767676", "#ffffff")).toBeCloseTo(4.54, 2);
+    expect(contrast("#336699", "#336699")).toBe(1);
+  });
+});
 
 describe("mix", () => {
   it("blends two colors channel by channel", () => {

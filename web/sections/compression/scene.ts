@@ -19,10 +19,11 @@ type Packing = { diameter: number; rows: number; rowGap: number; spacing: number
 
 /**
  * Packs records of each size into a pipe of the same inner height. A record's area is its bytes
- * on the wire, so its diameter goes with the square root of them. Each pipe takes as many staggered
- * rows as fit, and then spaces its records along the rows so that it holds exactly as many records
- * per pixel, compared with the largest, as the largest record has bytes compared with its own:
- * every pipe carries the same bytes a second, and how many records that is follows from their size.
+ * on the wire, there and back, so its diameter goes with the square root of them. Each pipe takes as
+ * many staggered rows as fit, and then spaces its records along the rows so that it holds exactly as
+ * many records per pixel, compared with the largest, as the largest record has bytes compared with
+ * its own: every pipe carries the same bytes a second, and how many records that is follows from
+ * their size.
  */
 function pack(bytes: number[], inner: number, largestDiameter: number): Packing[] {
   const largest = Math.max(...bytes);
@@ -46,9 +47,10 @@ function pack(bytes: number[], inner: number, largestDiameter: number): Packing[
 }
 
 /**
- * Log records uploaded through equally narrow links, each packed as full as it can be. A record is
- * drawn as big as it is on the wire, and every pipe moves the same bytes a second, so the pipes with
- * smaller records carry more of them. It needs no simulation: a full link is a conveyor belt.
+ * Log records sent through equally narrow links, each packed as full as it can be. A record is
+ * drawn as big as the bytes it takes on the wire, there and back, and every pipe moves the same
+ * bytes a second, so the pipes with smaller records carry more of them. It needs no simulation: a
+ * full link is a conveyor belt.
  */
 export function createCompressionScene(): Scene {
   let time = 0;
@@ -86,10 +88,12 @@ export function createCompressionScene(): Scene {
           view,
           layout,
           y,
-          times > 1.05 ? `${lane.value} B · ${times.toFixed(1)}× the records` : `${lane.value} B`,
+          times > 1.05
+            ? `${lane.value} B${compact ? "" : " both ways"} · ${times.toFixed(1)}× the records`
+            : `${lane.value} B both ways`,
           {
             side: "right",
-            color: lane.trevrpc ? palette.foreground : palette.foregroundFaint,
+            color: lane.trevrpc ? palette.foreground : palette.foregroundSubtle,
             weight: lane.trevrpc ? 700 : 500,
             size: compact ? 10 : 12,
           },
