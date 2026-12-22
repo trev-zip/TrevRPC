@@ -15,7 +15,7 @@ protobuf = "4.37.1"
 protovalidate = "1.4.0"
 # The runtime and the protoc plugin of one release, whose compiled rules' format is that release's own.
 protovalidate-javalite = "0.1.6"
-zstd-jni = "1.6.0-2"
+zstd-jni = "1.6.0-3"
 
 [libraries]
 android-test-junit = { module = "androidx.test.ext:junit", version.ref = "android-test-junit" }

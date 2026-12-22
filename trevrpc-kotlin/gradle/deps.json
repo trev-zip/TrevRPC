@@ -388,12 +388,12 @@
    "jar": "sha256-aJ9b6V+bs2nWwOjbmamfkwsMSNamm0YVF4K1gWx+qCA=",
    "pom": "sha256-JKVfFDkGATHf1ilDJFv995xTauQ3L+9flEa4oBIaOUU="
   },
-  "com/github/luben#zstd-jni/1.6.0-2": {
-   "jar": "sha256-hxlUuKbpOCpxY/LFTqHQWZaUJECziZo8u2yXJQbXxXA=",
-   "pom": "sha256-rgc95uADeRlDNhOzUGkI3TeozeQjMtaQ9dw4pJwT4cU="
+  "com/github/luben#zstd-jni/1.6.0-3": {
+   "jar": "sha256-S29R3Xd+kmGRPFwzqRdJgXpSx5ID7tPZ8vBP6SN6750=",
+   "pom": "sha256-wHycYfr7IEP+/qTb8yvaFTp0V5f3kK3qlfUtmjabo2I="
   },
-  "com/github/luben/zstd-jni/1.6.0-2/zstd-jni-1.6.0-2": {
-   "aar": "sha256-Khkm7PE1nhJ1PuEQ1PgwH9V68RA+CikQZQMxa0gOgZc="
+  "com/github/luben/zstd-jni/1.6.0-3/zstd-jni-1.6.0-3": {
+   "aar": "sha256-Kz7nMRUcrJpdXWBoUezjIog4qDRGNcfUeaJ3+IsWYKA="
   },
   "com/google/auto#auto-parent/6": {
    "pom": "sha256-BfdAxmSBZdsAz2GN1WwgDEcl41jm1U9YU+C+wVc06go="
