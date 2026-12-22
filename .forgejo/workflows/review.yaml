@@ -34,7 +34,7 @@ jobs:
           base-url: ${{ secrets.PI_ACTION_BASE_URL }}
           api: anthropic-messages
           api-key: ${{ secrets.PI_ACTION_API_KEY }}
-          model: claude-sonnet-5-5
+          model: claude-sonnet-5-6
           thinking: high
           exclude-tools: bash,edit,write
           review: approve
