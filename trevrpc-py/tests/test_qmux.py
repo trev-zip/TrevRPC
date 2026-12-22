@@ -462,6 +462,39 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await asyncio.wait_for(senders(), WAIT), [12, 4, 8, 4, 8, 4, 8, 0])
 
+    async def test_a_blocked_write_goes_on_once_its_own_data_went(self) -> None:
+        """An urgent stream's write is not held back until the queued data of a less urgent stream
+        has gone too: what the urgent call writes next still goes ahead of it."""
+        session, _ = await self.start(
+            Parameters(
+                initial_max_data=1 << 24,
+                initial_max_stream_data_bidi_remote=1 << 24,
+                initial_max_streams_bidi=4,
+                max_record_size=RECORD_SIZE,
+            )
+        )
+        # A connection that takes one record at a time: the writer waits after each while the writes
+        # it woke run.
+        sent: list[bytes] = []
+
+        async def drain() -> None:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        writer = session._writer
+        self.enterContext(mock.patch.object(writer, "write", sent.append))
+        self.enterContext(mock.patch.object(writer, "drain", drain))
+        self.enterContext(mock.patch.object(session, "_buffered", lambda: RECORD_SIZE))
+        bulk = await session.open_stream(1000, RpcPriority(7, True))
+        urgent = await session.open_stream(1000, RpcPriority(0, True))
+        bulk_write = asyncio.create_task(bulk.write(b"b" * (16 * RECORD_SIZE)), eager_start=True)
+        for _ in range(4):
+            await asyncio.wait_for(urgent.write(b"u" * (2 * RECORD_SIZE)), WAIT)
+        # The urgent stream's eight records, and room for a few that the bulk data shared.
+        self.assertFalse(bulk_write.done())
+        self.assertLessEqual(len(sent), 12)
+        await asyncio.wait_for(bulk_write, WAIT)
+
     async def test_close_aborts_a_writer_the_peer_holds_up(self) -> None:
         """A peer that stops reading holds the writer in drain(): close() still ends the
         connection, after its grace period."""

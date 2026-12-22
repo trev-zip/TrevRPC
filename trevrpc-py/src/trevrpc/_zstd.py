@@ -176,9 +176,11 @@ class MessageCompressor:
         return payload if len(payload) < len(message) else None
 
 
-def decompress_message(payload: bytes, lookup: DictionaryLookup, max_size: int) -> bytes:
-    """Decompresses a ZSTD_MESSAGE payload: exactly one magicless frame that declares its content
-    size, with a dictionary the receiver accepts."""
+def _check_message(
+    payload: bytes, lookup: DictionaryLookup, max_size: int
+) -> tuple[int, LoadedDictionary | None]:
+    """The size a ZSTD_MESSAGE payload declares for its message, at most `max_size`, and the
+    dictionary it was compressed with, if any."""
     header = _frame_header(payload)
     if header.content_size is None:
         raise _invalid("compressed message without Frame_Content_Size")
@@ -190,18 +192,32 @@ def decompress_message(payload: bytes, lookup: DictionaryLookup, max_size: int) 
     dictionary = lookup(header.dictionary_id)
     if dictionary is False:
         raise _invalid(f"compressed message with dictionary {header.dictionary_id}, not accepted")
+    return header.content_size, dictionary
+
+
+def message_size(payload: bytes, lookup: DictionaryLookup, max_size: int) -> int:
+    """The size of a ZSTD_MESSAGE payload's message, which its header declares and which
+    `decompress_message` holds it to, without decompressing it. Raises for one that is refused
+    whatever it holds."""
+    return _check_message(payload, lookup, max_size)[0]
+
+
+def decompress_message(payload: bytes, lookup: DictionaryLookup, max_size: int) -> bytes:
+    """Decompresses a ZSTD_MESSAGE payload: exactly one magicless frame that declares its content
+    size, with a dictionary the receiver accepts."""
+    size, dictionary = _check_message(payload, lookup, max_size)
     decompressor = zstd.ZstdDecompressor(
         zstd_dict=dictionary.zstd_dict if dictionary is not None else None
     )
     try:
-        message = decompressor.decompress(_MAGIC + payload, max_length=header.content_size + 1)
+        message = decompressor.decompress(_MAGIC + payload, max_length=size + 1)
     except zstd.ZstdError as error:
         raise _invalid(f"compressed message does not decompress: {error}") from error
     if not decompressor.eof:
         raise _invalid("compressed message is truncated")
     if decompressor.unused_data:
         raise _invalid("bytes after a compressed message's frame")
-    if len(message) != header.content_size:
+    if len(message) != size:
         raise _invalid("compressed message does not match its Frame_Content_Size")
     return message
 

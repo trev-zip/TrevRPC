@@ -9,7 +9,7 @@ import base64
 import random
 import unittest
 from collections.abc import Awaitable, Callable
-from typing import override
+from typing import Any, override
 from unittest import mock
 
 import trevrpc
@@ -23,6 +23,7 @@ from protobuf.wkt.google.protobuf.descriptor_pb import (
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Method, MethodCompression, MethodKind, TrevRpcError
 from trevrpc import _compression as compression_module
+from trevrpc._call import _StreamingCall
 from trevrpc._compression import (
     DECODER_COST,
     DEFAULT_STREAM_COMPRESSION_MEMORY,
@@ -411,6 +412,22 @@ class ReplayTest(CompressionTest):
         # The refused call only: nothing was replayed on the new connection.
         self.assertEqual(len(self.server.calls), 1)
 
+    async def test_a_call_started_before_the_replay_is_written_has_its_own_stream(self) -> None:
+        """A task of its own writes the replay, so another call can open its stream first."""
+        others: list[asyncio.Task[StringValue]] = []
+        replay = _StreamingCall._replay
+
+        async def replayed(call: _StreamingCall[Any, Any], refused: Stream) -> Stream:
+            stream = await replay(call, refused)
+            # Opens its stream and writes it before the task that writes the replay runs.
+            other = self.channel.unary(UNARY, StringValue(value="other"))
+            others.append(asyncio.create_task(other, eager_start=True))
+            return stream
+
+        with mock.patch.object(_StreamingCall, "_replay", replayed):
+            await asyncio.wait_for(self.client_stream(self.channel, REFUSE, 3), WAIT)
+        self.assertEqual((await asyncio.wait_for(others[0], WAIT)).value, "other")
+
     async def test_cancelling_during_the_replay_wakes_waiting_sends(self) -> None:
         entered, release = asyncio.Event(), asyncio.Event()
         self.addCleanup(release.set)
@@ -636,11 +653,16 @@ class BudgetTest(CompressionTest):
         self.assertNotIn(S, call.request_frames)
         self.assertEqual(call.response_frames, [M, M, S, S])
 
-    async def test_a_negative_budget_turns_stream_compression_off(self) -> None:
-        channel = self.new_channel(stream_compression_memory=-1)
-        self.assertIsNone(channel.stream_budget)
-        await self.echo_stream(channel, STREAM_BIDI, 4)
-        self.assertEqual(self.server.calls[0].stream_compression, StreamCompression.NONE)
+    async def test_a_budget_of_zero_or_less_turns_stream_and_field_compression_off(self) -> None:
+        for memory in (0, -1):
+            with self.subTest(memory=memory):
+                channel = self.new_channel(stream_compression_memory=memory)
+                self.assertIsNone(channel.stream_budget)
+                await self.echo_stream(channel, STREAM_BIDI, 4)
+                call = self.server.calls[-1]
+                self.assertEqual(call.stream_compression, StreamCompression.NONE)
+                self.assertFalse(call.field_compression)
+                self.assertNotIn(S, call.request_frames + call.response_frames)
 
 
 class FieldTest(CompressionTest):

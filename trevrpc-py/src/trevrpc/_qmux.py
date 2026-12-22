@@ -1202,7 +1202,6 @@ class QMuxSession:
                     self._close_transport()
                     return
                 await writer.drain()
-                self._check_drained()
         except OSError as error:  # ssl.SSLError and ConnectionError are ones
             self._terminated(_unavailable(str(error) or type(error).__name__))
         except Exception as error:
@@ -1214,12 +1213,6 @@ class QMuxSession:
                 with contextlib.suppress(Exception):
                     writer.write(record(frame))
                 self._close_transport()
-
-    def _check_drained(self) -> None:
-        for state in list(self._blocked):
-            if len(state.pending) <= _SEND_LOW_WATER:
-                self._blocked.discard(state)
-                state.stream.on_drained()
 
     def _build_record(self) -> bytes | None:
         """The frames of the next record, or `None` when nothing waits to be sent."""
@@ -1331,6 +1324,11 @@ class QMuxSession:
         del state.pending[:size]
         state.sent += size
         self._conn_sent += size
+        if self._blocked and len(state.pending) <= _SEND_LOW_WATER and state in self._blocked:
+            # Its write goes on as soon as its own data went, not once every stream's did, which
+            # would hold an urgent call back behind the less urgent ones.
+            self._blocked.discard(state)
+            state.stream.on_drained()
         if fin:
             state.fin_sent = True
             state.ready = False

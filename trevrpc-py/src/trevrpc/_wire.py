@@ -148,9 +148,13 @@ class RpcRequest:
 # Decoding
 
 
-def read_fields(data: bytes) -> Iterator[tuple[int, int, int | bytes]]:
-    """Yields each field's number, wire type and value: an `int` for varint and fixed-width
-    fields, `bytes` for length-delimited ones. Groups are skipped."""
+type FieldValue = int | bytes | None
+"""A field's value: an `int` for a varint, `bytes` for a length-delimited field, and `None` for a
+fixed-width one, which no field of the control messages is."""
+
+
+def read_fields(data: bytes) -> Iterator[tuple[int, int, FieldValue]]:
+    """Yields each field's number, wire type and value. Groups are skipped."""
     pos = 0
     end = len(data)
     while pos < end:
@@ -164,7 +168,7 @@ def read_fields(data: bytes) -> Iterator[tuple[int, int, int | bytes]]:
         elif wire_type == 1:
             if pos + 8 > end:
                 raise WireError("truncated fixed64")
-            yield number, wire_type, int.from_bytes(data[pos : pos + 8], "little")
+            yield number, wire_type, None
             pos += 8
         elif wire_type == 2:
             length, pos = _read_uvarint(data, pos)
@@ -175,7 +179,7 @@ def read_fields(data: bytes) -> Iterator[tuple[int, int, int | bytes]]:
         elif wire_type == 5:
             if pos + 4 > end:
                 raise WireError("truncated fixed32")
-            yield number, wire_type, int.from_bytes(data[pos : pos + 4], "little")
+            yield number, wire_type, None
             pos += 4
         elif wire_type == 3:
             pos = _skip_group(data, pos, number)
@@ -217,7 +221,7 @@ def _skip_group(data: bytes, pos: int, number: int) -> int:
     return pos
 
 
-def _string(value: int | bytes) -> str:
+def _string(value: FieldValue) -> str:
     if not isinstance(value, bytes):
         raise WireError("string field with a non-length-delimited wire type")
     try:
@@ -226,23 +230,23 @@ def _string(value: int | bytes) -> str:
         raise WireError("string field is not UTF-8") from error
 
 
-def _bytes(value: int | bytes) -> bytes:
+def _bytes(value: FieldValue) -> bytes:
     if not isinstance(value, bytes):
         raise WireError("bytes field with a non-length-delimited wire type")
     return value
 
 
-def _int(value: int | bytes) -> int:
+def _int(value: FieldValue) -> int:
     if not isinstance(value, int):
-        raise WireError("integer field with a length-delimited wire type")
+        raise WireError("integer field with a wire type other than varint")
     return value
 
 
-def _uint32(value: int | bytes) -> int:
+def _uint32(value: FieldValue) -> int:
     return _int(value) & 0xFFFF_FFFF
 
 
-def _map_entry(value: int | bytes, into: dict[str, bytes]) -> None:
+def _map_entry(value: FieldValue, into: dict[str, bytes]) -> None:
     key = ""
     entry_value = b""
     for number, _, item in read_fields(_bytes(value)):

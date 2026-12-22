@@ -234,8 +234,8 @@ compressed with zstd, and field compression (below) still works.
   against the call's earlier messages, from its third message. Requests compress optimistically,
   without waiting for the server's answer; a server that refuses gets the call replayed without
   it, which the caller never sees. Each channel holds at most `stream_compression_memory` bytes
-  for it (96 MiB by default; negative turns it off), about 350 KiB per direction it decodes and
-  585 KiB per direction it compresses.
+  for it (96 MiB by default; 0 or negative turns it off), about 350 KiB per direction it decodes
+  and 585 KiB per direction it compresses.
 - **Field compression** encodes the messages of those same streamed directions field by field
   against the direction's earlier messages, so counters, timestamps, prices and repeated strings
   shrink to a few bytes each, and zstd compresses what is left while that saves bytes. It needs

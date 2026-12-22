@@ -577,6 +577,26 @@ class ControlMessageTest(unittest.TestCase):
         with self.assertRaises(WireError):
             list(read_fields(bytes.fromhex("08")))
 
+    def test_rejects_known_fields_of_another_wire_type(self) -> None:
+        # code as fixed32, fixed64 and bytes, message as a varint and fixed32,
+        # refused_stream_compression as fixed64, a detail's type as fixed32.
+        for data in (
+            "0d05000000",
+            "090500000000000000",
+            "0a0105",
+            "1005",
+            "1505000000",
+            "210100000000000000",
+            "2a050d05000000",
+        ):
+            with self.subTest(data), self.assertRaises(WireError):
+                RpcStatus.decode(bytes.fromhex(data))
+        for data in ("1501000000", "1d01000000", "0a050d01000000"):
+            with self.subTest(data), self.assertRaises(WireError):
+                RpcAnswer.decode(bytes.fromhex(data))
+        with self.assertRaises(WireError):
+            RpcPriority.decode(bytes.fromhex("0d01000000"))
+
     def test_rejects_invalid_utf8_strings(self) -> None:
         with self.assertRaises(WireError):
             RpcStatus.decode(bytes.fromhex("1201ff"))

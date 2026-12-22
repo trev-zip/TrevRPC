@@ -16,6 +16,7 @@ from ._call import (
     CallOptions,
     ClientStreamingCall,
     ResponseStream,
+    _retrieve,
     _StreamingCall,
     unary_call,
 )
@@ -112,8 +113,8 @@ class ChannelOptions(TypedDict, total=False):
     KiB for a direction it decodes and 585 KiB for one it compresses, and the requests an
     optimistic call keeps until the server answers, up to 1 MiB per call; field compression holds
     about 246 KiB for a direction it decodes and, for one it encodes, what its state holds, in
-    steps of 32 KiB. Calls beyond it compress per message. 96 MiB by default; a negative value
-    turns stream compression and field compression off."""
+    steps of 32 KiB. Calls beyond it compress per message. 96 MiB by default; 0, or a negative
+    value, turns stream compression and field compression off."""
     field_compression: bool
     """Whether calls may also encode the messages of a stream-compressed direction field by field
     against its earlier messages, which needs no zstd and shares the stream compression memory;
@@ -202,7 +203,7 @@ class Channel:
         self._fallback_delay = options.get("fallback_delay", DEFAULT_FALLBACK_DELAY)
         self._reprobe_interval = options.get("reprobe_interval", DEFAULT_REPROBE_INTERVAL)
         self.compression = options.get("compression") or Compression()
-        memory = options.get("stream_compression_memory", 0) or DEFAULT_STREAM_COMPRESSION_MEMORY
+        memory = options.get("stream_compression_memory", DEFAULT_STREAM_COMPRESSION_MEMORY)
         self.stream_budget = (
             StreamBudget(memory, fields=options.get("field_compression", True))
             if memory > 0
@@ -237,6 +238,10 @@ class Channel:
         """When QMux last won a race, while reconnects skip QUIC."""
         self._connection: _Connection | None = None
         self._dialing: asyncio.Task[_Connection] | None = None
+        self._dialed: asyncio.Future[_Connection] | None = None
+        """What the calls waiting for the dial get: its connection or its error, or `CANCELLED` as
+        soon as the channel closes. They wait for this rather than for the task, whose cancellation
+        by `close()` would look like one of their own."""
         self._closed = False
 
     @property
@@ -265,7 +270,7 @@ class Channel:
         session the closed channel kept is still returned."""
         while (session := self._session_ticket) is None:
             if self._closed:
-                raise TrevRpcError(Code.CANCELLED, "channel closed")
+                raise _channel_closed()
             # A connection dialled after the wake-up may have used the ticket up already.
             await self._session_ready.wait()
         return session
@@ -294,12 +299,16 @@ class Channel:
         await self._connected()
 
     async def close(self) -> None:
-        """Closes the connection; calls still running fail with `CANCELLED`."""
+        """Closes the connection; calls still running, or waiting for it to open, fail with
+        `CANCELLED`."""
         self._closed = True
         self._session_ready.set()
         if self._dialing is not None:
             self._dialing.cancel()
             self._dialing = None
+        if self._dialed is not None:
+            self._dialed.set_exception(_channel_closed())
+            self._dialed = None
         if self._connection is not None:
             self._connection.close()
             self._connection = None
@@ -317,18 +326,35 @@ class Channel:
 
     async def _connected(self) -> _Connection:
         if self._closed:
-            raise TrevRpcError(Code.CANCELLED, "channel closed")
+            raise _channel_closed()
         connection = self._connection
         if connection is not None and connection.is_open:
             return connection
-        if self._dialing is None:
-            self._dialing = asyncio.get_running_loop().create_task(self._dial())
-        dialing = self._dialing
-        try:
-            return await asyncio.shield(dialing)
-        finally:
-            if self._dialing is dialing and dialing.done():
-                self._dialing = None
+        dialed = self._dialed
+        if dialed is None:
+            loop = asyncio.get_running_loop()
+            dialed = self._dialed = loop.create_future()
+            # Every call may have given up by the time it fails.
+            dialed.add_done_callback(_retrieve)
+            self._dialing = loop.create_task(self._dial())
+            self._dialing.add_done_callback(self._dial_ended)
+        return await asyncio.shield(dialed)
+
+    def _dial_ended(self, dialing: asyncio.Task[_Connection]) -> None:
+        """Hands what a dial ended with to the calls waiting for it, and forgets it whether or not
+        there are any: its connection is the channel's by then, and its error is only for them."""
+        dialed = self._dialed
+        if dialed is None:
+            # The channel closed, which ended the calls' wait.
+            _retrieve(dialing)
+            return
+        self._dialing = self._dialed = None
+        if dialing.cancelled():
+            dialed.cancel()
+        elif (error := dialing.exception()) is not None:
+            dialed.set_exception(error)
+        else:
+            dialed.set_result(dialing.result())
 
     async def _dial(self) -> _Connection:
         loop = asyncio.get_running_loop()
@@ -344,7 +370,7 @@ class Channel:
             self._quic_failed_at = loop.time() if connection.kind == "qmux" else None
         if self._closed:
             connection.close()
-            raise TrevRpcError(Code.CANCELLED, "channel closed")
+            raise _channel_closed()
         self._connection = connection
         return connection
 
@@ -474,6 +500,10 @@ class Channel:
         """Starts a call that sends and receives streams of messages."""
         _check_kind(method, MethodKind.BIDI_STREAMING)
         return BidiStreamingCall(_StreamingCall(self, method, options, None))
+
+
+def _channel_closed() -> TrevRpcError:
+    return TrevRpcError(Code.CANCELLED, "channel closed")
 
 
 def _close_abandoned(task: asyncio.Task[_Connection]) -> None:

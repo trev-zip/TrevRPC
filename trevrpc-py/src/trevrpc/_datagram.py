@@ -68,6 +68,37 @@ class DatagramReceiver(Protocol):
         ...
 
 
+class DatagramRoom:
+    """What a call holds of datagram messages, from their arrival until its caller takes them,
+    within `HELD_MESSAGES` and `HELD_BYTES`. A message of any size the call accepts has room while
+    it holds no other."""
+
+    __slots__ = ("bytes", "messages")
+
+    def __init__(self) -> None:
+        self.messages = 0
+        self.bytes = 0
+
+    def limit(self, max_size: int) -> int:
+        """The size of the largest message there is room for, at most `max_size`; negative when
+        there is room for none."""
+        if not self.messages:
+            return max_size
+        if self.messages >= HELD_MESSAGES:
+            return -1
+        return min(max_size, HELD_BYTES - self.bytes)
+
+    def take(self, size: int) -> None:
+        """Counts a message of `size` bytes as held."""
+        self.messages += 1
+        self.bytes += size
+
+    def release(self, size: int) -> None:
+        """Gives back what `take` counted."""
+        self.messages -= 1
+        self.bytes -= size
+
+
 _CONTEXT_MESSAGES = (
     FrameType.ZSTD_STREAM_MESSAGE,
     FrameType.FIELD_MESSAGE,
@@ -107,7 +138,8 @@ class DatagramFlow:
     `streams` (responses), when it has them.
 
     Datagram messages that arrive before the call has read the response's HEADERS (or its first
-    other frame) are held, within `HELD_MESSAGES` and `HELD_BYTES`, then delivered in arrival order.
+    other frame) are held, then delivered in arrival order. Those there is no `room` for, before or
+    after, are dropped, compressed ones without being decompressed: the size they declare decides.
     Every datagram of the flow counts toward DATAGRAM_COUNT, including those dropped whole.
     """
 
@@ -118,14 +150,16 @@ class DatagramFlow:
         "_deliver",
         "_held",
         "_held_arrivals",
-        "_held_bytes",
+        "_max_size",
         "_open",
+        "_size",
         "_timed",
         "_waiter",
         "id",
         "messages",
         "received",
         "receiving",
+        "room",
         "sending",
         "sent",
         "streams",
@@ -137,6 +171,8 @@ class DatagramFlow:
         *,
         send: bool,
         receive: bool,
+        max_size: int,
+        size: Callable[[int, bytes], int],
         decode: Callable[[int, bytes], bytes],
         deliver: Callable[[list[bytes], list[Arrival] | None], None],
         timed: bool = False,
@@ -149,11 +185,17 @@ class DatagramFlow:
         and the request stream has not ended."""
         self.receiving = receive
         """Whether the responses stream, so that their datagram messages are accepted."""
+        self._max_size = max_size
+        """The largest message the call accepts."""
+        self._size = size
+        """The size of a message frame's payload once decompressed, which it declares; raises for
+        one to drop."""
         self._decode = decode
         """A message frame's payload, decompressed; raises for one to drop."""
         self._deliver = deliver
         """Takes the decompressed messages of a datagram, or those held, and their arrivals when the
-        flow is `timed`."""
+        flow is `timed`. They hold their `room` until the taker releases it."""
+        self.room = DatagramRoom()
         self._timed = timed
         """Whether the call times its messages, which the flow then stamps as they arrive."""
         self.sent = 0
@@ -162,7 +204,6 @@ class DatagramFlow:
         self._open = False
         self._closed = False
         self._held: list[bytes] = []
-        self._held_bytes = 0
         self._held_arrivals: list[Arrival] = []
         """The arrivals of the held messages, when the flow is timed."""
         self._waiter: asyncio.Future[None] | None = None
@@ -203,28 +244,34 @@ class DatagramFlow:
         frames = datagram_frames(payload)
         if frames is None:
             return
+        # Messages of a datagram arrive at once.
+        at = self._connection.arrival_time() if self._timed else None
+        room = self.room
+        messages: list[bytes] = []
+        arrivals: list[Arrival] = []
         try:
-            messages = [self._decode(frame_type, data) for frame_type, data, _ in frames]
+            for frame_type, data, wire_size in frames:
+                limit = room.limit(self._max_size)
+                # The decoder checks a compressed message against the call's own limit.
+                if limit < self._max_size and self._size(frame_type, data) > limit:
+                    continue
+                message = self._decode(frame_type, data)
+                if len(message) > self._max_size:
+                    continue
+                room.take(len(message))
+                messages.append(message)
+                if at is not None:
+                    arrivals.append(datagram_arrival(at, wire_size))
         except Exception:
             # A message that cannot be decompressed drops its datagram whole.
+            for message in messages:
+                room.release(len(message))
             return
-        arrivals = None
-        if self._timed:
-            # Messages of a datagram arrive at once.
-            at = self._connection.arrival_time()
-            arrivals = [datagram_arrival(at, size) for _, _, size in frames]
-        if self._open:
-            self._deliver(messages, arrivals)
-            return
-        for index, message in enumerate(messages):
-            if self._held and (
-                len(self._held) >= HELD_MESSAGES or self._held_bytes + len(message) > HELD_BYTES
-            ):
-                return
-            self._held.append(message)
-            self._held_bytes += len(message)
-            if arrivals is not None:
-                self._held_arrivals.append(arrivals[index])
+        if not self._open:
+            self._held += messages
+            self._held_arrivals += arrivals
+        elif messages:
+            self._deliver(messages, arrivals if self._timed else None)
 
     def open(self) -> None:
         """The call read the response's HEADERS, or its first other frame: held messages and
@@ -235,7 +282,6 @@ class DatagramFlow:
         held, arrivals = self._held, self._held_arrivals
         self._held = []
         self._held_arrivals = []
-        self._held_bytes = 0
         if held:
             self._deliver(held, arrivals if self._timed else None)
         if self.streams is not None:
@@ -269,7 +315,6 @@ class DatagramFlow:
         self.sending = False
         self._held = []
         self._held_arrivals = []
-        self._held_bytes = 0
         if self.messages is not None:
             self.messages.abandon()
         if self.streams is not None:

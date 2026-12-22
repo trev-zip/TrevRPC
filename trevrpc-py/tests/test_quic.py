@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import socket
 import ssl
 import tempfile
 import unittest
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from pathlib import Path
-from typing import Unpack, override
+from typing import Any, Unpack, override
 from unittest import mock
 
 import trevrpc
@@ -338,6 +339,98 @@ class FailureTest(QuicTest):
         await self.expect_status(task, Code.CANCELLED)
 
 
+class DialTest(QuicTest):
+    """Calls that share the connection a channel is dialling."""
+
+    @contextlib.contextmanager
+    def hold_dial(self, channel: trevrpc.Channel) -> Generator[asyncio.Future[None]]:
+        """Holds up the dials `channel` starts in the block, until the future has a result; with
+        an exception they fail with it."""
+        gate = asyncio.get_running_loop().create_future()
+        dial = channel._dial
+
+        async def held() -> Any:
+            await gate
+            return await dial()
+
+        with mock.patch.object(channel, "_dial", held):
+            yield gate
+
+    async def give_up_on_a_dial(self, channel: trevrpc.Channel) -> asyncio.Future[None]:
+        """Starts a call that dials and gives up before the dial ends, as one whose deadline
+        passed does. The dial goes on once the future returned has a result, or fails with its
+        exception."""
+        with self.hold_dial(channel) as gate:
+            call = asyncio.create_task(channel.unary(UNARY, s("gone")), eager_start=True)
+            await asyncio.sleep(0)
+            call.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await call
+        return gate
+
+    async def test_a_dial_that_failed_after_its_calls_gave_up_is_forgotten(self) -> None:
+        gate = await self.give_up_on_a_dial(self.channel)
+        dialing = self.channel._dialing
+        assert dialing is not None
+        gate.set_exception(TrevRpcError(Code.UNAVAILABLE, "the server was down"))
+        await asyncio.wait({dialing}, timeout=WAIT)
+        # The server is back: the next call dials again, and does not get the old error.
+        self.assertEqual((await self.channel.unary(UNARY, s("back"))).value, "back")
+
+    async def test_a_connection_dialled_after_its_calls_gave_up_is_not_reused_once_closed(
+        self,
+    ) -> None:
+        gate = await self.give_up_on_a_dial(self.channel)
+        dialing = self.channel._dialing
+        assert dialing is not None
+        gate.set_result(None)
+        connection = await asyncio.wait_for(asyncio.shield(dialing), WAIT)
+        self.assertIs(self.channel._connection, connection)
+        connection.close()
+        self.assertEqual((await self.channel.unary(UNARY, s("again"))).value, "again")
+
+    async def test_closing_the_channel_ends_the_calls_that_wait_for_the_dial(self) -> None:
+        """Every kind of call, with the documented status: `CANCELLED`, and not the cancellation
+        of the dial, which would look like one of the caller's."""
+        with self.hold_dial(self.channel):
+            unary = asyncio.create_task(self.channel.unary(UNARY, s("x")), eager_start=True)
+            connect = asyncio.create_task(self.channel.connect(), eager_start=True)
+            stream = self.channel.server_stream(SERVER_STREAM, s("1"))
+            bidi = self.channel.bidi_stream(BIDI)
+            send = asyncio.create_task(bidi.send(s("x")), eager_start=True)
+            # Lets the dial and the streaming calls run to where they wait.
+            await asyncio.sleep(0)
+            await self.channel.close()
+        for waiting in (unary, connect, stream.recv(), send, bidi.status()):
+            error = await self.expect_status(waiting, Code.CANCELLED)
+            self.assertEqual(error.message, "channel closed")
+
+    async def test_closing_the_channel_before_its_dial_ran_ends_the_call(self) -> None:
+        call = asyncio.create_task(self.channel.unary(UNARY, s("x")), eager_start=True)
+        await self.channel.close()
+        await self.expect_status(call, Code.CANCELLED)
+
+    async def test_a_caller_cancelled_while_it_waits_for_the_dial_is_cancelled(self) -> None:
+        """Even when the channel closes at the same time; the calls beside it get the status."""
+        with self.hold_dial(self.channel):
+            cancelled = asyncio.create_task(self.channel.unary(UNARY, s("x")), eager_start=True)
+            other = asyncio.create_task(self.channel.unary(UNARY, s("y")), eager_start=True)
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            await self.channel.close()
+        with self.assertRaises(asyncio.CancelledError):
+            await cancelled
+        await self.expect_status(other, Code.CANCELLED)
+
+    async def test_a_streaming_call_ends_whatever_the_dial_raises(self) -> None:
+        failure = RuntimeError("no status of its own")
+        with mock.patch.object(self.channel, "_dial", mock.AsyncMock(side_effect=failure)):
+            call = self.channel.bidi_stream(BIDI)
+            error = await self.expect_status(call.recv(), Code.INTERNAL)
+            await self.expect_status(call.send(s("x")), Code.INTERNAL)
+        self.assertEqual(error.message, "no status of its own")
+
+
 class FlowControlTest(QuicTest):
     async def test_a_slow_reader_holds_back_the_server(self) -> None:
         async with self.channel.server_stream(FLOOD, s("")) as stream:
@@ -396,6 +489,34 @@ class StreamLimitTest(QuicTest):
             asyncio.gather(*(self.channel.unary(UNARY, s(str(i))) for i in range(40))), WAIT
         )
         self.assertEqual([r.value for r in replies], [str(i) for i in range(40)])
+        self.assertEqual(len(self.server.connections), 1)
+
+
+class UnwrittenStreamTest(QuicTest):
+    """Streams that are opened and not written yet, which aioquic knows nothing of by itself."""
+
+    @override
+    async def start_server(self) -> TestServer:
+        return await start_server(max_streams=4)
+
+    async def open(self, count: int) -> list[Stream]:
+        await self.channel.connect()
+        connection = self.channel._connection
+        assert isinstance(connection, QuicTransport)
+        return [await connection.open_stream(1000) for _ in range(count)]
+
+    async def test_each_has_an_id_of_its_own(self) -> None:
+        self.assertEqual([stream.id for stream in await self.open(3)], [0, 4, 8])
+
+    async def test_one_that_is_aborted_gives_its_place_back(self) -> None:
+        """More of them than the server allows at once: the ones past its limit wait for it, as
+        written ones do, and all of them make room for the calls that follow."""
+        for stream in await self.open(6):
+            stream.fail(TrevRpcError(Code.CANCELLED, "never written"))
+        replies = await asyncio.wait_for(
+            asyncio.gather(*(self.channel.unary(UNARY, s(str(i))) for i in range(8))), WAIT
+        )
+        self.assertEqual([r.value for r in replies], [str(i) for i in range(8)])
         self.assertEqual(len(self.server.connections), 1)
 
 
@@ -539,6 +660,10 @@ class QMuxCallTest(CallTest):
 
 
 class QMuxFailureTest(FailureTest):
+    transport = "tcp"
+
+
+class QMuxDialTest(DialTest):
     transport = "tcp"
 
 

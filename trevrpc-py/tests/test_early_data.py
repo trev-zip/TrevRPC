@@ -17,6 +17,7 @@ from aioquic.quic.packet import QuicPacketType
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Method, MethodKind
 from trevrpc._quic import QuicTransport
+from trevrpc._stream import Stream
 
 from .server import WAIT, TestServer, start_server
 
@@ -304,6 +305,43 @@ class EarlyDataTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([reply.value for reply in replies], [large, large])
         self.assertFalse(transport._quic.tls.early_data_accepted)
         self.assertTrue(transport.is_open)
+
+    async def write_after_the_handshake(self, *, accepted: bool) -> None:
+        """A call opens its stream, a later one goes out as early data before it, and the first is
+        written once the handshake decided on the early data."""
+        await self.start(early_data=accepted)
+        ticket = await self.session()
+        relay = await Relay.start(self.server.port)
+        self.addCleanup(relay.close)
+        channel = self.resumed(relay.port, ticket)
+        await channel.connect()
+        transport = channel._connection
+        assert isinstance(transport, QuicTransport)
+        self.assertTrue(transport.early, "the resumed connection sends no early data")
+        decided = asyncio.Event()
+        write = Stream.write
+
+        async def held(stream: Stream, data: bytes, *, end: bool = False) -> None:
+            if stream.id == 0:
+                await decided.wait()
+            await write(stream, data, end=end)
+
+        with mock.patch.object(Stream, "write", held):
+            first = asyncio.create_task(channel.unary(EARLY, s("first")), eager_start=True)
+            second = asyncio.create_task(channel.unary(EARLY, s("second")), eager_start=True)
+            self.assertEqual(list(transport._streams), [0, 4])
+            await asyncio.wait_for(relay.zero_rtt.wait(), WAIT)
+            relay.release()
+            self.assertEqual((await asyncio.wait_for(second, WAIT)).value, "second")
+            self.assertEqual(transport._quic.tls.early_data_accepted, accepted)
+            decided.set()
+            self.assertEqual((await asyncio.wait_for(first, WAIT)).value, "first")
+
+    async def test_a_stream_opened_early_is_written_after_early_data_was_accepted(self) -> None:
+        await self.write_after_the_handshake(accepted=True)
+
+    async def test_a_stream_opened_early_is_written_after_early_data_was_rejected(self) -> None:
+        await self.write_after_the_handshake(accepted=False)
 
     async def test_a_handshake_that_does_not_complete_fails_the_connection(self) -> None:
         await self.start()

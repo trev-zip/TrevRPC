@@ -42,6 +42,7 @@ from ._zstd import (
     StreamDecompressor,
     decompress_message,
     load_dictionary,
+    message_size,
 )
 
 PLAIN_MIN_SIZE = 256
@@ -597,6 +598,14 @@ class CallCompression:
             connection.pessimistic = False
         if answer.field_compression and self._field_sender is not None:
             self._fields_enabled = True
+
+    def size(self, frame_type: int, payload: bytes, max_size: int) -> int:
+        """The size of the message a MESSAGE or ZSTD_MESSAGE frame carries, decompressed, which it
+        declares, so that a receiver without room for it need not decompress it. Raises
+        `CompressionError` for a ZSTD_MESSAGE that `decode` refuses by its header."""
+        if frame_type == FrameType.MESSAGE:
+            return len(payload)
+        return message_size(payload, self._lookup, max_size)
 
     def decode(self, frame_type: int, payload: bytes, max_size: int) -> bytes:
         """A response message's payload, decompressed. Raises `INTERNAL` for one that cannot be

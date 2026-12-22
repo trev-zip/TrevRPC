@@ -151,8 +151,8 @@ class _CreditConnection(QuicConnection):
 
     This relies on aioquic 1.10's private methods and state (`_write_application` and what it
     calls, `_write_stream_limits`, `_on_max_stream_data_delivery`, `_streams_queue`,
-    `_queue_stream` and the recovery's `_pacer`), which the version bounds in pyproject.toml pin,
-    and `test_quic` checks.
+    `_queue_stream`, `_get_or_create_stream_for_send` and the recovery's `_pacer`), which the
+    version bounds in pyproject.toml pin, and `test_quic` checks.
     """
 
     def __init__(
@@ -225,9 +225,7 @@ class _CreditConnection(QuicConnection):
     def prioritize(self, stream_id: int, priority: RpcPriority | None) -> None:
         """Sends the stream by `priority` (urgency 3, incremental, for `None`) from the next
         packet on. A stream that is not incremental goes after those of its urgency given their
-        priority before. Opening a stream sets it even without a priority, since aioquic hands an
-        ID out again until a stream with it exists: whatever rank was left under the ID never
-        carries over to the stream."""
+        priority before."""
         if priority is None:
             self._ranks.pop(stream_id, None)
             return
@@ -236,6 +234,16 @@ class _CreditConnection(QuicConnection):
             self._ranks.pop(stream_id, None)
         else:
             self._ranks[stream_id] = rank
+
+    def open_bidi_stream(self) -> int:
+        """Opens a bidirectional stream and returns its ID, which is taken from then on. aioquic
+        counts a stream as opened at its first write and hands its ID out again until then, so two
+        streams opened before either is written would share one. The peer learns of the stream from
+        its first frame, so one that is never written must be reset, as a cancelled one is, for the
+        peer to give its place back."""
+        stream_id = self.get_next_available_stream_id()
+        self._get_or_create_stream_for_send(stream_id)
+        return stream_id
 
     def has_uni_credit(self) -> bool:
         """Whether the server's limit lets this side open another unidirectional stream. aioquic
@@ -913,9 +921,10 @@ class QuicTransport:
         *,
         early: bool = False,
     ) -> Stream:
-        """Opens a bidirectional stream; it reaches the peer with its first write. aioquic holds
-        streams past the peer's stream limit until it grants more. The stream sends by
-        `priority`, its call's, or as urgency 3, incremental, without one.
+        """Opens a bidirectional stream; it reaches the peer with its first write, or with its
+        reset if it is aborted before one. aioquic holds streams past the peer's stream limit until
+        it grants more. The stream sends by `priority`, its call's, or as urgency 3, incremental,
+        without one.
 
         On a connection that sends early data, a stream opens at once only for a call that may go
         as early data (`early`): aioquic sends whatever is written before the handshake completes
@@ -929,7 +938,7 @@ class QuicTransport:
             await asyncio.shield(self._handshake)
             if self.error is not None:
                 raise self.error
-        stream_id = self._quic.get_next_available_stream_id()
+        stream_id = self._quic.open_bidi_stream()
         self._quic.prioritize(stream_id, priority)
         stream = Stream(self, stream_id, max_frame_size)
         self._streams[stream_id] = stream

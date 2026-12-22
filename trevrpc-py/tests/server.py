@@ -346,7 +346,7 @@ class ServerCall:
             elif number == 6:
                 if isinstance(value, int):
                     call.accept.append(value)
-                else:
+                elif isinstance(value, bytes):
                     pos = 0
                     while (decoded := decode_varint(value, pos)) is not None:
                         call.accept.append(decoded[0])

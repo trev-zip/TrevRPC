@@ -16,7 +16,7 @@ from protobuf import Message
 from ._arrival import Arrival, MessageTiming, timing
 from ._compression import CallCompression, Compression, StreamBudget
 from ._connection_metadata import CallConnectionMetadata, ConnectionMetadataSource
-from ._datagram import HELD_BYTES, HELD_MESSAGES, DatagramFlow
+from ._datagram import DatagramFlow
 from ._frames import FrameType, encode_frame
 from ._message_flow import MessageStreamIntake, MessageStreamSender, PendingMessage
 from ._message_options import UNTAGGED, MessageOptions, SupersedeFilter, message_options
@@ -541,8 +541,6 @@ class _StreamingCall[Req: Message, Resp: Message]:
         arrived if the call is timed."""
         self._queued_bytes = 0
         self._flow: DatagramFlow | None = None
-        self._held_datagrams = 0
-        self._held_datagram_bytes = 0
         self._end: TrevRpcError | Status | None = None
         """What follows the queued messages: the OK status or the call's error."""
         self._outcome: asyncio.Future[Status] = loop.create_future()
@@ -594,8 +592,9 @@ class _StreamingCall[Req: Message, Resp: Message]:
             stream = await self._channel.open_stream(
                 self._max_frame_size, opened, early=_sends_early(self._method, self._held)
             )
-        except TrevRpcError as error:
-            self._fail(error)
+        except BaseException as error:
+            # Whatever it is, nothing else would end the call.
+            self._fail(_call_error(error))
             raise
         if self._error is not None:
             stream.fail(self._error)
@@ -655,6 +654,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
             connection,
             send=requests and method.request_delivery is Delivery.UNRELIABLE,
             receive=responses,
+            max_size=self._max_frame_size,
+            size=self._message_size,
             decode=self._decode_message,
             deliver=self._deliver_datagrams,
             timed=self._timed,
@@ -677,6 +678,11 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 )
         self._flow = flow
         return flow
+
+    def _message_size(self, frame_type: int, payload: bytes) -> int:
+        compression = self._compression
+        assert compression is not None
+        return compression.size(frame_type, payload, self._max_frame_size)
 
     def _decode_message(self, frame_type: int, payload: bytes) -> bytes:
         compression = self._compression
@@ -701,35 +707,25 @@ class _StreamingCall[Req: Message, Resp: Message]:
         self._wake_reader()
 
     def _deliver_datagrams(self, payloads: list[bytes], arrivals: list[Arrival] | None) -> None:
-        """Queues datagram messages with the stream's, in arrival order, while the call holds
-        fewer than `HELD_MESSAGES` and `HELD_BYTES` of them; the rest are dropped."""
+        """Queues datagram messages with the stream's, in arrival order. The flow dropped those
+        the call has no room for; the caller's `recv()` gives the room of these back."""
         if self._end is not None or self._error is not None:
             return
         for index, payload in enumerate(payloads):
-            size = len(payload)
-            if size > self._max_frame_size or (
-                self._held_datagrams
-                and (
-                    self._held_datagrams >= HELD_MESSAGES
-                    or self._held_datagram_bytes + size > HELD_BYTES
-                )
-            ):
-                continue
             try:
                 message = _decode(self._method.response, payload)
             except TrevRpcError as error:
                 self._fail(error)
                 return
+            size = len(payload)
             self._queue.append((message, size, True, arrivals[index] if arrivals else None))
             self._queued_bytes += size
-            self._held_datagrams += 1
-            self._held_datagram_bytes += size
         self._wake_reader()
 
     async def _stream_ready(self) -> Stream:
         try:
             await asyncio.shield(self._started)
-        except TrevRpcError:
+        except Exception:
             raise self._error or _cancelled() from None
         replaying = self._replaying
         if replaying is not None:
@@ -1058,9 +1054,8 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 received = self._queue.popleft()
                 size = received[1]
                 self._queued_bytes -= size
-                if received[2]:
-                    self._held_datagrams -= 1
-                    self._held_datagram_bytes -= size
+                if received[2] and self._flow is not None:
+                    self._flow.room.release(size)
                 self._take_room()
                 return received
             end = self._end

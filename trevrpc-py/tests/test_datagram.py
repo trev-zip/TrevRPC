@@ -12,11 +12,13 @@ from unittest import mock
 import trevrpc
 from protobuf.wkt.google.protobuf.wrappers_pb import StringValue
 from trevrpc import Code, Delivery, Method, MethodCompression, MethodKind
-from trevrpc._datagram import SEND_QUEUE, DatagramFlow, datagram_frames
+from trevrpc._datagram import HELD_BYTES, SEND_QUEUE, DatagramFlow, datagram_frames
+from trevrpc._frames import FrameType, encode_frame
 from trevrpc._quic import QuicTransport
 from trevrpc._wire import StreamCompression
+from trevrpc._zstd import DictionaryLookup, MessageCompressor, decompress_message
 
-from .server import WAIT, TestServer, start_server
+from .server import WAIT, ServerCall, TestServer, start_server
 
 
 def method(
@@ -41,6 +43,13 @@ def method(
 UNRELIABLE = method()
 LARGE = "".join(chr(33 + (i * 7919) % 90) for i in range(4096))
 """Too large for a datagram."""
+
+
+def zstd_frame(value: str) -> bytes:
+    """A ZSTD_MESSAGE of a response, compressed without a dictionary."""
+    payload = MessageCompressor(None, 1).compress(StringValue(value=value).to_binary())
+    assert payload is not None
+    return encode_frame(FrameType.ZSTD_MESSAGE, payload)
 
 
 class DatagramTest(unittest.IsolatedAsyncioTestCase):
@@ -175,6 +184,8 @@ class ReceiveTest(DatagramTest):
             connection,
             send=False,
             receive=True,
+            max_size=1000,
+            size=lambda frame_type, payload: len(payload),
             decode=lambda frame_type, payload: payload,
             deliver=lambda messages, arrivals: delivered.append(messages),
         )
@@ -210,6 +221,110 @@ class ReceiveTest(DatagramTest):
             self.assertIsNone(datagram_frames(bytes((frame_type, 0x00))), frame_type)
             self.assertIsNone(datagram_frames(message + bytes((frame_type, 0x00))), frame_type)
         self.assertEqual(datagram_frames(b""), [])
+
+
+class RoomTest(DatagramTest):
+    """The room a call has for datagram messages, which the sizes compressed ones declare are
+    held against before they are decompressed."""
+
+    @override
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.decompressed: list[int] = []
+        """The size of each compressed message the client decompressed."""
+
+        def spy(payload: bytes, lookup: DictionaryLookup, max_size: int) -> bytes:
+            message = decompress_message(payload, lookup, max_size)
+            self.decompressed.append(len(message))
+            return message
+
+        self.enterContext(mock.patch("trevrpc._compression.decompress_message", spy))
+
+    async def receive(self, *datagrams: bytes, before_headers: bool = False) -> list[str]:
+        """The responses of a call whose server sends `datagrams`, which the caller reads only
+        once the call ended."""
+
+        async def script(call: ServerCall) -> None:
+            assert call.wire is not None
+            if not before_headers:
+                call.send_headers()
+                await call.wire.flushed()
+            for datagram in datagrams:
+                self.assertTrue(call.wire.send_datagram(datagram))
+            await call.wire.flushed()
+            call.send_status(datagram_count=len(datagrams))
+
+        self.server.script = script
+        m = method(
+            MethodKind.SERVER_STREAMING, compression=MethodCompression.MESSAGE, name="Scripted"
+        )
+        async with self.channel.server_stream(m, StringValue(value="go")) as stream:
+            await asyncio.wait_for(stream.status(), WAIT)
+            return [response.value async for response in stream]
+
+    async def test_messages_without_room_are_not_decompressed(self) -> None:
+        """Each message is within the call's own limit, but far above what it holds: only the
+        first, which finds the queue empty, is decompressed and kept."""
+        large = "x" * (1024 * 1024)
+        for before_headers in (False, True):
+            with self.subTest(before_headers=before_headers):
+                self.decompressed.clear()
+                datagram = zstd_frame(large) * 4
+                responses = await self.receive(datagram, datagram, before_headers=before_headers)
+                self.assertEqual([len(r) for r in responses], [len(large)])
+                self.assertEqual(len(self.decompressed), 1)
+
+    async def test_messages_with_room_are_kept_beside_one_without(self) -> None:
+        small, large = "s" * 300, "x" * (HELD_BYTES + 1)
+        responses = await self.receive(zstd_frame(small) + zstd_frame(large) + zstd_frame(small))
+        self.assertEqual(responses, [small, small])
+        self.assertEqual(len(self.decompressed), 2)
+
+    async def test_the_number_of_messages_is_limited(self) -> None:
+        self.enterContext(mock.patch("trevrpc._datagram.HELD_MESSAGES", 3))
+        responses = await self.receive(*[zstd_frame(str(i) * 300) for i in range(5)])
+        self.assertEqual(responses, [str(i) * 300 for i in range(3)])
+        self.assertEqual(len(self.decompressed), 3)
+
+    async def test_an_invalid_message_drops_its_datagram_and_holds_no_room(self) -> None:
+        large = "x" * (1024 * 1024)
+        invalid = encode_frame(FrameType.ZSTD_MESSAGE, b"\xff")
+        # The first message of the first datagram had all the room, until the second dropped it.
+        responses = await self.receive(zstd_frame(large) + invalid, zstd_frame(large))
+        self.assertEqual([len(r) for r in responses], [len(large)])
+
+    async def test_a_message_above_the_calls_limit_drops_its_datagram(self) -> None:
+        """Whether or not there is room for another message, as its size is refused anywhere."""
+        small = zstd_frame("s" * 300)
+        above = zstd_frame("x" * trevrpc.DEFAULT_MAX_FRAME_SIZE)
+        responses = await self.receive(small, small + above, small)
+        self.assertEqual(len(responses), 2)
+
+    async def test_a_message_the_caller_took_leaves_its_room(self) -> None:
+        large = "x" * HELD_BYTES
+        taken = asyncio.Event()
+
+        async def script(call: ServerCall) -> None:
+            assert call.wire is not None
+            call.send_headers()
+            await call.wire.flushed()
+            call.wire.send_datagram(zstd_frame(large))
+            await call.wire.flushed()
+            await taken.wait()
+            call.wire.send_datagram(zstd_frame(large))
+            await call.wire.flushed()
+            call.send_status(datagram_count=2)
+
+        self.server.script = script
+        m = method(
+            MethodKind.SERVER_STREAMING, compression=MethodCompression.MESSAGE, name="Scripted"
+        )
+        async with self.channel.server_stream(m, StringValue(value="go")) as stream:
+            first = await asyncio.wait_for(stream.recv(), WAIT)
+            taken.set()
+            second = await asyncio.wait_for(stream.recv(), WAIT)
+            self.assertIsNone(await asyncio.wait_for(stream.recv(), WAIT))
+        self.assertEqual([r.value for r in (first, second) if r is not None], [large, large])
 
 
 class NoFlowTest(DatagramTest):
