@@ -40,6 +40,7 @@ the golden dictionary); the context is freed with the call's process.
     prepare/5,
     compress/3,
     inflate/4,
+    stream/4,
     parse_header/1,
     dictionaries/2,
     dictionary_id/1,
@@ -529,8 +530,8 @@ decompress(#dict{info = #{id := Id}, ddict = DDict} = Dict, Payload, Size) ->
             _ -> #{dictionary => DDict}
         end,
     Context = context(Key, decompress, Options),
-    try iolist_to_binary(zstd:decompress([?FRAME_MAGIC, Payload], Context)) of
-        Message when byte_size(Message) =:= Size ->
+    try stream(Context, iolist_to_binary([?FRAME_MAGIC, Payload]), Size, frame) of
+        {ok, Message} when byte_size(Message) =:= Size ->
             keep(Key, Context, Size),
             {ok, Message, Id};
         _ ->
@@ -544,6 +545,43 @@ decompress(#dict{info = #{id := Id}, ddict = DDict} = Dict, Payload, Size) ->
             erase(Key),
             {error, {invalid, <<"compressed message is corrupt">>}}
     end.
+
+-doc """
+Decompresses `In` with `Context` and returns what comes out, or `too_long`
+as soon as that is more than `Size` bytes: each step returns at most one of
+zstd's output buffers, so input that would decompress to far more than its
+sender declared never takes the memory for it. Raises zstd's error for
+corrupt input.
+
+`In` ends either a whole `frame` that declares `Size` as its content size,
+which zstd checks itself, or a `chunk` of a longer frame, which does not say
+how much it holds: what zstd still holds back of that comes out with empty
+input.
+""".
+-spec stream(zstd:context(), binary(), non_neg_integer(), frame | chunk) ->
+    {ok, binary()} | too_long.
+stream(Context, In, Size, Kind) ->
+    stream(Context, In, Size, Kind, 0, []).
+
+stream(_Context, _In, Size, _Kind, Total, _Acc) when Total > Size ->
+    too_long;
+stream(_Context, <<>>, Size, frame, Size, Acc) ->
+    {ok, output(Acc)};
+stream(Context, <<>>, Size, Kind, Total, Acc) ->
+    case zstd:stream(Context, <<>>) of
+        {continue, <<>>} -> {ok, output(Acc)};
+        {continue, Out} -> stream(Context, <<>>, Size, Kind, Total + byte_size(Out), [Out | Acc])
+    end;
+stream(Context, In, Size, Kind, Total, Acc) ->
+    case zstd:stream(Context, In) of
+        {continue, Rest, Out} ->
+            stream(Context, Rest, Size, Kind, Total + byte_size(Out), [Out | Acc]);
+        {continue, Out} ->
+            stream(Context, <<>>, Size, Kind, Total + byte_size(Out), [Out | Acc])
+    end.
+
+output([Out]) -> Out;
+output(Acc) -> iolist_to_binary(lists:reverse(Acc)).
 
 -doc """
 The digested dictionary `Id` of `Config`, for compressing and for

@@ -1076,8 +1076,13 @@ stream_data(
             case Updated#stream.read_stopped orelse Updated#stream.recv_ended of
                 true ->
                     {ok, consumed(byte_size(Data), Updated, Counted)};
+                false when Data =:= <<>>, not Fin ->
+                    %% It says nothing, and costs the peer no credit: an owner
+                    %% that heard of every one could be flooded with them.
+                    {ok, store(Updated, Counted)};
                 false ->
-                    State#state.owner ! {qmux, self(), {stream_data, Id, Data, Fin}},
+                    Kept = qmux_binary:unpin(Data),
+                    State#state.owner ! {qmux, self(), {stream_data, Id, Kept, Fin}},
                     {ok, delivered(Updated#stream{recv_ended = Fin}, Counted)}
             end
     end.

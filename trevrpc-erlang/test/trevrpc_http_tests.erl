@@ -90,6 +90,7 @@ http_test_() ->
                 {"a call past its deadline ends with deadline_exceeded", fun deadline_test/1},
                 {"a request without a body is invalid", fun empty_test/1},
                 {"a call that does not read holds the client back", fun flow_control_test/1},
+                {"data that says nothing does not reach a call", fun empty_data_test/1},
                 {"a writer waits for a client that reads slowly", fun slow_reader_test/1},
                 {"a reset frees a writer that waits", fun blocked_reset_test/1},
                 {"shutdown sends GOAWAY, refuses and cancels calls", fun shutdown_test/1}
@@ -608,6 +609,36 @@ flow_control_test(#{credentials := Credentials} = Env) ->
     ?assert(Delivered =< max_delivered(Env), Delivered),
     close(Client),
     trevrpc_server:stop(Server).
+
+%% Empty DATA frames take no credit, so a handler that reads nothing must not
+%% find them in its mailbox.
+empty_data_test(Env) ->
+    Client = connect(Env),
+    {ok, Id} = open(Client, post(?MEDIA_TYPE), false),
+    ok = send_data(Client, Id, request_frame(?SINK, client_streaming), false),
+    Sink =
+        receive
+            {blocked, Pid} -> Pid
+        after 5000 -> error(not_started)
+        end,
+    [ok = send_data(Client, Id, <<>>, false) || _ <- lists:seq(1, 100)],
+    ok = send_data(Client, Id, <<"last">>, false),
+    ?assertEqual([<<"last">>], delivered(Sink, <<"last">>, 500)),
+    close(Client).
+
+%% The data waiting in the mailbox of `Pid`, once it ends with `Last`.
+delivered(_Pid, _Last, 0) ->
+    error(not_delivered);
+delivered(Pid, Last, Tries) ->
+    {messages, Messages} = process_info(Pid, messages),
+    Data = [Bin || {trevrpc_stream, _, {data, Bin, _}} <- Messages],
+    case Data =/= [] andalso lists:last(Data) of
+        Last ->
+            Data;
+        _ ->
+            timer:sleep(10),
+            delivered(Pid, Last, Tries - 1)
+    end.
 
 %% Over HTTP/3, a full send queue alone could be the client outpacing a
 %% server that reads everything. The client stays held back across a round

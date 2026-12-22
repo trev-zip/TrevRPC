@@ -588,7 +588,7 @@ inflate(Decoder, Chunk, Size, false, _DictId, Ends) ->
     inflate(Decoder, Chunk, Size, Ends).
 
 inflate(#decoder{context = Context} = Decoder, Chunk, Size, Ends) ->
-    try decompress(Context, iolist_to_binary(Chunk), Size, 0, []) of
+    try trevrpc_zstd:stream(Context, iolist_to_binary(Chunk), Size, chunk) of
         {ok, Message} when byte_size(Message) =:= Size ->
             {ok, Message, Decoder#decoder{at_frame_start = Ends}};
         _ ->
@@ -596,25 +596,6 @@ inflate(#decoder{context = Context} = Decoder, Chunk, Size, Ends) ->
     catch
         error:_ ->
             {error, {invalid, <<"ZSTD_STREAM_MESSAGE chunk is corrupt">>}}
-    end.
-
-%% Each call returns at most one output buffer, so a chunk that would
-%% decompress to more than declared is stopped one buffer past it. Once the
-%% input is taken, what libzstd still holds back comes out with empty
-%% input.
-decompress(_Context, _In, Size, Total, _Acc) when Total > Size ->
-    too_long;
-decompress(Context, <<>>, Size, Total, Acc) ->
-    case zstd:stream(Context, <<>>) of
-        {continue, <<>>} -> {ok, iolist_to_binary(lists:reverse(Acc))};
-        {continue, Out} -> decompress(Context, <<>>, Size, Total + byte_size(Out), [Out | Acc])
-    end;
-decompress(Context, In, Size, Total, Acc) ->
-    case zstd:stream(Context, In) of
-        {continue, Rest, Out} ->
-            decompress(Context, Rest, Size, Total + byte_size(Out), [Out | Acc]);
-        {continue, Out} ->
-            decompress(Context, <<>>, Size, Total + byte_size(Out), [Out | Acc])
     end.
 
 %% A context for a frame that starts from dictionary `DictId`, or from

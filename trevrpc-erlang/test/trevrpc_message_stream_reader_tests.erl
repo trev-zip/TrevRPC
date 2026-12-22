@@ -227,6 +227,20 @@ flows(Flow, Streams) ->
     ),
     {Ref, Flows}.
 
+%% Bytes that are a small slice of what they arrived in reach the call without
+%% the rest of it.
+the_router_routes_a_sliver_without_its_packet_test() ->
+    {Ref, Flows} = flows(?FLOW, true),
+    Bytes = stream_bytes(binary:copy(<<"s">>, 100)),
+    Packet = <<Bytes/binary, (binary:copy(<<"p">>, 8192))/binary>>,
+    Sliver = binary:part(Packet, 0, byte_size(Bytes)),
+    _ = trevrpc_message_streams:data(
+        router_conn(), 2, Sliver, false, Flows, trevrpc_message_streams:new()
+    ),
+    {trevrpc_uni, Ref, {data, 2, Routed, false}} = receive_uni(Ref),
+    ?assertEqual(Bytes, Routed),
+    ?assertEqual(byte_size(Bytes), binary:referenced_byte_size(Routed)).
+
 %% A stream of a flow that reads them is routed to its call, header included,
 %% and the call returns its credit.
 the_router_routes_a_stream_to_its_call_test() ->

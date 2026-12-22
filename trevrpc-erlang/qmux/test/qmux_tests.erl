@@ -50,6 +50,8 @@ tests() ->
         {"the connection window is enforced", fun connection_window/1},
         {"the stream limit is enforced", fun stream_limit/1},
         {"data out of order is refused", fun out_of_order/1},
+        {"empty data is not delivered", fun empty_data/1},
+        {"a sliver of data does not hold its record", fun sliver_of_data/1},
         {"the peer's close ends the session", fun peer_close/1},
         {"a peer that stops reading is lost", fun stalled_peer/1},
         {"a peer that sends no parameters is closed", fun silent_peer/1},
@@ -546,6 +548,40 @@ out_of_order(Credentials) ->
     send(Socket, [qmux_frame:stream(0, 3, [<<"d">>], false)]),
     ?assertEqual(transport_error(protocol_violation), element(3, close_frame(Socket))),
     ?assertMatch({closed, _}, await_closed(Session)).
+
+%% Empty STREAM frames take no credit, so the owner hears only of the one that
+%% opens the stream and the one that ends it.
+empty_data(Credentials) ->
+    {Session, Socket} = connected(Credentials, #{}),
+    Empty = qmux_frame:stream(0, 0, [], false),
+    send(Socket, [Empty || _ <- lists:seq(1, 100)]),
+    send(Socket, [qmux_frame:stream(0, 0, [<<"ab">>], false)]),
+    send(Socket, [qmux_frame:stream(0, 2, [], false), qmux_frame:stream(0, 2, [], true)]),
+    ?assertEqual({stream_opened, 0}, event(Session)),
+    ?assertEqual({stream_data, 0, <<"ab">>, false}, event(Session)),
+    ?assertEqual({stream_data, 0, <<>>, true}, event(Session)),
+    qmux:close(Session, 0).
+
+%% Data that fills little of its record is delivered without the rest of it.
+sliver_of_data(Credentials) ->
+    {Session, Socket} = connected(Credentials, #{}),
+    Padding = binary:copy(<<0>>, 8192),
+    Data = binary:copy(<<"d">>, 65),
+    send(Socket, [qmux_frame:stream(0, 0, [Data], false), Padding]),
+    ?assertEqual({stream_opened, 0}, event(Session)),
+    {stream_data, 0, Delivered, false} = event(Session),
+    ?assertEqual(Data, Delivered),
+    ?assertEqual(65, binary:referenced_byte_size(Delivered)),
+    qmux:close(Session, 0).
+
+unpin_test() ->
+    Whole = binary:copy(<<"r">>, 4096),
+    Slice = binary:part(Whole, 0, 1024),
+    ?assertEqual(4096, binary:referenced_byte_size(qmux_binary:unpin(Slice))),
+    Sliver = binary:part(Whole, 0, 1023),
+    ?assertEqual(Sliver, qmux_binary:unpin(Sliver)),
+    ?assertEqual(1023, binary:referenced_byte_size(qmux_binary:unpin(Sliver))),
+    ?assertEqual(<<>>, qmux_binary:unpin(binary:part(Whole, 0, 0))).
 
 peer_close(Credentials) ->
     {Session, Socket} = connected(Credentials, #{}),

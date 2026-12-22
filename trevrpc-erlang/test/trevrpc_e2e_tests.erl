@@ -2581,6 +2581,7 @@ limits(Transport) ->
                 {timeout, 30, fun() -> stream_limit(Credentials) end},
                 {timeout, 30, fun() -> frame_limit(Credentials) end},
                 {timeout, 30, fun() -> initial_request_timeout(Credentials) end},
+                {timeout, 30, fun() -> sliver_of_data(Credentials) end},
                 {timeout, 60, fun() -> shutdown_and_reconnect(Credentials) end},
                 {timeout, 60, fun() -> closed_connection_releases_slots(Credentials) end},
                 {timeout, 60, fun() -> shutdown_waits_for_finishing_call(Credentials) end},
@@ -2913,8 +2914,65 @@ initial_request_timeout(Credentials) ->
         ?assertMatch(
             #{code := deadline_exceeded, message := <<"initial request frame timeout">>},
             raw(Channel, Half, false)
+        ),
+        %% A whole REQUEST without a deadline, whose message or end never
+        %% comes, frees its slots too.
+        Message = trevrpc_frame:encode(message, <<"x">>),
+        [
+            ?assertMatch(
+                #{
+                    code := deadline_exceeded,
+                    message := <<"initial request completion timeout">>
+                },
+                raw(Channel, [request(#{method => Method, kind => Kind}), Rest], false)
+            )
+         || {Method, Kind, Rest} <- [
+                {?UNARY, unary, []},
+                {?UNARY, unary, Message},
+                {?SERVER_STREAM, server_streaming, []}
+            ]
+        ]
+    after
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
+
+%% Data that is a small slice of what it arrived in reaches a handler without
+%% the rest of it. The transport's event is sent by hand: what share of a
+%% packet a stream's data fills is up to the client's QUIC stack.
+sliver_of_data(Credentials) ->
+    Server = start_server(Credentials, #{}),
+    Channel = connect(Credentials, Server),
+    register(trevrpc_e2e_parked, self()),
+    try
+        {ok, _Call} = trevrpc_client:bidi(Channel, ?PARK, #{}),
+        Handler =
+            receive
+                {parked, Pid} -> Pid
+            after 5000 -> error(not_parked)
+            end,
+        {parent, Conn} = process_info(Handler, parent),
+        [{Kind, Session}] = [
+            {element(1, Field), element(2, Field)}
+         || Field <- tuple_to_list(sys:get_state(Conn)),
+            is_tuple(Field),
+            tuple_size(Field) >= 2,
+            lists:member(element(1, Field), [quic, qmux])
+        ],
+        Packet = binary:copy(<<"p">>, 8192),
+        Sliver = binary:part(Packet, 100, 100),
+        Conn ! {Kind, Session, {stream_data, 0, Sliver, false}},
+        _ = sys:get_state(Conn),
+        {messages, Messages} = process_info(Handler, messages),
+        ?assertEqual(
+            [{Sliver, 100}],
+            [
+                {Data, binary:referenced_byte_size(Data)}
+             || {trevrpc_stream, _, {data, Data, false}} <- Messages
+            ]
         )
     after
+        unregister(trevrpc_e2e_parked),
         trevrpc_channel:close(Channel),
         trevrpc_server:stop(Server)
     end.

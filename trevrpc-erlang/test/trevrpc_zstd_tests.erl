@@ -130,6 +130,59 @@ large_messages_round_trip_test() ->
     ?assertEqual({ok, Message, 0}, trevrpc_zstd:inflate(Config, all, Payload, 1 bsl 20)),
     ?assertEqual({error, {too_large, 1 bsl 20}}, trevrpc_zstd:inflate(Config, all, Payload, 1000)).
 
+%% One context decompresses messages around the size of zstd's output buffer,
+%% 128 KiB, one after another.
+messages_around_the_output_buffer_round_trip_test() ->
+    Config = config(),
+    [
+        begin
+            Message = binary:copy(<<"0123456789abcdef">>, Size div 16),
+            {ok, Payload} = trevrpc_zstd:compress(Config, Id, Message),
+            ?assertEqual({ok, Message, Id}, trevrpc_zstd:inflate(Config, all, Payload, Size))
+        end
+     || Id <- [0, 1],
+        Size <- [131072 - 16, 131072, 131072 + 16, 2 * 131072, 2 * 131072 + 16, 1024]
+    ].
+
+%% A frame can declare a small size and hold blocks that decompress to far
+%% more: 1000 of them, 4 bytes each, to 128 MiB here. Decompression stops
+%% once it passes the declared size, in a process that is killed when it holds
+%% more than a few times that.
+a_frame_larger_than_it_declares_is_stopped_test_() ->
+    Block = 131072,
+    Rle = fun(Last) -> <<((Block bsl 3) bor (1 bsl 1) bor Last):24/little, 0>> end,
+    [
+        {integer_to_list(Declared), fun() ->
+            Payload = iolist_to_binary([
+                %% A 4-byte Frame_Content_Size and a 128 KiB window.
+                <<2:2, 0:6, 7:5, 0:3, Declared:32/little>>,
+                [Rle(0) || _ <- lists:seq(1, 999)],
+                Rle(1)
+            ]),
+            ?assertEqual({ok, 0, Declared}, trevrpc_zstd:parse_header(Payload)),
+            {_, Monitor} = spawn_opt(
+                fun() ->
+                    exit({done, trevrpc_zstd:inflate(trevrpc_zstd:plain(), all, Payload, 1 bsl 22)})
+                end,
+                [
+                    monitor,
+                    {max_heap_size, #{
+                        size => (16 bsl 20) div erlang:system_info(wordsize),
+                        kill => true,
+                        error_logger => false,
+                        include_shared_binaries => true
+                    }}
+                ]
+            ),
+            receive
+                {'DOWN', Monitor, process, _, Reason} ->
+                    ?assertMatch({done, {error, {invalid, _}}}, Reason)
+            after 10000 -> error(not_done)
+            end
+        end}
+     || Declared <- [100, Block, 1 bsl 20, 1 bsl 22]
+    ].
+
 a_failed_message_leaves_the_next_one_alone_test() ->
     Vectors = vectors(),
     Config = config(),

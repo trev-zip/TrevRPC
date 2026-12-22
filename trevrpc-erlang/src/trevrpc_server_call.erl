@@ -850,27 +850,23 @@ invoke(Call, Fun) ->
     end.
 
 %% Reads the single request message of a unary or server-streaming call,
-%% and what follows it. A unary call reads the end of the request stream,
-%% which must follow the message within the initial request timeout, before
-%% it runs. A server-streaming call reads its message within that timeout,
-%% and runs at once, whether or not the end came: its client may hold the
-%% end back to send priority updates, which a reader of its own takes while
-%% the handler runs (see trevrpc_request_reader). PRIORITY_UPDATE frames read
-%% here are applied as they are read (see trevrpc_call:read/2).
+%% and what follows it. The message must arrive within the initial request
+%% timeout, whether or not the call has a deadline, since the call holds its
+%% slots while it waits. A unary call also reads the end of the request stream
+%% within that timeout, before it runs. A server-streaming call runs at once,
+%% whether or not the end came: its client may hold the end back to send
+%% priority updates, which a reader of its own takes while the handler runs
+%% (see trevrpc_request_reader). PRIORITY_UPDATE frames read here are applied
+%% as they are read (see trevrpc_call:read/2).
 read_request(Call, Kind, InitialTimeout) ->
     State = trevrpc_call:state(Call),
-    Deadline = trevrpc_call:deadline(Call),
-    First =
-        case Kind of
-            unary -> Deadline;
-            server_streaming -> earliest(Deadline, InitialTimeout)
-        end,
-    case trevrpc_call:read(State, First) of
+    Initial = earliest(trevrpc_call:deadline(Call), InitialTimeout),
+    case trevrpc_call:read(State, Initial) of
         {{ok, {message, Request}}, Next} ->
             Read = Next#call_state{request_bytes = byte_size(Request)},
             Until =
                 case Kind of
-                    unary -> earliest(Deadline, InitialTimeout);
+                    unary -> Initial;
                     server_streaming -> erlang:monotonic_time(millisecond)
                 end,
             case request_end(Call, Kind, Read, Until) of

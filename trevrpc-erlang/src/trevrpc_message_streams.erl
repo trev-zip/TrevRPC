@@ -169,11 +169,12 @@ routed(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
     end.
 
 %% Hands the stream's bytes to the call of its flow, which may have ended
-%% since the stream started.
+%% since the stream started. They may wait in its mailbox, so they do not keep
+%% the packet they came in (see qmux_binary).
 forward(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
     case trevrpc_datagram_flows:message_streams(Flow, Flows) of
         {ok, Pid, Ref, Timed} ->
-            Pid ! {trevrpc_uni, Ref, uni_data(Id, Bin, Fin, Timed)},
+            Pid ! {trevrpc_uni, Ref, uni_data(Id, qmux_binary:unpin(Bin), Fin, Timed)},
             case Fin of
                 true -> maps:remove(Id, Streams);
                 false -> Streams#{Id => {flow, Flow}}

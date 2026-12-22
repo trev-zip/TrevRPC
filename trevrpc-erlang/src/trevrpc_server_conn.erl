@@ -1355,6 +1355,12 @@ transfer(Socket, Conn) ->
             Error
     end.
 
+%% Data that arrived on a stream. It may wait in a handler's mailbox until the
+%% handler reads it, held back only by the stream's flow control. Empty data
+%% takes no credit, so it must not get there; nor must much more of the packet
+%% or record than the data itself, so what is sent to a handler is unpinned.
+stream_data(_Id, <<>>, false, State) ->
+    State;
 stream_data(Id, Bin, Fin, #state{transport = Transport} = State) ->
     case trevrpc_message_streams:handles(Id, Transport) of
         true ->
@@ -1377,7 +1383,7 @@ call_data(Id, Bin, Fin, #state{streams = Streams} = State) ->
                     undefined -> Pid;
                     _ -> Reader
                 end,
-            To ! {trevrpc_stream, Ref, {data, Bin, Fin}},
+            To ! {trevrpc_stream, Ref, {data, qmux_binary:unpin(Bin), Fin}},
             case Fin of
                 true -> State#state{streams = Streams#{Id := Entry#entry{fin = true}}};
                 false -> State
