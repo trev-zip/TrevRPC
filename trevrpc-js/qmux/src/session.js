@@ -11,6 +11,7 @@ import {
   FrameParser,
   FrameType,
   FrameWriter,
+  MaxCloseReasonLength,
   datagramFrameSize,
   streamFrameOverhead,
   writeConnectionClose,
@@ -50,8 +51,10 @@ const DefaultHandshakeTimeoutMs = 10_000;
 const DefaultMaxSendRecordSize = 64 * 1024;
 /** Received datagrams queued for the application; past it, new ones are dropped. */
 const DatagramQueueLength = 128;
-/** Room a STREAM or DATAGRAM frame header takes at most in a record. */
+/** Room a control frame, or the header of a STREAM or DATAGRAM frame, takes at most in a record. */
 const FrameHeaderRoom = 32;
+/** Room a CONNECTION_CLOSE frame takes at most in a record. */
+const CloseFrameRoom = FrameHeaderRoom + MaxCloseReasonLength;
 /** The most bytes a stream sends in one turn, while others of its send order wait. */
 const StreamQuantum = 16 * 1024;
 
@@ -87,6 +90,27 @@ function toBytes(chunk) {
     return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
   }
   return new Uint8Array(chunk);
+}
+
+/** The longest delay a timer keeps; a longer one overflows it, and fires after 1 ms. */
+const MaxTimerDelayMs = 2 ** 31 - 1;
+
+/** How often to check whether `timeoutMs` of idling have passed. */
+function checkInterval(timeoutMs) {
+  return Math.min(Math.max(10, timeoutMs / 4), MaxTimerDelayMs);
+}
+
+/** How many times its own size a received chunk may keep in memory (see unpin). */
+const MaxPinned = 4;
+
+/**
+ * `data`, copied if the buffer it is a view of is more than MaxPinned times as large. Received data
+ * is a view of its whole record, but flow control counts only the data, so unread slivers of large
+ * records would hold far more memory than the stream's window. Bulk data, which fills most of its
+ * record, stays uncopied.
+ */
+function unpin(data) {
+  return data.buffer.byteLength > MaxPinned * data.length ? data.slice() : data;
 }
 
 /** Throws a TypeError for a send order that is not a finite number. */
@@ -138,11 +162,13 @@ export class QMuxSession {
   /** The streams with a write to send, by send order, and whether a drain is due. */
   #scheduler = new SendScheduler();
   #drainScheduled = false;
-  /** The timer of a drain that waits for the WebSocket to buffer less. */
-  #drainTimer;
+  /** The timer of what waits for the WebSocket to buffer less: a drain, or a ping response. */
+  #bufferTimer;
   #waiters = new Set();
   /** The highest QX_PING request sequence received, -1 before the first: a peer may start at 0. */
   #pingReceived = -1;
+  /** Whether a response to that request is due. Only the latest is: a response names a sequence. */
+  #pingOwed = false;
   /** The sequence of the next QX_PING request this endpoint sends. */
   #pingNext = 0;
   #closedError = null;
@@ -284,8 +310,7 @@ export class QMuxSession {
     }
     const code = closeInfo.closeCode ?? 0;
     const reason = closeInfo.reason ?? "";
-    writeConnectionClose(this.#pending, { code, reason });
-    this.#flush();
+    this.#sendClose({ code, reason });
     this.#finish(sessionError("session closed locally"), true, { closeCode: code, reason });
   }
 
@@ -294,15 +319,15 @@ export class QMuxSession {
       received: (length, frameType) => this.#accountReceived(length, frameType),
       consumed: (length) => this.#consumed(length),
       maxStreamData: (stream) => {
-        writeMaxStreamData(this.#pending, stream.id, stream.recvMax);
+        writeMaxStreamData(this.#room(), stream.id, stream.recvMax);
         this.#scheduleFlush();
       },
       stopSending: (stream, code) => {
-        writeStopSending(this.#pending, stream.id, code);
+        writeStopSending(this.#room(), stream.id, code);
         this.#scheduleFlush();
       },
       resetStream: (stream, code) => {
-        writeResetStream(this.#pending, stream.id, code, stream.sendOffset);
+        writeResetStream(this.#room(), stream.id, code, stream.sendOffset);
         this.#scheduleFlush();
       },
       enqueue: (stream, write) => this.#enqueue(stream, write),
@@ -423,8 +448,7 @@ export class QMuxSession {
       if (!(error instanceof QMuxProtocolError)) {
         throw error;
       }
-      writeConnectionClose(this.#pending, { protocolError: error });
-      this.#flush();
+      this.#sendClose({ protocolError: error });
       this.#finish(sessionError(`QMux protocol error: ${error.message}`, error), false);
     }
   }
@@ -436,6 +460,8 @@ export class QMuxSession {
         return;
       case FrameType.Padding:
       case FrameType.DataBlocked:
+      case FrameType.StreamsBlockedBidi:
+      case FrameType.StreamsBlockedUni:
         return;
       case FrameType.ResetStream:
         this.#stream(frame, Recv)?.onReset(frame.code, frame.finalSize);
@@ -458,21 +484,9 @@ export class QMuxSession {
         return;
       }
       case FrameType.MaxStreamsBidi:
-      case FrameType.MaxStreamsUni:
-      case FrameType.StreamsBlockedBidi:
-      case FrameType.StreamsBlockedUni: {
-        if (frame.maximum > 2 ** 60) {
-          throw new QMuxProtocolError(
-            TransportError.FrameEncodingError,
-            "stream count exceeds 2^60",
-            frame.type,
-          );
-        }
+      case FrameType.MaxStreamsUni: {
         const dir = frame.type === FrameType.MaxStreamsBidi ? Bidi : Uni;
-        if (
-          (frame.type === FrameType.MaxStreamsBidi || frame.type === FrameType.MaxStreamsUni) &&
-          frame.maximum > this.#localMax[dir]
-        ) {
+        if (frame.maximum > this.#localMax[dir]) {
           this.#localMax[dir] = frame.maximum;
           this.#wake();
         }
@@ -502,7 +516,7 @@ export class QMuxSession {
           );
         }
         this.#pingReceived = frame.sequence;
-        writePing(this.#pending, FrameType.PingResponse, frame.sequence);
+        this.#pingOwed = true;
         this.#scheduleFlush();
         return;
       case FrameType.PingResponse:
@@ -555,28 +569,22 @@ export class QMuxSession {
       this.#peer.maxIdleTimeoutMs || Infinity,
     );
     if (idleMs !== Infinity) {
-      this.#idleTimer = setInterval(
-        () => {
-          if (Date.now() - this.#lastActivity >= idleMs) {
-            this.#finish(sessionError("QMux session idle timeout"), false);
-          }
-        },
-        Math.max(10, idleMs / 4),
-      );
+      this.#idleTimer = setInterval(() => {
+        if (Date.now() - this.#lastActivity >= idleMs) {
+          this.#finish(sessionError("QMux session idle timeout"), false);
+        }
+      }, checkInterval(idleMs));
     }
     // Keep-alives come at least twice per idle timeout, as in the Go and Erlang packages.
     const keepAliveMs = Math.min(this.#keepAlivePeriodMs, idleMs / 2);
     if (keepAliveMs > 0) {
-      this.#keepAliveTimer = setInterval(
-        () => {
-          if (Date.now() - this.#lastSent >= keepAliveMs) {
-            writePing(this.#pending, FrameType.Ping, this.#pingNext);
-            this.#pingNext += 1;
-            this.#flush();
-          }
-        },
-        Math.max(10, keepAliveMs / 4),
-      );
+      this.#keepAliveTimer = setInterval(() => {
+        if (Date.now() - this.#lastSent >= keepAliveMs) {
+          writePing(this.#room(), FrameType.Ping, this.#pingNext);
+          this.#pingNext += 1;
+          this.#flush();
+        }
+      }, checkInterval(keepAliveMs));
     }
     clearTimeout(this.#handshakeTimer);
     this.#settleReady.resolve();
@@ -641,7 +649,7 @@ export class QMuxSession {
     const window = this.#params.initialMaxData;
     if (window > 0 && this.#connRecvMax - this.#connConsumed <= window / 2) {
       this.#connRecvMax = this.#connConsumed + window;
-      writeMaxData(this.#pending, this.#connRecvMax);
+      writeMaxData(this.#room(), this.#connRecvMax);
       this.#scheduleFlush();
     }
   }
@@ -664,11 +672,7 @@ export class QMuxSession {
    */
   #drain() {
     while (!this.#closedError && !this.#scheduler.empty) {
-      if (this.#ws.bufferedAmount > this.#sendBufferLimit) {
-        this.#drainTimer ??= setTimeout(() => {
-          this.#drainTimer = undefined;
-          this.#drain();
-        }, SendBufferPollMs);
+      if (this.#bufferFull()) {
         return;
       }
       const stream = this.#scheduler.next((candidate) => this.#credit(candidate) > 0);
@@ -697,6 +701,22 @@ export class QMuxSession {
     }
   }
 
+  /**
+   * Whether the WebSocket buffers more than the send buffer limit. If so, what waits for it is
+   * tried again soon: a ping response first, since a drain may fill the buffer again.
+   */
+  #bufferFull() {
+    if (this.#ws.bufferedAmount <= this.#sendBufferLimit) {
+      return false;
+    }
+    this.#bufferTimer ??= setTimeout(() => {
+      this.#bufferTimer = undefined;
+      this.#flush();
+      this.#drain();
+    }, SendBufferPollMs);
+    return true;
+  }
+
   /** The stream data `stream` may send now, by its own and the connection's flow control. */
   #credit(stream) {
     return Math.min(stream.sendMax - stream.sendOffset, this.#connSendMax - this.#connSent);
@@ -714,10 +734,8 @@ export class QMuxSession {
 
   #sendStream(stream, data, fin) {
     const overhead = streamFrameOverhead(stream.id, stream.sendOffset, data.length);
-    if (this.#pending.length + overhead + data.length > this.#recordLimit()) {
-      this.#flush();
-    }
-    writeStreamFrame(this.#pending, stream.id, stream.sendOffset, data, fin);
+    const pending = this.#room(overhead + data.length);
+    writeStreamFrame(pending, stream.id, stream.sendOffset, data, fin);
     stream.sendOffset += data.length;
     this.#connSent += data.length;
     this.#scheduleFlush();
@@ -735,7 +753,7 @@ export class QMuxSession {
       dir === Bidi ? this.#params.initialMaxStreamsBidi : this.#params.initialMaxStreamsUni;
     if (this.#remoteCredit[dir] - this.#remoteLimit[dir] >= Math.max(1, Math.floor(initial / 2))) {
       this.#remoteLimit[dir] = this.#remoteCredit[dir];
-      writeMaxStreams(this.#pending, dir === Bidi, this.#remoteLimit[dir]);
+      writeMaxStreams(this.#room(), dir === Bidi, this.#remoteLimit[dir]);
       this.#scheduleFlush();
     }
   }
@@ -761,15 +779,23 @@ export class QMuxSession {
     ) {
       return;
     }
-    if (this.#pending.length + datagramFrameSize(data.length) > this.#recordLimit()) {
-      this.#flush();
-    }
-    writeDatagram(this.#pending, data);
+    writeDatagram(this.#room(datagramFrameSize(data.length)), data);
     this.#scheduleFlush();
   }
 
   #recordLimit() {
     return Math.min(this.#peer?.maxRecordSize ?? DefaultMaxRecordSize, this.#maxSendRecordSize);
+  }
+
+  /**
+   * The pending frames, with room for one of `length` bytes, a control frame by default: they are
+   * sent first when the record would exceed what the peer accepts.
+   */
+  #room(length = FrameHeaderRoom) {
+    if (this.#pending.length + length > this.#recordLimit()) {
+      this.#flush();
+    }
+    return this.#pending;
   }
 
   /** Waits for a change in credit or session state. */
@@ -801,8 +827,15 @@ export class QMuxSession {
     }
   }
 
-  /** Sends the pending frames as one record. */
+  /**
+   * Sends the pending frames as one record, with the ping response that is due once the WebSocket
+   * has room for it: a peer that sends pings and reads nothing adds one response, not a queue.
+   */
   #flush() {
+    if (this.#pingOwed && !this.#bufferFull()) {
+      this.#pingOwed = false;
+      writePing(this.#room(), FrameType.PingResponse, this.#pingReceived);
+    }
     if (this.#pending.length === 0) {
       return;
     }
@@ -814,15 +847,23 @@ export class QMuxSession {
     }
   }
 
+  /** Sends a CONNECTION_CLOSE, which nothing follows; see writeConnectionClose. */
+  #sendClose(close) {
+    this.#pingOwed = false;
+    writeConnectionClose(this.#room(CloseFrameRoom), close);
+    this.#flush();
+  }
+
   #finish(error, clean, closeInfo) {
     if (this.#closedError) {
       return;
     }
     this.#closedError = error;
+    this.#pingOwed = false;
     clearInterval(this.#idleTimer);
     clearInterval(this.#keepAliveTimer);
     clearTimeout(this.#handshakeTimer);
-    clearTimeout(this.#drainTimer);
+    clearTimeout(this.#bufferTimer);
     for (const stream of this.#streams.values()) {
       stream.onSessionClosed(error);
     }
@@ -1094,7 +1135,7 @@ class QMuxStream {
       this.#read = end;
       this.#link.consumed(data.length);
     } else if (data.length > 0) {
-      this.#chunks.push(data);
+      this.#chunks.push(unpin(data));
     }
     this.#wakePull();
     this.#maybeComplete();

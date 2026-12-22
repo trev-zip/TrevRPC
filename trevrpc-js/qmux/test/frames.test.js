@@ -124,6 +124,57 @@ test("invalid frames and parameters are rejected", async () => {
   assert.ok(tested > 0);
 });
 
+test("a limit may be any varint, but one on streams is at most 2^60", () => {
+  const most = 2n ** 62n - 1n;
+  const maximum = (type, value) => {
+    const bytes = frames((w) => {
+      w.varint(type);
+      if (type === FrameType.MaxStreamData || type === FrameType.StreamDataBlocked) {
+        w.varint(4);
+      }
+      w.varint(value);
+    });
+    return parseAll(bytes)[0].maximum;
+  };
+  for (const type of [
+    FrameType.MaxData,
+    FrameType.MaxStreamData,
+    FrameType.DataBlocked,
+    FrameType.StreamDataBlocked,
+  ]) {
+    assert.equal(maximum(type, most), Number.MAX_SAFE_INTEGER, `${type}`);
+    assert.equal(maximum(type, 2n ** 53n), Number.MAX_SAFE_INTEGER, `${type}`);
+    assert.equal(maximum(type, 5), 5, `${type}`);
+  }
+  for (const type of [
+    FrameType.MaxStreamsBidi,
+    FrameType.MaxStreamsUni,
+    FrameType.StreamsBlockedBidi,
+    FrameType.StreamsBlockedUni,
+  ]) {
+    assert.equal(maximum(type, 2n ** 60n), Number.MAX_SAFE_INTEGER, `${type}`);
+    assert.throws(
+      () => maximum(type, 2n ** 60n + 1n),
+      (error) => error.code === TransportError.FrameEncodingError,
+      `${type}`,
+    );
+  }
+
+  const parameters = (fields) =>
+    decodeTransportParameters(
+      parseAll(frames((w) => writeTransportParameters(w, fields)))[0].params,
+    );
+  assert.equal(parameters({ initialMaxData: most }).initialMaxData, Number.MAX_SAFE_INTEGER);
+  for (const field of ["initialMaxStreamsBidi", "initialMaxStreamsUni"]) {
+    assert.equal(parameters({ [field]: 2n ** 60n })[field], Number.MAX_SAFE_INTEGER);
+    assert.throws(
+      () => parameters({ [field]: 2n ** 60n + 1n }),
+      (error) => error.code === TransportError.TransportParameterError,
+      field,
+    );
+  }
+});
+
 test("every parameter round-trips, including max_datagram_frame_size", () => {
   const params = {
     maxIdleTimeoutMs: 30000,

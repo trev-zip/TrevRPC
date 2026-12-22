@@ -1,7 +1,7 @@
 // QMux frames (draft-ietf-quic-qmux-02): the QUIC v1 frames QMux carries, RFC 9221 DATAGRAM, and
 // QMux's own QX_TRANSPORT_PARAMETERS and QX_PING frames.
 import { QMuxProtocolError, TransportError } from "./errors.js";
-import { readVarint, varintLength, writeVarint } from "./varint.js";
+import { MaxStreamCount, limitNumber, readVarint, varintLength, writeVarint } from "./varint.js";
 
 export const FrameType = Object.freeze({
   Padding: 0x00,
@@ -33,6 +33,9 @@ const StreamOff = 0x04;
 function truncated(frameType) {
   return new QMuxProtocolError(TransportError.FrameEncodingError, "truncated frame", frameType);
 }
+
+/** The most bytes of a reason that a CONNECTION_CLOSE carries; the rest is cut. */
+export const MaxCloseReasonLength = 256;
 
 /** Builds the frames of one record. */
 export class FrameWriter {
@@ -127,7 +130,7 @@ export function writeDatagram(writer, data) {
 
 /** Appends an application CONNECTION_CLOSE, or a transport one for a QMuxProtocolError. */
 export function writeConnectionClose(writer, { code = 0, reason = "", protocolError } = {}) {
-  const reasonBytes = new TextEncoder().encode(reason).subarray(0, 256);
+  const reasonBytes = new TextEncoder().encode(reason).subarray(0, MaxCloseReasonLength);
   if (protocolError) {
     writer
       .varint(FrameType.ConnectionClose)
@@ -167,7 +170,25 @@ export class FrameParser {
     return result.value;
   }
 
-  /** A varint that must fit a number: offsets, lengths, limits and stream IDs. */
+  /** A flow control limit in bytes, which may be any varint. */
+  #limit(frameType) {
+    return limitNumber(this.#varint(frameType));
+  }
+
+  /** A limit on streams, at most MaxStreamCount. */
+  #streamLimit(frameType) {
+    const value = this.#varint(frameType);
+    if (value > MaxStreamCount) {
+      throw new QMuxProtocolError(
+        TransportError.FrameEncodingError,
+        "stream count exceeds 2^60",
+        frameType,
+      );
+    }
+    return limitNumber(value);
+  }
+
+  /** A varint that must fit a number: offsets, lengths, codes and stream IDs. */
   #number(frameType) {
     const value = this.#varint(frameType);
     if (typeof value === "bigint") {
@@ -222,14 +243,15 @@ export class FrameParser {
         return { type, streamId: this.#number(type), code: this.#number(type) };
       case FrameType.MaxData:
       case FrameType.DataBlocked:
+        return { type, maximum: this.#limit(type) };
       case FrameType.MaxStreamsBidi:
       case FrameType.MaxStreamsUni:
       case FrameType.StreamsBlockedBidi:
       case FrameType.StreamsBlockedUni:
-        return { type, maximum: this.#number(type) };
+        return { type, maximum: this.#streamLimit(type) };
       case FrameType.MaxStreamData:
       case FrameType.StreamDataBlocked:
-        return { type, streamId: this.#number(type), maximum: this.#number(type) };
+        return { type, streamId: this.#number(type), maximum: this.#limit(type) };
       case FrameType.ConnectionClose:
       case FrameType.ApplicationClose: {
         const code = this.#number(type);

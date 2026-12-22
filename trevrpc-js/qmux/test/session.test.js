@@ -6,6 +6,7 @@ import { QMuxError, TransportError } from "../src/errors.js";
 import {
   FrameType,
   writeDatagram,
+  writeMaxData,
   writeMaxStreamData,
   writeMaxStreams,
   writePing,
@@ -67,6 +68,54 @@ test("a session sends its transport parameters first and echoes streams", async 
   await written;
   session.close();
   assert.deepEqual(await session.closed, { closeCode: 0, reason: "" });
+});
+
+test("limits above 2^53 leave a session unlimited", async () => {
+  const none = { ...PeerParameters, initialMaxData: 0, initialMaxStreamDataBidiRemote: 0 };
+  const peer = silentPeer({ ...none, initialMaxStreamsBidi: 0 });
+  const session = await openScripted(peer);
+  const socket = peer.sockets[0];
+  const most = 2n ** 62n - 1n;
+  socket.deliver(frames((w) => writeMaxStreams(w, true, 2n ** 60n)));
+  const writer = (await session.createBidirectionalStream()).writable.getWriter();
+  socket.deliver(
+    frames((w) => {
+      writeMaxData(w, most);
+      writeMaxStreamData(w, 0, most);
+    }),
+  );
+  await writer.write(new Uint8Array(100_000));
+  await socket.waitFor(isStream(100_000));
+  assert.equal(session.stage, "ready");
+  session.close();
+});
+
+test("a small chunk is copied out of its record, and bulk data is not", async () => {
+  const peer = silentPeer();
+  const session = await openScripted(peer);
+  const { readable } = await session.createBidirectionalStream();
+  const reader = readable.getReader();
+  const size = 16 << 10;
+  // `length` bytes of the stream at `offset`, in a record that PADDING fills up to `size`.
+  const deliver = (offset, length) => {
+    const record = new Uint8Array(size);
+    record.set(
+      frames((w) => writeStreamFrame(w, 0, offset, new Uint8Array(length).fill(7), false)),
+    );
+    peer.sockets[0].onmessage({ data: record.buffer });
+    return record.buffer;
+  };
+
+  deliver(0, 100);
+  const small = (await reader.read()).value;
+  assert.deepEqual(small, new Uint8Array(100).fill(7));
+  assert.equal(small.buffer.byteLength, 100);
+
+  const record = deliver(100, size / 4);
+  const bulk = (await reader.read()).value;
+  assert.deepEqual(bulk, new Uint8Array(size / 4).fill(7));
+  assert.equal(bulk.buffer, record);
+  session.close();
 });
 
 test("writes wait for flow control credit", async () => {
@@ -314,6 +363,35 @@ test("a text message is a protocol error", async () => {
   assert.equal(lastClose(peer.sockets[0])?.code, TransportError.ProtocolViolation);
 });
 
+test("control frames stay within the peer's max_record_size", async () => {
+  const count = 4000;
+  const maxRecordSize = 16382;
+  const peer = silentPeer({ ...PeerParameters, initialMaxStreamsBidi: count, maxRecordSize });
+  const session = await openScripted(peer);
+  for (let i = 0; i < count; i += 1) {
+    await session.createBidirectionalStream();
+  }
+  // Each STOP_SENDING of this record is answered with a larger RESET_STREAM.
+  const socket = peer.sockets[0];
+  const stops = frames((w) => {
+    for (let i = 0; i < count; i += 1) {
+      writeStopSending(w, i * 4, 1);
+    }
+  });
+  socket.onmessage({ data: stops.buffer });
+  // The CONNECTION_CLOSE that follows them at once keeps to the limit as well.
+  session.close({ reason: "x".repeat(256) });
+
+  const resets = socket.received.filter((frame) => frame.type === FrameType.ResetStream);
+  assert.deepEqual(
+    resets.map((frame) => frame.streamId),
+    Array.from({ length: count }, (_, i) => i * 4),
+  );
+  assert.equal(socket.received.at(-1).type, FrameType.ApplicationClose);
+  assert.ok(Math.max(...socket.recordSizes) <= maxRecordSize, `${socket.recordSizes}`);
+  assert.equal((await session.closed).closeCode, 0);
+});
+
 test("pings are answered", async () => {
   const peer = scriptedPeer();
   const session = await openScripted(peer);
@@ -322,6 +400,60 @@ test("pings are answered", async () => {
     (frame) => frame.type === FrameType.PingResponse && frame.sequence === 3,
   );
   session.close();
+});
+
+test("while the WebSocket buffers too much, only the latest ping is answered, once it drains", async (t) => {
+  t.mock.timers.enable(MockedTimers);
+  const peer = silentPeer();
+  const session = await openScripted(peer, { sendBufferLimit: 100 });
+  const socket = peer.sockets[0];
+  const responses = () =>
+    socket.received
+      .filter((frame) => frame.type === FrameType.PingResponse)
+      .map((frame) => frame.sequence);
+  const ping = async (sequence) => {
+    socket.deliver(frames((w) => writePing(w, FrameType.Ping, sequence)));
+    await flushMicrotasks();
+  };
+
+  socket.bufferedAmount = 101;
+  const writer = (await session.createBidirectionalStream()).writable.getWriter();
+  const write = writer.write(Uint8Array.of(1));
+  for (let sequence = 0; sequence < 100; sequence += 1) {
+    await ping(sequence);
+  }
+  t.mock.timers.tick(1000);
+  assert.deepEqual(responses(), []);
+
+  // The response goes before the stream data, which could fill the buffer again.
+  socket.bufferedAmount = 100;
+  t.mock.timers.tick(5);
+  await write;
+  await flushMicrotasks();
+  assert.deepEqual(responses(), [99]);
+  const last = socket.received.slice(-2);
+  assert.equal(last[0].type, FrameType.PingResponse);
+  assert.ok(isStream(1)(last[1]));
+
+  await ping(100);
+  assert.deepEqual(responses(), [99, 100]);
+  session.close();
+});
+
+test("a session that closes sends no ping response it still owes", async (t) => {
+  t.mock.timers.enable(MockedTimers);
+  const peer = silentPeer();
+  const session = await openScripted(peer, { sendBufferLimit: 100 });
+  const socket = peer.sockets[0];
+  socket.bufferedAmount = 101;
+  socket.deliver(frames((w) => writePing(w, FrameType.Ping, 0)));
+  await flushMicrotasks();
+  socket.bufferedAmount = 0;
+  session.close();
+  t.mock.timers.tick(1000);
+  await flushMicrotasks();
+  assert.equal(socket.received.at(-1).type, FrameType.ApplicationClose);
+  assert.ok(!socket.received.some((frame) => frame.type === FrameType.PingResponse));
 });
 
 test("a first ping may have sequence 0, and later ones must increase", async () => {
@@ -399,6 +531,24 @@ test("the session closes after the smaller idle timeout", async (t) => {
   assert.equal(session.stage, "ready");
   t.mock.timers.tick(1);
   await assert.rejects(session.closed, /idle timeout/);
+});
+
+test("an idle timeout or keep-alive period beyond a timer's range is checked rarely", async (t) => {
+  const { mock } = t.mock.method(globalThis, "setInterval");
+  for (const [maxIdleTimeoutMs, keepAlivePeriodMs, intervals] of [
+    [2 ** 40, 0, 1],
+    [2n ** 62n - 1n, 2 ** 40, 2],
+    [0, 2 ** 40, 1],
+  ]) {
+    mock.resetCalls();
+    const peer = scriptedPeer({ parameters: { ...PeerParameters, maxIdleTimeoutMs } });
+    const session = await openScripted(peer, { keepAlivePeriodMs });
+    session.close();
+    assert.deepEqual(
+      mock.calls.map((call) => call.arguments[1]),
+      Array(intervals).fill(2 ** 31 - 1),
+    );
+  }
 });
 
 test("a server that selects another subprotocol is refused", async () => {

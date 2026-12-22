@@ -191,7 +191,7 @@ test("a frame cut off by the end of the stream fails after the messages before i
 
 test("an invalid frame in a chunk fails after the messages before it", async () => {
   const invalid = [
-    [Code.InvalidArgument, encodeFrame(FrameType.Status, new Uint8Array([0x0a, 0xff]))],
+    [Code.Internal, encodeFrame(FrameType.Status, new Uint8Array([0x0a, 0xff]))],
     [Code.Internal, encodeFrame(FrameType.Request, new Uint8Array(0))],
     [Code.Internal, encodeFrame(FrameType.Headers, new Uint8Array(0))],
     [Code.Internal, encodePriorityUpdateFrame({ urgency: 0, incremental: false })],

@@ -74,6 +74,8 @@ export function scriptedPeer({
     readyState = 0;
     protocol = "";
     received = [];
+    /** The sizes of the records received. */
+    recordSizes = [];
     #echoed = new Map();
     #waiters = [];
     #pingSequence = 1000;
@@ -93,6 +95,7 @@ export function scriptedPeer({
     }
 
     send(data) {
+      this.recordSizes.push(data.length);
       const parser = new FrameParser(new Uint8Array(data), { maxDatagramFrameSize });
       for (let frame = parser.next(); frame !== null; frame = parser.next()) {
         this.received.push(frame);

@@ -2,7 +2,7 @@
 // that QMux keeps, RFC 9221's max_datagram_frame_size, and max_record_size.
 import { QMuxProtocolError, TransportError } from "./errors.js";
 import { FrameType, FrameWriter } from "./frames.js";
-import { readVarint, varintLength } from "./varint.js";
+import { MaxStreamCount, limitNumber, readVarint, varintLength } from "./varint.js";
 
 /** The max_record_size a peer may assume until told otherwise, and the smallest it may set. */
 export const DefaultMaxRecordSize = 16382;
@@ -21,6 +21,9 @@ const Param = Object.freeze({
 
 /** Parameters that only make sense for QUIC packets. */
 const Forbidden = new Set([0x00, 0x02, 0x03, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10]);
+
+/** The parameters that limit streams, to at most MaxStreamCount. */
+const StreamLimits = new Set([Param.InitialMaxStreamsBidi, Param.InitialMaxStreamsUni]);
 
 const Fields = new Map([
   [Param.MaxIdleTimeout, "maxIdleTimeoutMs"],
@@ -93,18 +96,15 @@ export function decodeTransportParameters(bytes) {
     if (!parsed || parsed.next !== value.length) {
       throw parameterError(`malformed transport parameter 0x${id.value.toString(16)}`);
     }
-    // Limits beyond 2^53 are as good as unlimited.
-    params[field] = typeof parsed.value === "bigint" ? Number.MAX_SAFE_INTEGER : parsed.value;
+    if (StreamLimits.has(id.value) && parsed.value > MaxStreamCount) {
+      throw parameterError(`${field} exceeds 2^60`);
+    }
+    params[field] = limitNumber(parsed.value);
   }
   if (params.maxRecordSize < DefaultMaxRecordSize) {
     throw parameterError(
       `max_record_size ${params.maxRecordSize} is below ${DefaultMaxRecordSize}`,
     );
-  }
-  for (const field of ["initialMaxStreamsBidi", "initialMaxStreamsUni"]) {
-    if (params[field] > 2 ** 60) {
-      throw parameterError(`${field} exceeds 2^60`);
-    }
   }
   return params;
 }

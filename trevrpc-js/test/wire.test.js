@@ -596,7 +596,7 @@ function nestedGroups(levels) {
 
 const isInvalidArgument = (error) => error.code === Code.InvalidArgument;
 
-test("malformed wire payloads map to invalid argument", () => {
+test("malformed wire payloads map to internal", () => {
   // RpcStatus is { uint32 code = 1; string message = 2; map<string, bytes> metadata = 3; ... }.
   const status = [
     [0xff], // truncated tag
@@ -645,7 +645,7 @@ test("malformed wire payloads map to invalid argument", () => {
     for (const payload of payloads) {
       assert.throws(
         () => decodeWireMessage(codec, new Uint8Array(payload)),
-        isInvalidArgument,
+        (error) => error.code === Code.Internal,
         `${codec.name} ${hex(payload)}`,
       );
     }
@@ -726,11 +726,12 @@ test("a metadata key named like an object property stays an entry", () => {
   assert.equal(hex(decoded.constructor), hex(bytes("y")));
 });
 
-test("arbitrary bytes either decode or fail with invalid argument", () => {
+test("arbitrary bytes either decode or fail with a status", () => {
   let seed = 1;
   const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 2 ** 32;
   const cases = [
     [
+      Code.Internal,
       (input) => decodeWireMessage(RpcRequest, input),
       encodeWireMessage(RpcRequest, {
         method: "/svc/m",
@@ -743,6 +744,7 @@ test("arbitrary bytes either decode or fail with invalid argument", () => {
       }),
     ],
     [
+      Code.InvalidArgument,
       (input) => unmarshalMessage(SampleSchema, input),
       marshalMessage(SampleSchema, {
         name: "hi",
@@ -753,7 +755,7 @@ test("arbitrary bytes either decode or fail with invalid argument", () => {
       }),
     ],
   ];
-  for (const [decode, valid] of cases) {
+  for (const [code, decode, valid] of cases) {
     for (let iteration = 0; iteration < 10_000; iteration += 1) {
       const input = valid.slice();
       for (let mutation = Math.floor(random() * 4); mutation > 0; mutation -= 1) {
@@ -763,7 +765,7 @@ test("arbitrary bytes either decode or fail with invalid argument", () => {
       try {
         decode(cut);
       } catch (error) {
-        assert.equal(error.code, Code.InvalidArgument, hex(cut));
+        assert.equal(error.code, code, hex(cut));
       }
     }
   }

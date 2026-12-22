@@ -114,6 +114,16 @@ test("the stream golden vectors decode in order, and invalid chunks are rejected
       ),
     isStatus(Code.ResourceExhausted),
   );
+  // Sizes around 2^53, above which varints are bigints, and the largest varint.
+  for (const size of [2n ** 53n - 1n, 2n ** 53n, 2n ** 62n - 1n]) {
+    const payload = new Uint8Array(8);
+    writeVarint(payload, 0, size);
+    assert.throws(
+      () => responseReceiver().receive(payload, DefaultMaxFrameSize),
+      isStatus(Code.ResourceExhausted),
+      `${size}`,
+    );
+  }
 });
 
 /**

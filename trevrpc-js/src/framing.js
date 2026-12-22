@@ -87,15 +87,15 @@ export function encodeWireMessage(codec, fields) {
   }
 }
 
-/** Decodes a wire payload with its codec from wire.js, rejecting malformed wire data. */
+/**
+ * Decodes a wire payload of a response with its codec from wire.js, such as RpcStatus. Malformed
+ * wire data is Internal, as every other protocol error on a response stream.
+ */
 export function decodeWireMessage(codec, payload) {
   try {
     return codec.decode(byteView(payload));
   } catch (error) {
-    throw invalidArgument(
-      `failed to decode ${codec.name}: ${error?.message ?? String(error)}`,
-      error,
-    );
+    throw internal(`failed to decode ${codec.name}: ${error?.message ?? String(error)}`, error);
   }
 }
 

@@ -491,9 +491,10 @@ export class CallStreams {
   /** Decompresses a chunk with the direction's context; see receive(). */
   #decompress(payload, maxSize) {
     const size = readVarint(payload, 0);
-    if (size === null || typeof size.value !== "number") {
+    if (size === null) {
       throw internal("invalid ZSTD_STREAM_MESSAGE payload");
     }
+    // Sizes of 2^53 and above are bigints, which compare with numbers too.
     if (size.value > maxSize) {
       throw resourceExhausted(
         `compressed message of ${size.value} bytes exceeds maximum ${maxSize}`,

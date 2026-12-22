@@ -3,6 +3,9 @@
 
 const MaxSafe = BigInt(Number.MAX_SAFE_INTEGER);
 
+/** The most streams of a kind that a stream limit may allow (RFC 9000 §4.6). */
+export const MaxStreamCount = 2 ** 60;
+
 /** Encoded length of a varint. */
 export function varintLength(value) {
   if (typeof value === "number" && value >= 0 && value < 0x4000_0000) {
@@ -70,4 +73,12 @@ export function readVarint(bytes, offset) {
     value = (value << 8n) | BigInt(bytes[offset + i]);
   }
   return { value: value <= MaxSafe ? Number(value) : value, next: offset + 8 };
+}
+
+/**
+ * The varint `value` of a limit, as a number. Limits above 2^53 - 1 are valid, and as good as
+ * unlimited: this endpoint never sends that much.
+ */
+export function limitNumber(value) {
+  return typeof value === "bigint" ? Number.MAX_SAFE_INTEGER : value;
 }

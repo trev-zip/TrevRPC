@@ -311,7 +311,7 @@ export function writeDictionaries(writer, field, infos) {
  * message is read by a WireReader over the same BinaryReader that ends where the message does.
  * Every loop over fields calls more() after each one, which fails once a read went past the end,
  * into the parent's bytes; at the top level, BinaryReader fails such a read itself. Every failure
- * is an Error, which the frame layer reports as InvalidArgument.
+ * is an Error, which the frame layer reports as Internal.
  */
 export class WireReader {
   #bytes;

@@ -146,8 +146,8 @@ export function statusError(code, message = "", metadata = {}, cause, details) {
 }
 
 /** Creates an internal error status. */
-export function internal(message) {
-  return statusError(Code.Internal, message);
+export function internal(message, cause) {
+  return statusError(Code.Internal, message, {}, cause);
 }
 
 /** Creates an invalid-argument status. */

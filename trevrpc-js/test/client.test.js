@@ -530,8 +530,9 @@ test("a stream that ends inside a frame header is unavailable", async () => {
 
 test("malformed or oversized responses fail the call", async () => {
   const cases = [
-    [Code.InvalidArgument, Uint8Array.of(FrameType.Status, 2, 0x0a, 0xff)],
-    [Code.InvalidArgument, Uint8Array.of(FrameType.Headers, 2, 0x0a, 0xff)],
+    [Code.Internal, Uint8Array.of(FrameType.Status, 2, 0x0a, 0xff)],
+    [Code.Internal, Uint8Array.of(FrameType.Headers, 2, 0x0a, 0xff)],
+    [Code.Internal, Uint8Array.of(FrameType.Answer, 2, 0x0a, 0xff)],
     [Code.ResourceExhausted, Uint8Array.of(FrameType.Message, 0x40, 200)],
     [Code.ResourceExhausted, Uint8Array.of(0x21, 0x40, 200)], // unknown frames are limited too
     [
