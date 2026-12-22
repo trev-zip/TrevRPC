@@ -327,6 +327,13 @@ impl Dict {
         }
     }
 
+    /// Makes every decompression with this dictionary wait until the guard is dropped, for tests
+    /// of what a decompression holds up.
+    #[cfg(test)]
+    pub(crate) fn stall_decompression(&self) -> impl Drop + '_ {
+        self.decompressors.lock_unpoisoned()
+    }
+
     /// Decompresses a `ZSTD_MESSAGE` payload whose header was parsed into `header`.
     fn decompress(&self, payload: &[u8], header: Header) -> std::result::Result<Bytes, String> {
         let size = usize::try_from(header.content_size).map_err(|_| "content size".to_owned())?;
@@ -624,14 +631,35 @@ impl Rejected {
     }
 }
 
-/// Decompresses the payload of a `ZSTD_MESSAGE` frame with the dictionaries `accept` holds.
-///
-/// A message larger than `max_size` is rejected before it is decompressed.
-pub(crate) fn inflate(
-    accept: &Accept,
-    payload: &[u8],
+/// The payload of a `ZSTD_MESSAGE` frame that [`check`] found acceptable, not decompressed yet.
+pub(crate) struct Deflated<'a> {
+    accept: &'a Accept,
+    dict: &'a Arc<Dict>,
+    payload: &'a [u8],
+    header: Header,
+}
+
+impl Deflated<'_> {
+    /// Decompresses the message.
+    pub(crate) fn inflate(self) -> std::result::Result<Bytes, Rejected> {
+        let message = self
+            .dict
+            .decompress(self.payload, self.header)
+            .map_err(Rejected::Invalid)?;
+        if self.dict.is_plain() {
+            self.accept.plain_count().add();
+        }
+        Ok(message)
+    }
+}
+
+/// Checks the payload of a `ZSTD_MESSAGE` frame without decompressing it: its framing, that its
+/// message is at most `max_size` bytes, and that `accept` holds its dictionary.
+pub(crate) fn check<'a>(
+    accept: &'a Accept,
+    payload: &'a [u8],
     max_size: usize,
-) -> std::result::Result<Bytes, Rejected> {
+) -> std::result::Result<Deflated<'a>, Rejected> {
     if matches!(accept, Accept::None) {
         return Err(Rejected::Invalid(
             "compressed message where no dictionary is accepted".to_owned(),
@@ -653,13 +681,23 @@ pub(crate) fn inflate(
             )
         })
     })?;
-    let message = dict
-        .decompress(payload, header)
-        .map_err(Rejected::Invalid)?;
-    if dict.is_plain() {
-        accept.plain_count().add();
-    }
-    Ok(message)
+    Ok(Deflated {
+        accept,
+        dict,
+        payload,
+        header,
+    })
+}
+
+/// Decompresses the payload of a `ZSTD_MESSAGE` frame with the dictionaries `accept` holds.
+///
+/// A message larger than `max_size` is rejected before it is decompressed.
+pub(crate) fn inflate(
+    accept: &Accept,
+    payload: &[u8],
+    max_size: usize,
+) -> std::result::Result<Bytes, Rejected> {
+    check(accept, payload, max_size)?.inflate()
 }
 
 /// The compression state of one client connection.

@@ -663,7 +663,7 @@ Methods marked `COMPRESSION_MESSAGE` (or `COMPRESSION_STREAM`) also [compress me
 
 ## Statuses and Errors
 
-Failures are `trevrpc::Error`: `Error::Status(Status)` for RPC statuses, plus encode, decode, frame-size, and transport variants. Decode failures are reported as `InvalidArgument`, unknown methods as `Unimplemented`, and oversized frames as `ResourceExhausted`.
+Failures are `trevrpc::Error`: `Error::Status(Status)` for RPC statuses, plus encode, decode, frame-size, and transport variants. A message that does not decode is reported as `InvalidArgument`, a response's ANSWER, HEADERS or STATUS frame that does not decode or carries invalid metadata as `Internal`, unknown methods as `Unimplemented`, and oversized frames as `ResourceExhausted`.
 
 A caller never gets the message of an `Internal` status: the server answers every call that ends with one, whether the handler returned it or the server made it of an error, a panic or a protocol failure, with `Internal` and the message `trevrpc::server::INTERNAL_SERVER_ERROR` (`internal server error`), as the Go server does, and keeps the original in `RpcFinished::error` and the `ERROR` event it logs. So `Status::internal("could not load user")` tells the caller nothing, and the logs no more than it says. Put the cause in the message of a status whose code fits what the caller may do about it, such as `Status::unavailable(format!("load user: {error}"))` when it may retry, knowing that message reaches the caller; an `Internal` status's message reaches only the server's logs, so it may hold the details. Statuses of other codes reach the caller as they are.
 

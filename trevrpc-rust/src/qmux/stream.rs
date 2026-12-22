@@ -8,15 +8,23 @@ use std::task::{Context, Poll, Waker};
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::error::{Error, TransportError, TransportErrorCode};
-use super::frame;
 use super::session::{Handle, State};
+
+/// The most data of a STREAM frame that is joined with the unread data before it. A chunk of its
+/// own costs a few dozen bytes on top of its data, so chunks larger than this cost little and are
+/// kept without copying them.
+const SMALL_CHUNK: usize = 512;
+/// The most data joined into one chunk.
+const JOINED_CHUNK: usize = 16 * 1024;
 
 /// The state of one stream, guarded by the session's lock.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)] // Protocol state: each flag is a stream event.
 pub(super) struct StreamState {
-    /// Received data the application has not read, in stream order.
-    pub recv: VecDeque<Bytes>,
+    /// Received data the application has not read, in stream order, followed by `recv_tail`.
+    recv: VecDeque<Bytes>,
+    /// The data of small STREAM frames that arrived behind other unread data, joined.
+    recv_tail: BytesMut,
     /// Bytes received.
     pub received: u64,
     /// Bytes read or discarded.
@@ -41,7 +49,7 @@ pub(super) struct StreamState {
     pub send_max: u64,
     pub fin_requested: bool,
     pub fin_sent: bool,
-    /// The code of the `RESET_STREAM` sent.
+    /// The code the application, or the peer's `STOP_SENDING`, reset the stream with.
     pub reset_sent: Option<u64>,
     /// The code of the peer's `STOP_SENDING`.
     pub stop_received: Option<u64>,
@@ -50,16 +58,26 @@ pub(super) struct StreamState {
     pub queued: bool,
     pub priority: i32,
 
+    /// Whether the stream is in the queue of streams that owe the peer the control frames below.
+    pub control_queued: bool,
+    pub send_max_stream_data: bool,
+    pub send_stop_sending: bool,
+    pub send_reset: bool,
+
+    /// Whether the application has the stream: it opened or accepted it.
+    pub accepted: bool,
     /// How many of the stream's halves, or accept-queue slots, are alive.
     pub handles: u8,
-    /// Set once both directions have ended.
+    /// Set once both directions have ended and the application has the stream; see
+    /// [`State::check_complete`].
     pub completed: bool,
 }
 
 impl StreamState {
-    pub const fn new(send_max: u64, recv_window: u64) -> Self {
+    pub fn new(send_max: u64, recv_window: u64, accepted: bool) -> Self {
         Self {
             recv: VecDeque::new(),
+            recv_tail: BytesMut::new(),
             received: 0,
             read: 0,
             recv_max: recv_window,
@@ -80,17 +98,78 @@ impl StreamState {
             send_waker: None,
             queued: false,
             priority: 0,
+            control_queued: false,
+            send_max_stream_data: false,
+            send_stop_sending: false,
+            send_reset: false,
+            accepted,
             handles: 2,
             completed: false,
         }
     }
 
+    /// Whether the stream sends no more data: it sent its FIN or was reset.
     pub const fn send_done(&self) -> bool {
         self.fin_sent || self.reset_sent.is_some()
     }
 
     pub fn recv_done(&self) -> bool {
         self.final_size == Some(self.read)
+    }
+
+    /// Appends received `data`, without copying it if it is `zero_copy`, unless it is small and
+    /// there is unread data to join it with: a peer that sends its data in tiny frames would
+    /// otherwise make each of them cost a chunk.
+    pub fn push_recv(&mut self, data: Bytes, zero_copy: bool) {
+        let unread = !self.recv.is_empty() || !self.recv_tail.is_empty();
+        if unread && data.len() <= SMALL_CHUNK {
+            if self.recv_tail.len().saturating_add(data.len()) > JOINED_CHUNK {
+                self.end_recv_tail();
+            }
+            self.recv_tail.extend_from_slice(&data);
+            return;
+        }
+        self.end_recv_tail();
+        self.recv.push_back(if zero_copy {
+            data
+        } else {
+            Bytes::copy_from_slice(&data)
+        });
+    }
+
+    /// Makes the joined data a chunk of its own, behind the others.
+    fn end_recv_tail(&mut self) {
+        if !self.recv_tail.is_empty() {
+            self.recv
+                .push_back(std::mem::take(&mut self.recv_tail).freeze());
+        }
+    }
+
+    /// Takes the next chunk of unread data, at most `max` bytes of it.
+    pub fn pop_recv(&mut self, max: usize) -> Option<Bytes> {
+        if self.recv.is_empty() {
+            self.end_recv_tail();
+        }
+        let chunk = self.recv.front_mut()?;
+        if chunk.len() <= max {
+            self.recv.pop_front()
+        } else {
+            Some(chunk.split_to(max))
+        }
+    }
+
+    /// Discards the unread data.
+    pub fn clear_recv(&mut self) {
+        self.recv.clear();
+        self.recv_tail = BytesMut::new();
+    }
+
+    /// How many chunks hold the unread data; for tests.
+    #[cfg(test)]
+    pub fn recv_chunks(&self) -> usize {
+        self.recv
+            .len()
+            .saturating_add(usize::from(!self.recv_tail.is_empty()))
     }
 
     /// Hands the task waiting to receive to `wakers`, which wake once the session's lock is
@@ -356,12 +435,7 @@ impl RecvStream {
             if let Some(code) = stream.reset_received {
                 return Poll::Ready(Err(Error::StreamReset { code, remote: true }));
             }
-            if let Some(chunk) = stream.recv.front_mut() {
-                let chunk = if chunk.len() <= max {
-                    stream.recv.pop_front().unwrap_or_default()
-                } else {
-                    chunk.split_to(max)
-                };
+            if let Some(chunk) = stream.pop_recv(max) {
                 state.consumed(id, u64::try_from(chunk.len()).unwrap_or(u64::MAX));
                 return Poll::Ready(Ok(Some(chunk)));
             }
@@ -487,12 +561,13 @@ impl Drop for RecvStream {
 }
 
 impl State {
-    /// Queues stream `id` for the writer, which may have data, a FIN or new credit to act on.
+    /// Queues stream `id` for the writer, which may have data, a FIN or new credit to act on. A
+    /// stream that sent its FIN or was reset has nothing left to send, whatever credit arrives.
     pub(super) fn mark_ready(&mut self, id: u64) {
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
-        if stream.reset_sent.is_some() {
+        if stream.send_done() {
             return;
         }
         if !stream.queued {
@@ -528,15 +603,14 @@ impl State {
         stream.send.clear();
         stream.send_buffered = 0;
         stream.reset_sent = Some(code);
-        let sent = stream.sent;
+        stream.send_reset = true;
         stream.wake_send(&mut self.wakers);
         if stream.queued {
             stream.queued = false;
             let priority = stream.priority;
             self.queue.remove(id, priority);
         }
-        self.queue_control(|buf| frame::put_reset_stream(buf, id, code, sent));
-        self.check_complete(id);
+        self.queue_control(id);
     }
 
     /// Abandons the receiving direction of stream `id` with `STOP_SENDING`, discarding its data.
@@ -550,12 +624,13 @@ impl State {
         stream.read_stopped = Some(code);
         let unread = stream.received.saturating_sub(stream.read);
         stream.read = stream.received;
-        stream.recv.clear();
+        stream.clear_recv();
         let final_known = stream.final_size.is_some();
+        stream.send_stop_sending = !final_known;
         stream.wake_recv(&mut self.wakers);
         self.connection_consumed(unread);
         if !final_known {
-            self.queue_control(|buf| frame::put_stop_sending(buf, id, code));
+            self.queue_control(id);
         }
         self.check_complete(id);
     }
@@ -566,15 +641,12 @@ impl State {
             return;
         };
         stream.read = stream.read.saturating_add(n);
-        let mut update = None;
-        if stream.final_size.is_none()
-            && stream.recv_max.saturating_sub(stream.read) <= stream.recv_window / 2
-        {
+        let update = stream.final_size.is_none()
+            && stream.recv_max.saturating_sub(stream.read) <= stream.recv_window / 2;
+        if update {
             stream.recv_max = stream.read.saturating_add(stream.recv_window);
-            update = Some(stream.recv_max);
-        }
-        if let Some(max) = update {
-            self.queue_control(|buf| frame::put_max_stream_data(buf, id, max));
+            stream.send_max_stream_data = true;
+            self.queue_control(id);
         }
         self.connection_consumed(n);
         self.check_complete(id);

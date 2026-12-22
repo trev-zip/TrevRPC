@@ -921,6 +921,19 @@ impl ResponseReading {
     }
 }
 
+/// Decodes the protobuf payload of the `name` frame of a response stream.
+///
+/// A payload that does not decode is the server's protocol error, so it is `Internal` like every
+/// other on a response stream. [`decode_payload`] on its own reports `InvalidArgument`, which is
+/// what a server answers a malformed request with.
+fn decode_response_payload<M: prost::Message + Default>(name: &str, payload: &[u8]) -> Result<M> {
+    decode_payload(payload).map_err(|error| {
+        Error::from(Status::internal(format!(
+            "response stream contained a malformed {name} frame: {error}"
+        )))
+    })
+}
+
 /// Decodes a frame received on a response stream, decompressing a `ZSTD_MESSAGE` with the
 /// dictionaries `reading` accepts and a `ZSTD_STREAM_MESSAGE` with its stream state. An ANSWER
 /// and a `DATAGRAM_COUNT` are learned into `reading`, and a `STREAM_COUNT` is checked, and they
@@ -934,7 +947,7 @@ pub fn decode_response_frame(
     max_frame_size: usize,
 ) -> Result<Option<ResponseFrame>> {
     if frame_type == frame_type::ANSWER {
-        reading.answer(&decode_payload::<RpcAnswer>(&payload)?)?;
+        reading.answer(&decode_response_payload::<RpcAnswer>("ANSWER", &payload)?)?;
         return Ok(None);
     }
     if frame_type == frame_type::DATAGRAM_COUNT {
@@ -960,13 +973,13 @@ pub fn decode_response_frame(
             .decode_frame(frame_type, &payload, max_frame_size)
             .map(ResponseFrame::Message)
             .map_err(|rejected| rejected.into_error(Status::internal)),
-        frame_type::HEADERS => decode_payload::<RpcHeaders>(&payload)
+        frame_type::HEADERS => decode_response_payload::<RpcHeaders>("HEADERS", &payload)
             .map(|headers| ResponseFrame::Headers(headers.metadata)),
         frame_type::PRIORITY_UPDATE => Err(Error::from(Status::internal(
             "response stream contained a PRIORITY_UPDATE frame",
         ))),
         frame_type::STATUS => {
-            let status = decode_payload::<RpcStatus>(&payload)?;
+            let status = decode_response_payload::<RpcStatus>("STATUS", &payload)?;
             // Only a STATUS before any ANSWER of an optimistic call can refuse it.
             if let Some(replay) = reading.replay.take() {
                 if status.refused_stream_compression {
@@ -1767,6 +1780,20 @@ mod tests {
         ] {
             let status = read_all(wire).await.expect_err("misplaced ANSWER");
             assert_eq!(status.code(), Code::Internal);
+        }
+    }
+
+    /// Every client reads its responses with `read_response_frame`, whatever the call's kind and
+    /// transport.
+    #[tokio::test]
+    async fn response_payloads_that_do_not_decode_are_internal() {
+        for frame_type in [frame_type::ANSWER, frame_type::HEADERS, frame_type::STATUS] {
+            let mut recv = Script::new(encode_frame(frame_type, &[0xff], 1024).unwrap());
+            let status = read_response_frame(&mut recv, 1024, &mut ResponseReading::default())
+                .await
+                .expect_err("the payload is not protobuf")
+                .into_status();
+            assert_eq!(status.code(), Code::Internal, "frame type {frame_type}");
         }
     }
 

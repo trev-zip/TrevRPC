@@ -4537,6 +4537,82 @@ async fn quinn_client_rejects_misplaced_response_headers() -> TestResult {
     Ok(())
 }
 
+/// A server's ANSWER, HEADERS or STATUS that does not decode, or carries invalid metadata, is its
+/// protocol error, which a client reports as `Internal` on every kind of call.
+#[tokio::test]
+async fn quinn_client_reports_malformed_response_payloads_as_internal() -> TestResult {
+    use trevrpc::framing::frame_type;
+    let raw = |frame_type, payload: &[u8]| {
+        trevrpc::framing::encode_frame(
+            frame_type,
+            payload,
+            trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
+        )
+    };
+    let bad_metadata = || single_header("Not Valid", b"1");
+    for (name, script) in [
+        ("undecodable ANSWER", raw(frame_type::ANSWER, &[0xff])?),
+        ("undecodable HEADERS", raw(frame_type::HEADERS, &[0xff])?),
+        ("undecodable STATUS", raw(frame_type::STATUS, &[0xff])?),
+        (
+            "undecodable STATUS after a message",
+            [
+                frame_bytes(&[reply_message("one")])?,
+                raw(frame_type::STATUS, &[0xff])?,
+            ]
+            .concat(),
+        ),
+        (
+            "invalid HEADERS metadata",
+            frame_bytes(&[trevrpc::ResponseFrame::Headers(bad_metadata())])?,
+        ),
+        (
+            "invalid STATUS metadata",
+            frame_bytes(&[
+                reply_message("one"),
+                trevrpc::ResponseFrame::Status(Status::ok().with_metadata(bad_metadata())),
+            ])?,
+        ),
+        (
+            "invalid metadata of a failed STATUS",
+            frame_bytes(&[trevrpc::ResponseFrame::Status(
+                Status::unavailable("down").with_metadata(bad_metadata()),
+            )])?,
+        ),
+    ] {
+        let options = || CallOptions::new().with_timeout(TEST_TIMEOUT);
+
+        let server = ScriptedServer::start(script.clone()).await?;
+        let error = greeter::GreeterClient::new(server.transport())
+            .say_hello(&greeter::HelloRequest::default())
+            .options(|_| options())
+            .await
+            .expect_err(name);
+        ensure_eq!(error.into_status().code(), Code::Internal, "unary {name}");
+        server.finish().await?;
+
+        let server = ScriptedServer::start(script).await?;
+        let mut replies = greeter::GreeterClient::new(server.transport())
+            .lots_of_replies(&greeter::HelloRequest::default())
+            .options(|_| options())
+            .await?;
+        let mut failure = None;
+        while let Some(reply) = replies.next().await {
+            if let Err(error) = reply {
+                failure = Some(error);
+            }
+        }
+        let failure = failure.ok_or_else(|| format!("streaming {name} should fail"))?;
+        ensure_eq!(
+            failure.into_status().code(),
+            Code::Internal,
+            "streaming {name}"
+        );
+        server.finish().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn quinn_client_rejects_unary_responses_without_exactly_one_message() -> TestResult {
     let status = || trevrpc::ResponseFrame::Status(Status::ok());

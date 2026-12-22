@@ -43,7 +43,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 
-use crate::compression::{Accept, CallDict, inflate};
+use crate::compression::{self, Accept, CallDict};
 use crate::limits::SharedTally;
 use crate::message_flow::{
     Accepted, Failure, Inbox, Incoming, Lookup, Router, StreamLink, StreamSender, Supersede,
@@ -301,31 +301,6 @@ impl Iterator for Messages {
     }
 }
 
-impl Messages {
-    /// The datagram's messages, compressed ones decompressed with the dictionaries `accept`
-    /// holds, or `None` when one is rejected, which drops the whole datagram. A datagram that
-    /// `arrived` at a time brings its messages all at once, each as a frame of its own size.
-    fn inflate(
-        self,
-        accept: &Accept,
-        max_frame_size: usize,
-        arrived: Option<std::time::Instant>,
-    ) -> Option<Vec<Arrived>> {
-        self.map(|(frame_type, payload, wire_size)| {
-            let body = if frame_type == ZSTD_MESSAGE_FRAME {
-                inflate(accept, &payload, max_frame_size).ok()?
-            } else {
-                payload
-            };
-            Some(Arrived {
-                body,
-                timing: arrived.map(|at| MessageTiming::at_once(at, wire_size)),
-            })
-        })
-        .collect()
-    }
-}
-
 /// A datagram, with its transport prefix already removed, split into its flow ID and messages.
 struct Decoded {
     flow: u64,
@@ -571,8 +546,64 @@ struct Slot {
     datagram_messages: MessageCount,
 }
 
+impl Slot {
+    /// Queues the `messages` of a datagram that arrived now for the call, decompressing those that
+    /// need it. It takes as long as that does, so call it without the demultiplexer's lock.
+    fn deliver(&self, messages: Messages, max_frame_size: usize) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        let arrived = self.timed.then(message_timing::now);
+        let Some(messages) = inflate(messages, &self.accept, max_frame_size, sink) else {
+            return;
+        };
+        for (body, wire_size) in messages {
+            let size = body.len();
+            // The datagram brings its messages all at once, each as a frame of its own size.
+            let timing = arrived.map(|at| MessageTiming::at_once(at, wire_size));
+            // A full queue or a finished direction drops the message.
+            if sink.try_send(Arrived { body, timing }, size).is_ok() {
+                self.datagram_messages.add();
+            }
+        }
+    }
+}
+
+/// The `messages` of a datagram that `sink` may take, each with the size of its frame, compressed
+/// ones decompressed with the dictionaries `accept` holds. `None` when one is rejected, which
+/// drops the whole datagram.
+///
+/// A compressed message that `sink` has no room for, behind the ones before it, is dropped without
+/// decompressing it, so what a datagram makes the receiver allocate stays within the queue's
+/// limits, however many messages it packs. Its header is still checked, and rejects the datagram
+/// like any other's, but a corrupt body goes unnoticed.
+fn inflate(
+    messages: Messages,
+    accept: &Accept,
+    max_frame_size: usize,
+    sink: &queue::Sender<Arrived>,
+) -> Option<Vec<(Bytes, usize)>> {
+    let mut inflated: Vec<(Bytes, usize)> = Vec::new();
+    let mut bytes = 0_usize;
+    for (frame_type, payload, wire_size) in messages {
+        let body = if frame_type == ZSTD_MESSAGE_FRAME {
+            let message = compression::check(accept, &payload, max_frame_size).ok()?;
+            if !sink.would_take(inflated.len(), bytes) {
+                continue;
+            }
+            message.inflate().ok()?
+        } else {
+            payload
+        };
+        bytes = bytes.saturating_add(body.len());
+        inflated.push((body, wire_size));
+    }
+    Some(inflated)
+}
+
 struct State {
-    flows: HashMap<u64, Slot>,
+    /// Shared with the reader while it delivers a datagram, which it does without the lock.
+    flows: HashMap<u64, Arc<Slot>>,
     ended: EndedFlows,
     held: HeldDatagrams,
 }
@@ -619,31 +650,20 @@ impl Shared {
         };
 
         let mut state = self.state.lock_unpoisoned();
-        if let Some(slot) = state.flows.get(&flow) {
-            if let Some(sink) = &slot.sink
-                && let Some(messages) = messages.and_then(|messages| {
-                    messages.inflate(
-                        &slot.accept,
-                        self.max_frame_size,
-                        slot.timed.then(message_timing::now),
-                    )
-                })
-            {
-                for message in messages {
-                    let size = message.body.len();
-                    // A full queue or a finished direction drops the message.
-                    if sink.try_send(message, size).is_ok() {
-                        slot.datagram_messages.add();
-                    }
-                }
+        let Some(slot) = state.flows.get(&flow).map(Arc::clone) else {
+            if self.role == Role::Server && !state.ended.contains(flow) {
+                state.held.hold(flow, messages, Instant::now());
             }
-            // Whatever became of its messages, the datagram arrived.
-            slot.arrivals.record(1);
             return;
+        };
+        // One task reads the connection's datagrams, so they are still delivered in the order they
+        // arrive. A call that ends meanwhile has closed its queue, which drops the messages.
+        drop(state);
+        if let Some(messages) = messages {
+            slot.deliver(messages, self.max_frame_size);
         }
-        if self.role == Role::Server && !state.ended.contains(flow) {
-            state.held.hold(flow, messages, Instant::now());
-        }
+        // Whatever became of its messages, the datagram arrived.
+        slot.arrivals.record(1);
     }
 
     fn unregister(&self, flow: u64) {
@@ -879,14 +899,14 @@ impl Demux {
             };
         self.shared.state.lock_unpoisoned().flows.insert(
             flow,
-            Slot {
+            Arc::new(Slot {
                 sink,
                 timed,
                 accept,
                 arrivals: Arc::clone(&expected.arrivals),
                 inbox,
                 datagram_messages: MessageCount::default(),
-            },
+            }),
         );
         self.ensure_reader();
         Some(ClientFlow {
@@ -948,6 +968,14 @@ impl Demux {
             None
         };
         let datagram_messages = MessageCount::new();
+        let slot = Arc::new(Slot {
+            sink,
+            timed: false,
+            accept: accept.clone(),
+            arrivals: Arc::clone(&expected.arrivals),
+            inbox,
+            datagram_messages: datagram_messages.clone(),
+        });
         let held = {
             let mut state = self.shared.state.lock_unpoisoned();
             if state.flows.contains_key(&flow) {
@@ -955,32 +983,11 @@ impl Demux {
             }
             state.ended.remove(flow);
             let held = state.held.claim(flow, Instant::now());
-            state.flows.insert(
-                flow,
-                Slot {
-                    sink: sink.clone(),
-                    timed: false,
-                    accept: accept.clone(),
-                    arrivals: Arc::clone(&expected.arrivals),
-                    inbox,
-                    datagram_messages: datagram_messages.clone(),
-                },
-            );
+            state.flows.insert(flow, Arc::clone(&slot));
             held
         };
-        if let Some(sink) = &sink {
-            let max_frame_size = self.shared.max_frame_size;
-            for messages in held.messages {
-                for message in messages
-                    .inflate(accept, max_frame_size, None)
-                    .unwrap_or_default()
-                {
-                    let size = message.body.len();
-                    if sink.try_send(message, size).is_ok() {
-                        datagram_messages.add();
-                    }
-                }
-            }
+        for messages in held.messages {
+            slot.deliver(messages, self.shared.max_frame_size);
         }
         // The datagrams that overtook the REQUEST count like the ones that follow it.
         expected.arrivals.record(held.received);
@@ -3321,6 +3328,133 @@ mod tests {
         // The response ends there, whatever the call's stream still holds.
         frames_tx.send(Ok(ok())).unwrap();
         assert!(merged.next().await.is_none());
+    }
+
+    /// A datagram of `flow` that packs `frames`.
+    fn datagram_of(flow: u64, frames: &[(u64, &[u8])]) -> BytesMut {
+        let mut datagram = BytesMut::from(&flow_header(&[], flow).unwrap()[..]);
+        for (frame_type, payload) in frames {
+            put_message_frame(&mut datagram, *frame_type, payload);
+        }
+        datagram
+    }
+
+    /// A server accepts compressed messages without a dictionary, and this is one of `len` bytes.
+    fn compressed(len: usize) -> Bytes {
+        crate::compression::CompressionConfig::plain_only()
+            .plain_dict()
+            .compress(&vec![7; len])
+            .expect("zeros compress")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_compressed_message_without_room_is_dropped_unopened() {
+        // A valid frame header, for a message of 1000 bytes, and a compressed block that is not one.
+        let corrupt = [
+            0xa0, 0xe8, 0x03, 0x00, 0x00, 0x25, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        ];
+        let accept = Accept::server(None);
+        assert!(compression::check(&accept, &corrupt, MAX_FRAME).is_ok());
+        assert!(compression::inflate(&accept, &corrupt, MAX_FRAME).is_err());
+
+        // The second message crosses the queue's limit, so the corrupt one has no room.
+        let len = QUEUE.bytes / 4 * 3;
+        let payload = compressed(len);
+        let full = datagram_of(
+            1,
+            &[
+                (ZSTD_MESSAGE_FRAME, &payload),
+                (ZSTD_MESSAGE_FRAME, &payload),
+                (ZSTD_MESSAGE_FRAME, &corrupt),
+            ],
+        );
+        // Whether the datagram arrives after its REQUEST or is held for it.
+        for held in [false, true] {
+            let fake = Fake::new(&[], 1200);
+            let demux = server(&fake);
+            if held {
+                fake.arrive(&full);
+                settle().await;
+            }
+            let flow = demux.open_server_flow(1, BIDI, &accept).unwrap();
+            if !held {
+                fake.arrive(&full);
+                settle().await;
+            }
+            let arrivals = Arc::clone(&flow.expected.arrivals);
+            let (mut requests, _flow) = requests_of(flow);
+            let sizes: Vec<_> = drain(&mut requests).iter().map(Vec::len).collect();
+            assert_eq!(sizes, [len, len], "held: {held}");
+            assert_eq!(arrivals.received(), 1);
+
+            // Where there is room, it is decompressed, and drops the datagram whole.
+            fake.arrive(&datagram_of(
+                1,
+                &[(MESSAGE_FRAME, b"x"), (ZSTD_MESSAGE_FRAME, &corrupt)],
+            ));
+            settle().await;
+            assert_eq!(drain(&mut requests), Vec::<Vec<u8>>::new());
+            assert_eq!(arrivals.received(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn decompressing_a_datagram_does_not_hold_up_the_connections_other_calls() {
+        use crate::compression::{Compression, CompressionConfig};
+
+        let fake = Fake::new(&[], 1200);
+        let demux = server(&fake);
+        let config = CompressionConfig::new(&Compression::new()).unwrap();
+        let accept = Accept::All(Arc::clone(&config), MessageCount::new());
+        let flow = demux.open_server_flow(1, BIDI, &accept).unwrap();
+        let (mut requests, _flow) = requests_of(flow);
+        let slot = Arc::clone(&demux.shared.state.lock_unpoisoned().flows[&1]);
+        let datagram = datagram_of(1, &[(ZSTD_MESSAGE_FRAME, &compressed(1000))]).freeze();
+
+        std::thread::scope(|scope| {
+            let stalled = config.plain_dict().stall_decompression();
+            let shared = &demux.shared;
+            scope.spawn(move || shared.dispatch(datagram));
+            // The reader has the slot, besides the demultiplexer and this test, only while it
+            // delivers the datagram, which it cannot finish. The lock is free then.
+            let give_up = std::time::Instant::now() + Duration::from_secs(10);
+            while !shared
+                .state
+                .try_lock()
+                .is_ok_and(|_state| Arc::strong_count(&slot) == 3)
+            {
+                assert!(
+                    std::time::Instant::now() < give_up,
+                    "the lock is held while a datagram is decompressed"
+                );
+                std::thread::yield_now();
+            }
+            drop(stalled);
+        });
+        assert_eq!(drain(&mut requests), [vec![7; 1000]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_without_room_still_drops_its_datagram_when_malformed() {
+        let fake = Fake::new(&[], 1200);
+        let demux = server(&fake);
+        let flow = demux
+            .open_server_flow(1, BIDI, &Accept::server(None))
+            .unwrap();
+        let (mut requests, _flow) = requests_of(flow);
+        let full = compressed(QUEUE.bytes);
+        for malformed in [&b""[..], &[0xff; 9]] {
+            fake.arrive(&datagram_of(
+                1,
+                &[
+                    (ZSTD_MESSAGE_FRAME, &full),
+                    (ZSTD_MESSAGE_FRAME, malformed),
+                    (MESSAGE_FRAME, b"x"),
+                ],
+            ));
+            settle().await;
+            assert_eq!(drain(&mut requests), Vec::<Vec<u8>>::new());
+        }
     }
 
     #[tokio::test]

@@ -233,6 +233,7 @@ A unary call is therefore `REQUEST MESSAGE FIN` from the client and `[ANSWER] [H
 - Every response stream ends with exactly one STATUS. `OK` means success; a non-OK status becomes the call's error. EOF before STATUS is an `Internal` protocol error, as is a known frame after STATUS. A client may report the call's outcome as soon as STATUS arrives; if a known frame then follows, it aborts the stream instead of changing the reported outcome.
 - Unary and client-streaming responses are `[ANSWER] [HEADERS] MESSAGE STATUS(OK)` on success or `[ANSWER] [HEADERS] STATUS(non-OK)` on failure.
 - Failures before dispatch (a malformed REQUEST, an unknown method, overload) are a lone STATUS for every kind.
+- An ANSWER, HEADERS or STATUS payload that does not decode, or whose [metadata](#metadata) breaks the limits or key rules, is an `Internal` protocol error, as every other protocol error on a response stream is: the client reports the call as `Internal`, whatever code a STATUS it could not accept carried.
 
 ### Termination
 
@@ -458,7 +459,7 @@ A message under 256 bytes in a single-segment frame (what libzstd writes for sma
 
 - A receiver checks Frame_Content_Size against the max frame size before decompressing, then decompresses with the dictionary named by Dictionary_ID into a buffer of exactly that size.
 - A server accepts any dictionary it holds, and ID 0 if it decodes messages without a dictionary. A client accepts the dictionaries it listed in the call's `accept_dictionaries`, including 0.
-- It rejects a payload that is not one frame as described above, names a dictionary it does not accept, fails to decompress, or decompresses to a size other than Frame_Content_Size. On a request stream that is `InvalidArgument`, and on a response stream `Internal`; a content size above the max frame size is `ResourceExhausted` on either. A datagram holding such a payload is dropped whole.
+- It rejects a payload that is not one frame as described above, names a dictionary it does not accept, fails to decompress, or decompresses to a size other than Frame_Content_Size. On a request stream that is `InvalidArgument`, and on a response stream `Internal`; a content size above the max frame size is `ResourceExhausted` on either. A datagram holding such a payload is dropped whole, unless the receiver has no room for the message and leaves it compressed (see [Datagram Payload](#datagram-payload)).
 - Decompressed sizes count toward the same limits as MESSAGE payloads: per-call message counts, unary and cumulative body limits, stream read-ahead and datagram queues. Compression therefore never lets more message bytes past a limit than MESSAGE frames would.
 
 ### Stream Compression
@@ -639,7 +640,7 @@ Key rules:
 - Empty keys are invalid.
 - The `trevrpc-` prefix is reserved for protocol use.
 
-Metadata is validated by senders, by servers before route lookup, and by clients on receipt. Servers validate request metadata after merging in the [connection metadata](#connection-metadata), so the limits apply to the merged map.
+Metadata is validated by senders, by servers before route lookup, and by clients on receipt, which report invalid metadata as `Internal` (see [Response Stream](#response-stream)). Servers validate request metadata after merging in the [connection metadata](#connection-metadata), so the limits apply to the merged map.
 
 Metadata map ordering is not semantically meaningful. Implementations must not depend on map entry order.
 

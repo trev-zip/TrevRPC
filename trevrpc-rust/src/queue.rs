@@ -61,7 +61,13 @@ struct State<T> {
 
 impl<T> State<T> {
     fn has_room(&self, limits: Limits) -> bool {
-        self.queue.len() < limits.values && self.queued_bytes < limits.bytes
+        self.has_room_after(limits, 0, 0)
+    }
+
+    /// Whether there would be room for a value behind `values` more, which weigh `bytes`.
+    fn has_room_after(&self, limits: Limits, values: usize, bytes: usize) -> bool {
+        self.queue.len().saturating_add(values) < limits.values
+            && self.queued_bytes.saturating_add(bytes) < limits.bytes
     }
 
     fn push(&mut self, value: T, size: usize) -> Option<Waker> {
@@ -118,6 +124,13 @@ impl<T> Sender<T> {
             waker.wake();
         }
         Ok(())
+    }
+
+    /// Whether [`Sender::try_send`] would now queue a value behind `values` more that weigh
+    /// `bytes` together, so that a producer can tell before it goes to the trouble of making one.
+    pub fn would_take(&self, values: usize, bytes: usize) -> bool {
+        let state = self.shared.state.lock_unpoisoned();
+        state.receiver_open && state.has_room_after(self.shared.limits, values, bytes)
     }
 
     /// Queues `value`, which weighs `size` bytes, once there is room.

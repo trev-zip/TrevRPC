@@ -45,6 +45,9 @@ const MIN_TICK: Duration = Duration::from_millis(10);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A STREAM frame is only started with this much room left in the record.
 const MIN_STREAM_FRAME: usize = 32;
+/// The most room the control frames of one stream take: `MAX_STREAM_DATA`, `STOP_SENDING` and
+/// `RESET_STREAM`, which has one field more than fits in [`MAX_CONTROL_FRAME`].
+const MAX_STREAM_CONTROL: usize = 4 * MAX_CONTROL_FRAME;
 
 /// How a session behaves.
 #[derive(Clone, Debug)]
@@ -222,11 +225,17 @@ pub(super) struct State {
     /// The bidirectional streams the peer opened, and the limit advertised to it.
     incoming: u64,
     incoming_max: u64,
+    /// The peer's streams that have ended since `incoming_max` was last raised.
+    incoming_ended: u64,
     send_max_streams: bool,
     accept: VecDeque<u64>,
 
     flow: Flow,
-    control: VecDeque<Bytes>,
+    /// The transport parameters are still to be sent, before anything else.
+    send_parameters: bool,
+    /// The streams that owe the peer control frames, each at most once. Together with the stream
+    /// limit this bounds what a peer that does not read makes the session queue.
+    control: VecDeque<u64>,
     pub(super) queue: SendQueue,
     ping_sent: u64,
     ping_received: Option<u64>,
@@ -365,7 +374,7 @@ impl State {
             recv_window: local.initial_max_data,
             ..Flow::default()
         };
-        let mut state = Self {
+        Self {
             role,
             incoming_max: local.initial_max_streams_bidi,
             local,
@@ -384,27 +393,25 @@ impl State {
             mode: Mode::Open,
             close_frame: Bytes::new(),
             reader_done: false,
-            wake_writer: false,
+            wake_writer: true,
             wake_events: false,
             wakers: Vec::new(),
             streams: StreamMap::default(),
             opened: 0,
             open_max: 0,
             incoming: 0,
+            incoming_ended: 0,
             send_max_streams: false,
             accept: VecDeque::new(),
             flow,
+            send_parameters: true,
             control: VecDeque::new(),
             queue: SendQueue::default(),
             ping_sent: 0,
             ping_received: None,
             send_ping: false,
             send_ping_reply: false,
-        };
-        // The transport parameters must be the first frame on the wire.
-        let parameters = state.local.clone();
-        state.queue_control(|buf| parameters.encode(buf));
-        state
+        }
     }
 
     fn close_with(&mut self, error: Error, close_frame: Option<Bytes>, mode: Mode) {
@@ -424,10 +431,15 @@ impl State {
         self.wake_events = true;
     }
 
-    pub(super) fn queue_control(&mut self, encode: impl FnOnce(&mut BytesMut)) {
-        let mut buf = BytesMut::new();
-        encode(&mut buf);
-        self.control.push_back(buf.freeze());
+    /// Queues stream `id` for the writer to send the control frames that its state says it owes.
+    pub(super) fn queue_control(&mut self, id: u64) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if !stream.control_queued {
+            stream.control_queued = true;
+            self.control.push_back(id);
+        }
         self.wake_writer = true;
     }
 
@@ -455,7 +467,8 @@ impl State {
 
     /// Creates stream `id` with the windows its initiator calls for.
     fn new_stream(&mut self, id: u64) {
-        let (send_max, recv_window) = if self.is_local(id) {
+        let local = self.is_local(id);
+        let (send_max, recv_window) = if local {
             (
                 self.peer.initial_max_stream_data_bidi_remote,
                 self.local.initial_max_stream_data_bidi_local,
@@ -467,7 +480,7 @@ impl State {
             )
         };
         self.streams
-            .insert(id, StreamState::new(send_max, recv_window));
+            .insert(id, StreamState::new(send_max, recv_window, local));
     }
 
     /// Opens a bidirectional stream if the peer's limit allows it.
@@ -478,6 +491,17 @@ impl State {
         let id = self.opened.wrapping_shl(2) | self.role.bit();
         self.opened = self.opened.saturating_add(1);
         self.new_stream(id);
+        Some(id)
+    }
+
+    /// Takes the next stream the peer opened.
+    fn accept(&mut self) -> Option<u64> {
+        let id = self.accept.pop_front()?;
+        if let Some(stream) = self.streams.get_mut(&id) {
+            stream.accepted = true;
+        }
+        // The peer may have ended the stream before it was accepted.
+        self.check_complete(id);
         Some(id)
     }
 
@@ -534,11 +558,21 @@ impl State {
 
     /// Grants the peer a new stream, once stream `id` has ended in both directions if it opened
     /// it, and forgets the stream once its halves are gone too.
+    ///
+    /// The stream counts against the peer's limit until the application has accepted it and its
+    /// `RESET_STREAM` or FIN has been written to the transport (see
+    /// [`State::grant_ended_streams`]). So a peer that opens and resets streams cannot make the
+    /// session hold more of them than the limit, whether it reads or not.
     pub(super) fn check_complete(&mut self, id: u64) {
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
-        if stream.completed || !stream.send_done() || !stream.recv_done() {
+        if stream.completed
+            || !stream.accepted
+            || !stream.send_done()
+            || stream.send_reset
+            || !stream.recv_done()
+        {
             return;
         }
         stream.completed = true;
@@ -546,9 +580,18 @@ impl State {
             self.streams.remove(&id);
         }
         if !self.is_local(id) {
-            self.incoming_max = self.incoming_max.saturating_add(1);
-            self.send_max_streams = true;
+            self.incoming_ended = self.incoming_ended.saturating_add(1);
             self.wake_writer = true;
+        }
+    }
+
+    /// Raises the peer's stream limit by the streams that have ended. The writer builds a record
+    /// only once it has written the one before, so the frames that ended them are written by then.
+    const fn grant_ended_streams(&mut self) {
+        let ended = std::mem::replace(&mut self.incoming_ended, 0);
+        if ended > 0 {
+            self.incoming_max = self.incoming_max.saturating_add(ended);
+            self.send_max_streams = true;
         }
     }
 
@@ -805,12 +848,7 @@ impl State {
         } else if !data.is_empty() {
             // A part of a record keeps all of it alive, so data is only kept without copying
             // from a record the pin budget accounts for; see `PinBudget`.
-            let data = if zero_copy {
-                data
-            } else {
-                Bytes::copy_from_slice(&data)
-            };
-            stream.recv.push_back(data);
+            stream.push_recv(data, zero_copy);
         }
         stream.wake_recv(&mut self.wakers);
         if discard {
@@ -871,7 +909,7 @@ impl State {
         }
         let unread = final_size.saturating_sub(stream.read);
         stream.read = final_size;
-        stream.recv.clear();
+        stream.clear_recv();
         stream.wake_recv(&mut self.wakers);
         self.connection_consumed(unread);
         self.check_complete(id);
@@ -910,12 +948,13 @@ impl State {
             Mode::Open | Mode::Close => {}
         }
         let limit = self.record_limit().saturating_add(HEADROOM);
-        while let Some(control) = self.control.front() {
-            if buf.len().saturating_add(control.len()) > limit {
-                return (true, Mode::Open);
-            }
-            buf.extend_from_slice(control);
-            self.control.pop_front();
+        // The transport parameters must be the first frame on the wire.
+        if std::mem::take(&mut self.send_parameters) {
+            self.local.encode(buf);
+        }
+        self.grant_ended_streams();
+        if !self.append_stream_control(buf, limit) {
+            return (true, Mode::Open);
         }
         self.append_flow_control(buf, limit);
         let full = self.append_stream_data(buf, limit);
@@ -928,6 +967,43 @@ impl State {
         }
         buf.extend_from_slice(&self.close_frame);
         (false, Mode::Close)
+    }
+
+    /// Appends the control frames that streams owe. It reports whether all of them fit.
+    fn append_stream_control(&mut self, buf: &mut BytesMut, limit: usize) -> bool {
+        while let Some(&id) = self.control.front() {
+            if buf.len().saturating_add(MAX_STREAM_CONTROL) > limit {
+                return false;
+            }
+            self.control.pop_front();
+            // A stream that has ended meanwhile owes nothing.
+            let Some(stream) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            stream.control_queued = false;
+            // The peer needs neither once it has ended the stream, nor credit once it is told to
+            // stop.
+            let receiving = stream.final_size.is_none();
+            if std::mem::take(&mut stream.send_max_stream_data)
+                && receiving
+                && stream.read_stopped.is_none()
+            {
+                frame::put_max_stream_data(buf, id, stream.recv_max);
+            }
+            if std::mem::take(&mut stream.send_stop_sending)
+                && receiving
+                && let Some(code) = stream.read_stopped
+            {
+                frame::put_stop_sending(buf, id, code);
+            }
+            if std::mem::take(&mut stream.send_reset)
+                && let Some(code) = stream.reset_sent
+            {
+                frame::put_reset_stream(buf, id, code, stream.sent);
+                self.check_complete(id);
+            }
+        }
+        true
     }
 
     fn append_flow_control(&mut self, buf: &mut BytesMut, limit: usize) {
@@ -997,7 +1073,7 @@ impl State {
         let Some(stream) = self.streams.get_mut(&id) else {
             return Sent::Dequeued;
         };
-        if stream.reset_sent.is_some() {
+        if stream.send_done() {
             stream.queued = false;
             return Sent::Dequeued;
         }
@@ -1389,7 +1465,7 @@ impl Session {
         let id = self
             .shared()
             .wait_for(|state| {
-                if let Some(id) = state.accept.pop_front() {
+                if let Some(id) = state.accept() {
                     return Some(Ok(id));
                 }
                 state.close.clone().map(Err)
@@ -1454,5 +1530,260 @@ mod pin_budget_tests {
         drop(first);
         let (_, fourth) = budget.pin(Bytes::from(vec![0; size]));
         assert!(fourth, "room again once a record is released");
+    }
+}
+
+/// Tests that drive a session's state by hand, so that what the writer has written, and what the
+/// application has accepted and read, is decided by the test.
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    const LIMIT: u64 = 4;
+    const WINDOW: u64 = 64 * 1024;
+
+    /// A server that has received the parameters of its client, and sent its own.
+    fn server() -> State {
+        let mut state = State::new(
+            Role::Server,
+            &Config {
+                parameters: Parameters {
+                    initial_max_data: 4 * WINDOW,
+                    initial_max_stream_data_bidi_remote: WINDOW,
+                    initial_max_streams_bidi: LIMIT,
+                    max_record_size: 64 * 1024,
+                    ..Parameters::default()
+                },
+                ..Config::default()
+            },
+        );
+        let mut parameters = BytesMut::new();
+        Parameters {
+            initial_max_data: 1 << 20,
+            initial_max_stream_data_bidi_local: 100,
+            max_record_size: 64 * 1024,
+            ..Parameters::default()
+        }
+        .encode(&mut parameters);
+        receive(&mut state, parameters).expect("parameters");
+        assert!(matches!(
+            write(&mut state)[..],
+            [Frame::TransportParameters(_)]
+        ));
+        state
+    }
+
+    fn receive(state: &mut State, frames: BytesMut) -> Result<(), TransportError> {
+        state.handle_record(frames.freeze(), true)
+    }
+
+    fn stream_frame(id: u64, offset: u64, data: &[u8]) -> BytesMut {
+        let mut buf = BytesMut::new();
+        frame::put_stream_header(&mut buf, id, offset, data.len(), false);
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    /// The frames of the next record, once the ones before it are written.
+    fn write(state: &mut State) -> Vec<Frame> {
+        let mut record = BytesMut::new();
+        state.build_record(&mut record);
+        let mut parser = Parser::new(record.freeze());
+        let mut frames = Vec::new();
+        while parser.has_more() {
+            frames.push(parser.next_frame().expect("a valid frame").1);
+        }
+        frames
+    }
+
+    /// The peer opens stream `num` and ends both its directions at once.
+    fn open_and_reset(state: &mut State, num: u64) -> Result<(), TransportError> {
+        let mut frames = BytesMut::new();
+        frame::put_stop_sending(&mut frames, num << 2, 1);
+        frame::put_reset_stream(&mut frames, num << 2, 1, 0);
+        receive(state, frames)
+    }
+
+    /// The application accepts the next stream and drops it.
+    fn accept_and_drop(state: &mut State) {
+        let id = state.accept().expect("a stream to accept");
+        state.release(id);
+        state.release(id);
+    }
+
+    #[test]
+    fn streams_ended_by_a_reset_count_until_it_is_written() {
+        let mut state = server();
+        for round in 0..3 {
+            for num in round * LIMIT..(round + 1) * LIMIT {
+                open_and_reset(&mut state, num).expect("within the limit");
+                accept_and_drop(&mut state);
+            }
+            // The transport takes the resets, which the peer has not read, in this record.
+            let resets = write(&mut state);
+            assert_eq!(resets.len(), 4);
+            assert!(
+                resets
+                    .iter()
+                    .all(|frame| matches!(frame, Frame::ResetStream { .. })),
+                "{resets:?}"
+            );
+            assert!(state.streams.is_empty(), "the streams are forgotten");
+            // Until it has, the limit stays.
+            assert_eq!(state.incoming_max, (round + 1) * LIMIT);
+            assert_eq!(
+                write(&mut state),
+                [Frame::MaxStreams {
+                    bidi: true,
+                    max: (round + 2) * LIMIT
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_peer_that_does_not_read_cannot_open_streams_past_its_limit() {
+        let mut state = server();
+        for num in 0..LIMIT {
+            open_and_reset(&mut state, num).expect("within the limit");
+            accept_and_drop(&mut state);
+        }
+        // Nothing is written, so nothing more may be opened or queued.
+        assert_eq!(state.control.len(), 4);
+        let error = open_and_reset(&mut state, LIMIT).expect_err("past the limit");
+        assert_eq!(error.code, TransportErrorCode::STREAM_LIMIT_ERROR);
+    }
+
+    #[test]
+    fn streams_count_until_the_application_accepts_them() {
+        let mut state = server();
+        for num in 0..LIMIT {
+            open_and_reset(&mut state, num).expect("within the limit");
+        }
+        assert_eq!(write(&mut state).len(), 4, "the resets");
+        assert_eq!(write(&mut state), [], "no stream was accepted");
+        assert_eq!(state.streams.len(), 4);
+        accept_and_drop(&mut state);
+        assert_eq!(
+            write(&mut state),
+            [Frame::MaxStreams {
+                bidi: true,
+                max: LIMIT + 1
+            }]
+        );
+        assert_eq!(state.streams.len(), 3);
+    }
+
+    #[test]
+    fn a_stream_owes_each_control_frame_once() {
+        let mut state = server();
+        receive(&mut state, stream_frame(0, 0, b"hi")).expect("data");
+        let id = state.accept().expect("a stream");
+        // The application reads on while nothing is written: the credit is sent once, as it is
+        // by then.
+        for round in 1..=8 {
+            let half = usize::try_from(WINDOW / 2).expect("small");
+            let offset = 2 + (round - 1) * WINDOW / 2;
+            receive(&mut state, stream_frame(0, offset, &vec![0; half])).expect("data");
+            state.consumed(id, WINDOW / 2);
+        }
+        state.stop_recv(id, 7);
+        state.reset_send(id, 8);
+        assert_eq!(state.control.len(), 1);
+        let frames: Vec<_> = write(&mut state)
+            .into_iter()
+            .filter(|frame| !matches!(frame, Frame::MaxData(_)))
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                Frame::StopSending { id: 0, code: 7 },
+                Frame::ResetStream {
+                    id: 0,
+                    code: 8,
+                    final_size: 0
+                }
+            ]
+        );
+        assert_eq!(write(&mut state), []);
+    }
+
+    #[test]
+    fn new_credit_does_not_repeat_a_fin() {
+        let mut state = server();
+        receive(&mut state, stream_frame(0, 0, b"hi")).expect("data");
+        let id = state.accept().expect("a stream");
+        let stream = state.streams.get_mut(&id).expect("the stream");
+        stream.send.push_back(Bytes::from_static(b"response"));
+        stream.send_buffered = 8;
+        stream.fin_requested = true;
+        state.mark_ready(id);
+        assert_eq!(
+            write(&mut state),
+            [Frame::Stream {
+                id: 0,
+                offset: 0,
+                data: Bytes::from_static(b"response"),
+                fin: true
+            }]
+        );
+        for max in [200, 201] {
+            let mut credit = BytesMut::new();
+            frame::put_max_stream_data(&mut credit, id, max);
+            receive(&mut state, credit).expect("credit");
+            assert_eq!(write(&mut state), [], "after MAX_STREAM_DATA {max}");
+        }
+    }
+
+    /// Reads everything that is unread on stream `id`, `max` bytes at a time.
+    fn read_all(state: &mut State, id: u64, max: usize) -> Vec<u8> {
+        let stream = state.streams.get_mut(&id).expect("the stream");
+        std::iter::from_fn(|| stream.pop_recv(max))
+            .flat_map(|chunk| {
+                assert!(chunk.len() <= max);
+                chunk
+            })
+            .collect()
+    }
+
+    #[test]
+    fn data_in_tiny_frames_is_joined() {
+        let mut state = server();
+        let data: Vec<u8> = (0..WINDOW).map(|i| i.to_le_bytes()[0]).collect();
+        for max in [usize::MAX, 1000] {
+            let id = state.incoming << 2;
+            let budget = Arc::new(PinBudget::new(0));
+            for (offset, byte) in (0..).zip(&data) {
+                let (record, zero_copy) =
+                    budget.pin(stream_frame(id, offset, std::slice::from_ref(byte)).freeze());
+                state.handle_record(record, zero_copy).expect("data");
+            }
+            let stream = state.streams.get(&id).expect("the stream");
+            assert!(
+                stream.recv_chunks() <= 6,
+                "{} chunks hold 64 KiB",
+                stream.recv_chunks()
+            );
+            // Joined data was copied, so only the first record is still held.
+            assert!(budget.pinned.load(Ordering::Acquire) < 16);
+            assert_eq!(read_all(&mut state, id, max), data);
+            assert_eq!(budget.pinned.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn larger_data_keeps_its_record_and_the_order() {
+        let mut state = server();
+        let mut sent = Vec::new();
+        for (index, len) in [5, 7, 3000, 1, 2, 4000, 9].into_iter().enumerate() {
+            let data = vec![u8::try_from(index).expect("small"); len];
+            let record = stream_frame(0, len_u64(sent.len()), &data).freeze();
+            state.handle_record(record.clone(), true).expect("data");
+            sent.extend_from_slice(&data);
+            if len > 1000 {
+                assert!(!record.is_unique(), "{len} bytes are not copied");
+            }
+        }
+        assert_eq!(read_all(&mut state, 0, usize::MAX), sent);
     }
 }
