@@ -4,7 +4,7 @@
   callPackage,
   trevrpc-erlang-interop,
   trevrpc-go-interop,
-  trevrpc-js,
+  trevrpc-js-interop,
   trevrpc-py-interop,
   trevrpc-rust,
   trevrpc-swift,
@@ -13,7 +13,7 @@ callPackage ./runner.nix {
   name = "trevrpc-interop";
   script = "interop/run.py";
   # trevrpc-interop-browser drives the browsers.
-  runtimeInputs = [ trevrpc-js ];
+  runtimeInputs = [ trevrpc-js-interop ];
   # Every server and native client, and on Linux the browsers playwright-driver ships. Safari needs
   # its CA trusted through sudo, so it runs only when asked for. Every client runs every scenario,
   # so a skip fails the run.

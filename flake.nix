@@ -533,6 +533,11 @@
                 trevrpcProto
                 ;
             };
+            # The browser interop and load benchmark executable, a package of its own so that
+            # trevrpc-js does not depend on the version of nixpkgs' Playwright.
+            trevrpc-js-interop = pkgs.callPackage ./trevrpc-js/interop-browser {
+              inherit (self.packages.${system}) trevrpc-js;
+            };
             trevrpc-js-qmux = pkgs.callPackage ./trevrpc-js/qmux {
               inherit qmuxGolden;
             };
@@ -605,7 +610,7 @@
               inherit (self.packages.${system})
                 trevrpc-erlang-interop
                 trevrpc-go-interop
-                trevrpc-js
+                trevrpc-js-interop
                 trevrpc-py-interop
                 trevrpc-rust
                 trevrpc-swift
@@ -621,7 +626,7 @@
                 trevrpc-bench-baseline-rust
                 trevrpc-bench-baseline-swift
                 trevrpc-go-interop
-                trevrpc-js
+                trevrpc-js-interop
                 trevrpc-py-interop
                 trevrpc-rust
                 trevrpc-swift

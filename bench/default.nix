@@ -10,7 +10,7 @@
   trevrpc-bench-baseline-rust,
   trevrpc-bench-baseline-swift,
   trevrpc-go-interop,
-  trevrpc-js,
+  trevrpc-js-interop,
   trevrpc-py-interop,
   trevrpc-rust,
   trevrpc-swift,
@@ -23,7 +23,7 @@ callPackage ../interop/runner.nix {
   # loopback link.
   # trevrpc-interop-browser drives the browsers' lanes.
   runtimeInputs = [
-    trevrpc-js
+    trevrpc-js-interop
     zstd
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux [

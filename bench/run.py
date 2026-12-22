@@ -176,7 +176,7 @@ EMULATOR_TIMEOUT = 900
 EMULATOR_SHUTDOWN_TIMEOUT = 90
 # Where an Android emulator reaches its host's loopback, and so the servers.
 EMULATOR_HOST = "10.0.2.2"
-# The command that runs a browser's lanes, from the trevrpc-js package.
+# The command that runs a browser's lanes, from the trevrpc-js-interop package.
 BROWSER_COMMAND = ["trevrpc-interop-browser"]
 BROWSERS = ("chromium", "firefox")
 PAYLOADS = ("repeat", "records", "structured")

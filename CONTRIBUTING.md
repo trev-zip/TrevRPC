@@ -215,6 +215,7 @@ nix build .#trevrpc-rust
 nix build .#trevrpc-js
 nix build .#trevrpc-js-effect
 nix build .#trevrpc-js-protovalidate
+nix build .#trevrpc-js-interop
 nix build .#trevrpc-kotlin
 nix build .#trevrpc-erlang
 nix build .#trevrpc-erlang-interop

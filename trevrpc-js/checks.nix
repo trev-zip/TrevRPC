@@ -1,14 +1,38 @@
 # The npm packages' checks, which the flake names trevrpc-js-<name>. The packages run the tests.
 {
   callPackage,
+  lib,
   oxfmt,
   oxlint,
+  pkgs,
+  playwright-driver,
+  runCommand,
   stdenv,
   typescript,
   self,
 }:
 let
   packages = self.packages.${stdenv.hostPlatform.system};
+
+  # A package's derivation as a consumer gets it whose nixpkgs has another Playwright, or null if it
+  # doesn't evaluate. Its own files take what they need from callPackage, so that has to give them
+  # the other one too.
+  withOtherPlaywright =
+    package:
+    let
+      others = {
+        playwright-driver = playwright-driver // {
+          version = "0.0.0";
+        };
+      };
+      overridden = package.override (
+        builtins.intersectAttrs (lib.functionArgs package.override) (
+          others // { callPackage = lib.callPackageWith (pkgs // others); }
+        )
+      );
+      derivation = builtins.tryEval overridden.drvPath;
+    in
+    if derivation.success then derivation.value else null;
 in
 {
   # oxlint's type-aware rules and tsc read the interop clients the build generates. The source has
@@ -100,6 +124,31 @@ in
       npm run lint
     '';
   };
+
+  # That no package a consumer uses depends on the Playwright of nixpkgs, which differs from the npm
+  # one that the interop CLI pins whenever a consumer's nixpkgs is older or newer than ours (#1294).
+  # Each is checked on its own, as the override doesn't reach the packages it is given. The interop
+  # package, which has to reject the other version, shows that the override reaches a package.
+  playwright-version = runCommand "trevrpc-js-playwright-version" { } (
+    assert lib.assertMsg (
+      withOtherPlaywright packages.trevrpc-js-interop == null
+    ) "trevrpc-js-interop evaluates with another version of playwright-driver than it pins";
+    assert lib.all
+      (
+        name:
+        lib.assertMsg (
+          withOtherPlaywright packages.${name} == packages.${name}.drvPath
+        ) "${name} depends on playwright-driver, which another nixpkgs has another version of"
+      )
+      [
+        "trevrpc-js"
+        "trevrpc-js-effect"
+        "trevrpc-js-protovalidate"
+        "trevrpc-js-qmux"
+        "trevrpc-js-zstd"
+      ];
+    "touch $out"
+  );
 
   # The npm tarballs as the release job packs them, from the sources and not the builds.
   release = callPackage ./release-check.nix {

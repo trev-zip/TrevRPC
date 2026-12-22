@@ -674,8 +674,8 @@ tethered traffic apart from the phone's own, so note the plan.
 ## Browsers
 
 `--browser chromium` (or `firefox`) runs a browser's lanes through
-`trevrpc-interop-browser bench` from `trevrpc-js`, which opens a page in the
-browser with Playwright, runs one cell there, and prints the [client](#client)
+`trevrpc-interop-browser bench` from `trevrpc-js-interop`, which opens a page in
+the browser with Playwright, runs one cell there, and prints the [client](#client)
 result line. Its lanes, as the `transport` column names them:
 
 | Lane             | Client                         | Server                                          | Scenarios                                     |

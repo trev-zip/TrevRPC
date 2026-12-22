@@ -1,15 +1,10 @@
 {
   lib,
-  stdenv,
   callPackage,
   buildNpmPackage,
   importNpmLock,
   nodejs_26,
-  makeWrapper,
   protobuf,
-  gnugrep,
-  libeatmydata,
-  playwright-driver,
   wireGolden,
   zstdGolden,
   fieldsGolden,
@@ -55,22 +50,10 @@ let
         ln -s ${module} "${directory}/${name}"
       '') workspaceModules
     );
-  playwrightManifestVersion = jsPackage.devDependencies.playwright;
-  playwrightVersion = packageLock.packages."node_modules/playwright".version;
-  playwrightCoreVersion = packageLock.packages."node_modules/playwright-core".version;
-  expectedPlaywrightVersion = playwright-driver.version;
   # protoc-gen-trevrpc-js, which this package provides like the Go, Rust and Kotlin packages provide
   # their plugins. It is an npm package of its own, and flake-release publishes one package.json per
   # flake attribute, so the release publishes it from `.#trevrpc-js.protocGen`.
   protocGen = callPackage ./protoc-gen-trevrpc-js { inherit interopProto trevrpcProto; };
-  # On Linux the interop CLI runs the Playwright browsers with libeatmydata preloaded, so their
-  # throwaway profiles never wait on fsync (#625; see browserEnvironment in
-  # interop-browser/driver.js). --set-default lets an empty TREVRPC_BROWSER_PRELOAD turn it off.
-  browserWrapperFlags = lib.optionals stdenv.hostPlatform.isLinux [
-    "--set-default"
-    "TREVRPC_BROWSER_PRELOAD"
-    "${libeatmydata}/lib/libeatmydata.so"
-  ];
 
   # The interop descriptors are generated from the shared interop protos, which import the TrevRPC
   # schema options, and the wire and compression tests read the shared golden vectors; all of them
@@ -95,6 +78,7 @@ let
           ./qmux
           ./zstd
           ./protoc-gen-trevrpc-js/default.nix
+          ./interop-browser/default.nix
           ./checks.nix
           ./release-check.nix
           ./adapter.nix
@@ -108,21 +92,18 @@ let
     ];
   };
 in
-assert lib.assertMsg (playwrightManifestVersion == expectedPlaywrightVersion) ''
-  trevrpc-js playwright manifest ${playwrightManifestVersion} must exactly match
-  nixpkgs playwright-driver ${expectedPlaywrightVersion}
-'';
-assert lib.assertMsg (playwrightVersion == expectedPlaywrightVersion) ''
-  trevrpc-js locked playwright ${playwrightVersion} must match
-  nixpkgs playwright-driver ${expectedPlaywrightVersion}
-'';
-assert lib.assertMsg (playwrightCoreVersion == expectedPlaywrightVersion) ''
-  trevrpc-js locked playwright-core ${playwrightCoreVersion} must match
-  nixpkgs playwright-driver ${expectedPlaywrightVersion}
-'';
 buildNpmPackage (final: {
   pname = "trevrpc-js";
   inherit (jsPackage) version;
+
+  # The interop output holds the browser interop CLI and the Playwright of the lock, which
+  # interop-browser/default.nix wraps with the browsers of nixpkgs. Only that package needs the two
+  # to match, so nothing here may depend on playwright-driver: a consumer whose nixpkgs has another
+  # version could then not use the library or the plugin either (#1294).
+  outputs = [
+    "out"
+    "interop"
+  ];
 
   # The release job publishes this source and not the build: flake-release evaluates
   # `.#trevrpc-js.src`, copies it and runs `npm publish` in its sourceRoot, so the published
@@ -150,10 +131,7 @@ buildNpmPackage (final: {
   npmBuildScript = "build:client";
   PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
 
-  nativeBuildInputs = [
-    makeWrapper
-    protobuf
-  ];
+  nativeBuildInputs = [ protobuf ];
 
   doCheck = true;
   checkPhase = ''
@@ -162,9 +140,9 @@ buildNpmPackage (final: {
     runHook postCheck
   '';
 
-  # The pruned install drops devDependencies; the interop CLI needs playwright at runtime, and the
-  # library its peer dependency @bufbuild/protobuf, which the installed package carries so that it
-  # loads on its own, as the Effect adapter's build and the checks below load it. The prune runs
+  # The pruned install drops devDependencies; the interop output needs playwright at runtime, and
+  # the library its peer dependency @bufbuild/protobuf, which the installed package carries so that
+  # it loads on its own, as the Effect adapter's build and the checks below load it. The prune runs
   # with the manifest and lock without the workspaces, and without the links to @trevrpc/qmux and
   # @trevrpc/zstd, which it would see as extraneous; the installed package gets its manifest back
   # and links them next to the peer dependency.
@@ -173,8 +151,9 @@ buildNpmPackage (final: {
     cp package.json "$TMPDIR/package.json.orig"
     cp ${builtins.toFile "package.json" (builtins.toJSON installedPackage)} package.json
     cp ${builtins.toFile "package-lock.json" (builtins.toJSON installedLock)} package-lock.json
-    mkdir -p "$TMPDIR/interop-node_modules" "$TMPDIR/peer-node_modules/@bufbuild"
-    cp -R node_modules/playwright node_modules/playwright-core "$TMPDIR/interop-node_modules/"
+    interopRoot="$interop/lib/trevrpc-interop-browser"
+    mkdir -p "$interopRoot/node_modules" "$TMPDIR/peer-node_modules/@bufbuild"
+    cp -R node_modules/playwright node_modules/playwright-core "$interopRoot/node_modules/"
     cp -R node_modules/@bufbuild/protobuf "$TMPDIR/peer-node_modules/@bufbuild/"
   '';
 
@@ -184,30 +163,22 @@ buildNpmPackage (final: {
     ${linkWorkspaces "$library/node_modules"}
     cp "$TMPDIR/package.json.orig" "$library/package.json"
 
-    interop="$out/lib/trevrpc-interop-browser"
-    mkdir -p "$interop/interop-browser" "$interop/build/interop"
+    mkdir -p "$interopRoot/interop-browser" "$interopRoot/build/interop"
     cp interop-browser/cli.js interop-browser/arguments.js interop-browser/interop-cli.js \
       interop-browser/driver.js interop-browser/names.js interop-browser/safari.js \
       interop-browser/bench-cli.js interop-browser/bench-lanes.js \
-      "$interop/interop-browser/"
-    cp build/interop/page.js build/interop/bench.js "$interop/build/interop/"
-    cp -R "$TMPDIR/interop-node_modules" "$interop/node_modules"
-    chmod -R u+w "$interop"
-    makeWrapper ${nodejs_26}/bin/node "$out/bin/trevrpc-interop-browser" \
-      --add-flags "$interop/interop-browser/cli.js" \
-      --set PLAYWRIGHT_BROWSERS_PATH "${playwright-driver.browsers}" \
-      ${lib.escapeShellArgs browserWrapperFlags}
+      "$interopRoot/interop-browser/"
+    cp build/interop/page.js build/interop/bench.js "$interopRoot/build/interop/"
 
+    mkdir -p "$out/bin"
     ln -s ${protocGen}/bin/protoc-gen-trevrpc-js "$out/bin/protoc-gen-trevrpc-js"
   '';
 
   doInstallCheck = true;
-  nativeInstallCheckInputs = [ gnugrep ];
   installCheckPhase = ''
     runHook preInstallCheck
     library="$out/lib/node_modules/@trevrpc/trevrpc-js"
 
-    test -x "$out/bin/trevrpc-interop-browser"
     test -x "$out/bin/protoc-gen-trevrpc-js"
     mkdir -p "$TMPDIR/generated"
     protoc --plugin=protoc-gen-trevrpc-js="$out/bin/protoc-gen-trevrpc-js" \
@@ -241,33 +212,6 @@ buildNpmPackage (final: {
       '
     )
 
-    # The load benchmark's subcommand validates its arguments before launching a browser.
-    status=0
-    "$out/bin/trevrpc-interop-browser" bench 2> bench.out || status=$?
-    test "$status" -eq 2
-    grep -q 'usage: trevrpc-interop-browser bench' bench.out
-
-    ${lib.optionalString stdenv.hostPlatform.isLinux ''
-      # The CLI must launch each browser, with libeatmydata preloaded, and report a clean failure
-      # when no server listens.
-      grep -q 'TREVRPC_BROWSER_PRELOAD.*libeatmydata\.so' "$out/bin/trevrpc-interop-browser"
-      export HOME="$TMPDIR/home"
-      mkdir -p "$HOME"
-      hash=0000000000000000000000000000000000000000000000000000000000000000
-      scenarios=$(${nodejs_26}/bin/node --input-type=module -e '
-        const { ScenarioNames } = await import(process.argv[1]);
-        console.log(ScenarioNames.length);
-      ' "$out/lib/trevrpc-interop-browser/interop-browser/names.js")
-      for browser in chromium firefox; do
-        status=0
-        "$out/bin/trevrpc-interop-browser" --browser "$browser" \
-          --url https://127.0.0.1:49999/trevrpc --cert-hash "$hash" > "$browser.out" || status=$?
-        test "$status" -eq 1
-        test "$(grep -c '^fail ' "$browser.out")" -eq "$scenarios"
-        ! grep -q '^ok ' "$browser.out"
-      done
-    ''}
-
     runHook postInstallCheck
   '';
 
@@ -277,7 +221,6 @@ buildNpmPackage (final: {
     mainProgram = "protoc-gen-trevrpc-js";
     description = "Browser WebTransport client and code generator for TrevRPC, on protobuf-es";
     license = lib.licenses.mit;
-    # The interop CLI needs the Playwright browsers from nixpkgs.
     platforms = [
       "x86_64-linux"
       "aarch64-linux"
