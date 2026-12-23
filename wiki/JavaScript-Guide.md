@@ -14,6 +14,7 @@ The TrevRPC runtimes share one version, and runtimes of the same version are com
 | [`@trevrpc/qmux`](https://www.npmjs.com/package/@trevrpc/qmux)                                   | `npm install @trevrpc/qmux`                                  | Standalone [QMux](TCP-Fallback.md) (draft-ietf-quic-qmux-02) over WebSocket, with the WebTransport API |
 | [`@trevrpc/zstd`](https://www.npmjs.com/package/@trevrpc/zstd)                                   | `npm install @trevrpc/zstd`                                  | Standalone libzstd as WebAssembly: dictionaries, one-shot frames and streams flushed per message       |
 | [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`      | Optional `protoc` plugin: [message codecs](#message-codecs), faster than protobuf-es                   |
+| [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`               | [Imports `.proto` files](#import-proto-files) in TypeScript and Vite without generated files           |
 | [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](#effect) clients whose calls are effects and streams                                          |
 | [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against [protovalidate](#request-validation) rules before sending                      |
 
@@ -77,6 +78,41 @@ const greeter = createClient(Greeter, channel, { codecs: GreeterCodecs });
 - Methods whose types have no codec use protobuf-es. So do clients without `codecs`, and codecs of another copy of the schema: a codec applies only to the schema its `_trevrpc.ts` imports, so regenerate both files together.
 - The generated code covers the messages of proto3, proto2 and editions files: explicit and implicit presence, `required` fields, closed enums, groups and other delimited messages, packed and expanded lists, defaults and fields that don't validate UTF-8, as protobuf-es handles them. Messages with a wrapper (`google.protobuf.StringValue` and the like) or `google.protobuf.Struct` field, which protobuf-es represents specially, and fields of message types not generated in the same run, such as the other well-known types, are encoded by protobuf-es.
 - `HelloRequestCodec.encode(message)` and `HelloRequestCodec.decode(bytes)` run a codec directly, like `toBinary` and `fromBinary`.
+
+### Import Proto Files
+
+With Vite, Rolldown or Rollup, and TypeScript 7.1 or later, `@trevrpc/proto-import` imports `.proto` files directly, so the project holds no generated files:
+
+```ts
+import { Greeter, GreeterCodecs, type HelloReply } from "../proto/greeter.proto";
+```
+
+```sh
+npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js
+```
+
+It runs `protoc-gen-es` and `protoc-gen-trevrpc-js` in memory, on what the `trevrpc` [code generator](https://trev.zip/llc/TrevRPC/src/branch/main/cli) or `protoc`, whichever is on `PATH`, compiles. A bundler plugin loads the imports as JavaScript:
+
+```ts
+// vite.config.ts
+import { protoImport } from "@trevrpc/proto-import";
+import { defineConfig } from "vite";
+
+export default defineConfig({ plugins: [protoImport({ roots: "proto" })] });
+```
+
+and a [content mapper](https://www.typescriptlang.org/docs/handbook/content-mappers/introduction.html) in `tsconfig.json` gives them their types:
+
+```jsonc
+"contentMappers": [{ "package": "@trevrpc/proto-import", "options": { "roots": "proto" } }]
+```
+
+- `roots` are the directories that hold protos, as with `protoc -I`. Give both parts the same ones.
+- `tsc` needs `--runExternalCode` to run content mappers. Editors run them in trusted workspaces.
+- A proto's errors show in the `.proto` file, and a change to one updates the protos that import it.
+- Only bundlers with the plugin can load the imports: Node.js can't, and `tsc` emits no JavaScript for them. Libraries, and projects without such a bundler, generate files instead.
+
+Its [README](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-js/proto-import/README.md) has the details.
 
 ## Messages
 

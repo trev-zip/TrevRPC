@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import { chmod, rm, utimes } from "node:fs/promises";
+import test from "node:test";
+
+import { findCompiler, offsetAt, ProtoCompiler, ProtoError } from "../src/compiler.js";
+import { compilers, createProject, protos } from "./project.js";
+
+const Greeter = "proto/app/v1/greeter.proto";
+const Common = "shared/common/v1/common.proto";
+
+async function open(t, { compiler = "protoc", files, roots = ["proto", "shared"] } = {}) {
+  const project = await createProject(t, files);
+  // Files written before the compile are cached; those just written may not have been.
+  const settle = async (...names) => {
+    const past = new Date(Date.now() - 10_000);
+    await Promise.all(names.map((name) => utimes(project.path(name), past, past)));
+  };
+  await settle(...Object.keys(protos));
+  const found = await findCompiler(compiler, project.directory);
+  let runs = 0;
+  const counted = { ...found, args: (...args) => (runs++, found.args(...args)) };
+  const compiler_ = new ProtoCompiler({
+    roots: roots.map(project.path),
+    compiler: counted,
+    target: "js",
+  });
+  return { project, settle, protos: compiler_, runs: () => runs };
+}
+
+async function protoErrors(promise) {
+  const error = await promise.then(
+    () => assert.fail("it compiled"),
+    (rejected) => rejected,
+  );
+  assert.ok(error instanceof ProtoError, String(error));
+  return error.errors;
+}
+
+test("offsetAt counts columns as protobuf's compiler does", () => {
+  assert.equal(offsetAt("ab\ncd", 1, 1), 4);
+  assert.equal(offsetAt("\t\tx", 0, 16), 2);
+  assert.equal(offsetAt("a\tx", 0, 8), 2);
+  assert.equal(offsetAt("é😀x", 0, 6), 3);
+  assert.equal(offsetAt("a\nb", 0, 9), 1);
+  assert.equal(offsetAt("a", 5, 0), 1);
+});
+
+test("a compiler that isn't there or isn't one is reported", async (t) => {
+  await assert.rejects(findCompiler("no-such-compiler", "."), /no-such-compiler was not found/);
+  await assert.rejects(findCompiler("node", "."), /neither trevrpc nor protoc/);
+  const project = await createProject(t, { "bin/protoc": "#!/bin/sh\necho libprotoc 99\n" });
+  await chmod(project.path("bin/protoc"), 0o755);
+  const { version } = await findCompiler("./bin/protoc", project.directory);
+  assert.equal(version, "libprotoc 99");
+});
+
+for (const compiler of compilers) {
+  test(`${compiler}: generates a proto and the protos it imports`, async (t) => {
+    const { project, protos, runs } = await open(t, { compiler });
+    const greeter = await protos.generate(project.path(Greeter));
+    assert.equal(greeter.name, "app/v1/greeter.proto");
+    assert.match(greeter.code, /export const Greeter = /);
+    assert.match(greeter.codecs, /export const GreeterCodecs = \[/);
+    assert.deepEqual(greeter.dependencies, [project.path(Common)]);
+    const common = await protos.generate(project.path(Common));
+    assert.match(common.code, /export const EventSchema = /);
+    assert.equal(runs(), 1, "the compile of the importing file generated the imported one too");
+  });
+
+  test(`${compiler}: errors have their place in the file`, async (t) => {
+    const text = 'syntax = "proto3";\nmessage A {\n\t/* é */ strin x = 1;\n  Foo y = 2;\n}\n';
+    const { project, protos } = await open(t, { compiler, files: { "proto/bad.proto": text } });
+    const errors = await protoErrors(protos.generate(project.path("proto/bad.proto")));
+    assert.deepEqual(
+      errors.map(({ message, start, length }) => [message, text.slice(start, start + length)]),
+      [
+        ['"strin" is not defined.', "strin"],
+        ['"Foo" is not defined.', "Foo"],
+      ],
+    );
+  });
+
+  test(`${compiler}: an error in an imported file shows at the import`, async (t) => {
+    const text = 'syntax = "proto3";\nimport "broken.proto";\nimport "missing.proto";\n';
+    const { project, protos } = await open(t, {
+      compiler,
+      files: { "proto/user.proto": text, "proto/broken.proto": 'syntax = "proto3";\nmessage {}\n' },
+    });
+    const errors = await protoErrors(protos.generate(project.path("proto/user.proto")));
+    assert.equal(errors.length, 2);
+    assert.match(errors[0].message, /^Import "broken.proto".*\n.*broken\.proto:2:9: Expected/);
+    assert.equal(errors[0].start, text.indexOf('import "broken'));
+    assert.match(errors[1].message, /^Import "missing.proto".*\nmissing\.proto: File not found/);
+    assert.equal(errors[1].start, text.indexOf('import "missing'));
+  });
+
+  test(`${compiler}: compiles the text of an editor's buffer over the file`, async (t) => {
+    const { project, protos } = await open(t, { compiler });
+    const path = project.path(Common);
+    const unsaved = await protos.generate(path, 'syntax = "proto3"; message Unsaved {}');
+    assert.match(unsaved.code, /UnsavedSchema/);
+    const saved = await protos.generate(path);
+    assert.match(saved.code, /EventSchema/);
+    assert.doesNotMatch(saved.code, /UnsavedSchema/);
+  });
+}
+
+test("a file is compiled again when it or a file it imports changes", async (t) => {
+  const { project, settle, protos, runs } = await open(t);
+  const path = project.path(Greeter);
+  const before = await protos.generate(path);
+  assert.equal(await protos.generate(path), before);
+  assert.equal(runs(), 1);
+
+  // Kind becomes a message, which changes the code of the file that uses it.
+  await project.write(
+    Common,
+    'syntax = "proto3"; package common.v1; message Kind {} message Event {}',
+  );
+  await settle(Common);
+  const after = await protos.generate(path);
+  assert.equal(runs(), 2);
+  assert.notEqual(after.codecs, before.codecs);
+
+  await rm(project.path(Common));
+  const [error] = await protoErrors(protos.generate(path));
+  assert.match(error.message, /Import "common\/v1\/common.proto" was not found/);
+});
+
+test("requests for one file at once share a compile, the first and after a change", async (t) => {
+  const { project, settle, protos, runs } = await open(t);
+  const path = project.path(Greeter);
+  const generate = async () => {
+    const entries = await Promise.all([1, 2, 3].map(() => protos.generate(path)));
+    assert.equal(new Set(entries).size, 1);
+  };
+  await generate();
+  assert.equal(runs(), 1);
+  await project.write(
+    Common,
+    'syntax = "proto3"; package common.v1; enum Kind { K = 0; } message Event {}',
+  );
+  await settle(Common);
+  await generate();
+  assert.equal(runs(), 2);
+});
+
+for (const compiler of compilers) {
+  test(`${compiler}: an error in an imported file of the same name is at the import`, async (t) => {
+    const text = 'syntax = "proto3";\n\nimport "foo/types.proto";\n';
+    const { project, protos } = await open(t, {
+      compiler,
+      files: {
+        "proto/types.proto": text,
+        "proto/foo/types.proto": 'syntax = "proto3";\nmessage {}\n',
+      },
+    });
+    const errors = await protoErrors(protos.generate(project.path("proto/types.proto")));
+    assert.deepEqual(
+      errors.map(({ start }) => start),
+      [text.indexOf("import")],
+    );
+    assert.match(errors[0].message, /foo\/types\.proto:2:9: Expected/);
+  });
+
+  test(`${compiler}: a file in nested roots has its path from the innermost`, async (t) => {
+    const { project, protos } = await open(t, {
+      compiler,
+      roots: ["proto", "proto/vendor"],
+      files: {
+        "proto/vendor/x.proto": 'syntax = "proto3"; import "y.proto"; message X { Y y = 1; }',
+        "proto/vendor/y.proto": 'syntax = "proto3"; message Y {}',
+      },
+    });
+    assert.equal((await protos.generate(project.path("proto/vendor/x.proto"))).name, "x.proto");
+  });
+}
+
+test("a file that an earlier root has another of is an error", async (t) => {
+  const { project, protos } = await open(t, {
+    files: {
+      "proto/types.proto": 'syntax = "proto3"; message First {}',
+      "shared/types.proto": 'syntax = "proto3"; message Second {}',
+    },
+  });
+  await assert.rejects(
+    protos.generate(project.path("shared/types.proto")),
+    /shared\/types\.proto can't be imported: .*\/proto\/types\.proto has the same import path/,
+  );
+  assert.match((await protos.generate(project.path("proto/types.proto"))).code, /FirstSchema/);
+});
+
+test("a file outside the roots, or with two import paths, is an error", async (t) => {
+  const { project, protos } = await open(t, { roots: ["proto"] });
+  await assert.rejects(protos.generate(project.path(Common)), /is in none of the proto roots/);
+
+  const nested = await open(t, {
+    roots: ["proto", "proto/vendor"],
+    files: {
+      "proto/vendor/x.proto": 'syntax = "proto3"; message X {}',
+      "proto/a.proto": 'syntax = "proto3"; import "vendor/x.proto"; message A { X x = 1; }',
+      "proto/b.proto": 'syntax = "proto3"; import "x.proto"; message B { X x = 1; }',
+    },
+  });
+  await assert.rejects(
+    nested.protos.generate(nested.project.path("proto/a.proto")),
+    /is imported as "vendor\/x.proto", but its import path is "x.proto"/,
+  );
+  const { code } = await nested.protos.generate(nested.project.path("proto/b.proto"));
+  assert.match(code, /BSchema/);
+});

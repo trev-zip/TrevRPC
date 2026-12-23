@@ -20,7 +20,7 @@ direnv allow
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `trevrpc-go/`     | Go runtime and its [packages](trevrpc-go#packages): `qmux/`, `ratelimit/`, `oteltrevrpc/`, `protovalidatetrevrpc/`, `cmd/protoc-gen-trevrpc-go/`; the interop executable (`cmd/trevrpc-interop/`) and examples                                                                             |
 | `trevrpc-rust/`   | Rust crate and its [packages](trevrpc-rust#packages) in `crates/`: `protoc-gen-trevrpc-rust`, `trevrpc-opentelemetry`, `trevrpc-protovalidate`; the interop executable (`crates/trevrpc-interop/`), examples and benchmarks                                                                |
-| `trevrpc-js/`     | browser client and its [packages](trevrpc-js#packages): `qmux/`, `zstd/` (with its WebAssembly crate in `zstd/wasm/`), `effect/`, `protovalidate/`, `protoc-gen-trevrpc-js/`; the browser interop runner (`interop-browser/`)                                                              |
+| `trevrpc-js/`     | browser client and its [packages](trevrpc-js#packages): `qmux/`, `zstd/` (with its WebAssembly crate in `zstd/wasm/`), `effect/`, `proto-import/`, `protovalidate/`, `protoc-gen-trevrpc-js/`; the browser interop runner (`interop-browser/`)                                             |
 | `trevrpc-kotlin/` | Android client and its [packages](trevrpc-kotlin#packages): `core/`, `transport-cronet/`, `protovalidate/`, `protoc-gen-trevrpc-kotlin/`; the Android interop app (`interop-android/`)                                                                                                     |
 | `trevrpc-erlang/` | Erlang runtime with its Gleam binding (`src/trevrpc/`) and its [packages](trevrpc-erlang#packages): `qmux/`, `opentelemetry/`, `autocert/`, `protovalidate/`, `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/`, `protoc-gen-trevrpc-elixir/`; the interop executable (`interop/`) |
 | `trevrpc-py/`     | Python client and its [packages](trevrpc-py#installing): `protoc-gen-trevrpc-py/`; the interop client (`interop/`)                                                                                                                                                                         |
@@ -89,7 +89,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-with [npm](https://docs.npmjs.com/) and [oxlint](https://oxc.rs/), in `trevrpc-js/`, then in `trevrpc-js/effect/`, `trevrpc-js/protovalidate/` and
+with [npm](https://docs.npmjs.com/) and [oxlint](https://oxc.rs/), in `trevrpc-js/`, then in `trevrpc-js/effect/`, `trevrpc-js/proto-import/`, `trevrpc-js/protovalidate/` and
 `trevrpc-js/protoc-gen-trevrpc-js/` (whose tests are those of `trevrpc-js/`, which generate codecs with it):
 
 ```sh
@@ -214,6 +214,7 @@ nix build .#trevrpc-go
 nix build .#trevrpc-rust
 nix build .#trevrpc-js
 nix build .#trevrpc-js-effect
+nix build .#trevrpc-js-proto-import
 nix build .#trevrpc-js-protovalidate
 nix build .#trevrpc-js-interop
 nix build .#trevrpc-kotlin

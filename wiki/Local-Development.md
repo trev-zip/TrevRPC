@@ -16,7 +16,7 @@ Layout:
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `trevrpc-go/`     | Go runtime, `protoc-gen-trevrpc-go`, `qmux`, `oteltrevrpc`, `protovalidatetrevrpc`, examples                                                                            |
 | `trevrpc-rust/`   | Rust crate, `protoc-gen-trevrpc-rust`, `trevrpc-opentelemetry`, `trevrpc-protovalidate`, examples                                                                       |
-| `trevrpc-js/`     | Browser client, `protoc-gen-trevrpc-js`, `@trevrpc/effect`, `@trevrpc/protovalidate`, `@trevrpc/qmux`, browser interop runner                                           |
+| `trevrpc-js/`     | Browser client, `protoc-gen-trevrpc-js`, `@trevrpc/effect`, `@trevrpc/proto-import`, `@trevrpc/protovalidate`, `@trevrpc/qmux`, browser interop runner                  |
 | `trevrpc-kotlin/` | Android client, Cronet transport, `protoc-gen-trevrpc-kotlin`                                                                                                           |
 | `trevrpc-erlang/` | Erlang runtime and Gleam binding, `qmux`, `trevrpc_opentelemetry`, `trevrpc_protovalidate`, the Erlang, Gleam, and Elixir protoc plugins, the Erlang interop executable |
 | `trevrpc-py/`     | Python client, `protoc-gen-trevrpc-py`, the Python interop client                                                                                                       |

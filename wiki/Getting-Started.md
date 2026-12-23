@@ -34,7 +34,7 @@ message HelloReply {
 
 ## 2. Generate Bindings
 
-Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python and Swift have a TrevRPC `protoc` plugin; JavaScript uses the service descriptors protobuf-es generates, and TrevRPC's optional JavaScript plugin adds faster message codecs. Servers need the Go, Rust, Erlang, Gleam or Elixir plugin; clients can use any of them.
+Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python and Swift have a TrevRPC `protoc` plugin; JavaScript uses the service descriptors protobuf-es generates, and TrevRPC's optional JavaScript plugin adds faster message codecs. With Vite, TypeScript can also [import `.proto` files](JavaScript-Guide.md#import-proto-files) without generating any. Servers need the Go, Rust, Erlang, Gleam or Elixir plugin; clients can use any of them.
 
 | Plugin                             | Generates                                                                      | Message types come from                                  |
 | ---------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------- |

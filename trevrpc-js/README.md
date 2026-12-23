@@ -14,6 +14,7 @@ The browser client for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework
 | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | ---------------------------------------------------------------------------- |
 | [`@trevrpc/trevrpc-js`](https://www.npmjs.com/package/@trevrpc/trevrpc-js)                       | `npm install @trevrpc/trevrpc-js @bufbuild/protobuf`         | Browser client runtime                                                       |
 | [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`      | Optional `protoc` plugin: message codecs, faster than protobuf-es            |
+| [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`               | Imports `.proto` files in TypeScript and Vite without generated files        |
 | [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](https://effect.website) clients whose calls are effects and streams |
 | [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against protovalidate rules before sending                   |
 
@@ -33,6 +34,8 @@ protoc \
   --es_out=src/gen --es_opt=target=ts \
   greeter.proto
 ```
+
+With Vite and TypeScript 7.1 or later, [`@trevrpc/proto-import`](proto-import/README.md) imports `greeter.proto` itself instead, without generated files.
 
 Connect and call it:
 
@@ -64,11 +67,11 @@ npm test           # the tests alone, which read what npm run build generates
 npm run interop -- --browser chromium --url ... --cert-hash ...
 ```
 
-`nix build .#trevrpc-js` runs the same checks and installs the library and `protoc-gen-trevrpc-js`. `nix build .#trevrpc-js-interop` wraps `trevrpc-interop-browser` with the Playwright browsers of nixpkgs. It is a package of its own because the pinned `playwright` version must equal nixpkgs' `playwright-driver` there, while `trevrpc-js` works with any version, as a flake that makes TrevRPC's nixpkgs follow its own needs; `nix run .#sync-playwright` updates the pin. The adapters in `effect/` and `protovalidate/` link this package as `file:..`, so their locks copy its dependencies; after changing them in `package.json`, `nix run .#sync-js-adapter-locks` updates those copies (`sync-playwright` runs it too).
+`nix build .#trevrpc-js` runs the same checks and installs the library and `protoc-gen-trevrpc-js`. `nix build .#trevrpc-js-interop` wraps `trevrpc-interop-browser` with the Playwright browsers of nixpkgs. It is a package of its own because the pinned `playwright` version must equal nixpkgs' `playwright-driver` there, while `trevrpc-js` works with any version, as a flake that makes TrevRPC's nixpkgs follow its own needs; `nix run .#sync-playwright` updates the pin. The packages in `effect/`, `proto-import/` and `protovalidate/` link this package as `file:..`, so their locks copy its dependencies; after changing them in `package.json`, `nix run .#sync-js-adapter-locks` updates those copies (`sync-playwright` runs it too).
 
 Tests (`node --test`) cover the wire format against `testdata/wire-golden-vectors.txt` (frame bytes, and the frame reader against the shared byte streams), framing, the WebSocket fallback against a QMux server session, the `trevrpc.method` option, and the client — deadlines, cancellation, stream termination and reconnection — against in-memory fake servers, including a fake Echo server that runs all interop scenarios.
 
-The Effect and protovalidate adapters and the plugin are packages of their own in `effect/`, `protovalidate/` and `protoc-gen-trevrpc-js/`, and so are the QMux implementation, [`@trevrpc/qmux`](qmux/README.md) in `qmux/`, and libzstd as WebAssembly, [`@trevrpc/zstd`](zstd/README.md) in `zstd/`, which the client depends on through npm workspaces.
+The Effect and protovalidate adapters, the plugin and [`@trevrpc/proto-import`](proto-import/README.md) are packages of their own in `effect/`, `protovalidate/`, `protoc-gen-trevrpc-js/` and `proto-import/`, and so are the QMux implementation, [`@trevrpc/qmux`](qmux/README.md) in `qmux/`, and libzstd as WebAssembly, [`@trevrpc/zstd`](zstd/README.md) in `zstd/`, which the client depends on through npm workspaces.
 
 ### Interop client
 

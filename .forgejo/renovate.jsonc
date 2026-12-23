@@ -46,7 +46,7 @@
   // and rebase churn.
   "prHourlyLimit": 0,
   "addLabels": ["dep"],
-  "ignoreDeps": ["@trevrpc/trevrpc-js"],
+  "ignoreDeps": ["@trevrpc/trevrpc-js", "@trevrpc/protoc-gen-trevrpc-js"],
   "nix": {
     "enabled": true
   },

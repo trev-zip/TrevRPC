@@ -7,17 +7,17 @@ description: Fixes failures reported by the vulnerable workflow, which runs zizm
 
 The `vulnerable` workflow runs weekly in `.forgejo` and `.github`, with a job for each tool. Read the failed job's log to find which tool failed and why, then reproduce it locally in the `vulnerable` dev shell, from the directory the job's step runs in (its `working-directory`):
 
-| job       | tool                                                                       | runs in                                                                        |
-| --------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `actions` | `zizmor`                                                                   | the forge's `workflows/`                                                       |
-| `nix`     | `flake-checker -f`                                                         | the root                                                                       |
-| `erlang`  | `go_over --format detailed` (Forgejo only)                                 | `trevrpc-erlang/` and its `opentelemetry/`, `protovalidate/` and `autocert/`   |
-| `go`      | `govulncheck ./...`                                                        | `trevrpc-go/` and its `qmux/`, `oteltrevrpc/` and `protovalidatetrevrpc/`      |
-| `kotlin`  | `.forgejo/scripts/osv-scan-kotlin.sh`                                      | the root                                                                       |
-| `npm`     | `npm audit --audit-level moderate --omit=dev`                              | `trevrpc-js/` and its `effect/`, `protovalidate/` and `protoc-gen-trevrpc-js/` |
-| `python`  | `uv audit --frozen --no-dev --preview-features audit-command`              | `trevrpc-py/` and its `protoc-gen-trevrpc-py/`                                 |
-| `rust`    | `cargo-audit audit`                                                        | `trevrpc-rust/`, and on Forgejo also `trevrpc-js/zstd/wasm/` and `cli/`        |
-| `swift`   | `osv-scanner scan source -L trevrpc-swift/Package.resolved` (Forgejo only) | the root                                                                       |
+| job       | tool                                                                       | runs in                                                                                         |
+| --------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `actions` | `zizmor`                                                                   | the forge's `workflows/`                                                                        |
+| `nix`     | `flake-checker -f`                                                         | the root                                                                                        |
+| `erlang`  | `go_over --format detailed` (Forgejo only)                                 | `trevrpc-erlang/` and its `opentelemetry/`, `protovalidate/` and `autocert/`                    |
+| `go`      | `govulncheck ./...`                                                        | `trevrpc-go/` and its `qmux/`, `oteltrevrpc/` and `protovalidatetrevrpc/`                       |
+| `kotlin`  | `.forgejo/scripts/osv-scan-kotlin.sh`                                      | the root                                                                                        |
+| `npm`     | `npm audit --audit-level moderate --omit=dev`                              | `trevrpc-js/` and its `effect/`, `proto-import/`, `protovalidate/` and `protoc-gen-trevrpc-js/` |
+| `python`  | `uv audit --frozen --no-dev --preview-features audit-command`              | `trevrpc-py/` and its `protoc-gen-trevrpc-py/`                                                  |
+| `rust`    | `cargo-audit audit`                                                        | `trevrpc-rust/`, and on Forgejo also `trevrpc-js/zstd/wasm/` and `cli/`                         |
+| `swift`   | `osv-scanner scan source -L trevrpc-swift/Package.resolved` (Forgejo only) | the root                                                                                        |
 
 ```sh
 nix develop .#vulnerable -c flake-checker -f

@@ -5,6 +5,7 @@
     "build/**",
     "node_modules/**",
     "effect/**",
+    "proto-import/**",
     "protovalidate/**",
     "protoc-gen-trevrpc-js/**",
     "qmux/**",

@@ -547,6 +547,9 @@
             trevrpc-js-effect = pkgs.callPackage ./trevrpc-js/effect {
               inherit (self.packages.${system}) trevrpc-js;
             };
+            trevrpc-js-proto-import = pkgs.callPackage ./trevrpc-js/proto-import {
+              inherit (self.packages.${system}) trevrpc-js trevrpc-cli;
+            };
             trevrpc-js-protovalidate = pkgs.callPackage ./trevrpc-js/protovalidate {
               inherit (self.packages.${system}) trevrpc-js;
               inherit interopProto;

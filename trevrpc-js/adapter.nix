@@ -15,6 +15,10 @@
   directory,
   # Files outside trevrpc-js that its build or tests read.
   files ? [ ],
+  # The other npm packages of this checkout that it links, by name, besides trevrpc-js.
+  siblings ? { },
+  # Programs that its build or tests run, besides protoc.
+  tools ? [ ],
   # The names the adapter exports.
   exports,
   # JavaScript that checks the packed adapter further, with it imported as `adapter`.
@@ -24,7 +28,10 @@
 let
   adapterPackage = lib.importJSON (directory + "/package.json");
   packageLock = lib.importJSON (directory + "/package-lock.json");
-  peerTrevrpc = adapterPackage.peerDependencies."@trevrpc/trevrpc-js" or null;
+  # The packages of this checkout that the adapter links, by name.
+  linked = siblings // {
+    "@trevrpc/trevrpc-js" = trevrpc-js;
+  };
   # Whether `range`, a caret range such as ^1.14.0, accepts `version` as npm reads it: no lower,
   # and the same up to and including the leftmost nonzero component of the range, so ^1.14.0 takes
   # 1.x from 1.14.0 and ^0.3.1 takes 0.3.x from 0.3.1. Other forms of range are rejected.
@@ -42,25 +49,28 @@ let
     && builtins.compareVersions (lib.removePrefix "^" range) version <= 0;
   # The adapter's directory within the repository.
   path = lib.removePrefix "./" (lib.path.removePrefix ../. directory);
-  # The adapter links the trevrpc-js in this checkout as `file:..`. Its lock records the link but
-  # none of trevrpc-js's own dependencies, so the link is left out of the install and made by hand
-  # below, next to those dependencies.
-  withoutTrevrpc = attrs: removeAttrs attrs [ "@trevrpc/trevrpc-js" ];
+  # The adapter links the trevrpc-js in this checkout as `file:..`, and its siblings likewise. Its
+  # lock records the links but none of the linked packages' own dependencies, so the links are left
+  # out of the install and made by hand below, next to those dependencies.
+  withoutLinked = attrs: removeAttrs attrs (lib.attrNames linked);
   installedPackage = adapterPackage // {
-    devDependencies = withoutTrevrpc adapterPackage.devDependencies;
-    peerDependencies = withoutTrevrpc adapterPackage.peerDependencies;
+    devDependencies = withoutLinked adapterPackage.devDependencies;
+    peerDependencies = withoutLinked adapterPackage.peerDependencies;
   };
   installedLock = packageLock // {
     packages =
-      removeAttrs packageLock.packages [
-        ".."
-        "node_modules/@trevrpc/trevrpc-js"
-      ]
+      removeAttrs packageLock.packages (
+        lib.concatMap (name: [
+          "node_modules/${name}"
+          packageLock.packages."node_modules/${name}".resolved
+        ]) (lib.attrNames linked)
+      )
       // {
         "" = installedPackage;
       };
   };
-  trevrpcModule = "${trevrpc-js}/lib/node_modules/@trevrpc/trevrpc-js";
+  moduleOf = name: "${linked.${name}}/lib/node_modules/${name}";
+  trevrpcModule = moduleOf "@trevrpc/trevrpc-js";
 in
 buildNpmPackage (final: {
   inherit pname;
@@ -78,6 +88,7 @@ buildNpmPackage (final: {
         (lib.fileset.difference ./. (
           lib.fileset.unions [
             ./effect
+            ./proto-import
             ./protovalidate
             ./qmux
             ./zstd
@@ -99,31 +110,43 @@ buildNpmPackage (final: {
     packageLock = installedLock;
   };
 
-  nativeBuildInputs = [ protobuf ];
+  nativeBuildInputs = [ protobuf ] ++ tools;
 
   # Links trevrpc-js from this checkout, with the production dependencies of its built package; the
   # tests import it both through the link and, for its test server, by relative path. The adapter
   # has a version of its own, so what is checked is that its published peer dependency accepts the
-  # trevrpc-js it is built and tested against. bumper raises the range when a trevrpc-js release
-  # falls outside it, or when the adapter releases anyway, but leaves a range that still accepts
-  # the new version, so the range can trail trevrpc-js. That is checked here rather than in an
-  # assert, which would make the flake's package set refer to itself.
+  # trevrpc-js it is built and tested against, and likewise for its siblings. bumper raises the
+  # range when a trevrpc-js release falls outside it, or when the adapter releases anyway, but
+  # leaves a range that still accepts the new version, so the range can trail trevrpc-js. That is
+  # checked here rather than in an assert, which would make the flake's package set refer to itself.
   preBuild = ''
-    ${lib.optionalString (!caretAccepts peerTrevrpc trevrpc-js.version) (
-      throw "${adapterPackage.name} must have a peer dependency on @trevrpc/trevrpc-js of the form ^X.Y.Z that accepts ${trevrpc-js.version}, not ${builtins.toJSON peerTrevrpc}"
+    ${lib.concatStrings (
+      lib.mapAttrsToList (
+        name: package:
+        let
+          range = adapterPackage.peerDependencies.${name} or null;
+        in
+        lib.optionalString (!caretAccepts range package.version) (
+          throw "${adapterPackage.name} must have a peer dependency on ${name} of the form ^X.Y.Z that accepts ${package.version}, not ${builtins.toJSON range}"
+        )
+      ) linked
     )}
     chmod -R u+w ..
     ln -s ${trevrpcModule}/node_modules ../node_modules
     mkdir -p node_modules/@trevrpc
     ln -s ../../.. node_modules/@trevrpc/trevrpc-js
+    ${lib.concatMapStrings (name: ''
+      ln -s ${moduleOf name} node_modules/${name}
+    '') (lib.attrNames siblings)}
   '';
 
   # Generates what the runtime and type tests need, such as service descriptors, with
   # protoc-gen-es.
   npmBuildScript = "build";
+  dontNpmBuild = !(adapterPackage.scripts ? build);
 
-  # The packed adapter loads against the built trevrpc-js and its other peers, which a consumer
-  # installs next to it; what the tarball holds is checked in release-check.nix.
+  # The packed adapter loads against the built trevrpc-js, its siblings and its other peers and
+  # dependencies, which a consumer installs next to it; what the tarball holds is checked in release-check.nix.
   doCheck = true;
   checkPhase = ''
     runHook preCheck
@@ -136,10 +159,16 @@ buildNpmPackage (final: {
     consumer="$TMPDIR/consumer/node_modules"
     mkdir -p "$consumer/${adapterPackage.name}"
     tar -xzf "$TMPDIR/$tarball" -C "$consumer/${adapterPackage.name}" --strip-components=1
-    ln -s ${trevrpcModule} "$consumer/@trevrpc/trevrpc-js"
-    for peer in ${lib.escapeShellArgs (lib.attrNames installedPackage.peerDependencies)}; do
-      mkdir -p "$(dirname "$consumer/$peer")"
-      ln -s "$PWD/node_modules/$peer" "$consumer/$peer"
+    ${lib.concatMapStrings (name: ''
+      ln -s ${moduleOf name} "$consumer/${name}"
+    '') (lib.attrNames linked)}
+    for module in ${
+      lib.escapeShellArgs (
+        lib.attrNames (installedPackage.peerDependencies // installedPackage.dependencies or { })
+      )
+    }; do
+      mkdir -p "$(dirname "$consumer/$module")"
+      ln -s "$PWD/node_modules/$module" "$consumer/$module"
     done
     (
       cd "$TMPDIR/consumer"
@@ -155,7 +184,7 @@ buildNpmPackage (final: {
 
   # The installed package is the adapter alone; the links to the checkout are not part of it.
   preInstall = ''
-    rm node_modules/@trevrpc/trevrpc-js
+    rm ${lib.concatMapStringsSep " " (name: "node_modules/${name}") (lib.attrNames linked)}
   '';
 
   meta = {

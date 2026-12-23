@@ -133,6 +133,7 @@ jobs:
             packages.x86_64-linux.trevrpc-js-effect
             packages.x86_64-linux.trevrpc-js-protovalidate
             packages.x86_64-linux.trevrpc-js.protocGen
+            packages.x86_64-linux.trevrpc-js-proto-import
 
   kotlin:
     # zizmor: ignore[excessive-permissions]

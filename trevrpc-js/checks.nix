@@ -82,6 +82,20 @@ in
     '';
   };
 
+  # As effect-lint, but it generates nothing to build.
+  proto-import-lint = {
+    src = packages.trevrpc-js-proto-import;
+    packages = [
+      oxfmt
+      oxlint
+    ];
+    script = ''
+      oxfmt --check
+      npm run lint
+      npm exec -- tsc -p tsconfig.json
+    '';
+  };
+
   # The package has no dependencies, so tsc comes from nixpkgs; its tsconfig maps @trevrpc/qmux to
   # its declarations for the type tests.
   qmux-lint = {
@@ -143,6 +157,7 @@ in
       [
         "trevrpc-js"
         "trevrpc-js-effect"
+        "trevrpc-js-proto-import"
         "trevrpc-js-protovalidate"
         "trevrpc-js-qmux"
         "trevrpc-js-zstd"
@@ -155,6 +170,7 @@ in
     inherit (packages)
       trevrpc-js
       trevrpc-js-effect
+      trevrpc-js-proto-import
       trevrpc-js-protovalidate
       trevrpc-js-qmux
       trevrpc-js-zstd

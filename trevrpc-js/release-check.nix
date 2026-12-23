@@ -21,6 +21,7 @@
   nodejs_26,
   trevrpc-js,
   trevrpc-js-effect,
+  trevrpc-js-proto-import,
   trevrpc-js-protovalidate,
   trevrpc-js-qmux,
   trevrpc-js-zstd,
@@ -29,6 +30,7 @@ let
   packages = [
     trevrpc-js
     trevrpc-js-effect
+    trevrpc-js-proto-import
     trevrpc-js-protovalidate
     trevrpc-js-qmux
     trevrpc-js-zstd
@@ -40,6 +42,7 @@ let
   tarballs = {
     trevrpc-js = "trevrpc-trevrpc-js";
     trevrpc-js-effect = "trevrpc-effect";
+    trevrpc-js-proto-import = "trevrpc-proto-import";
     trevrpc-js-protovalidate = "trevrpc-protovalidate";
     trevrpc-js-qmux = "trevrpc-qmux";
     trevrpc-js-zstd = "trevrpc-zstd";
@@ -122,6 +125,12 @@ runCommand "trevrpc-js-release-check"
       printf '%s\n' package/LICENSE package/README.md package/package.json \
         package/src/index.d.ts package/src/index.js | diff -u - "$out/$adapter.list"
     done
+
+    # @trevrpc/proto-import ships its plugin, the content mapper that TypeScript starts, and what
+    # they share.
+    printf '%s\n' package/LICENSE package/README.md package/package.json package/src/compiler.js \
+      package/src/content-mapper.js package/src/index.d.ts package/src/index.js \
+      | diff -u - "$out/trevrpc-js-proto-import.list"
 
     # @trevrpc/qmux ships its modules and declarations, nothing of its tests or the golden vectors.
     printf '%s\n' package/LICENSE package/README.md package/package.json package/src/errors.js \
