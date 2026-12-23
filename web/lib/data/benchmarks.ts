@@ -42,9 +42,9 @@ export const comparisons: Comparison[] = [
     unit: "calls/s",
     format: whole,
     lanes: [
-      { name: "Connect", value: 364 },
-      { name: "gRPC", value: 456 },
-      { name: "TrevRPC", value: 782, trevrpc: true },
+      { name: "gRPC", value: 405 },
+      { name: "Connect", value: 465 },
+      { name: "TrevRPC", value: 777, trevrpc: true },
     ],
     setup:
       "64 calls in flight over a 20 ms round trip that loses about 3% of packets in bursts, as a phone at the edge of coverage does. Go servers and clients: grpc-go, connect-go and TrevRPC's Go runtime.",
@@ -57,12 +57,12 @@ export const comparisons: Comparison[] = [
     unit: "messages/s",
     format: thousands,
     lanes: [
-      { name: "Connect", value: 379 },
-      { name: "gRPC", value: 1117 },
-      { name: "TrevRPC", value: 2147, trevrpc: true },
+      { name: "Connect", value: 299 },
+      { name: "gRPC", value: 1507 },
+      { name: "TrevRPC", value: 2038, trevrpc: true },
     ],
     setup:
-      "64 streams of 64-byte messages over loopback, such as a feed of events. Go servers and clients; TrevRPC's Rust runtime streams 5,678k a second.",
+      "64 streams of 64-byte messages over loopback, such as a feed of events. Go servers and clients; TrevRPC's Rust runtime streams 5,311k a second.",
     source: wikiPage("Benchmarks", "comparison-with-grpc-and-connect"),
   },
   {
@@ -72,12 +72,12 @@ export const comparisons: Comparison[] = [
     unit: "messages/s",
     format: thousands,
     lanes: [
-      { name: "connect-web", value: 79 },
-      { name: "gRPC-Web", value: 80 },
-      { name: "TrevRPC", value: 255, trevrpc: true },
+      { name: "connect-web", value: 74 },
+      { name: "gRPC-Web", value: 75 },
+      { name: "TrevRPC", value: 248, trevrpc: true },
     ],
     setup:
-      "64 streams of 64-byte messages in Chromium over loopback. TrevRPC over WebTransport; it streams 210k a second over its WebSocket fallback.",
+      "64 streams of 64-byte messages in Chromium over loopback. TrevRPC over WebTransport; it streams 208k a second over its WebSocket fallback.",
     source: wikiPage("Benchmarks", "in-the-browser-trevrpc-against-json-connect-web-and-grpc-web"),
   },
 ];
@@ -98,15 +98,15 @@ export const caveats = [
  */
 export const compression = {
   wireBytes: [
-    { name: "gRPC, uncompressed", value: 555 },
-    { name: "Connect, zstd", value: 498 },
+    { name: "gRPC, uncompressed", value: 556 },
+    { name: "Connect, zstd", value: 461 },
     { name: "gRPC, zstd", value: 438 },
-    { name: "TrevRPC, stream", value: 219, trevrpc: true },
+    { name: "TrevRPC, stream", value: 217, trevrpc: true },
     { name: "TrevRPC, dictionary", value: 185, trevrpc: true },
   ] satisfies Lane[],
   upload: [
-    { name: "Connect, gzip", value: 13.9 },
-    { name: "gRPC, gzip", value: 17.4 },
+    { name: "Connect, gzip", value: 15.1 },
+    { name: "gRPC, gzip", value: 17.1 },
     { name: "TrevRPC, dictionary", value: 25.0, trevrpc: true },
   ] satisfies Lane[],
   uploadUnit: "k records/s",
@@ -119,9 +119,9 @@ export const compression = {
  */
 export const datagrams = {
   lanes: [
-    { name: "A stream over TCP", value: 447 },
-    { name: "A stream over QUIC", value: 48, trevrpc: true },
-    { name: "Datagrams over QUIC", value: 21, trevrpc: true },
+    { name: "A stream over TCP", value: 391 },
+    { name: "A stream over QUIC", value: 61, trevrpc: true },
+    { name: "Datagrams over QUIC", value: 40, trevrpc: true },
   ] satisfies Lane[],
   unit: "ms",
   source: wikiPage("Benchmarks", "with-datagrams-real-time-state-over-a-lossy-link"),
@@ -137,12 +137,12 @@ export type TableLane = Lane & { row: string; column: string };
  */
 export const firstCall = {
   lanes: [
-    { name: "gRPC", value: 403.8, row: "grpc-go", column: "100 ms: new" },
-    { name: "Connect", value: 302.9, row: "connect-go", column: "100 ms: new" },
-    { name: "TrevRPC", value: 203.1, trevrpc: true, row: "TrevRPC Go", column: "100 ms: new" },
+    { name: "gRPC", value: 403.5, row: "grpc-go", column: "100 ms: new" },
+    { name: "Connect", value: 302.8, row: "connect-go", column: "100 ms: new" },
+    { name: "TrevRPC", value: 202.9, trevrpc: true, row: "TrevRPC Go", column: "100 ms: new" },
     {
       name: "TrevRPC, 0-RTT",
-      value: 102.0,
+      value: 101.9,
       trevrpc: true,
       row: "TrevRPC Go",
       column: "100 ms: 0-RTT",
@@ -162,8 +162,8 @@ export const priority = {
   row: "Go, QUIC",
   lanes: [
     { name: "Alone", value: 42, column: "Alone" },
-    { name: "Next to a bulk call", value: 61, column: "Bulk, same priority" },
-    { name: "Bulk call at urgency 7", value: 51, trevrpc: true, column: "Bulk at urgency 7" },
+    { name: "Next to a bulk call", value: 62, column: "Bulk, same priority" },
+    { name: "Bulk call at urgency 7", value: 52, trevrpc: true, column: "Bulk at urgency 7" },
   ] satisfies (Lane & { column: string })[],
   unit: "ms",
   source: wikiPage("Benchmarks", "call-priority"),
@@ -171,8 +171,8 @@ export const priority = {
 
 /** Live frames over a link losing about 3% of its packets in bursts, 16 KiB frames at 60 a second. */
 export const liveFrames = {
-  droppableAge: "30-49 ms",
-  streamAge: "133 ms to almost 4 s",
+  droppableAge: "32-49 ms",
+  streamAge: "113 ms to 3.7 s",
   source: wikiPage("Streaming-Media"),
 };
 
