@@ -226,6 +226,7 @@ jobs:
             packages.x86_64-linux.trevrpc-rust-otel
             packages.x86_64-linux.trevrpc-rust-protovalidate
             packages.x86_64-linux.trevrpc-rust-protoc-gen
+            packages.x86_64-linux.trevrpc-rust-build
             packages.x86_64-linux.trevrpc-cli-libprotoc
 
   swift:

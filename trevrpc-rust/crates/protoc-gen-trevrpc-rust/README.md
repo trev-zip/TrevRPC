@@ -13,4 +13,4 @@ It supports proto2, proto3 and editions files up to edition 2024, with `codec=bu
 
 Its options (`--trevrpc-rust_opt=KEY=VALUE`), the generated code, and the runtime are in the [Rust guide](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide) and the [runtime's README](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust). The generator and the runtime share one version: generate with the version of `trevrpc` you depend on. `protoc-gen-trevrpc-rust --version` prints it, as `protoc-gen-trevrpc-rust <version>`.
 
-The crate is also a library, whose `run_plugin` reads a `CodeGeneratorRequest` and writes the `CodeGeneratorResponse`, for build scripts and tools that run the generator in-process.
+To generate from a Cargo build script, use [`trevrpc-build`](https://crates.io/crates/trevrpc-build). The crate is also a library for tools that run the generator in-process: `generate_services` takes an encoded `FileDescriptorSet` and returns the services, and `run_plugin` reads a `CodeGeneratorRequest` and writes the `CodeGeneratorResponse`.

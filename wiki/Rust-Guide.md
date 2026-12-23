@@ -4,7 +4,7 @@ The Rust crate is [`trevrpc`](https://crates.io/crates/trevrpc), built on [Quinn
 
 - **Client:** `trevrpc::client::Channel` speaks native QUIC (ALPN `trevrpc/1`) and reconnects automatically. It can fall back to QMux over TLS (ALPN `qmux-02.trevrpc-1`) when UDP is blocked. Rust has no HTTP/3 or WebTransport client.
 - **Server:** `trevrpc::server::Server` serves native QUIC, ordinary HTTP/3 (`POST /trevrpc`), and WebTransport (`/trevrpc`) from one Quinn endpoint, dispatching on the negotiated ALPN. With a TCP listener it also serves QMux over TLS, HTTP/2, and QMux over WebSocket; see [TCP fallback](#tcp-fallback).
-- **Codegen:** `protoc-gen-trevrpc-rust` generates a service trait, a `register_*` function, and a typed client.
+- **Codegen:** `trevrpc-build`, in a build script, or the `protoc` plugin `protoc-gen-trevrpc-rust` generates a service trait, a `register_*` function, and a typed client.
 
 No transport needs a Cargo feature: the HTTP/3, WebTransport, and TCP fallback servers are a handful of small crates next to Quinn (`h3`, `h2`, `tokio-rustls` and `tokio-tungstenite`), so a feature matrix would buy almost no compile time. Besides the [crypto provider](#tls-crypto-provider) features (`rind`, the default, `aws-lc-rs` and `ring`), the crate has three optional Cargo features: `webpki-roots`, on by default, gives `Channel::builder` the Mozilla roots (the `webpki-roots` crate) to verify servers with, `dev-certificate` adds `server::DevelopmentCertificate` (and the `rcgen` dependency), and `buffa` adds the codecs of [`buffa` messages](#message-codecs) (and the `buffa` dependency). Code generated with `codec=buffa` also needs the application to depend on `buffa`, and on `buffa-types` when its methods use well-known types. Applications depend on `quinn` (for `Endpoint` and `rustls`) and, for `.next()` on streams, `futures-util`'s `StreamExt`.
 
@@ -16,14 +16,15 @@ The TrevRPC runtimes share one version, and runtimes of the same version are com
 | ----------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------- |
 | [`trevrpc`](https://docs.rs/trevrpc)                                          | `cargo add trevrpc`                     | Client and server runtime                                                 |
 | [`protoc-gen-trevrpc-rust`](https://crates.io/crates/protoc-gen-trevrpc-rust) | `cargo install protoc-gen-trevrpc-rust` | `protoc` plugin: service traits, `register_*` functions and typed clients |
+| [`trevrpc-build`](https://docs.rs/trevrpc-build)                              | `cargo add --build trevrpc-build`       | [Build scripts](#build-scripts): services and messages, without `protoc`  |
 | [`trevrpc-opentelemetry`](https://docs.rs/trevrpc-opentelemetry)              | `cargo add trevrpc-opentelemetry`       | [OpenTelemetry](#observability) metrics and tracing                       |
 | [`trevrpc-protovalidate`](https://docs.rs/trevrpc-protovalidate)              | `cargo add trevrpc-protovalidate`       | [protovalidate](#request-validation) request validation                   |
 
-The plugin is not on crates.io, so install it from the repository. The `trevrpc-rust` Nix package provides it too: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-rust`. Complete examples live in [`trevrpc-rust/examples`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/examples) (`greeter_server.rs` and `greeter_client.rs`).
+The first release after 1.14.1 is the first to publish the plugin and `trevrpc-build` to crates.io; before it, use them from the repository. The `trevrpc-rust` Nix package provides the plugin too: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-rust`. Complete examples live in [`trevrpc-rust/examples`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/examples) (`greeter_server.rs` and `greeter_client.rs`).
 
 ## Generated Code
 
-Generate the service code with `protoc --trevrpc-rust_out=. greeter.proto`, and the messages with `prost`; [Getting Started](Getting-Started.md#2-generate-bindings) shows how to `include!` both into one module. To use [`buffa`](https://github.com/anthropics/buffa) messages instead, see [Message codecs](#message-codecs). For each service the plugin generates:
+Generate the messages and services from a [build script](#build-scripts), or generate the service code with `protoc --trevrpc-rust_out=. greeter.proto` and the messages with `prost`, and `include!` both into one module. To use [`buffa`](https://github.com/anthropics/buffa) messages instead, see [Message codecs](#message-codecs). For each service the generator writes:
 
 - A trait `Greeter` whose methods take a `trevrpc::server::RequestContext` and the request, and return `Result<_, trevrpc::Status>` with the response message, or a `BoxStream` of them for server-streaming and bidirectional methods.
 - `GreeterClient<T>`, created with `GreeterClient::new(transport)` or `GreeterClient::with_default_call_options(transport, options)`. It has one method per RPC, which returns a `trevrpc::client::Call`: awaiting it makes the call, and its builder methods change the call first (see [Calls](#calls)).
@@ -31,6 +32,55 @@ Generate the service code with `protoc --trevrpc-rust_out=. greeter.proto`, and 
 - A `greeter_paths` module with a constant per method, holding its full path `/package.Service/Method`.
 
 Streams are `trevrpc::BoxStream<T>`, a boxed `futures` `Stream` of `Result<T>`. `trevrpc::stream::from_iter` builds one from an iterator.
+
+### Build scripts
+
+`trevrpc-build` generates a crate's messages and services as it builds, as `tonic-prost-build` does for tonic. It compiles the protos in-process with [`protox`](https://github.com/andrewhickman/protox), so the build needs neither `protoc` nor a plugin:
+
+```sh
+cargo add trevrpc prost
+cargo add --build trevrpc-build   # at the version of trevrpc
+```
+
+```rust
+// build.rs
+fn main() -> std::io::Result<()> {
+    trevrpc_build::compile_protos(&["proto/greeter.proto"], &["proto"])
+}
+```
+
+```rust
+// src/lib.rs
+pub mod greeter {
+    include!(concat!(env!("OUT_DIR"), "/example.greeter.rs"));
+}
+```
+
+Each protobuf package goes to one file in `OUT_DIR`, named after the package, with its messages first and then its services. Files the protos import have their messages generated, but only the files listed have their services generated. `trevrpc/options.proto` can be imported without an include path. Cargo runs the script again when one of the protos, imports included, changes.
+
+`trevrpc_build::Config` has the options:
+
+```rust
+let mut prost = trevrpc_build::prost_build::Config::new();
+prost.bytes(["."]).include_file("mod.rs");
+
+trevrpc_build::Config::new()
+    .validate(true)
+    .extern_path(".example.common", "::common_protos")
+    .prost_config(prost)
+    .compile_protos(&["proto/greeter.proto"], &["proto"])?;
+```
+
+| Method                     | Purpose                                                                                                                                                                                                                            |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `validate`                 | Check requests against their `buf.validate` rules; see [Request validation](#request-validation). Needs `buf/validate/validate.proto` on an include path, and `protoc` (on `PATH` or in `PROTOC`) to build `trevrpc-protovalidate` |
+| `extern_path`              | Take a package's messages from another crate or module, in messages and services alike                                                                                                                                             |
+| `package_root`             | The module that holds the modules of the protobuf packages, `crate` by default, through which a service finds the messages of other packages                                                                                       |
+| `runtime_path`             | The path of the `trevrpc` crate, `::trevrpc` by default                                                                                                                                                                            |
+| `file_descriptor_set_path` | Write the descriptors of the protos and their imports, extension options included, for a [`MessageValidator`](#request-validation) for example                                                                                     |
+| `prost_config`             | The `prost_build::Config` of the messages, for attributes, `bytes` fields, the output directory or `include_file`, which writes the nested modules of every package                                                                |
+
+It reads proto2 and proto3 files and generates `prost` messages. For [`buffa` messages](#message-codecs) or editions files, a build script can call `protoc_gen_trevrpc_rust::generate_services` on an encoded `FileDescriptorSet`, with the plugin's options, and generate the messages with `buffa-codegen`, as [`trevrpc-interop`'s](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-interop/build.rs) does. Decoding the set with `prost-types` on the way loses the `(trevrpc.method)` and `buf.validate` options, so pass on the bytes that `protoc` or `protox` wrote.
 
 ### Method paths
 
@@ -705,7 +755,7 @@ server.add_interceptor(RateLimit::new(
 
 ## Request Validation
 
-The `validate=true` option of `protoc-gen-trevrpc-rust` checks request messages against their [`buf.validate`](https://buf.build/bufbuild/protovalidate) rules with the separate crate `trevrpc-protovalidate`, so `trevrpc` itself does not depend on protovalidate or CEL. Generate with `buf/validate/validate.proto` on the include path, from descriptors that keep extension options (`protoc`, `buf`, or `code_generator_request` with `protox`), and depend on `trevrpc-protovalidate`.
+The `validate=true` option of `protoc-gen-trevrpc-rust` checks request messages against their [`buf.validate`](https://buf.build/bufbuild/protovalidate) rules with the separate crate `trevrpc-protovalidate`, so `trevrpc` itself does not depend on protovalidate or CEL. Generate with `buf/validate/validate.proto` on the include path, from descriptors that keep extension options (`protoc`, `buf`, or [`trevrpc-build`](#build-scripts)'s `validate(true)`), and depend on `trevrpc-protovalidate`.
 
 - Methods whose request type carries rules, directly or in a message it holds, check each request message; the others are generated as without the option and cost nothing.
 - A request that breaks its rules fails with `InvalidArgument` and a `buf.validate.Violations` detail, which lists at most `MAX_DETAIL_VIOLATIONS` (100) violations; the message names the first and counts the rest. On a streaming route, the request message that breaks them fails the stream's item, as a message that does not decode does.

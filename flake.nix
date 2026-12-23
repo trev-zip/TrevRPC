@@ -467,6 +467,9 @@
             trevrpc-rust-protoc-gen = pkgs.callPackage ./trevrpc-rust/crates/protoc-gen-trevrpc-rust {
               inherit crateSource;
             };
+            trevrpc-rust-build = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-build {
+              inherit crateSource trevrpcProto;
+            };
 
             # erlang
             trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {

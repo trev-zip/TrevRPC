@@ -51,6 +51,7 @@ packages = [
   "trevrpc-py/protoc-gen-trevrpc-py",
   "trevrpc-rust",
   "trevrpc-rust/crates/protoc-gen-trevrpc-rust",
+  "trevrpc-rust/crates/trevrpc-build",
   "trevrpc-rust/crates/trevrpc-interop",
   "trevrpc-swift",
 ]

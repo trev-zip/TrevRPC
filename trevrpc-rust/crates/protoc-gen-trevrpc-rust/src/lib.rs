@@ -691,6 +691,39 @@ impl Default for PluginOptions {
     }
 }
 
+/// The generated services of one protobuf package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceFile {
+    /// The protobuf package, empty for files without one.
+    pub package: String,
+    /// The name of the file: the package's name and the `file_suffix` option.
+    pub name: String,
+    /// The Rust code, which refers to the messages of the package by name, so it belongs in their
+    /// module.
+    pub content: String,
+}
+
+/// Generates the services of `files_to_generate` from an encoded `FileDescriptorSet`, in-process,
+/// for build scripts and tools: a file for each package that has services.
+///
+/// The set is that of [`code_generator_request`], and `parameter` holds the plugin's options as
+/// `protoc` passes them, such as `validate=true,package_root=crate::pb`. It fails where the plugin
+/// reports an error, with the same message.
+pub fn generate_services(
+    descriptor_set: &[u8],
+    files_to_generate: &[&str],
+    parameter: &str,
+) -> io::Result<Vec<ServiceFile>> {
+    let request_bytes = code_generator_request(descriptor_set, files_to_generate, parameter)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to decode FileDescriptorSet: {error}"),
+            )
+        })?;
+    generate_from_request_bytes(&request_bytes)?.map_err(io::Error::other)
+}
+
 /// Runs the `TrevRPC` Rust code generator using protoc plugin input and output streams.
 pub fn run_plugin<R, W>(mut reader: R, mut writer: W) -> io::Result<()>
 where
@@ -700,19 +733,7 @@ where
     let mut request_bytes = Vec::new();
     reader.read_to_end(&mut request_bytes)?;
 
-    let request = CodeGeneratorRequest::decode(request_bytes.as_slice()).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("failed to decode CodeGeneratorRequest: {error}"),
-        )
-    })?;
-
-    let response = match MethodOptionIndex::from_request_bytes(&request_bytes) {
-        Ok(index) => generate_plugin_response_with(&request, &index),
-        Err(error) => generator_error(format!(
-            "failed to decode the method options of CodeGeneratorRequest: {error}"
-        )),
-    };
+    let response = plugin_response(generate_from_request_bytes(&request_bytes)?);
     let mut output = Vec::new();
     response.encode(&mut output).map_err(|error| {
         io::Error::new(
@@ -724,34 +745,66 @@ where
     writer.write_all(&output)
 }
 
-#[must_use]
-#[cfg(test)]
-fn generate_plugin_response(request: &CodeGeneratorRequest) -> mirror::Response {
-    generate_plugin_response_with(request, &MethodOptionIndex::default())
+/// Generates the services an encoded `CodeGeneratorRequest` asks for. The outer error is that of a
+/// request that does not decode, and the inner one what the plugin reports in its response.
+fn generate_from_request_bytes(
+    request_bytes: &[u8],
+) -> io::Result<Result<Vec<ServiceFile>, String>> {
+    let request = CodeGeneratorRequest::decode(request_bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to decode CodeGeneratorRequest: {error}"),
+        )
+    })?;
+
+    Ok(MethodOptionIndex::from_request_bytes(request_bytes)
+        .map_err(|error| {
+            format!("failed to decode the method options of CodeGeneratorRequest: {error}")
+        })
+        .and_then(|index| generate_service_files(&request, &index)))
+}
+
+/// The plugin's response with the generated files, or the error that generating them failed with.
+fn plugin_response(generated: Result<Vec<ServiceFile>, String>) -> mirror::Response {
+    match generated {
+        Ok(files) => mirror::Response::declaring(
+            None,
+            files
+                .into_iter()
+                .map(|file| code_generator_response::File {
+                    name: Some(file.name),
+                    insertion_point: None,
+                    content: Some(file.content),
+                    generated_code_info: None,
+                })
+                .collect(),
+        ),
+        Err(error) => mirror::Response::declaring(Some(error), Vec::new()),
+    }
 }
 
 #[must_use]
-fn generate_plugin_response_with(
+#[cfg(test)]
+fn generate_plugin_response(request: &CodeGeneratorRequest) -> mirror::Response {
+    plugin_response(generate_service_files(
+        request,
+        &MethodOptionIndex::default(),
+    ))
+}
+
+fn generate_service_files(
     request: &CodeGeneratorRequest,
     method_options: &MethodOptionIndex,
-) -> mirror::Response {
-    let options = match parse_plugin_options(request.parameter.as_deref()) {
-        Ok(options) => options,
-        Err(error) => return generator_error(error),
-    };
-    if let Err(error) = check_editions_readable(request, options.codec) {
-        return generator_error(error);
-    }
+) -> Result<Vec<ServiceFile>, String> {
+    let options = parse_plugin_options(request.parameter.as_deref())?;
+    check_editions_readable(request, options.codec)?;
 
     let files_to_generate = request
         .file_to_generate
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let type_index = match TypeIndex::from_files(&request.proto_file) {
-        Ok(type_index) => type_index,
-        Err(error) => return generator_error(error),
-    };
+    let type_index = TypeIndex::from_files(&request.proto_file)?;
     let mut services_by_package = BTreeMap::<String, Vec<Service>>::new();
 
     for file in &request.proto_file {
@@ -766,17 +819,14 @@ fn generate_plugin_response_with(
         let package = file.package.clone().unwrap_or_default();
         let mut services = Vec::with_capacity(file.service.len());
         for service in &file.service {
-            match descriptor_service(
+            services.push(descriptor_service(
                 file_name,
                 &package,
                 service,
                 &type_index,
                 &options,
                 method_options,
-            ) {
-                Ok(service) => services.push(service),
-                Err(error) => return generator_error(error),
-            }
+            )?);
         }
 
         services_by_package
@@ -785,9 +835,7 @@ fn generate_plugin_response_with(
             .extend(services);
     }
 
-    if let Err(error) = validate_generated_names(&services_by_package, &type_index) {
-        return generator_error(error);
-    }
+    validate_generated_names(&services_by_package, &type_index)?;
 
     let mut output_names = HashMap::<String, String>::new();
     for (package, services) in &services_by_package {
@@ -796,13 +844,13 @@ fn generate_plugin_response_with(
         }
         let output_name = package_file_name(package, &options.file_suffix);
         if let Some(owner) = output_names.insert(output_name.clone(), package.clone()) {
-            return generator_error(format!(
+            return Err(format!(
                 "protobuf packages {owner:?} and {package:?} both require generated output {output_name:?}"
             ));
         }
     }
 
-    let file = services_by_package
+    Ok(services_by_package
         .into_iter()
         .filter(|(_, services)| !services.is_empty())
         .map(|(package, services)| {
@@ -821,20 +869,13 @@ fn generate_plugin_response_with(
                 content.push('\n');
             }
 
-            code_generator_response::File {
-                name: Some(package_file_name(&package, &options.file_suffix)),
-                insertion_point: None,
-                content: Some(content),
-                generated_code_info: None,
+            ServiceFile {
+                name: package_file_name(&package, &options.file_suffix),
+                package,
+                content,
             }
         })
-        .collect();
-
-    mirror::Response::declaring(None, file)
-}
-
-fn generator_error(error: String) -> mirror::Response {
-    mirror::Response::declaring(Some(error), Vec::new())
+        .collect())
 }
 
 /// Fails when `codec` cannot read a file to generate. The generator reads only names, so it could

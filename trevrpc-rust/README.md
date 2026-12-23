@@ -14,6 +14,7 @@ The Rust runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework l
 | ----------------------------------------------------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | [`trevrpc`](https://crates.io/crates/trevrpc)                                 | `cargo add trevrpc`                     | Client and server runtime                                                                           |
 | [`protoc-gen-trevrpc-rust`](https://crates.io/crates/protoc-gen-trevrpc-rust) | `cargo install protoc-gen-trevrpc-rust` | `protoc` plugin: service traits, `register_*` functions and typed clients                           |
+| [`trevrpc-build`](https://crates.io/crates/trevrpc-build)                     | `cargo add --build trevrpc-build`       | Generates services and messages from a build script, without `protoc`                               |
 | [`trevrpc-opentelemetry`](https://crates.io/crates/trevrpc-opentelemetry)     | `cargo add trevrpc-opentelemetry`       | [OpenTelemetry](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#observability) metrics and tracing     |
 | [`trevrpc-protovalidate`](https://crates.io/crates/trevrpc-protovalidate)     | `cargo add trevrpc-protovalidate`       | [protovalidate](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#request-validation) request validation |
 
@@ -21,7 +22,23 @@ The `trevrpc-rust` Nix package provides the plugin: `nix shell git+https://trev.
 
 ## Example
 
-Generate the service code with `protoc-gen-trevrpc-rust`, and the messages with `prost`:
+Generate the messages and services in `build.rs` with [`trevrpc-build`](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide#build-scripts):
+
+```rust
+fn main() -> std::io::Result<()> {
+    trevrpc_build::compile_protos(&["proto/greeter.proto"], &["proto"])
+}
+```
+
+and include them:
+
+```rust
+pub mod greeter {
+    include!(concat!(env!("OUT_DIR"), "/example.greeter.rs"));
+}
+```
+
+Or generate the service code with the `protoc` plugin, and the messages with `prost`:
 
 ```sh
 protoc --trevrpc-rust_out=. greeter.proto

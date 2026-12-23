@@ -67,7 +67,7 @@ Plugins:
 go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest
 npm install @trevrpc/trevrpc-js @bufbuild/protobuf && npm install --save-dev @bufbuild/protoc-gen-es
 npm install --save-dev @trevrpc/protoc-gen-trevrpc-js   # optional
-cargo install protoc-gen-trevrpc-rust
+cargo install protoc-gen-trevrpc-rust   # or cargo add --build trevrpc-build, see Rust build scripts
 (cd trevrpc-kotlin && ./gradlew :protoc-gen-trevrpc-kotlin:installDist)   # from a checkout
 pip install trevrpc && pip install protoc-gen-py protoc-gen-trevrpc-py   # or uv add / uv tool install
 mix escript.install hex protoc_gen_trevrpc_erlang   # and protoc_gen_trevrpc_elixir, into ~/.mix/escripts
@@ -142,14 +142,25 @@ protoc -I . -I path/to/TrevRPC/proto --trevrpc-gleam_out=src greeter.proto
 protoc -I . -I path/to/TrevRPC/proto --trevrpc-elixir_out=gen greeter.proto
 ```
 
-For Rust, run `prost` for the messages and `protoc-gen-trevrpc-rust` for the service, and `include!` both into the same module:
+### Rust build scripts
+
+A Rust crate can generate its code as it builds, with `trevrpc-build`, which needs neither `protoc` nor a plugin. Add it with `cargo add --build trevrpc-build`, call it in `build.rs`:
+
+```rust
+fn main() -> std::io::Result<()> {
+    trevrpc_build::compile_protos(&["proto/greeter.proto"], &["proto"])
+}
+```
+
+and include the package's file, which has its messages and its services:
 
 ```rust
 pub mod greeter {
     include!(concat!(env!("OUT_DIR"), "/example.greeter.rs"));
-    include!(concat!(env!("OUT_DIR"), "/example.greeter.trevrpc.rs"));
 }
 ```
+
+The [Rust guide](Rust-Guide.md#build-scripts) has its options. To check the generated code in instead, generate the messages with `prost` and the services with `protoc-gen-trevrpc-rust`, or both with `trevrpc generate --rust`, and `include!` the two files, `example.greeter.rs` and `example.greeter.trevrpc.rs`, into the same module.
 
 ### Schema options
 

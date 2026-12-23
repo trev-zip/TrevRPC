@@ -1,0 +1,26 @@
+[package]
+name = "trevrpc-build"
+version = "1.14.1"
+edition = "2024"
+rust-version = "1.95.0"
+description = "Generates TrevRPC services and their messages from a Cargo build script"
+readme = "README.md"
+repository = "https://trev.zip/llc/TrevRPC"
+license = "MIT"
+keywords = ["trevrpc", "protobuf", "codegen", "build", "rpc"]
+categories = ["development-tools::build-utils"]
+# The Nix package of the source, and the tests.
+exclude = ["default.nix", "tests"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# 0.14.4 panics on a package that has services but no messages to generate.
+prost-build = "0.14.5"
+protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../protoc-gen-trevrpc-rust" }
+# Compiles the protos, so that a build needs no protoc.
+protox = "0.10.0"
+
+[dev-dependencies]
+tempfile = "3"

@@ -16,6 +16,7 @@ autotests = false
 members = [
   "crates/protoc-gen-trevrpc-rust",
   "crates/ring-rind",
+  "crates/trevrpc-build",
   "crates/trevrpc-interop",
   "crates/trevrpc-opentelemetry",
   "crates/trevrpc-protovalidate",

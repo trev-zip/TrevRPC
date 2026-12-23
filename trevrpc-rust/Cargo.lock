@@ -2279,6 +2279,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -2638,6 +2639,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "trevrpc-build"
+version = "1.14.1"
+dependencies = [
+ "prost-build",
+ "protoc-gen-trevrpc-rust",
+ "protox",
+ "tempfile",
+]
+
+[[package]]
 name = "trevrpc-interop"
 version = "1.14.1"
 dependencies = [
@@ -2648,17 +2659,16 @@ dependencies = [
  "divan",
  "futures-util",
  "prost",
- "prost-build",
  "prost-reflect",
  "prost-types",
  "protoc-gen-trevrpc-rust",
- "protox",
  "quinn",
  "rcgen 0.14.12",
  "tokio",
  "tower-http",
  "tracing-subscriber",
  "trevrpc",
+ "trevrpc-build",
  "trevrpc-protovalidate",
 ]
 

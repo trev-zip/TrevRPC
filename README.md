@@ -400,7 +400,7 @@ codecs.
 | runtime                                          | library                                                         | code generation                                                                      |
 | ------------------------------------------------ | --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | [Go](trevrpc-go#packages)                        | `go get trev.zip/llc/trevrpc/trevrpc-go`                        | `protoc-gen-trevrpc-go`                                                              |
-| [Rust](trevrpc-rust#packages)                    | `cargo add trevrpc`                                             | `protoc-gen-trevrpc-rust`                                                            |
+| [Rust](trevrpc-rust#packages)                    | `cargo add trevrpc`                                             | `trevrpc-build` in a build script, or `protoc-gen-trevrpc-rust`                      |
 | [JavaScript](trevrpc-js#packages)                | `npm install @trevrpc/trevrpc-js @bufbuild/protobuf`            | protobuf-es's `protoc-gen-es`, and optionally `@trevrpc/protoc-gen-trevrpc-js`       |
 | [Kotlin](trevrpc-kotlin#packages)                | `zip.trev.trevrpc:core` and `zip.trev.trevrpc:transport-cronet` | `protoc-gen-trevrpc-kotlin`                                                          |
 | [Erlang, Gleam, Elixir](trevrpc-erlang#packages) | `trevrpc` on Hex                                                | `protoc-gen-trevrpc-erlang`, `protoc-gen-trevrpc-gleam`, `protoc-gen-trevrpc-elixir` |
