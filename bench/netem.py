@@ -4,14 +4,16 @@ The runner re-executes itself in a new user and network namespace, whose loopbac
 with netem, so benchmarks see delay and loss without root and without touching the host's network.
 Every server and client the runner starts inherits the namespace.
 
-The link carries Ethernet-sized frames. A root tbf qdisc segments TCP (TSO) and UDP (GSO)
-super-packets into frames before its netem children see them, as a NIC does before the network
-drops anything. Without it netem would drop whole super-packets: up to 64 KB of TCP, or a QUIC
-stack's whole batch of datagrams, as one "packet". Its rate is far above what loopback reaches, so
-it segments without shaping.
+The link carries Ethernet-sized frames. Every packet loopback sends takes a detour through an ifb
+device, the SEGMENTER, which takes no super-packets, so the kernel splits TCP (TSO) and UDP (GSO)
+ones into frames on the way in, and which hands the frames back to loopback's qdiscs: netem sees
+each frame, as the network does behind a NIC. Without it netem would drop whole super-packets: up
+to 64 KB of TCP, or a QUIC stack's whole batch of datagrams, as one "packet". A tbf qdisc also
+splits super-packets, but only those larger than its bucket: batches that fit one frame, such as
+the two small probes erlang_quic sends at a probe timeout, would still be lost together (#1325).
 
-Under the tbf, a prio qdisc has three bands: band 1 (UP_NETEM) and band 2 (DOWN_NETEM), each with
-its own netem, and band 3, which has none. Only what goes to and from the servers' ports is the
+Loopback's root qdisc is a prio with three bands: band 1 (UP_NETEM) and band 2 (DOWN_NETEM), each
+with its own netem, and band 3, which has none. Only what goes to and from the servers' ports is the
 emulated link: filters on each server port, for IPv4 and IPv6, send what the servers receive to
 band 1, and every other packet goes to band 3, past the netems, such as adb's traffic to an
 emulator, or a browser loading its page. A profile that names no direction sends what the servers
@@ -69,7 +71,7 @@ from harness import RunnerError
 # Set in the environment of the runner re-executed inside the namespace.
 NAMESPACE_VARIABLE = "TREVRPC_BENCH_NETNS"
 MTU = 1500
-# An MTU-sized IP packet plus its Ethernet header: the largest frame tbf passes unsegmented.
+# An MTU-sized IP packet plus its Ethernet header: the largest frame on the link.
 FRAME_BYTES = MTU + 14
 # getaddrinfo with AI_ADDRCONFIG resolves nothing of a family that has no address but loopback
 # ones, even `::1` or `127.0.0.1`, so in a namespace that has only loopback it fails: the Android
@@ -79,8 +81,10 @@ ADDRCONFIG_ADDRESSES = ("192.0.2.1/32", "2001:db8::1/128")
 # netem's default queue of 1000 packets overflows from delay alone at loopback rates, which would
 # add loss nobody asked for. A `limit` in a profile comes later on the command line and wins.
 NETEM_LIMIT = 1_000_000
-# The prio qdisc under the tbf, its bands, the netem in each, the shaper under each netem with a
-# trace, and the plug under each shaper, or each netem with a pause.
+# The ifb device that splits super-packets into frames.
+SEGMENTER = "segmenter"
+# The root prio qdisc, its bands, the netem in each, the shaper under each netem with a trace, and
+# the plug under each shaper, or each netem with a pause.
 PRIO = "10:"
 UP_BAND, DOWN_BAND = "10:1", "10:2"
 # The band past the netems, which the prio qdisc's priomap sends every packet to that no filter
@@ -422,14 +426,25 @@ def enter_namespace(script: Path, argv: list[str], environment: dict[str, str]) 
 
 
 def link_commands() -> list[list[str]]:
-    """Brings up the namespace's loopback link with an Ethernet MTU and the segmenting tbf, and
-    gives it an address of each family that is not a loopback one (see ADDRCONFIG_ADDRESSES)."""
+    """Brings up the namespace's loopback link with an Ethernet MTU, gives it an address of
+    each family that is not a loopback one (see ADDRCONFIG_ADDRESSES), and sends its packets
+    through the SEGMENTER. That takes packets of one segment only, so the kernel splits
+    larger ones before it, and its queue drops none of them."""
     return [
         ["ip", "link", "set", "lo", "mtu", str(MTU), "up"],
         *(["ip", "address", "add", address, "dev", "lo"] for address in ADDRCONFIG_ADDRESSES),
+        ["ip", "link", "add", SEGMENTER, "type", "ifb"],
         [
-            "tc", "qdisc", "add", "dev", "lo", "root", "handle", "1:",
-            "tbf", "rate", "100gbit", "burst", str(FRAME_BYTES), "limit", "100mb",
+            "ip", "link", "set", SEGMENTER, "mtu", str(MTU), "gso_max_segs", "1", "up",
+        ],
+        [
+            "tc", "qdisc", "add", "dev", SEGMENTER, "root",
+            "pfifo", "limit", str(NETEM_LIMIT),
+        ],
+        ["tc", "qdisc", "add", "dev", "lo", "clsact"],
+        [
+            "tc", "filter", "add", "dev", "lo", "egress", "matchall",
+            "action", "mirred", "egress", "redirect", "dev", SEGMENTER,
         ],
     ]  # fmt: skip
 
@@ -468,13 +483,13 @@ def plug_command(direction: str, action: str) -> list[str]:
 
 
 def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
-    """Builds the profile's qdiscs under the tbf: the prio qdisc, each netem band's netem with the
+    """Builds the profile's qdiscs: the prio qdisc at the root, each netem band's netem with the
     profile's arguments for its direction, a shaper under each netem if the profile has a trace,
     a released plug under each shaper, or under each netem if the profile pauses, and the filters
     of each server port. A shaper holds what comes until the trace's first step sets its rate, as
     the client starts."""
     prio = [
-        "tc", "qdisc", "add", "dev", "lo", "parent", "1:1", "handle", PRIO,
+        "tc", "qdisc", "add", "dev", "lo", "root", "handle", PRIO,
         "prio", "bands", "3", "priomap", *[BYPASS_BAND_INDEX] * 16,
     ]  # fmt: skip
     netems = [netem_command("add", "up", netem.up), netem_command("add", "down", netem.down)]
@@ -504,7 +519,7 @@ def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
 # Removes the prio qdisc with its shapers, netems, plugs and filters. A profile's qdiscs are
 # built anew rather than changed, since changing a netem keeps every option the new arguments
 # leave out: a rate or a slot would carry over to a profile that has none.
-REMOVE_TREE = ["tc", "qdisc", "del", "dev", "lo", "parent", "1:1", "handle", PRIO]
+REMOVE_TREE = ["tc", "qdisc", "del", "dev", "lo", "root", "handle", PRIO]
 
 
 def port_filters(

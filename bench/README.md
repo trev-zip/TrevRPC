@@ -437,11 +437,19 @@ one table per profile, and each JSON record carries the profile as `netem`.
   packet, leaves it with probability `R`, and loses `1-H` of the packets in it
   (`1-K` in the good state). The `lossy` table runs two such profiles, of
   about 1% and 3% loss, as stress tests of loss recovery.
-- The link has a 1500-byte MTU. A `tbf` qdisc in front of netem segments TCP
-  and UDP offload (TSO and GSO) super-packets into frames, as a NIC does, so
-  loss applies to each frame. Otherwise netem would drop up to 64 KB of TCP,
-  or a QUIC stack's whole batch of datagrams, as one packet. Segmenting caps
-  the link at roughly 8 Gbit/s.
+- The link has a 1500-byte MTU. An `ifb` device in front of netem, which takes
+  packets of one segment only, has the kernel split TCP and UDP offload (TSO
+  and GSO) super-packets into frames, as a NIC does, so loss applies to each
+  frame. Otherwise netem would drop up to 64 KB of TCP, or a QUIC stack's
+  whole batch of datagrams, as one packet. The detour caps the link at
+  roughly 6 Gbit/s over TCP. Sessions up to 2026-12-23 split only the
+  super-packets larger than a frame, with a `tbf`, so a batch that fits one,
+  such as the two small probes erlang_quic sends at a probe timeout, was lost
+  or delivered as a whole
+  ([#1325](https://trev.zip/llc/TrevRPC/issues/1325)). The device needs the
+  kernel's `ifb`, `sch_ingress` (for `clsact`), `cls_matchall` and
+  `act_mirred` modules, without which `ip` or `tc` fails before any
+  benchmark runs.
 - netem's queue holds 1,000,000 packets, so delay alone never drops any. A
   `limit` in the profile overrides it, which matters with `rate`: a queue
   that deep in front of a slow rate adds seconds of delay.

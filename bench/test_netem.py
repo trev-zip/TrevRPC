@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -307,21 +308,25 @@ class CommandTest(unittest.TestCase):
         )
 
     def test_segments_frames_to_the_mtu(self) -> None:
-        link, ipv4, ipv6, tbf = netem.link_commands()
+        link, ipv4, ipv6, add, limits, queue, hook, detour = netem.link_commands()
 
         self.assertEqual(["ip", "link", "set", "lo", "mtu", "1500", "up"], link)
         self.assertEqual(["ip", "address", "add", "192.0.2.1/32", "dev", "lo"], ipv4)
         self.assertEqual(["ip", "address", "add", "2001:db8::1/128", "dev", "lo"], ipv6)
-        self.assertEqual(["root", "handle", "1:", "tbf"], tbf[5:9])
-        self.assertEqual("1514", tbf[tbf.index("burst") + 1])
+        self.assertEqual(["ip", "link", "add", netem.SEGMENTER, "type", "ifb"], add)
+        self.assertEqual(["mtu", "1500", "gso_max_segs", "1", "up"], limits[4:])
+        self.assertEqual(["pfifo", "limit", "1000000"], queue[-3:])
+        self.assertEqual(["tc", "qdisc", "add", "dev", "lo", "clsact"], hook)
+        self.assertEqual(["egress", "matchall"], detour[5:7])
+        self.assertEqual(["redirect", "dev", netem.SEGMENTER], detour[-3:])
 
-    def test_the_directions_split_under_the_tbf(self) -> None:
+    def test_the_directions_split_under_the_root(self) -> None:
         prio, *_ = netem.tree_commands(netem.parse("delay 10ms"), [])
 
-        self.assertEqual(["add", "dev", "lo", "parent", "1:1", "handle", "10:"], prio[2:9])
-        self.assertEqual(["prio", "bands", "3"], prio[9:12])
+        self.assertEqual(["add", "dev", "lo", "root", "handle", "10:"], prio[2:8])
+        self.assertEqual(["prio", "bands", "3"], prio[8:11])
         # Everything goes to the third band, past the netems, unless a filter says otherwise.
-        self.assertEqual(["priomap", *["2"] * 16], prio[12:])
+        self.assertEqual(["priomap", *["2"] * 16], prio[11:])
 
     def test_profile_follows_the_default_limit_so_its_own_limit_wins(self) -> None:
         _, up, down = netem.tree_commands(netem.parse("delay 10ms limit 50 down rate 1mbit"), [])
@@ -356,7 +361,7 @@ class CommandTest(unittest.TestCase):
         # Each shaper queues what its netem has delayed.
         self.assertEqual(["parent", "20:1", "handle", "22:", "tbf"], commands[3][5:10])
         self.assertEqual(["parent", "30:1", "handle", "32:", "tbf"], commands[4][5:10])
-        # The shaper's bucket holds a frame, the most the tbf above it lets through at once.
+        # The shaper's bucket holds a frame, the most the segmenter lets through at once.
         self.assertEqual(str(netem.FRAME_BYTES), commands[3][commands[3].index("burst") + 1])
 
     def test_a_trace_puts_a_released_plug_under_each_shaper(self) -> None:
@@ -412,7 +417,10 @@ class LinkTest(unittest.TestCase):
         self.link = netem.Link(self.commands.append, self.reserved.append)
 
     def filters(self) -> list[list[str]]:
-        return [command for command in self.commands if command[1] == "filter"]
+        """The commands of the prio qdisc's filters, without the segmenter's."""
+        return [
+            command for command in self.commands if command[1] == "filter" and netem.PRIO in command
+        ]
 
     def test_configure_sets_up_the_link_and_tries_every_profile(self) -> None:
         self.link.configure(["delay 1ms", "delay 2ms"])
@@ -747,6 +755,46 @@ def namespace_probe(traces: str) -> dict[str, float]:
     return found
 
 
+# Linux's UDP_SEGMENT, from linux/udp.h, which Python's socket module does not name.
+UDP_SEGMENT = 103
+
+
+def segment_probe() -> dict[str, list[int]]:
+    """Runs inside new user and network namespaces, as the runner does: sends GSO batches to a
+    server over the emulated link, and says how many packets the link held of each, and the
+    sizes of the datagrams that arrived. The link's plugs hold the packets until they are counted,
+    however long that takes."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(10)
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    link = netem.Link()
+    profile = "delay 1ms pause 1s every 10s"
+    link.configure([profile])
+    link.serve([server.getsockname()[1]])
+    link.apply(profile)
+    found: dict[str, list[int]] = {}
+    # A batch that fits a frame, as a probe timeout's two small probes do, and one that does not.
+    for name, sizes in (("small", [135, 24]), ("large", [PAYLOAD, PAYLOAD, 100])):
+        for command in netem.PAUSE_START:
+            netem.run_tc(command)
+        _ = client.sendmsg(
+            [b"f" * sum(sizes)],
+            [(socket.IPPROTO_UDP, UDP_SEGMENT, struct.pack("H", sizes[0]))],
+            0,
+            server.getsockname(),
+        )
+        # The packets reach the qdiscs after sendmsg returns.
+        deadline = time.monotonic() + 10
+        while (held := backlog()) < len(sizes) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        found[f"{name}_held"] = [held]
+        for command in netem.PAUSE_END:
+            netem.run_tc(command)
+        found[name] = [len(server.recv(2048)) for _ in sizes]
+    return found
+
+
 def bypass_probe() -> dict[str, float | None]:
     """Runs inside new user and network namespaces, as the runner does: says how long a packet
     takes to a server's port and between two other sockets, over IPv4 and IPv6, on a link with a
@@ -860,6 +908,13 @@ class NamespaceTest(unittest.TestCase):
         # A frame is the payload and 42 bytes of UDP, IP and Ethernet headers.
         drain = 100 * (PAYLOAD + 42) * 8 / (1000 * netem.TRACE_OPPORTUNITY * 8)
         self.assertGreater(found["steady_last"], 0.05 + 0.9 * drain)
+
+    def test_the_link_splits_every_batch_into_frames(self) -> None:
+        found = cast(dict[str, list[int]], run_in_namespace(self, "segment_probe"))
+
+        # Each datagram of a batch is a packet of its own to the link, which can lose it alone.
+        self.assertEqual({"small_held": [2], "small": [135, 24],
+                          "large_held": [3], "large": [PAYLOAD, PAYLOAD, 100]}, found)  # fmt: skip
 
     def test_only_server_traffic_crosses_the_emulated_link(self) -> None:
         found = cast(dict[str, float | None], run_in_namespace(self, "bypass_probe"))
