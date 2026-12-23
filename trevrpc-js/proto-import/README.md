@@ -71,7 +71,7 @@ The roots may be outside the project, such as `../proto` in a monorepo: generate
 - An import names the file with its extension, relative to the importing file, as any other module.
 - A proto that doesn't compile fails the build, and shows its errors at their place in the `.proto` file, in `tsc`, editors and Vite.
 - A change to a proto also updates the protos that import it, in Vite's dev server, `tsc --watch`, `tsc --incremental` and editors.
-- Go to definition and hover work on the names of messages, enums and services, and lead to the proto. On fields and methods, hover shows their types and comments, but go to definition finds nothing yet.
+- In editors, go to definition leads from a message, enum, service, field, oneof, enum value, method or extension in TypeScript to its name in the proto, and find references leads from there to its uses in TypeScript. Renaming one in TypeScript doesn't change the proto.
 
 ## Limitations
 

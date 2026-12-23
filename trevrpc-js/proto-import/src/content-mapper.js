@@ -13,7 +13,7 @@ import {
   findCompiler,
   generatorVersions,
   importNames,
-  offsetAt,
+  offsetsIn,
   ProtoCompiler,
   ProtoError,
   realPath,
@@ -235,58 +235,125 @@ function findPackage(specifier, from) {
   }
 }
 
-/** Maps the names of messages, enums and services in `text` to where `source`, the proto, has them. */
+/**
+ * The names in generated declarations. Each is after a comment that ends with what it is generated
+ * from. The text of the comment, which is the proto's own, may have such a line too, but not last.
+ */
+const GeneratedName =
+  /^ *\* @generated from (message|enum value|enum|oneof|field|extension|service|rpc):? (.+)\n(?: *\* @deprecated\n)? *\*\/\n *(?:export declare \w+ )?([\w$]+)/gm;
+
+/** The line after a field's, if it is in a oneof: every other field is followed by an empty line. */
+const OneofCase = /[^\n]*\n *case: "([\w$]+)"/y;
+
+/**
+ * Maps the names in `text`, the declarations of a proto, to where `source`, the proto, has them:
+ * messages, enums and services, with their schemas and codecs, and their fields, oneofs, enum
+ * values, methods and extensions.
+ */
 function nameMappings(text, proto, source) {
   /** Where the declaration of each constant starts in the text: a type may have the same name. */
   const constants = new Map();
   for (const match of text.matchAll(/^export declare const ([\w$]+)/gm)) {
     constants.set(match[1], match.index + match[0].length - match[1].length);
   }
-  const mappings = [];
-  const named =
-    /^ \* @generated from (?:message|enum|service) ([\w.]+)\n(?: \*(?!\/).*\n)* \*\/\nexport declare \w+ ([\w$]+)/gm;
   const spans = nameSpans(proto, source);
-  for (const match of text.matchAll(named)) {
-    const [whole, typeName, name] = match;
-    const span = spans.get(typeName);
-    if (span === undefined) {
-      continue;
+  const mappings = [];
+  const map = (start, name, key) => {
+    const span = spans.get(key);
+    if (start !== undefined && span !== undefined) {
+      mappings.push([start, name.length, span.start, span.length, Alias, NameFeatures]);
     }
-    const map = (start, { length }) => {
-      if (start !== undefined) {
-        mappings.push([start, length, span.start, span.length, Alias, NameFeatures]);
+  };
+
+  /** The message, enum or service whose members follow. */
+  let scope;
+  for (const match of text.matchAll(GeneratedName)) {
+    const [whole, kind, from, name] = match;
+    const end = match.index + whole.length;
+    const start = end - name.length;
+    switch (kind) {
+      case "message":
+      case "enum":
+      case "service":
+        scope = from;
+        map(start, name, from);
+        for (const suffix of ["Schema", "Codec", "Codecs"]) {
+          map(constants.get(name + suffix), name + suffix, from);
+        }
+        break;
+      case "field": {
+        // Such as `optional string name = 1 [default = "a"];`.
+        const key = `${scope} field ${/^[^=]*= (\d+)/.exec(from)?.[1]}`;
+        map(start, name, key);
+        // A field of a oneof is a type of two properties: `value`, and `case`, the field's name.
+        OneofCase.lastIndex = end;
+        const oneofCase = OneofCase.exec(text);
+        if (oneofCase !== null) {
+          map(OneofCase.lastIndex - 1 - oneofCase[1].length, oneofCase[1], key);
+        }
+        break;
       }
-    };
-    map(match.index + whole.length - name.length, name);
-    for (const suffix of ["Schema", "Codec", "Codecs"]) {
-      map(constants.get(name + suffix), name + suffix);
+      case "enum value":
+        map(start, name, `${scope} value ${from.slice(0, from.indexOf(" "))}`);
+        break;
+      case "extension":
+        // It has the name of the message it is in, and a $ if that is a reserved word.
+        map(start, name, `extension ${name.replace(/\$$/, "")}`);
+        break;
+      default: // A oneof or an rpc, by its full name.
+        map(start, name, `${kind} ${from}`);
     }
   }
   return mappings.toSorted((a, b) => a[0] - b[0]);
 }
 
-/** Where `source` has the name of each message, enum and service of its descriptor. */
+/** Where `source` has the names of its descriptor, by the keys that nameMappings() looks for. */
 function nameSpans(proto, source) {
+  const offsetAt = offsetsIn(source);
   const located = new Map(
     proto.sourceCodeInfo?.location.map(({ path, span }) => [path.join(), span]),
   );
   const spans = new Map();
-  const add = (descriptor, path, scope) => {
-    const typeName = scope === "" ? descriptor.name : `${scope}.${descriptor.name}`;
-    // Field 1 of a message, an enum and a service is its name. A name is on one line, whose span
-    // is the line and the columns of its start and end.
+  const add = (key, path) => {
+    // Field 1 of every descriptor here is its name. A name is on one line, whose span is the line
+    // and the columns of its start and end.
     const [line, column, end] = located.get([...path, 1].join()) ?? [];
     if (end !== undefined) {
-      const start = offsetAt(source, line, column);
-      spans.set(typeName, { start, length: offsetAt(source, line, end) - start });
+      const start = offsetAt(line, column);
+      spans.set(key, { start, length: offsetAt(line, end) - start });
     }
-    descriptor.nestedType?.forEach((type, index) => add(type, [...path, 3, index], typeName));
-    // The enums in a message; those of the file are added below.
-    descriptor.enumType?.forEach((type, index) => add(type, [...path, 4, index], typeName));
   };
-  proto.messageType.forEach((type, index) => add(type, [4, index], proto.package));
-  proto.enumType.forEach((type, index) => add(type, [5, index], proto.package));
-  proto.service.forEach((service, index) => add(service, [6, index], proto.package));
+  /** Calls `visit` with each of `descriptors`, which are in the field `number` of what `path` has. */
+  const each = (descriptors, path, number, visit) =>
+    descriptors.forEach((descriptor, index) => visit(descriptor, [...path, number, index]));
+
+  const within = (scope, { name }) => (scope === "" ? name : `${scope}.${name}`);
+  const extension = (scope) => (field, path) => {
+    const local = proto.package === "" ? scope : scope.slice(proto.package.length + 1);
+    add(`extension ${[...local.split("."), field.name].filter(Boolean).join("_")}`, path);
+  };
+  const enumeration = (scope) => (type, path) => {
+    const typeName = within(scope, type);
+    add(typeName, path);
+    each(type.value, path, 2, (value, at) => add(`${typeName} value ${value.name}`, at));
+  };
+  const message = (scope) => (type, path) => {
+    const typeName = within(scope, type);
+    add(typeName, path);
+    each(type.field, path, 2, (field, at) => add(`${typeName} field ${field.number}`, at));
+    each(type.oneofDecl, path, 8, (oneof, at) => add(`oneof ${typeName}.${oneof.name}`, at));
+    each(type.nestedType, path, 3, message(typeName));
+    each(type.enumType, path, 4, enumeration(typeName));
+    each(type.extension, path, 6, extension(typeName));
+  };
+  each(proto.messageType, [], 4, message(proto.package));
+  each(proto.enumType, [], 5, enumeration(proto.package));
+  each(proto.extension, [], 7, extension(proto.package));
+  each(proto.service, [], 6, (service, path) => {
+    const typeName = within(proto.package, service);
+    add(typeName, path);
+    each(service.method, path, 2, (method, at) => add(`rpc ${typeName}.${method.name}`, at));
+  });
   return spans;
 }
 

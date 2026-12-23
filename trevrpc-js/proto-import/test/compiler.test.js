@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmod, rm, utimes } from "node:fs/promises";
 import test from "node:test";
 
-import { findCompiler, offsetAt, ProtoCompiler, ProtoError } from "../src/compiler.js";
+import { findCompiler, offsetsIn, ProtoCompiler, ProtoError } from "../src/compiler.js";
 import { compilers, createProject, protos } from "./project.js";
 
 const Greeter = "proto/app/v1/greeter.proto";
@@ -36,13 +36,13 @@ async function protoErrors(promise) {
   return error.errors;
 }
 
-test("offsetAt counts columns as protobuf's compiler does", () => {
-  assert.equal(offsetAt("ab\ncd", 1, 1), 4);
-  assert.equal(offsetAt("\t\tx", 0, 16), 2);
-  assert.equal(offsetAt("a\tx", 0, 8), 2);
-  assert.equal(offsetAt("é😀x", 0, 6), 3);
-  assert.equal(offsetAt("a\nb", 0, 9), 1);
-  assert.equal(offsetAt("a", 5, 0), 1);
+test("offsetsIn counts columns as protobuf's compiler does", () => {
+  assert.equal(offsetsIn("ab\ncd")(1, 1), 4);
+  assert.equal(offsetsIn("\t\tx")(0, 16), 2);
+  assert.equal(offsetsIn("a\tx")(0, 8), 2);
+  assert.equal(offsetsIn("é😀x")(0, 6), 3);
+  assert.equal(offsetsIn("a\nb")(0, 9), 1);
+  assert.equal(offsetsIn("a")(5, 0), 1);
 });
 
 test("a compiler that isn't there or isn't one is reported", async (t) => {

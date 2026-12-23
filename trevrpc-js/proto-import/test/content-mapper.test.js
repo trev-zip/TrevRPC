@@ -1,14 +1,17 @@
 // The content mapper, run by tsc on whole projects, and alone for what tsc doesn't show.
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { connect } from "./json-rpc.js";
 import { compilers, createProject, protos } from "./project.js";
 
 const tsc = fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url));
 const server = fileURLToPath(new URL("../src/content-mapper.js", import.meta.url));
+
+const uriOf = (path) => pathToFileURL(path).href;
 
 function tsconfig(options, compilerOptions = {}) {
   return JSON.stringify({
@@ -160,45 +163,7 @@ test("tsc reports wrong options at the options", async (t) => {
 });
 
 /** The content mapper as a process of its own, whose requests return their results. */
-function start(t) {
-  const child = spawn(process.execPath, [server], { stdio: ["pipe", "pipe", "inherit"] });
-  t.after(() => child.kill());
-  const waiting = new Map();
-  let buffered = Buffer.alloc(0);
-  child.stdout.on("data", (chunk) => {
-    buffered = Buffer.concat([buffered, chunk]);
-    for (;;) {
-      const headerEnd = buffered.indexOf("\r\n\r\n");
-      const length = Number(/Content-Length: (\d+)/.exec(buffered.toString("latin1"))?.[1]);
-      if (headerEnd < 0 || buffered.length < headerEnd + 4 + length) {
-        return;
-      }
-      const message = JSON.parse(buffered.toString("utf8", headerEnd + 4, headerEnd + 4 + length));
-      buffered = buffered.subarray(headerEnd + 4 + length);
-      waiting.get(message.id)(message);
-    }
-  });
-  let lastId = 0;
-  /** A request that isn't sent yet: its bytes, and its result. */
-  const prepare = (method, params) => {
-    const id = ++lastId;
-    const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
-    const result = new Promise((resolve, reject) =>
-      waiting.set(id, ({ result: value, error }) =>
-        error === undefined ? resolve(value) : reject(new Error(error.message)),
-      ),
-    );
-    const message = Buffer.from(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
-    return { message, result };
-  };
-  const write = (bytes) => child.stdin.write(bytes);
-  const request = async (method, params) => {
-    const { message, result } = prepare(method, params);
-    write(message);
-    return await result;
-  };
-  return Object.assign(request, { prepare, write });
-}
+const start = (t) => connect(t, [server]).request;
 
 function openProject(request, project, options = { roots }) {
   return request("openProject", {
@@ -210,7 +175,7 @@ function openProject(request, project, options = { roots }) {
 }
 
 test("reads requests that come in parts and together", async (t) => {
-  const { prepare, write } = start(t);
+  const { prepare, write } = connect(t, [server]);
   const params = { positionEncodings: ["utf-8", "utf-16"] };
   const expected = { positionEncoding: "utf-16", diagnosticSource: "proto" };
   const requests = [1, 2, 3].map(() => prepare("initialize", params));
@@ -267,6 +232,170 @@ test("maps the names of messages, enums and services to the proto", async (t) =>
   for (let i = 1; i < mappings.length; i++) {
     assert.ok(mappings[i][0] >= mappings[i - 1][0] + mappings[i - 1][1]);
   }
+});
+
+const members = `syntax = "proto2";
+
+package n.v1;
+
+message M {
+  extensions 100 to 200;
+  // Text.
+  // @generated from field: string fake = 5;
+  optional string user_name = 1 [deprecated = true, default = "a = 7;"];
+  oneof choice {
+    string a_one = 2;
+    M b = 3;
+  }
+  map<string, M> by_id = 4;
+  optional group Extra = 5 {
+    optional int32 constructor = 1;
+  }
+  extend M {
+    optional int32 nested_ext = 101;
+  }
+  enum K {
+    K_A = 0;
+    K_B = 1 [deprecated = true];
+  }
+  // Not in a oneof.
+  optional string value = 6;
+}
+extend M {
+  optional string top_ext = 100;
+}
+service S {
+  option deprecated = true;
+  rpc GetIt(M) returns (stream M) {
+    option deprecated = true;
+  }
+}
+`;
+
+test("maps the names of fields, oneofs, enum values, methods and extensions", async (t) => {
+  const project = await createProject(t, { "proto/n.proto": members });
+  const request = start(t);
+  await openProject(request, project);
+  const { text, mappings } = await request("transform", {
+    projectHandle: "p",
+    fileName: project.path("proto/n.proto"),
+    content: members,
+  });
+  const names = mappings.map(([start, length, original, originalLength]) => {
+    const line = members.slice(0, original).split("\n").length;
+    const name = members.slice(original, original + originalLength);
+    return `${text.slice(start, start + length)} ${line}:${name}`;
+  });
+  assert.deepEqual(names, [
+    "M 5:M",
+    "userName 9:user_name",
+    "choice 10:choice",
+    "value 11:a_one",
+    "aOne 11:a_one",
+    "value 12:b",
+    "b 12:b",
+    "byId 14:by_id",
+    "extra 15:Extra",
+    "value 26:value",
+    "MSchema 5:M",
+    "M_Extra 15:Extra",
+    "constructor$ 16:constructor",
+    "M_ExtraSchema 15:Extra",
+    "M_K 21:K",
+    "A 22:K_A",
+    "B 23:K_B",
+    "M_KSchema 21:K",
+    "M_nested_ext 19:nested_ext",
+    "S 31:S",
+    "getIt 33:GetIt",
+    "top_ext 29:top_ext",
+    "MCodec 5:M",
+    "M_ExtraCodec 15:Extra",
+    "SCodecs 31:S",
+  ]);
+});
+
+test("the language server goes from uses in TypeScript to the proto, and back", async (t) => {
+  const lines = [
+    'import { createClient, type Channel } from "@trevrpc/trevrpc-js";',
+    'import { GreetReply_Mood, Greeter } from "../../proto/app/v1/greeter.proto";',
+    "export async function greet(channel: Channel) {",
+    "  const client = createClient(Greeter, channel);",
+    '  const reply = await client.greet({ name: "Ada" });',
+    "  return reply.mood === GreetReply_Mood.GOOD ? reply.lines[0]?.text : undefined;",
+    "}",
+  ];
+  const project = await createProject(t, {
+    "web/tsconfig.json": tsconfig({ roots }),
+    "web/src/main.ts": lines.join("\n"),
+  });
+  const { request, notify } = connect(t, [tsc, "--lsp", "--stdio"], {
+    // The settings that the server asks an editor for, in which content mappers are enabled.
+    "workspace/configuration": ({ items }) =>
+      items.map(() => ({ contentMappers: { enabled: true } })),
+  });
+  await request("initialize", {
+    processId: null,
+    rootUri: uriOf(project.path("web")),
+    capabilities: { workspace: { configuration: true } },
+    initializationOptions: { runExternalCode: true },
+  });
+  notify("initialized", {});
+  const uri = uriOf(project.path("web/src/main.ts"));
+  notify("textDocument/didOpen", {
+    textDocument: { uri, languageId: "typescript", version: 1, text: lines.join("\n") },
+  });
+
+  const proto = protos["proto/app/v1/greeter.proto"].split("\n");
+  const position = (rows, line, name) => ({ line, character: rows[line].indexOf(name) + 1 });
+  /** The names in the proto, with their lines, that a use in TypeScript goes to. */
+  const definitions = async (line, name) => {
+    const found = await request("textDocument/definition", {
+      textDocument: { uri },
+      position: position(lines, line, name),
+    });
+    return found.map(({ uri: target, range: { start, end } }) => {
+      assert.equal(target, uriOf(project.path("proto/app/v1/greeter.proto")));
+      return (
+        proto[start.line].trim() + " > " + proto[start.line].slice(start.character, end.character)
+      );
+    });
+  };
+  assert.deepEqual(await definitions(3, "Greeter"), ["service Greeter { > Greeter"]);
+  assert.deepEqual(await definitions(4, "greet"), [
+    "rpc Greet(GreetRequest) returns (GreetReply); > Greet",
+  ]);
+  assert.deepEqual(await definitions(4, "name"), ["string name = 1; > name"]);
+  assert.deepEqual(await definitions(5, "mood"), ["Mood mood = 2; > mood"]);
+  assert.deepEqual(await definitions(5, "GOOD"), ["MOOD_GOOD = 1; > MOOD_GOOD"]);
+  assert.deepEqual(await definitions(5, "text"), ["string text = 1; > text"]);
+
+  const line = proto.indexOf("  Mood mood = 2;");
+  const references = await request("textDocument/references", {
+    textDocument: { uri: uriOf(project.path("proto/app/v1/greeter.proto")) },
+    position: { line, character: proto[line].indexOf("mood") + 1 },
+    context: { includeDeclaration: false },
+  });
+  assert.deepEqual(
+    references.map(({ uri: target, range }) => [target, range.start.line]),
+    [[uri, 5]],
+  );
+
+  // A rename in TypeScript leaves the proto alone, whose other uses of the name it doesn't know.
+  for (const [row, name] of [
+    [3, "Greeter"],
+    [5, "text"],
+  ]) {
+    const { changes } = await request("textDocument/rename", {
+      textDocument: { uri },
+      position: position(lines, row, name),
+      newName: "renamed",
+    });
+    assert.deepEqual(Object.keys(changes), [uri]);
+  }
+
+  await request("shutdown");
+  notify("exit");
 });
 
 test("watches the protos in the roots and where missing imports would be", async (t) => {

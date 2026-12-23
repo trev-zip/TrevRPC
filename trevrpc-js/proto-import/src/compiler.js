@@ -117,24 +117,23 @@ function isWellKnown(name) {
 }
 
 /**
- * The offset into `text` of a position as protobuf's compiler counts it: a line and a column from
- * zero, the column in UTF-8 bytes with tab stops every 8 columns.
+ * Returns a function that gives the offset into `text` of a position as protobuf's compiler counts
+ * it: a line and a column from zero, the column in UTF-8 bytes with tab stops every 8 columns.
  */
-export function offsetAt(text, line, column) {
-  let offset = 0;
-  for (; line > 0; line--) {
-    const end = text.indexOf("\n", offset);
-    if (end < 0) {
-      return text.length;
+export function offsetsIn(text) {
+  const lines = [0];
+  for (let end = text.indexOf("\n"); end >= 0; end = text.indexOf("\n", end + 1)) {
+    lines.push(end + 1);
+  }
+  return (line, column) => {
+    let offset = lines[line] ?? text.length;
+    for (let at = 0; at < column && offset < text.length && text[offset] !== "\n";) {
+      const code = text.codePointAt(offset);
+      at += code === 9 ? 8 - (at % 8) : code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+      offset += code > 0xffff ? 2 : 1;
     }
-    offset = end + 1;
-  }
-  for (let at = 0; at < column && offset < text.length && text[offset] !== "\n";) {
-    const code = text.codePointAt(offset);
-    at += code === 9 ? 8 - (at % 8) : code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
-    offset += code > 0xffff ? 2 : 1;
-  }
-  return offset;
+    return offset;
+  };
 }
 
 /** The import paths in `text`, a proto, but for those of the well-known types. */
@@ -150,6 +149,7 @@ export function importNames(text) {
  */
 function parseErrors(output, input, text, roots) {
   const isInput = (path) => slashed(path) === slashed(input);
+  const offsetAt = offsetsIn(text);
   const own = [];
   const others = [];
   for (const line of output.split(/\r?\n/)) {
@@ -158,7 +158,7 @@ function parseErrors(output, input, text, roots) {
       continue;
     }
     if (match !== null && isInput(match[1])) {
-      const start = offsetAt(text, match[2] - 1, match[3] - 1);
+      const start = offsetAt(match[2] - 1, match[3] - 1);
       const [token] = /^(?:\w+|.|$)/u.exec(text.slice(start)) ?? [""];
       const column = start - (text.slice(0, start).lastIndexOf("\n") + 1);
       own.push({ message: match[4], start, length: token.length, line: Number(match[2]), column });
