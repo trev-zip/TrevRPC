@@ -22,19 +22,26 @@ pub struct Plan {
     invocations: Vec<Invocation>,
 }
 
+/// The import roots of the deps of `settings`, which `trevrpc.lock` pins, downloaded if the cache
+/// lacks them.
+pub fn dep_roots(settings: &Settings) -> Result<Vec<PathBuf>, String> {
+    if settings.deps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lock = settings
+        .lock
+        .as_ref()
+        .ok_or("deps need a trevrpc.toml, beside which trevrpc.lock goes")?;
+    deps::import_roots(&settings.deps, lock)
+}
+
 impl Plan {
     /// The plan of `settings`, which fails when they generate nothing.
     pub fn new(settings: Settings) -> Result<Self, String> {
         let mut imports = settings.includes.clone();
-        if !settings.deps.is_empty() {
-            let lock = settings
-                .lock
-                .as_ref()
-                .ok_or("deps need a trevrpc.toml, beside which trevrpc.lock goes")?;
-            // After the include paths, so a schema's own copy of a file wins, as it does over the
-            // built-in protos.
-            imports.extend(deps::import_roots(&settings.deps, lock)?);
-        }
+        // After the include paths, so a schema's own copy of a file wins, as it does over the
+        // built-in protos.
+        imports.extend(dep_roots(&settings)?);
         let locator = Locator::new(settings.generator_paths.clone());
         let invocations = settings.invocations(&locator)?;
         if invocations.is_empty() && settings.descriptor_set_out.is_none() {

@@ -11,5 +11,6 @@ export const rolldown: RolldownPlugin = protoImport({ roots: ["proto"] });
 
 export const options: ProtoImportOptions = { roots: ["proto"], compiler: undefined };
 
-// @ts-expect-error the roots are required
-protoImport({});
+protoImport();
+// @ts-expect-error a root is a path
+protoImport({ roots: [1] });

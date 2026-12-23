@@ -1,16 +1,17 @@
 //! The command line.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use serde::Serialize;
 
 use crate::buflock;
-use crate::compile::Trace;
+use crate::compile::{self, Trace};
 use crate::config;
 use crate::deps;
-use crate::generate::Plan;
+use crate::generate::{Plan, dep_roots};
 use crate::init;
 use crate::install;
 use crate::languages::LANGUAGES;
@@ -118,6 +119,15 @@ Cargo.toml.
 The version pinned is the one the runtimes are locked at, when they agree, and with no runtime \
 locked yet, the version of the built-in Rust generator.";
 
+const ROOTS_LONG_ABOUT: &str = "Print the import roots of trevrpc.toml as JSON.
+
+The output is an object of two lists of absolute paths, in the order that trevrpc generate looks \
+for imports in them: \"roots\", the inputs that are directories and the includes, and \"deps\", the \
+directories in the cache that hold the files of the deps, which trevrpc.lock pins and which are \
+downloaded if the cache lacks them. Without any, it is the directory of trevrpc.toml.
+
+It is for tools that compile the protos themselves, such as @trevrpc/proto-import.";
+
 const WATCH_EXAMPLES: &str = "Examples:
   trevrpc watch --go gen --go-opt module=example.com/app/gen proto
   trevrpc watch                    # with a trevrpc.toml";
@@ -207,6 +217,7 @@ fn command() -> Command {
         .subcommand(generate)
         .subcommand(watch)
         .subcommand(validate)
+        .subcommand(roots_command())
         .subcommand(dep)
         .subcommand(
             Command::new("schema")
@@ -217,6 +228,20 @@ fn command() -> Command {
                      such as Taplo's and Tombi's, at the schema on TrevRPC's main branch; this is \
                      the schema of this trevrpc, for other editors or offline.",
                 ),
+        )
+}
+
+/// `trevrpc roots`.
+fn roots_command() -> Command {
+    Command::new("roots")
+        .about("Print the import roots of trevrpc.toml as JSON, for tools that compile its protos")
+        .long_about(ROOTS_LONG_ABOUT)
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .help("The trevrpc.toml to read, instead of the project's"),
         )
 }
 
@@ -399,6 +424,7 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         Some(("generate", matches)) => generate(matches),
         Some(("watch", matches)) => watch(matches),
         Some(("validate", matches)) => validate(matches),
+        Some(("roots", matches)) => roots(matches),
         Some(("schema", _)) => {
             print!("{}", schema::text());
             Ok(())
@@ -476,6 +502,46 @@ fn validate(matches: &ArgMatches) -> Result<(), String> {
         1 => Err("1 generator or runtime is out of sync".to_owned()),
         count => Err(format!("{count} generators and runtimes are out of sync")),
     }
+}
+
+/// What `trevrpc roots` prints: absolute paths, in the order they are searched in.
+#[derive(Serialize)]
+struct Roots {
+    /// The inputs that are directories, and the includes.
+    roots: Vec<PathBuf>,
+    /// Those of the deps, in the cache.
+    deps: Vec<PathBuf>,
+}
+
+/// `trevrpc roots`.
+fn roots(matches: &ArgMatches) -> Result<(), String> {
+    let file = config_file(matches).ok_or(
+        "no trevrpc.toml in the current directory or a directory above it, up to the root of its \
+         git repository; --config names another",
+    )?;
+    let settings = config::load(&file)?;
+    let mut roots = compile::import_roots(&settings.inputs, &settings.includes)?;
+    let deps = dep_roots(&settings)?;
+    if roots.is_empty() && deps.is_empty() {
+        // trevrpc generate takes the current directory, which is usually trevrpc.toml's.
+        roots.push(file.parent().unwrap_or_else(|| Path::new("")).join("."));
+    }
+    let absolute = |roots: Vec<PathBuf>| -> Result<Vec<PathBuf>, String> {
+        roots
+            .into_iter()
+            .map(|root| {
+                std::path::absolute(&root).map_err(|error| format!("{}: {error}", root.display()))
+            })
+            .collect()
+    };
+    let roots = Roots {
+        roots: absolute(roots)?,
+        deps: absolute(deps)?,
+    };
+    // Paths that aren't UTF-8 have no JSON.
+    let json = serde_json::to_string_pretty(&roots).map_err(|error| error.to_string())?;
+    println!("{json}");
+    Ok(())
 }
 
 fn current_dir() -> Result<PathBuf, String> {

@@ -6,36 +6,61 @@
 // (`greeter.proto?trevrpc-codecs`). They stay apart because each generator picks names that are
 // unique only within its own file: a message named Reader would clash with the codecs' import.
 import { existsSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
-import { findCompiler, ProtoCompiler, ProtoError, replaceImports, slashed } from "./compiler.js";
+import {
+  configFiles,
+  findCompiler,
+  findRoots,
+  ProtoCompiler,
+  ProtoError,
+  replaceImports,
+  slashed,
+} from "./compiler.js";
+import { MissingFiles } from "./missing-files.js";
 
 const Id = /^([^?]+\.proto)(?:\?trevrpc-(pb|codecs))?$/;
 /** Before the import path of a file that is only in the compiler, such as trevrpc/options.proto. */
 const Carried = "trevrpc-proto:";
 
 /** See index.d.ts. */
-export function protoImport({ roots, compiler: command }) {
+export function protoImport({ roots, compiler: command } = {}) {
   const directories = typeof roots === "string" ? [roots] : roots;
-  if (!Array.isArray(directories) || directories.length === 0) {
-    throw new TypeError("protoImport() needs the roots option: the directories protos are in");
+  if (directories !== undefined && (!Array.isArray(directories) || directories.length === 0)) {
+    throw new TypeError("protoImport()'s roots option must name the directories protos are in");
   }
   let base = process.cwd();
+  let server;
   let compiler;
-  /** The paths of each proto that doesn't compile and of what it imports, by its own path. */
+  /**
+   * The paths of each proto that doesn't load, of what it imports and of the files its roots are
+   * from, by its own path.
+   */
   const broken = new Map();
+  const missingFiles = new MissingFiles();
 
-  // The compiler is looked for at the first .proto import, and again after it wasn't found.
+  /** The files that the roots are from, whether or not they exist. */
+  const settings = () => (directories === undefined ? configFiles(base) : []);
+  const ownRoots = () => directories?.map((root) => resolve(base, root));
+
+  const openCompiler = async () => {
+    const found = await findCompiler(command, base);
+    const { roots: own, deps } =
+      directories === undefined ? await findRoots(found, base) : { roots: ownRoots(), deps: [] };
+    server?.watcher.add(own);
+    return new ProtoCompiler({ roots: [...own, ...deps], compiler: found, target: "js" });
+  };
+  // Opened at the first .proto import, and again after it failed or the settings changed.
   const getCompiler = () => {
-    compiler ??= findCompiler(command, base).then(
-      (found) =>
-        new ProtoCompiler({
-          roots: directories.map((root) => resolve(base, root)),
-          compiler: found,
-          target: "js",
-        }),
-    );
-    compiler.catch(() => (compiler = undefined));
+    if (compiler === undefined) {
+      const opening = openCompiler();
+      compiler = opening;
+      opening.catch(() => {
+        if (compiler === opening) {
+          compiler = undefined;
+        }
+      });
+    }
     return compiler;
   };
 
@@ -47,9 +72,24 @@ export function protoImport({ roots, compiler: command }) {
       base = config.root;
     },
 
-    configureServer(server) {
+    configureServer(devServer) {
       // The dev server only watches files in its root and those that exist when they are loaded.
-      server.watcher.add(directories.map((root) => resolve(base, root)));
+      server = devServer;
+      server.watcher.add(ownRoots() ?? settings());
+    },
+
+    buildStart() {
+      missingFiles.clear();
+    },
+
+    closeWatcher() {
+      missingFiles.close();
+    },
+
+    watchChange(id) {
+      if (settings().some((file) => slashed(file) === slashed(id))) {
+        compiler = undefined;
+      }
     },
 
     hotUpdate({ file, modules }) {
@@ -92,31 +132,48 @@ export function protoImport({ roots, compiler: command }) {
         if (file === undefined || !isOwn(id)) {
           return undefined;
         }
-        const protos = await getCompiler();
-        let entry;
-        if (file.startsWith(`\0${Carried}`)) {
-          entry = await protos.generateCarried(file.slice(Carried.length + 1));
-        } else {
+        const settingsFiles = settings();
+        settingsFiles.filter(existsSync).forEach((path) => this.addWatchFile(path));
+        const carried = file.startsWith(`\0${Carried}`);
+        if (!carried) {
           this.addWatchFile(file);
-          try {
-            entry = await protos.generate(file);
-          } catch (error) {
-            if (error instanceof ProtoError) {
-              const { found, missing } = await protos.imports(file);
-              broken.set(slashed(file), new Set([file, ...found, ...missing].map(slashed)));
-              found.forEach((path) => this.addWatchFile(path));
-              // Rolldown doesn't notice a file it watches appear, but does a change of a directory.
-              missing.forEach((path) => this.addWatchFile(existingDirectory(path)));
-              const [{ line, column }] = error.errors;
-              this.error({ message: error.message, id: file, loc: { file, line, column } });
-            }
-            throw error;
-          }
-          broken.delete(slashed(file));
-          // What a file generates depends on the files it imports, such as on whether a type is
-          // a message or an enum.
-          entry.dependencies.forEach((dependency) => this.addWatchFile(dependency));
         }
+        let protos;
+        let entry;
+        try {
+          protos = await getCompiler();
+          entry = carried
+            ? await protos.generateCarried(file.slice(Carried.length + 1))
+            : await protos.generate(file);
+        } catch (error) {
+          // Whatever the error is, the change that fixes it may be in a file that this one imports.
+          const { found, missing } = (await protos?.imports(file)) ?? {
+            found: new Set(),
+            missing: new Set(),
+          };
+          broken.set(
+            slashed(file),
+            new Set([file, ...found, ...missing, ...settingsFiles].map(slashed)),
+          );
+          found.forEach((path) => this.addWatchFile(path));
+          if (protos === undefined) {
+            // trevrpc.toml may be missing, or the trevrpc.lock beside it.
+            settingsFiles.filter((path) => !existsSync(path)).forEach((path) => missing.add(path));
+          }
+          // The dev server watches the roots and the settings itself.
+          if (this.meta.watchMode && server === undefined && missing.size > 0) {
+            this.addWatchFile(missingFiles.add(missing));
+          }
+          if (error instanceof ProtoError) {
+            const [{ line, column }] = error.errors;
+            this.error({ message: error.message, id: file, loc: { file, line, column } });
+          }
+          throw error;
+        }
+        broken.delete(slashed(file));
+        // What a file generates depends on the files it imports, such as on whether a type is a
+        // message or an enum.
+        entry.dependencies.forEach((dependency) => this.addWatchFile(dependency));
         return {
           code: await moduleCode(protos, entry, file, part),
           map: { mappings: "" },
@@ -131,15 +188,6 @@ export function protoImport({ roots, compiler: command }) {
 function isOwn(id) {
   const file = Id.exec(id)?.[1];
   return file !== undefined && (isAbsolute(file) || file.startsWith(`\0${Carried}`));
-}
-
-/** The innermost directory that `path` is in or would be in. */
-function existingDirectory(path) {
-  let directory = dirname(path);
-  while (!existsSync(directory) && directory !== dirname(directory)) {
-    directory = dirname(directory);
-  }
-  return directory;
 }
 
 async function moduleCode(protos, entry, file, part) {

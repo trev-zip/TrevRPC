@@ -10,7 +10,9 @@ import { findPackageJSON } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 
 import {
+  configFiles,
   findCompiler,
+  findRoots,
   generatorVersions,
   importNames,
   offsetsIn,
@@ -44,7 +46,10 @@ const handlers = {
     const report = (path, messageText) => optionDiagnostics.push({ path, messageText, code: 1 });
 
     const roots = typeof options.roots === "string" ? [options.roots] : options.roots;
-    if (!Array.isArray(roots) || !roots.length || roots.some((root) => typeof root !== "string")) {
+    if (
+      roots !== undefined &&
+      (!Array.isArray(roots) || !roots.length || roots.some((root) => typeof root !== "string"))
+    ) {
       report(["roots"], "'roots' must name the directories that protos are in.");
     }
     if (options.compiler !== undefined && typeof options.compiler !== "string") {
@@ -58,29 +63,41 @@ const handlers = {
 
     const project = { base, protos: undefined };
     projects.set(projectHandle, project);
+    /** The files that the roots are from, whether or not they exist, and the protos in them. */
+    const settings = roots === undefined ? configFiles(base) : [];
     const directories = [];
     const watched = [];
     const identity = createHash("sha256").update(generatorVersions);
     if (optionDiagnostics.length === 0) {
-      for (const [index, root] of roots.entries()) {
-        const directory = resolve(base, root);
-        try {
-          watched.push(...(await protoFiles(directory)));
-          directories.push(directory);
-        } catch (error) {
-          const path = typeof options.roots === "string" ? ["roots"] : ["roots", index];
-          report(path, `Cannot read the proto root '${root}': ${error.message}`);
-        }
-      }
-    }
-    if (optionDiagnostics.length === 0) {
+      let compiler;
       try {
-        const compiler = await findCompiler(options.compiler, base);
-        identity.update(`\0${compiler.version}`);
-        project.protos = new ProtoCompiler({ roots: directories, compiler, target: "dts" });
+        compiler = await findCompiler(options.compiler, base);
+        const { roots: own, deps } =
+          roots === undefined
+            ? await findRoots(compiler, base)
+            : { roots: roots.map((root) => resolve(base, root)), deps: [] };
+        for (const [index, directory] of own.entries()) {
+          try {
+            watched.push(...(await protoFiles(directory)));
+            directories.push(directory);
+          } catch (error) {
+            const path = Array.isArray(options.roots) ? ["roots", index] : ["roots"];
+            const root = roots?.[index] ?? directory;
+            report(
+              roots === undefined ? [] : path,
+              `Cannot read the proto root '${root}': ${error.message}`,
+            );
+          }
+        }
+        // The path of a dep's root names the commit its files are of, so they aren't watched.
+        identity.update(`\0${compiler.version}\0${[...own, ...deps].join("\0")}`);
+        if (optionDiagnostics.length === 0) {
+          const all = [...directories, ...deps];
+          project.protos = new ProtoCompiler({ roots: all, compiler, target: "dts" });
+        }
       } catch (error) {
-        const path = options.compiler === undefined ? [] : ["compiler"];
-        report(path, `Cannot compile protos: ${error.message}`);
+        const path = compiler === undefined && options.compiler !== undefined ? ["compiler"] : [];
+        report(path, `Protos can't be compiled: ${error.message}`);
       }
     }
     identity.update(JSON.stringify(optionDiagnostics));
@@ -92,7 +109,7 @@ const handlers = {
     files.forEach((file, index) => identity.update(`\0${file}\0${texts[index]}`));
     return {
       configIdentity: identity.digest("hex"),
-      watchedFiles: [...files, ...missingImports(directories, files, texts)],
+      watchedFiles: [...settings, ...files, ...missingImports(directories, files, texts)],
       optionDiagnostics,
     };
   },

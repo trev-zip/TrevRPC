@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { utimes } from "node:fs/promises";
+import { readFile, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -8,7 +8,14 @@ import { rolldown, watch } from "rolldown";
 import { build, createServer } from "vite";
 
 import { protoImport } from "../src/index.js";
-import { compilers, createProject, watcherTimeout, writeUntil } from "./project.js";
+import {
+  compilers,
+  createProject,
+  createTrevrpcProject,
+  needsTrevrpc,
+  watcherTimeout,
+  writeUntil,
+} from "./project.js";
 
 const roots = ["../proto", "../shared"];
 
@@ -102,14 +109,14 @@ test("codecs that aren't used are left out of the build", async (t) => {
  * Vite's dev server for the project. `change(file, text)` writes a file and waits until the server
  * handled that, and returns the files of the modules it updates.
  */
-async function devServer(t, project) {
+async function devServer(t, project, options = { roots }) {
   const waiting = new Map();
   const server = await createServer({
     root: project.path("web"),
     configFile: false,
     logLevel: "silent",
     plugins: [
-      protoImport({ roots }),
+      protoImport(options),
       {
         name: "test:updates",
         hotUpdate({ file, modules }) {
@@ -210,16 +217,12 @@ test(
   },
 );
 
-test("a watching build builds again when a missing import appears", watcherTimeout, async (t) => {
-  const project = await createProject(t, {
-    "web/src/main.js": `export { UserSchema } from "../../proto/user.proto";`,
-    "proto/user.proto":
-      'syntax = "proto3"; import "new/leaf.proto"; message User { Leaf leaf = 1; }',
-  });
+/** A build of the project that watches: the promises of its first error and its first success. */
+function watchingBuild(t, project, options) {
   const watcher = watch({
     input: project.path("web/src/main.js"),
     output: { file: project.path("web/dist/main.js") },
-    plugins: [protoImport({ roots: project.path("proto") })],
+    plugins: [protoImport(options)],
     cwd: project.path("web"),
   });
   t.after(() => watcher.close());
@@ -233,11 +236,106 @@ test("a watching build builds again when a missing import appears", watcherTimeo
     }
     await event.result?.close();
   });
-  assert.match((await failed.promise).message, /Import "new\/leaf\.proto" was not found/);
-  await writeUntil(t, built.promise, () =>
+  return { failed: failed.promise, built: built.promise };
+}
+
+test("a watching build builds again when a missing import appears", watcherTimeout, async (t) => {
+  const project = await createProject(t, {
+    "web/src/main.js": `export { UserSchema } from "../../proto/user.proto";`,
+    "proto/user.proto":
+      'syntax = "proto3"; import "new/leaf.proto"; message User { Leaf leaf = 1; }',
+  });
+  const { failed, built } = watchingBuild(t, project, { roots: project.path("proto") });
+  assert.match((await failed).message, /Import "new\/leaf\.proto" was not found/);
+  await writeUntil(t, built, () =>
     project.write("proto/new/leaf.proto", 'syntax = "proto3"; message Leaf {}'),
   );
 });
+
+test(
+  "a watching build builds again when a missing trevrpc.lock appears",
+  { ...needsTrevrpc, ...watcherTimeout },
+  async (t) => {
+    const project = await createTrevrpcProject(t, {
+      "web/src/main.js": `export { GreetRequestSchema } from "../../proto/app/v1/greeter.proto";`,
+    });
+    const lock = await readFile(project.path("trevrpc.lock"), "utf8");
+    await rm(project.path("trevrpc.lock"));
+    // Rolldown has no root: without one, the working directory is the project.
+    const directory = process.cwd();
+    process.chdir(project.path("web"));
+    t.after(() => process.chdir(directory));
+    const { failed, built } = watchingBuild(t, project, {});
+    assert.match((await failed).message, /trevrpc\.lock is missing/);
+    await writeUntil(t, built, () => project.write("trevrpc.lock", lock));
+  },
+);
+
+test("a watching build watches no directory, which could hold its output", async (t) => {
+  const project = await createProject(t, {
+    "web/user.proto": 'syntax = "proto3"; import "new/leaf.proto"; message User { Leaf leaf = 1; }',
+  });
+  const plugin = protoImport({ roots: project.path("web") });
+  t.after(() => plugin.closeWatcher());
+  const watched = [];
+  const context = {
+    meta: { watchMode: true },
+    addWatchFile: (path) => watched.push(path),
+    error: ({ message }) => {
+      throw new Error(message);
+    },
+  };
+  await assert.rejects(
+    plugin.load.handler.call(context, project.path("web/user.proto")),
+    /Import "new\/leaf\.proto" was not found/,
+  );
+  assert.equal(watched.length, 2, "the proto and the signal");
+  for (const path of watched) {
+    assert.ok((await stat(path)).isFile(), path);
+  }
+  plugin.closeWatcher();
+  await assert.rejects(stat(watched[1]), { code: "ENOENT" });
+});
+
+/**
+ * A project whose user.proto imports part.proto, which imports x.proto by the wrong one of its names
+ * in nested roots, with what fixes part.proto.
+ */
+async function createMisnamedProject(t) {
+  const part = (name) => `syntax = "proto3"; import "${name}"; message Part { X x = 1; }`;
+  const project = await createProject(t, {
+    "web/src/main.js": `export { UserSchema } from "../../proto/user.proto";`,
+    "proto/user.proto": 'syntax = "proto3"; import "part.proto"; message User { Part part = 1; }',
+    "proto/part.proto": part("vendor/x.proto"),
+    "proto/vendor/x.proto": 'syntax = "proto3"; message X {}',
+  });
+  const nested = { roots: [project.path("proto"), project.path("proto/vendor")] };
+  return { project, nested, misnamed: /is imported as "vendor\/x\.proto"/, fixed: part("x.proto") };
+}
+
+test(
+  "the dev server loads a proto again when a misnamed import in another is fixed",
+  watcherTimeout,
+  async (t) => {
+    const { project, nested, misnamed, fixed } = await createMisnamedProject(t);
+    const { server, change } = await devServer(t, project, nested);
+    const file = project.path("proto/user.proto");
+    await assert.rejects(server.ssrLoadModule(file), misnamed);
+    assert.ok((await change("proto/part.proto", fixed)).includes(file));
+    assert.ok((await server.ssrLoadModule(file)).UserSchema);
+  },
+);
+
+test(
+  "a watching build builds again when a misnamed import in another proto is fixed",
+  watcherTimeout,
+  async (t) => {
+    const { project, nested, misnamed, fixed } = await createMisnamedProject(t);
+    const { failed, built } = watchingBuild(t, project, nested);
+    assert.match((await failed).message, misnamed);
+    await writeUntil(t, built, () => project.write("proto/part.proto", fixed));
+  },
+);
 
 test("a proto that doesn't compile fails the build at its place", async (t) => {
   const project = await createProject(t, {
@@ -251,17 +349,68 @@ test("a proto that doesn't compile fails the build at its place", async (t) => {
   assert.match(error.message, /\/proto\/bad\.proto:3:3: "strin" is not defined/);
 });
 
-test("the roots option is required", () => {
-  assert.throws(() => protoImport({}), /needs the roots option/);
-  assert.throws(() => protoImport({ roots: [] }), /needs the roots option/);
+test("an empty roots option is an error", () => {
+  assert.throws(() => protoImport({ roots: [] }), /roots option must name the directories/);
 });
 
+for (const compiler of compilers) {
+  test(`${compiler}: the roots are those of trevrpc.toml by default`, needsTrevrpc, async (t) => {
+    const project = await createTrevrpcProject(t, {
+      // The protos of deps are imported by other protos.
+      "web/src/main.js": main
+        .replace(/import \{ EventSchema.*\n/, "")
+        .replace("Kind.LOUD", "1")
+        .replace("=== EventSchema", '.typeName === "common.v1.Event"'),
+    });
+    await viteBuild(project, { compiler });
+    check((await import(pathToFileURL(project.path("web/dist/main.js")))).result);
+  });
+}
+
 test(
-  "protos that only trevrpc carries load too",
-  { skip: !compilers.includes("trevrpc") && "trevrpc is not on PATH" },
+  "the dev server reads trevrpc.toml again when it changes",
+  { ...needsTrevrpc, ...watcherTimeout },
   async (t) => {
-    const project = await createProject(t, {
-      "proto/options.proto": `syntax = "proto3";
+    const project = await createTrevrpcProject(t, {
+      "proto/user.proto": 'syntax = "proto3"; import "extra.proto"; message User { Extra e = 1; }',
+      "more/extra.proto": 'syntax = "proto3"; message Extra {}',
+    });
+    const { server, change } = await devServer(t, project, {});
+    const file = project.path("proto/user.proto");
+    await assert.rejects(server.ssrLoadModule(file), /Import "extra\.proto" was not found/);
+
+    assert.ok((await change("trevrpc.toml", "inputs = [")).includes(file));
+    await assert.rejects(server.ssrLoadModule(file), /trevrpc\.toml/);
+
+    const config = 'inputs = ["proto"]\nincludes = ["more"]\n';
+    assert.ok((await change("trevrpc.toml", config)).includes(file));
+    assert.ok((await server.ssrLoadModule(file)).UserSchema);
+
+    // One that loaded depends on it too.
+    await change("trevrpc.toml", 'inputs = ["proto"]\n');
+    await assert.rejects(server.ssrLoadModule(file), /Import "extra\.proto" was not found/);
+  },
+);
+
+test(
+  "the dev server loads a proto again when trevrpc.toml gets the root it is in",
+  { ...needsTrevrpc, ...watcherTimeout },
+  async (t) => {
+    const project = await createTrevrpcProject(t, {
+      "more/extra.proto": 'syntax = "proto3"; message Extra {}',
+    });
+    const { server, change } = await devServer(t, project, {});
+    const file = project.path("more/extra.proto");
+    await assert.rejects(server.ssrLoadModule(file), /is in none of the proto roots/);
+    const config = 'inputs = ["proto"]\nincludes = ["more"]\n';
+    assert.ok((await change("trevrpc.toml", config)).includes(file));
+    assert.ok((await server.ssrLoadModule(file)).ExtraSchema);
+  },
+);
+
+test("protos that only trevrpc carries load too", needsTrevrpc, async (t) => {
+  const project = await createProject(t, {
+    "proto/options.proto": `syntax = "proto3";
 import "trevrpc/options.proto";
 import "buf/validate/validate.proto";
 import "common/v1/common.proto";
@@ -273,14 +422,13 @@ message A {
   common.v1.Kind kind = 2;
 }
 `,
-      "web/src/main.js": `import { S } from "../../proto/options.proto";
+    "web/src/main.js": `import { S } from "../../proto/options.proto";
 export const imports = S.file.dependencies.map((file) => file.name);`,
-    });
-    // A file written after the compile started, by its time, isn't cached. Those carried still load.
-    const later = new Date(Date.now() + 60_000);
-    await utimes(project.path("shared/common/v1/common.proto"), later, later);
-    await viteBuild(project, { roots, compiler: "trevrpc" });
-    const { imports } = await import(pathToFileURL(project.path("web/dist/main.js")));
-    assert.deepEqual(imports, ["trevrpc/options", "buf/validate/validate", "common/v1/common"]);
-  },
-);
+  });
+  // A file written after the compile started, by its time, isn't cached. Those carried still load.
+  const later = new Date(Date.now() + 60_000);
+  await utimes(project.path("shared/common/v1/common.proto"), later, later);
+  await viteBuild(project, { roots, compiler: "trevrpc" });
+  const { imports } = await import(pathToFileURL(project.path("web/dist/main.js")));
+  assert.deepEqual(imports, ["trevrpc/options", "buf/validate/validate", "common/v1/common"]);
+});

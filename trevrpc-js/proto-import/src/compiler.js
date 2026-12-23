@@ -6,7 +6,7 @@
 // imported files too, and later calls for them use it for as long as neither they nor the files
 // they import changed on disk.
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -72,6 +72,52 @@ export async function findCompiler(command, base) {
       ? "neither trevrpc nor protoc is on PATH; install one, or name one with the compiler option"
       : `the compiler ${commands[0]} was not found`,
   );
+}
+
+/**
+ * The proto roots of the `trevrpc.toml` of `base`, which `trevrpc` reads: `{ roots, deps }`, absolute
+ * paths, those of the deps in trevrpc's cache, where the files of a path never change. `compiler`
+ * is from findCompiler().
+ */
+export async function findRoots(compiler, base) {
+  const command = compiler.args === trevrpcArgs ? compiler.command : "trevrpc";
+  try {
+    return JSON.parse((await run(command, ["roots"], { cwd: base })).stdout);
+  } catch (error) {
+    let reason = error.stderr?.trim().replace(/^trevrpc: /, "") || error.message;
+    if (error.code === "ENOENT") {
+      reason = "trevrpc is not on PATH";
+    } else if (reason.includes("unrecognized subcommand")) {
+      reason = `${command} is too old and has no roots command`;
+    }
+    throw new Error(
+      `cannot read the proto roots from trevrpc.toml, as the roots option isn't set: ${reason}`,
+      {
+        cause: error,
+      },
+    );
+  }
+}
+
+/**
+ * The files that findRoots() depends on, whether or not they exist: trevrpc looks for `trevrpc.toml`
+ * in `base` and above it up to the root of its Git repository, or in `base` alone outside one.
+ * `trevrpc.lock` is beside it.
+ */
+export function configFiles(base) {
+  const directories = [realpathSync(base)]; // As the working directory of trevrpc is.
+  while (!existsSync(join(directories.at(-1), ".git"))) {
+    const parent = dirname(directories.at(-1));
+    if (parent === directories.at(-1)) {
+      directories.length = 1;
+      break;
+    }
+    directories.push(parent);
+  }
+  return directories.flatMap((directory) => [
+    join(directory, "trevrpc.toml"),
+    join(directory, "trevrpc.lock"),
+  ]);
 }
 
 function trevrpcArgs(roots, output, input) {
@@ -248,26 +294,25 @@ export class ProtoCompiler {
       this.#forget(name, compile);
       throw error;
     }
-    for (const [other, { path: onRoot }] of files) {
-      // The files the compiler carries never change.
-      if (other !== name && (files.settled || onRoot === undefined)) {
-        this.#compiles.set(other, compile);
-      }
-    }
-    if (!files.settled) {
+    if (files.settled) {
+      files.forEach((_, imported) => this.#compiles.set(imported, compile));
+    } else {
       this.#forget(name, compile);
     }
     return files.get(name);
   }
 
-  /** The code of a file that the compiler carries, by import path, once a file imports it. */
+  /** The code of a file that the compiler carries, by import path. */
   async generateCarried(name) {
-    const files = await this.#compiles.get(name);
-    const entry = files?.get(name);
-    if (entry === undefined) {
-      throw new Error(`no compiled proto imports ${name}`);
+    const compiled = await this.#compiles.get(name)?.catch(() => undefined);
+    if (compiled !== undefined) {
+      return compiled.get(name);
     }
-    return entry;
+    // It can only be imported.
+    const importer = "trevrpc-carried.proto";
+    const text = `syntax = "proto3";\nimport ${JSON.stringify(name)};\n`;
+    const files = await this.#compile(importer, importer, text);
+    return files.get(name);
   }
 
   /** The path on disk of the file imported as `name`, or undefined if it is in none of the roots. */
@@ -282,7 +327,7 @@ export class ProtoCompiler {
   }
 
   /**
-   * The files that `path` imports, directly or not, for when it doesn't compile: `found` has those
+   * The files that `path` imports, directly or not, for when it doesn't load: `found` has those
    * on disk, and `missing` the paths that the others would have in each root.
    */
   async imports(path) {

@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
-import { chmod, rm, utimes } from "node:fs/promises";
+import { chmod, mkdir, rm, symlink, utimes } from "node:fs/promises";
 import test from "node:test";
 
-import { findCompiler, offsetsIn, ProtoCompiler, ProtoError } from "../src/compiler.js";
+import {
+  configFiles,
+  findCompiler,
+  findRoots,
+  offsetsIn,
+  ProtoCompiler,
+  ProtoError,
+} from "../src/compiler.js";
 import { compilers, createProject, protos } from "./project.js";
 
 const Greeter = "proto/app/v1/greeter.proto";
@@ -52,6 +59,47 @@ test("a compiler that isn't there or isn't one is reported", async (t) => {
   await chmod(project.path("bin/protoc"), 0o755);
   const { version } = await findCompiler("./bin/protoc", project.directory);
   assert.equal(version, "libprotoc 99");
+});
+
+test("trevrpc.toml is looked for up to the root of the Git repository", async (t) => {
+  const project = await createProject(t);
+  const names = () =>
+    configFiles(project.path("web")).map((file) => file.slice(project.directory.length + 1));
+  assert.deepEqual(names(), ["web/trevrpc.toml", "web/trevrpc.lock"]);
+  await project.write(".git/HEAD", "");
+  assert.deepEqual(names(), [
+    "web/trevrpc.toml",
+    "web/trevrpc.lock",
+    "trevrpc.toml",
+    "trevrpc.lock",
+  ]);
+
+  // From a symbolic link, it is looked for where the link leads, as the working directory is.
+  const target = configFiles(project.path("web"));
+  await symlink(project.path("web"), project.path("link"), "dir");
+  assert.deepEqual(configFiles(project.path("link")), target);
+  await mkdir(project.path("elsewhere"));
+  await symlink(project.path("web"), project.path("elsewhere/link"), "dir");
+  assert.deepEqual(configFiles(project.path("elsewhere/link")), target);
+});
+
+test("a trevrpc that can't read the roots is reported", async (t) => {
+  const project = await createProject(t, {
+    "bin/trevrpc": `#!/bin/sh
+if [ "$1" = --version ]; then echo trevrpc 0.1.0; exit; fi
+echo "error: unrecognized subcommand 'roots'" >&2
+exit 2
+`,
+  });
+  await chmod(project.path("bin/trevrpc"), 0o755);
+  const old = await findCompiler("./bin/trevrpc", project.directory);
+  await assert.rejects(findRoots(old, project.directory), /bin\/trevrpc is too old/);
+
+  const protoc = await findCompiler("protoc", project.directory);
+  const { PATH } = process.env;
+  process.env.PATH = project.path("empty");
+  t.after(() => (process.env.PATH = PATH));
+  await assert.rejects(findRoots(protoc, project.directory), /trevrpc is not on PATH/);
 });
 
 for (const compiler of compilers) {

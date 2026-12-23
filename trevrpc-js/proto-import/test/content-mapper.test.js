@@ -5,8 +5,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { configFiles } from "../src/compiler.js";
 import { connect } from "./json-rpc.js";
-import { compilers, createProject, protos } from "./project.js";
+import { compilers, createProject, createTrevrpcProject, needsTrevrpc, protos } from "./project.js";
 
 const tsc = fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url));
 const server = fileURLToPath(new URL("../src/content-mapper.js", import.meta.url));
@@ -148,7 +149,7 @@ test("tsc emits declarations of protos", async (t) => {
 test("tsc reports wrong options at the options", async (t) => {
   const project = await createProject(t, { "web/src/main.ts": main });
   for (const [options, message] of [
-    [{}, /'roots' must name the directories/],
+    [{ roots: [] }, /'roots' must name the directories/],
     [{ roots: ["../nothing"] }, /Cannot read the proto root '\.\.\/nothing'/],
     [{ roots, codecs: true }, /Unknown option 'codecs'/],
     [{ roots, compiler: "no-such-compiler" }, /no-such-compiler was not found/],
@@ -232,6 +233,34 @@ test("maps the names of messages, enums and services to the proto", async (t) =>
   for (let i = 1; i < mappings.length; i++) {
     assert.ok(mappings[i][0] >= mappings[i - 1][0] + mappings[i - 1][1]);
   }
+});
+
+test("the roots are those of trevrpc.toml by default", needsTrevrpc, async (t) => {
+  const project = await createTrevrpcProject(t, {
+    "web/tsconfig.json": tsconfig(undefined, { incremental: true, tsBuildInfoFile: "info.json" }),
+    "web/src/main.ts": `import type { GreetRequest } from "../../proto/app/v1/greeter.proto";
+export const kind: GreetRequest["kind"] = 1;
+`,
+  });
+  assert.deepEqual(await check(project), { code: 0, output: "" });
+
+  // Kind comes from another root, in which it is a message.
+  await project.write(
+    "vendor/common/v1/common.proto",
+    'syntax = "proto3"; package common.v1; message Kind {} message Event {}',
+  );
+  await project.write("trevrpc.toml", 'inputs = ["proto"]\nincludes = ["vendor"]\n');
+  assert.match((await check(project)).output, /main\.ts\(2,14\): error TS2322/);
+
+  await project.write("trevrpc.toml", "inputs = [");
+  const { output } = await check(project);
+  assert.match(
+    output,
+    /^tsconfig\.json.*cannot read the proto roots from trevrpc\.toml.*\/trevrpc\.toml: /,
+  );
+
+  const { watchedFiles } = await openProject(start(t), project, {});
+  assert.deepEqual(watchedFiles, configFiles(project.path("web")));
 });
 
 const members = `syntax = "proto2";

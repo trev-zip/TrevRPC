@@ -91,23 +91,23 @@ import { Greeter, GreeterCodecs, type HelloReply } from "../proto/greeter.proto"
 npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js
 ```
 
-It runs `protoc-gen-es` and `protoc-gen-trevrpc-js` in memory, on what the `trevrpc` [code generator](https://trev.zip/llc/TrevRPC/src/branch/main/cli) or `protoc`, whichever is on `PATH`, compiles. A bundler plugin loads the imports as JavaScript:
+It runs `protoc-gen-es` and `protoc-gen-trevrpc-js` in memory, on what the `trevrpc` [code generator](https://trev.zip/llc/TrevRPC/src/branch/main/cli) compiles. The protos are those of the project's `trevrpc.toml`, its `deps` included. A bundler plugin loads the imports as JavaScript:
 
 ```ts
 // vite.config.ts
 import { protoImport } from "@trevrpc/proto-import";
 import { defineConfig } from "vite";
 
-export default defineConfig({ plugins: [protoImport({ roots: "proto" })] });
+export default defineConfig({ plugins: [protoImport()] });
 ```
 
 and a [content mapper](https://www.typescriptlang.org/docs/handbook/content-mappers/introduction.html) in `tsconfig.json` gives them their types:
 
 ```jsonc
-"contentMappers": [{ "package": "@trevrpc/proto-import", "options": { "roots": "proto" } }]
+"contentMappers": [{ "package": "@trevrpc/proto-import" }]
 ```
 
-- `roots` are the directories that hold protos, as with `protoc -I`. Give both parts the same ones.
+- Without a `trevrpc.toml`, or with `protoc` rather than `trevrpc`, set the `roots` option of both parts to the directories that hold protos, as with `protoc -I`.
 - `tsc` needs `--runExternalCode` to run content mappers. Editors run them in trusted workspaces.
 - A proto's errors show in the `.proto` file, and a change to one updates the protos that import it.
 - Only bundlers with the plugin can load the imports: Node.js can't, and `tsc` emits no JavaScript for them. Libraries, and projects without such a bundler, generate files instead.

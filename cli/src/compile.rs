@@ -42,16 +42,9 @@ impl Schema {
     }
 }
 
-/// Compiles the protos that `inputs` name: files, and directories whose `.proto` files are all
-/// generated. The directories are import roots, before `includes`, and the protos the binary
-/// carries come after both. Without either, the current directory is the import root, as it is for
-/// protoc. The files read and the compiler's diagnostics go to `trace`, whether or not the protos
-/// compile, for the caller to print.
-pub fn compile(
-    inputs: &[PathBuf],
-    includes: &[PathBuf],
-    trace: &mut Trace,
-) -> Result<Schema, String> {
+/// The import roots that `inputs` and `includes` give: the inputs that are directories, then the
+/// includes, which must be directories too.
+pub fn import_roots(inputs: &[PathBuf], includes: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut roots = Vec::new();
     for input in inputs {
         if fs::metadata(input)
@@ -70,6 +63,20 @@ pub fn compile(
         }
         roots.push(include.clone());
     }
+    Ok(roots)
+}
+
+/// Compiles the protos that `inputs` name: files, and directories whose `.proto` files are all
+/// generated. The directories are import roots, before `includes`, and the protos the binary
+/// carries come after both. Without either, the current directory is the import root, as it is for
+/// protoc. The files read and the compiler's diagnostics go to `trace`, whether or not the protos
+/// compile, for the caller to print.
+pub fn compile(
+    inputs: &[PathBuf],
+    includes: &[PathBuf],
+    trace: &mut Trace,
+) -> Result<Schema, String> {
+    let mut roots = import_roots(inputs, includes)?;
     if roots.is_empty() {
         roots.push(PathBuf::from("."));
     }

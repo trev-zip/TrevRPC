@@ -70,6 +70,21 @@ trevrpc init --print services/api
 - **Output directories and options.** A language's plugins in the `buf.gen*.yaml` files beside `buf.yaml`, or in the directory, give its `out` and options. An option goes in the language's key that gives it, or else its `opt`, when the language gives it to the same generators buf did, and in the table of its generator, `[<language>.<generator>]`, otherwise, as a local plugin's executable does; a plugin of no language gets its executable in its `[[plugin]]`; options that `protoc-gen-prost` takes and the built-in prost doesn't are left out, with a comment. Plugins of no language become `[[plugin]]` tables, whose `scope` is `imports` with `include_imports`, and `all` with `include_wkt` too, and a remote plugin runs as its local executable, such as `protoc-gen-go-grpc` for `buf.build/grpc/go`. Managed mode's `go_package_prefix`, `java_package_prefix` and `java_multiple_files` become the Go and Kotlin options of the same names (see [File options](#file-options)), with managed mode's Java defaults, `com` and `true`, unless it changes them, when every input proto they reach gets the same value, whatever paths without inputs, such as vendored protos, get. When the inputs get different values, a `go_package_prefix` becomes an entry of `import_paths` for each proto without a `go_package` instead, with the import path and package name buf would give it, and a Java option is left out, with a comment. Its other file options have no counterpart, and the protos keep the options they declare, which managed mode would have replaced. Without buf, a language generates into the directory its generators already wrote code into, the one with the most files generated from the inputs, or else where its project keeps sources: `gen` beside `go.mod` or `pyproject.toml`, `src/gen` beside `Cargo.toml` or `package.json` (with `target=ts` beside a `tsconfig.json`), `src/main/java` beside a Gradle build, `Sources/<target>/gen` in a Swift package, `src/generated` and `lib/generated` in Erlang and Elixir projects, and `src` in a Gleam project. A language generates into one directory: the comments name the other projects of the language. Rust gets `codec = "buffa"` when an input is an editions file.
 - **Version.** The release the runtimes are locked at, when they agree; with none locked yet, the version of the built-in Rust generator; and none when they disagree, with a comment listing them.
 
+### trevrpc roots
+
+`trevrpc roots` prints the import roots of `trevrpc.toml` as JSON, for tools that compile its protos themselves, such as [`@trevrpc/proto-import`](../trevrpc-js/proto-import/README.md). They are absolute paths, in the order that `trevrpc generate` looks for imports in them: `roots` are the inputs that are directories, then the includes, and `deps` are the directories in the cache of the [dependencies](#dependencies) that `trevrpc.lock` pins, which it downloads if the cache lacks them. With neither, `roots` is the directory of `trevrpc.toml`. It finds `trevrpc.toml` as `trevrpc generate` does, or takes it from `--config FILE`.
+
+```console
+$ trevrpc roots
+{
+  "roots": [
+    "/app/proto",
+    "/app/vendor"
+  ],
+  "deps": []
+}
+```
+
 ## Watching
 
 `trevrpc watch` takes the same options as `trevrpc generate`, generates once, then generates again each time the protos change, until stopped with Ctrl-C:

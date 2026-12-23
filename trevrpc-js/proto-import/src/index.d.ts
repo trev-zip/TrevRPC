@@ -2,9 +2,10 @@ export interface ProtoImportOptions {
   /**
    * The directories that hold protos, relative to Vite's root (in Rolldown and Rollup, to the
    * working directory). Protos import each other by their paths within them, as with `protoc -I`.
-   * Give the `roots` of the content mapper in `tsconfig.json` the same directories.
+   * By default, `trevrpc` reads them from the `inputs`, `includes` and `deps` of `trevrpc.toml`, in
+   * Vite's root or above it. If set, give the content mapper in `tsconfig.json` the same ones.
    */
-  roots: string | readonly string[];
+  roots?: string | readonly string[] | undefined;
   /**
    * The program that compiles the protos: `trevrpc` or `protoc`, by a name on `PATH` or a path. By
    * default, `trevrpc` if it is on `PATH`, or else `protoc`.
@@ -18,6 +19,9 @@ export interface ProtoImportPlugin {
   enforce: "pre";
   configResolved(config: { root: string }): void;
   configureServer(server: { watcher: { add(paths: string[]): unknown } }): void;
+  buildStart(): void;
+  closeWatcher(): void;
+  watchChange(id: string): void;
   hotUpdate<Module>(
     this: {
       environment: {
@@ -44,6 +48,7 @@ export interface ProtoImportPlugin {
     filter: { id: RegExp };
     handler(
       this: {
+        meta: { watchMode: boolean };
         addWatchFile(id: string): void;
         error(error: {
           message: string;
@@ -64,10 +69,10 @@ export interface ProtoImportPlugin {
  * import { protoImport } from "@trevrpc/proto-import";
  * import { defineConfig } from "vite";
  *
- * export default defineConfig({ plugins: [protoImport({ roots: "proto" })] });
+ * export default defineConfig({ plugins: [protoImport()] });
  * ```
  *
  * TypeScript reads the types of the same imports with this package as a content mapper; see the
  * README.
  */
-export function protoImport(options: ProtoImportOptions): ProtoImportPlugin;
+export function protoImport(options?: ProtoImportOptions): ProtoImportPlugin;

@@ -4244,6 +4244,70 @@ fn git_deps_pin_a_tag_and_keep_the_protos_under_path() {
     }
 }
 
+/// The lists that `trevrpc roots` prints.
+fn roots_of(command: &mut Command) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let output = run(command.arg("roots"));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let list = |key: &str| {
+        json[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| fs::canonicalize(path.as_str().unwrap()).unwrap())
+            .collect()
+    };
+    (list("roots"), list("deps"))
+}
+
+#[test]
+fn roots_prints_the_import_roots_of_trevrpc_toml() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let repo = GitRepo::new(&dir.join("repo"));
+    repo.commit(&[("proto/acme/v1/thing.proto", THING_V1)]);
+    repo.tag("v1.0.0");
+    let project = git_project(
+        &dir,
+        &format!(
+            "{{ git = \"{}\", ref = \"v1.0.0\", path = \"proto\" }}",
+            repo.url()
+        ),
+    );
+    let cache = dir.join("cache");
+
+    // The deps need a lock.
+    let output = trevrpc_in(&project, &cache).arg("roots").output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("run `trevrpc dep update`"), "{stderr}");
+
+    run(trevrpc_in(&project, &cache).args(["dep", "update"]));
+    let (roots, deps) = roots_of(&mut trevrpc_in(&project, &cache));
+    assert_eq!(roots, [project.join("proto")]);
+    assert_eq!(deps.len(), 1);
+    assert!(deps[0].starts_with(&cache), "{deps:?}");
+    assert_eq!(tree(&deps[0]), ["acme/v1/thing.proto"]);
+
+    // Files aren't roots; the includes come after the inputs. It is found from a directory below.
+    let config = |source: &str| fs::write(project.join("trevrpc.toml"), source).unwrap();
+    fs::create_dir_all(project.join("vendor")).unwrap();
+    fs::create_dir_all(project.join("web/src")).unwrap();
+    fs::create_dir_all(project.join(".git")).unwrap();
+    config("includes = [\"vendor\"]\ninputs = [\"proto/app.proto\", \"proto\"]\n");
+    let (roots, deps) = roots_of(&mut trevrpc_in(&project.join("web/src"), &cache));
+    assert_eq!(roots, [project.join("proto"), project.join("vendor")]);
+    assert_eq!(deps, Vec::<PathBuf>::new());
+
+    config("inputs = [\"proto/app.proto\"]\n");
+    let (roots, _) = roots_of(&mut trevrpc_in(&project.join("web"), &cache));
+    assert_eq!(roots, [project.as_path()]);
+
+    let output = trevrpc_in(&dir, &cache).arg("roots").output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no trevrpc.toml"), "{stderr}");
+}
+
 #[test]
 fn a_git_branch_moves_only_with_dep_update() {
     let temp = tempfile::tempdir().unwrap();
