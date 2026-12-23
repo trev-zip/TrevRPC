@@ -15,12 +15,26 @@ exclude = ["default.nix", "tests"]
 [lints]
 workspace = true
 
+[features]
+# Config::buffa_config, which generates buffa messages, and Config::protoc, for editions files.
+buffa = ["dep:buffa", "dep:buffa-codegen", "dep:prost-types", "dep:tempfile"]
+
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
+# The messages of Config::buffa_config, behind the "buffa" feature.
+buffa = { version = "0.9.2", optional = true }
+buffa-codegen = { version = "0.9.2", optional = true }
 # 0.14.4 panics on a package that has services but no messages to generate.
 prost-build = "0.14.5"
+# The descriptors of the files to generate buffa messages of, behind the "buffa" feature.
+prost-types = { version = "0.14.4", optional = true }
 protoc-gen-trevrpc-rust = { version = "1.14.1", path = "../protoc-gen-trevrpc-rust" }
 # Compiles the protos, so that a build needs no protoc.
 protox = "0.10.0"
+# The directory protoc writes descriptors to, behind the "buffa" feature.
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

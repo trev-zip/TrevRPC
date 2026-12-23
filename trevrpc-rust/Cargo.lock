@@ -2642,7 +2642,10 @@ dependencies = [
 name = "trevrpc-build"
 version = "1.14.1"
 dependencies = [
+ "buffa",
+ "buffa-codegen",
  "prost-build",
+ "prost-types",
  "protoc-gen-trevrpc-rust",
  "protox",
  "tempfile",
@@ -2653,15 +2656,12 @@ name = "trevrpc-interop"
 version = "1.14.1"
 dependencies = [
  "buffa",
- "buffa-codegen",
- "buffa-descriptor",
  "bytes",
  "divan",
  "futures-util",
  "prost",
  "prost-reflect",
  "prost-types",
- "protoc-gen-trevrpc-rust",
  "quinn",
  "rcgen 0.14.12",
  "tokio",

@@ -11,18 +11,12 @@ include!(concat!(env!("OUT_DIR"), "/trevrpc.interop.v1.rs"));
 #[allow(unused_imports, clippy::all, clippy::nursery, clippy::restriction)]
 pub mod buffa {
     include!(concat!(env!("OUT_DIR"), "/buffa/trevrpc.interop.v1.rs"));
-    include!(concat!(
-        env!("OUT_DIR"),
-        "/trevrpc.interop.v1.buffa.trevrpc.rs"
-    ));
 
     /// The `Echo` service again, decoding its messages as zero-copy views.
     pub mod views {
-        use super::{EchoRequest, EchoResponse};
-
         include!(concat!(
             env!("OUT_DIR"),
-            "/trevrpc.interop.v1.buffa-views.trevrpc.rs"
+            "/buffa-views/trevrpc.interop.v1.rs"
         ));
     }
 }
@@ -35,10 +29,6 @@ pub mod editions {
     include!(concat!(
         env!("OUT_DIR"),
         "/buffa-editions/trevrpc.interop.v1.rs"
-    ));
-    include!(concat!(
-        env!("OUT_DIR"),
-        "/trevrpc.interop.v1.editions.trevrpc.rs"
     ));
 }
 

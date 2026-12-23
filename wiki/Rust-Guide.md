@@ -62,25 +62,40 @@ Each protobuf package goes to one file in `OUT_DIR`, named after the package, wi
 
 ```rust
 let mut prost = trevrpc_build::prost_build::Config::new();
-prost.bytes(["."]).include_file("mod.rs");
+prost.bytes(["."]);
 
 trevrpc_build::Config::new()
     .validate(true)
     .extern_path(".example.common", "::common_protos")
     .prost_config(prost)
+    .include_file("mod.rs")
     .compile_protos(&["proto/greeter.proto"], &["proto"])?;
 ```
 
 | Method                     | Purpose                                                                                                                                                                                                                            |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `validate`                 | Check requests against their `buf.validate` rules; see [Request validation](#request-validation). Needs `buf/validate/validate.proto` on an include path, and `protoc` (on `PATH` or in `PROTOC`) to build `trevrpc-protovalidate` |
-| `extern_path`              | Take a package's messages from another crate or module, in messages and services alike                                                                                                                                             |
+| `extern_path`              | Take a package's messages from another crate or module, in messages and services alike, or with `prost` a single message                                                                                                           |
 | `package_root`             | The module that holds the modules of the protobuf packages, `crate` by default, through which a service finds the messages of other packages                                                                                       |
 | `runtime_path`             | The path of the `trevrpc` crate, `::trevrpc` by default                                                                                                                                                                            |
 | `file_descriptor_set_path` | Write the descriptors of the protos and their imports, extension options included, for a [`MessageValidator`](#request-validation) for example                                                                                     |
-| `prost_config`             | The `prost_build::Config` of the messages, for attributes, `bytes` fields, the output directory or `include_file`, which writes the nested modules of every package                                                                |
+| `out_dir`                  | Where the files go instead of `OUT_DIR`                                                                                                                                                                                            |
+| `include_file`             | Also write a file that includes the others, each in the nested modules of its package                                                                                                                                              |
+| `prost_config`             | The `prost_build::Config` of the messages, for attributes or `bytes` fields for example                                                                                                                                            |
+| `buffa_config`             | Generate [`buffa` messages](#message-codecs) instead, with a `buffa_codegen::CodeGenConfig` (feature `buffa`)                                                                                                                      |
+| `views`                    | Decode `buffa` messages as zero-copy views (feature `buffa`)                                                                                                                                                                       |
+| `protoc`                   | Compile the protos with `protoc`, from `PROTOC` or `PATH`, which editions files need (feature `buffa`)                                                                                                                             |
 
-It reads proto2 and proto3 files and generates `prost` messages. For [`buffa` messages](#message-codecs) or editions files, a build script can call `protoc_gen_trevrpc_rust::generate_services` on an encoded `FileDescriptorSet`, with the plugin's options, and generate the messages with `buffa-codegen`, as [`trevrpc-interop`'s](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-interop/build.rs) does. Decoding the set with `prost-types` on the way loses the `(trevrpc.method)` and `buf.validate` options, so pass on the bytes that `protoc` or `protox` wrote.
+With the `buffa` feature (`cargo add --build trevrpc-build --features buffa`), a build script generates `buffa` messages, and services with their codec:
+
+```rust
+trevrpc_build::Config::new()
+    .buffa_config(trevrpc_build::buffa_codegen::CodeGenConfig::default())
+    .protoc(true) // only for editions files
+    .compile_protos(&["proto/greeter.proto"], &["proto"])?;
+```
+
+`buffa` messages are generated only for the imported files whose messages the services use. Editions files need both `buffa_config` and `protoc(true)`: `prost` and the in-process compiler read only proto2 and proto3 files. Generating `buffa` messages from other files runs no `protoc`.
 
 ### Method paths
 
@@ -693,9 +708,9 @@ Native QUIC, HTTP/3 and WebTransport map priorities onto Quinn's stream prioriti
 
 ### Message codecs
 
-A codec turns the messages of a call into bytes and back. `trevrpc::codec::Prost`, for `prost` messages, is the default. `trevrpc::codec::Buffa`, behind the `trevrpc` crate's `buffa` feature, carries [`buffa`](https://github.com/anthropics/buffa) messages: generate the messages with `buffa` and the services with `protoc-gen-trevrpc-rust`'s `codec=buffa`, which also maps the well-known types to `buffa-types`. The generated code passes its codec to every call and route, and the types that take one (`ResponseStream<T, C>`, `RequestSender<T, C>`, the call shapes) default it to `Prost`. Both libraries encode the same protobuf, so their clients and servers talk to each other and to every other runtime, and one server can host services of both.
+A codec turns the messages of a call into bytes and back. `trevrpc::codec::Prost`, for `prost` messages, is the default. `trevrpc::codec::Buffa`, behind the `trevrpc` crate's `buffa` feature, carries [`buffa`](https://github.com/anthropics/buffa) messages: generate both from a [build script](#build-scripts) with `buffa_config`, or the messages with `buffa` and the services with `protoc-gen-trevrpc-rust`'s `codec=buffa`, which also maps the well-known types to `buffa-types`. The generated code passes its codec to every call and route, and the types that take one (`ResponseStream<T, C>`, `RequestSender<T, C>`, the call shapes) default it to `Prost`. Both libraries encode the same protobuf, so their clients and servers talk to each other and to every other runtime, and one server can host services of both.
 
-Editions files (editions 2023 and 2024) need `codec=buffa`: `buffa` reads them, with proto2 and proto3 files, up to edition 2024, but `prost` (`prost-build`) reads files only as proto2 or proto3. `protoc-gen-trevrpc-rust` declares to `protoc` and `buf` that it supports the editions from proto2 to 2024, and itself refuses an editions file it is asked to generate with `codec=prost`, the default, naming the file and saying to use `codec=buffa`, instead of generating services for messages that cannot exist. Delimited (group-encoded) fields, explicit and implicit presence, open and closed enums, and edition 2024's `import option`, `export` and `local` change nothing in the services, which name the messages and read the `(trevrpc.method)` and `buf.validate` options only. `trevrpc generate --rust --rust-opt codec=buffa` generates both the messages and the services of editions files.
+Editions files (editions 2023 and 2024) need `codec=buffa`: `buffa` reads them, with proto2 and proto3 files, up to edition 2024, but `prost` (`prost-build`) reads files only as proto2 or proto3. `protoc-gen-trevrpc-rust` declares to `protoc` and `buf` that it supports the editions from proto2 to 2024, and itself refuses an editions file it is asked to generate with `codec=prost`, the default, naming the file and saying to use `codec=buffa`, instead of generating services for messages that cannot exist. Delimited (group-encoded) fields, explicit and implicit presence, open and closed enums, and edition 2024's `import option`, `export` and `local` change nothing in the services, which name the messages and read the `(trevrpc.method)` and `buf.validate` options only. `trevrpc generate --rust --rust-opt codec=buffa`, or a [build script](#build-scripts) with `buffa_config` and `protoc(true)`, generates both the messages and the services of editions files.
 
 With `views=true` as well, the generated code decodes messages as buffa's zero-copy view handles: handlers receive `trevrpc::codec::BuffaViewHandle<Req>` (`ReqOwnedView`) and clients `BuffaViewHandle<Res>`, through `trevrpc::codec::BuffaView<M>`. A view reads strings, bytes and nested messages from the received message in place, through accessors such as `request.message()`, and keeps the buffer it arrived in alive while it lives. Messages are still sent owned.
 

@@ -306,7 +306,11 @@ mod tests {
             .compile(&["app.proto"])
             .unwrap();
         let files = output.files().unwrap();
-        assert!(files.type_file(".disk.Shared").is_some());
+        assert!(
+            files
+                .file("shared.proto")
+                .is_some_and(|file| file.descriptor.package() == "disk")
+        );
         assert_eq!(
             output.origin("shared.proto"),
             Some(&Origin::Disk(dir.path().join("shared.proto")))
@@ -467,11 +471,6 @@ mod tests {
         assert_eq!(
             merged.file("b.proto").unwrap().retained,
             files.file("b.proto").unwrap().retained
-        );
-        assert!(
-            merged
-                .type_file(".a.A")
-                .is_some_and(|file| file.name == "a.proto")
         );
         assert_eq!(
             merged

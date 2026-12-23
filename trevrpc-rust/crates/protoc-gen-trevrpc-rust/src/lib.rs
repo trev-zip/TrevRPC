@@ -5,6 +5,8 @@
     clippy::module_name_repetitions
 )]
 
+mod files;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read, Write};
 
@@ -14,6 +16,8 @@ use prost_types::compiler::{CodeGeneratorRequest, code_generator_response};
 use prost_types::{
     DescriptorProto, EnumDescriptorProto, FileDescriptorProto, MethodDescriptorProto,
 };
+
+pub use files::{buffa_files, used_files};
 
 /// The extension number of `(trevrpc.method)` in `google.protobuf.MethodOptions`; see
 /// `proto/trevrpc/options.proto`.

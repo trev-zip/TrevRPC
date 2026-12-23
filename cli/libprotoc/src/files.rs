@@ -20,8 +20,6 @@ pub struct FileSet {
     files: Vec<File>,
     /// The indexes of `files` by name.
     index: HashMap<String, usize>,
-    /// The index of the file that defines each message and enum, by fully qualified name.
-    types: HashMap<String, usize>,
 }
 
 /// A file of a [`FileSet`].
@@ -84,14 +82,10 @@ impl FileSet {
     ) -> Result<Self, String> {
         let mut files = Vec::with_capacity(encoded.len());
         let mut index = HashMap::with_capacity(encoded.len());
-        let mut types = HashMap::new();
         for (retained, stripped, declared) in encoded {
             let descriptor = descriptor::File::decode(retained.as_slice())
                 .map_err(|error| format!("failed to decode a compiled descriptor: {error}"))?;
             let name = descriptor.name().to_owned();
-            for type_name in descriptor.defined_types() {
-                types.insert(type_name, files.len());
-            }
             index.insert(name.clone(), files.len());
             files.push(File {
                 name,
@@ -101,11 +95,7 @@ impl FileSet {
                 descriptor,
             });
         }
-        Ok(Self {
-            files,
-            index,
-            types,
-        })
+        Ok(Self { files, index })
     }
 
     /// A copy of the files with the encoded `FileDescriptorProto` fields that `fields` gives each
@@ -154,14 +144,6 @@ impl FileSet {
     #[must_use]
     pub fn position(&self, name: &str) -> Option<usize> {
         self.index.get(name).copied()
-    }
-
-    /// The file that defines the message or enum `type_name`, such as `.example.v1.Request`.
-    #[must_use]
-    pub fn type_file(&self, type_name: &str) -> Option<&File> {
-        self.types
-            .get(type_name)
-            .and_then(|&index| self.files.get(index))
     }
 
     /// Every file, encoded as protoc's `--descriptor_set_out` with `--include_imports` and

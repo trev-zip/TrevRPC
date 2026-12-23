@@ -1,6 +1,6 @@
 # trevrpc-build
 
-Generates the services of [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2, and the [`prost`](https://crates.io/crates/prost) messages they carry, from a Cargo build script. It compiles the protos in-process, so a build needs neither `protoc` nor a plugin.
+Generates the services of [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2, and the [`prost`](https://crates.io/crates/prost) or [`buffa`](https://github.com/anthropics/buffa) messages they carry, from a Cargo build script. It compiles the protos in-process, so a build needs neither `protoc` nor a plugin.
 
 ```toml
 [dependencies]
@@ -43,6 +43,20 @@ fn main() -> std::io::Result<()> {
 
 - Schemas can import `trevrpc/options.proto`, for the `(trevrpc.method)` option, without an include path. `validate(true)` also needs `buf/validate/validate.proto` on an include path and the [`trevrpc-protovalidate`](https://crates.io/crates/trevrpc-protovalidate) crate, a dependency of which runs `protoc` as it builds: have it on `PATH` or name it in `PROTOC`.
 - Messages that use well-known types need the `prost-types` crate.
-- Only proto2 and proto3 files are supported. For editions files and [`buffa`](https://github.com/anthropics/buffa) messages, generate the services with the `generate_services` function of [`protoc-gen-trevrpc-rust`](https://crates.io/crates/protoc-gen-trevrpc-rust), or use [`trevrpc generate --rust`](https://trev.zip/llc/TrevRPC/src/branch/main/cli).
+
+## `buffa` messages and editions files
+
+The `buffa` feature generates `buffa` messages instead, for code that depends on `buffa`, on `buffa-types` for well-known types, and on `trevrpc` with its `buffa` feature:
+
+```rust,ignore
+fn main() -> std::io::Result<()> {
+    trevrpc_build::Config::new()
+        .buffa_config(trevrpc_build::buffa_codegen::CodeGenConfig::default())
+        .compile_protos(&["proto/greeter.proto"], &["proto"])
+}
+```
+
+- `views(true)` decodes messages as zero-copy views.
+- `protoc(true)` compiles the protos with `protoc`, from `PROTOC` or `PATH`. Editions files need it, and `buffa` messages, as `prost` and the in-process compiler read only proto2 and proto3.
 
 This crate and the runtime share one version: generate with the version of `trevrpc` you depend on. The generated code and the runtime are in the [Rust guide](https://trev.zip/llc/TrevRPC/wiki/Rust-Guide).

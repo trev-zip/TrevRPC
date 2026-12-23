@@ -480,7 +480,7 @@ mod tests {
 
         let mut read = BTreeSet::new();
         let schema = compile_watched(&plan, &mut watches, &interest, &mut read).unwrap();
-        assert!(schema.files.type_file(".lib.Lib").is_some());
+        assert!(schema.files.file("lib/lib.proto").is_some());
         assert_eq!(
             read,
             BTreeSet::from([root.join("app/app.proto"), root.join("lib/lib.proto")])

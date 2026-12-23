@@ -231,4 +231,5 @@ fn errors_say_what_is_wrong_and_where() {
 
     let error = compile(Config::new(), "edition = \"2023\";\nmessage New {}\n");
     assert!(error.contains("broken.proto:1:"), "{error}");
+    assert!(error.contains("Config::protoc"), "{error}");
 }

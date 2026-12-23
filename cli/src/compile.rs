@@ -282,6 +282,11 @@ mod tests {
             &mut Trace::default(),
         )
         .unwrap();
-        assert!(schema.files.type_file(".mine.Mine").is_some());
+        assert!(
+            schema
+                .files
+                .file("trevrpc/options.proto")
+                .is_some_and(|file| file.descriptor.package() == "mine")
+        );
     }
 }

@@ -70,7 +70,7 @@ pub fn is_shipped(name: &str, shipped: &[&str]) -> bool {
 }
 
 /// The names of the files `scope` generates, each after the files it imports.
-pub fn select(schema: &Schema, scope: Scope) -> Vec<String> {
+pub fn select(schema: &Schema, scope: Scope) -> Result<Vec<String>, String> {
     let files = &schema.files;
     let own = files
         .files()
@@ -79,7 +79,13 @@ pub fn select(schema: &Schema, scope: Scope) -> Vec<String> {
         .map(|file| file.name.clone());
     let selected: BTreeSet<String> = match scope {
         Scope::Own => own.collect(),
-        Scope::Used => used(schema, own),
+        // The same files that trevrpc-build generates the buffa messages of.
+        Scope::Used => {
+            protoc_gen_trevrpc_rust::used_files(&files.descriptor_set(), &own.collect::<Vec<_>>())
+                .map_err(|error| format!("failed to decode the descriptors: {error}"))?
+                .into_iter()
+                .collect()
+        }
         Scope::Imports | Scope::All => {
             let own: Vec<String> = own.collect();
             files
@@ -94,31 +100,7 @@ pub fn select(schema: &Schema, scope: Scope) -> Vec<String> {
     };
     let mut selected: Vec<String> = selected.into_iter().collect();
     selected.sort_by_key(|name| files.position(name));
-    selected
-}
-
-/// The own files and the non-well-known files whose definitions they use, through any number of
-/// files.
-fn used(schema: &Schema, own: impl Iterator<Item = String>) -> BTreeSet<String> {
-    let mut selected = BTreeSet::new();
-    let mut pending: Vec<String> = own.collect();
-    while let Some(name) = pending.pop() {
-        if !selected.insert(name.clone()) {
-            continue;
-        }
-        let Some(file) = schema.files.file(&name) else {
-            continue;
-        };
-        pending.extend(
-            file.descriptor
-                .referenced_types()
-                .into_iter()
-                .filter_map(|type_name| schema.files.type_file(type_name))
-                .map(|file| file.name.clone())
-                .filter(|name| !is_well_known(name) && !selected.contains(name)),
-        );
-    }
-    selected
+    Ok(selected)
 }
 
 #[cfg(test)]
@@ -177,12 +159,12 @@ message Reply {
     #[test]
     fn scopes_select_the_files_each_runtime_needs() {
         let (_dir, schema) = schema();
-        assert_eq!(select(&schema, Scope::Own), ["app.proto"]);
+        assert_eq!(select(&schema, Scope::Own).unwrap(), ["app.proto"]);
         assert_eq!(
-            select(&schema, Scope::Used),
+            select(&schema, Scope::Used).unwrap(),
             ["lib/deeper.proto", "lib/shared.proto", "app.proto"]
         );
-        let imports = select(&schema, Scope::Imports);
+        let imports = select(&schema, Scope::Imports).unwrap();
         for name in [
             "lib/deeper.proto",
             "lib/shared.proto",
@@ -196,7 +178,7 @@ message Reply {
             );
         }
         assert!(!imports.iter().any(|file| is_well_known(file)));
-        let all = select(&schema, Scope::All);
+        let all = select(&schema, Scope::All).unwrap();
         assert!(
             all.iter()
                 .any(|file| file == "google/protobuf/timestamp.proto")
@@ -255,8 +237,8 @@ message App {
                 "app.proto"
             ]
         );
-        assert_eq!(select(&schema, Scope::Imports), ["app.proto"]);
-        assert_eq!(select(&schema, Scope::All), ["app.proto"]);
+        assert_eq!(select(&schema, Scope::Imports).unwrap(), ["app.proto"]);
+        assert_eq!(select(&schema, Scope::All).unwrap(), ["app.proto"]);
     }
 
     #[test]

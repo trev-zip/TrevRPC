@@ -603,7 +603,7 @@ pub fn run(
     locator: &Locator,
 ) -> Result<Vec<GeneratedFile>, String> {
     let name = &invocation.name;
-    let mut files = scope::select(schema, invocation.scope);
+    let mut files = scope::select(schema, invocation.scope)?;
     files.retain(|file| !scope::is_shipped(file, invocation.shipped));
     let parameter = (!invocation.options.is_empty()).then(|| invocation.options.join(","));
     let request = || file_set.code_generator_request(&files, parameter.as_deref());
@@ -848,18 +848,6 @@ fn extern_path(value: Option<&str>) -> Result<(String, String), String> {
         })
 }
 
-/// Whether an `extern_path` (`.package` to a Rust path) maps the protobuf package `package`, or a
-/// package it is nested in, to another crate.
-fn is_extern(package: &str, extern_paths: &[(String, String)]) -> bool {
-    let package = format!(".{package}");
-    extern_paths.iter().any(|(proto, _)| {
-        package == *proto
-            || package
-                .strip_prefix(proto.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-    })
-}
-
 /// The response of the built-in generator `builtin`, with the features and editions it declares.
 fn encode_response(builtin: &Builtin, files: Vec<code_generator_response::File>) -> Vec<u8> {
     let support = builtin.support;
@@ -951,6 +939,9 @@ fn generate_prost(request: &[u8]) -> Result<Vec<u8>, String> {
 fn generate_buffa(request: &[u8]) -> Result<Vec<u8>, String> {
     use buffa::Message as _;
 
+    let descriptors = prost_types::compiler::CodeGeneratorRequest::decode(request)
+        .map_err(|error| format!("failed to decode the request: {error}"))?
+        .proto_file;
     let request =
         buffa_descriptor::generated::compiler::CodeGeneratorRequest::decode_from_slice(request)
             .map_err(|error| format!("failed to decode the request: {error}"))?;
@@ -962,22 +953,11 @@ fn generate_buffa(request: &[u8]) -> Result<Vec<u8>, String> {
             _ => return Err(format!("unknown buffa option {key:?}")),
         }
     }
-    // Unlike prost-build, buffa-codegen generates the files of packages that an extern_path maps
-    // to another crate, so they are left out.
-    let file_to_generate: Vec<String> = request
-        .proto_file
-        .iter()
-        .filter(|file| {
-            file.name
-                .as_ref()
-                .is_some_and(|name| request.file_to_generate.contains(name))
-                && !is_extern(
-                    file.package.as_deref().unwrap_or_default(),
-                    &config.extern_paths,
-                )
-        })
-        .filter_map(|file| file.name.clone())
-        .collect();
+    let file_to_generate = protoc_gen_trevrpc_rust::buffa_files(
+        &descriptors,
+        &request.file_to_generate,
+        &config.extern_paths,
+    )?;
     let files = buffa_codegen::generate(&request.proto_file, &file_to_generate, &config)
         .map_err(|error| error.to_string())?
         .into_iter()
@@ -1156,15 +1136,6 @@ mod tests {
         ] {
             assert!(builtin(name).is_none(), "{name}");
         }
-    }
-
-    #[test]
-    fn extern_paths_cover_their_packages_and_those_nested_in_them() {
-        let paths = [(".lib".to_owned(), "::lib".to_owned())];
-        assert!(is_extern("lib", &paths));
-        assert!(is_extern("lib.sub", &paths));
-        assert!(!is_extern("library", &paths));
-        assert!(!is_extern("app", &paths));
     }
 
     #[test]

@@ -2951,6 +2951,39 @@ fn extern_path_goes_to_both_rust_generators() {
     }
 }
 
+/// `buffa-codegen` would generate the message all the same, with trait implementations for the type
+/// at the path. `prost-build` leaves it out.
+#[test]
+fn extern_path_maps_a_message_alone_for_prost_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vendor) = app_schema(temp.path());
+    let generate = |codec: &str| {
+        trevrpc()
+            .arg("generate")
+            .arg("--rust-opt")
+            .arg(format!(
+                "codec={codec},extern_path=.lib.Shared=::lib_crate::Shared"
+            ))
+            .arg("--rust")
+            .arg(temp.path().join(codec))
+            .arg("-I")
+            .arg(&vendor)
+            .arg(&app)
+            .output()
+            .unwrap()
+    };
+    let prost = generate("prost");
+    assert!(prost.status.success(), "{prost:?}");
+
+    let buffa = generate("buffa");
+    let stderr = String::from_utf8_lossy(&buffa.stderr);
+    assert!(!buffa.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("extern path .lib.Shared: buffa takes only whole packages"),
+        "{stderr}"
+    );
+}
+
 /// Writes stub `protoc-gen-<plugin>` executables into `dir/bin`, each of which writes the request it
 /// gets to `requests/protoc-gen-<plugin>` (from `$TREVRPC_TEST_REQUESTS`), and returns `PATH` with
 /// them first.
