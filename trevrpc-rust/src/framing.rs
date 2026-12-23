@@ -6,6 +6,8 @@
 use bytes::{BufMut, Bytes};
 use prost::Message;
 
+use crate::codec::DecodeError;
+use crate::control_message::{ControlMessage, check_integers};
 use crate::{Error, MessageTiming, Metadata, Priority, Result, RpcPriority, Status, varint};
 
 /// The default maximum frame payload size, 4 MiB.
@@ -199,15 +201,17 @@ where
     Ok(frame)
 }
 
-/// Decodes a protobuf frame payload.
+/// Decodes the payload of a REQUEST, HEADERS, ANSWER, STATUS or `PRIORITY_UPDATE` frame.
 ///
-/// prost rejects a known field that uses the wrong wire type, so a malformed control frame fails
-/// here as `INVALID_ARGUMENT` rather than decoding with that field skipped.
+/// A known field with another wire type, which prost rejects, or with an integer that does not fit
+/// it fails here as `INVALID_ARGUMENT`, rather than decoding with the field skipped or truncated.
 pub fn decode_payload<M>(payload: &[u8]) -> Result<M>
 where
-    M: Message + Default,
+    M: ControlMessage,
 {
-    M::decode(payload).map_err(Error::from)
+    let message = M::decode(payload)?;
+    check_integers::<M>(payload).map_err(|error| Error::Decode(DecodeError::new(error)))?;
+    Ok(message)
 }
 
 /// Checks a payload length against the maximum frame size.
@@ -232,6 +236,7 @@ mod tests {
         encode_protobuf_frame, frame_type, is_known_frame_type, put_datagram_count_frame,
         put_frame_header, put_stream_count_frame, validate_payload_len,
     };
+    use crate::control_message::ControlMessage;
     use crate::{Code, Metadata, RpcAnswer, RpcHeaders, RpcKind, RpcRequest, RpcStatus, Status};
 
     #[test]
@@ -387,7 +392,7 @@ mod tests {
                 vec![tag, 0x01]
             }
         }
-        fn rejected<M: prost::Message + Default>(payload: &[u8]) -> bool {
+        fn rejected<M: ControlMessage>(payload: &[u8]) -> bool {
             decode_payload::<M>(payload)
                 .is_err_and(|error| error.into_status().code() == Code::InvalidArgument)
         }

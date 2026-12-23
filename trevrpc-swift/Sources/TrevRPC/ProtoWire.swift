@@ -1,7 +1,8 @@
 // The protobuf wire format, coded by hand for the protocol's control messages, so the runtime needs
 // no generated code for them. Senders write fields in field-number order, leave out default values
 // and sort map entries by key, so the bytes match the golden vectors. Receivers skip unknown fields
-// of every wire type, and refuse a known field with a wire type its declared type does not use.
+// of every wire type, and refuse a known field with a wire type its declared type does not use, or
+// a value that does not fit it.
 
 /// A control message that does not decode.
 struct WireError: Error, CustomStringConvertible {
@@ -256,7 +257,11 @@ extension ProtoField.Value {
     }
 
     func uint32() throws(WireError) -> UInt32 {
-        UInt32(truncatingIfNeeded: try integer())
+        guard let value = UInt32(exactly: try integer()) else {
+            // Its low 32 bits, which protobuf would keep, could turn a failure into OK.
+            throw WireError("uint32 field with a value over 32 bits")
+        }
+        return value
     }
 
     func bool() throws(WireError) -> Bool {

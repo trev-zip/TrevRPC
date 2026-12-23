@@ -146,10 +146,15 @@ func protoMessageV2(message ProtoMessage) proto.Message {
 	return protoadapt.MessageV2Of(message)
 }
 
-// unmarshalMessage decodes a protobuf message payload into message.
+// unmarshalMessage decodes the payload of an application message into message.
 func unmarshalMessage(payload []byte, message ProtoMessage) error {
+	return unmarshalChecked(payload, message, preflight{})
+}
+
+// unmarshalChecked decodes a protobuf payload into message if check accepts it.
+func unmarshalChecked(payload []byte, message ProtoMessage, check preflight) error {
 	protoMessage := protoMessageV2(message)
-	if err := preflightWireMessage(payload, protoMessage.ProtoReflect().Descriptor()); err != nil {
+	if err := check.message(payload, protoMessage.ProtoReflect().Descriptor(), 0); err != nil {
 		return err
 	}
 	return proto.Unmarshal(payload, protoMessage)
@@ -158,7 +163,7 @@ func unmarshalMessage(payload []byte, message ProtoMessage) error {
 // decodePayload decodes the protobuf payload of a REQUEST, HEADERS, ANSWER or
 // STATUS frame, reporting malformed payloads as frameDecodeError.
 func decodePayload(payload []byte, message ProtoMessage) error {
-	if err := unmarshalMessage(payload, message); err != nil {
+	if err := unmarshalChecked(payload, message, preflight{integerRanges: true}); err != nil {
 		return &frameDecodeError{Err: err}
 	}
 
@@ -855,11 +860,18 @@ func (fr *frameReader) readPayload(length int) ([]byte, error) {
 
 const maxPreflightMessageDepth = 100
 
-func preflightWireMessage(data []byte, descriptor protoreflect.MessageDescriptor) error {
-	return preflightWireMessageDepth(data, descriptor, 0)
+// preflight checks a payload for what the protobuf runtime accepts and TrevRPC
+// refuses: known fields of another wire type, and, if integerRanges is set,
+// varints that do not fit their field.
+type preflight struct {
+	// integerRanges is set for the control messages. In application messages,
+	// such a varint keeps its low bits, as protobuf specifies.
+	integerRanges bool
 }
 
-func preflightWireMessageDepth(data []byte, descriptor protoreflect.MessageDescriptor, depth int) error {
+// message checks data as a message of the type descriptor describes, depth
+// messages below the payload.
+func (p preflight) message(data []byte, descriptor protoreflect.MessageDescriptor, depth int) error {
 	if depth > maxPreflightMessageDepth {
 		return errors.New("protobuf message nesting exceeded limit")
 	}
@@ -889,7 +901,7 @@ func preflightWireMessageDepth(data []byte, descriptor protoreflect.MessageDescr
 
 		if packed {
 			packedData, valueLength := protowire.ConsumeBytes(data)
-			if valueLength < 0 || !preflightPackedValues(packedData, expected) {
+			if valueLength < 0 || !p.packedValues(packedData, expected, field.Kind()) {
 				return fmt.Errorf("invalid packed protobuf field %d", fieldNumber)
 			}
 			data = data[valueLength:]
@@ -901,7 +913,7 @@ func preflightWireMessageDepth(data []byte, descriptor protoreflect.MessageDescr
 			if valueLength < 0 {
 				return fmt.Errorf("invalid protobuf message field %d", fieldNumber)
 			}
-			if err := preflightWireMessageDepth(nested, field.Message(), depth+1); err != nil {
+			if err := p.message(nested, field.Message(), depth+1); err != nil {
 				return fmt.Errorf("invalid protobuf message field %d: %w", fieldNumber, err)
 			}
 			data = data[valueLength:]
@@ -912,14 +924,14 @@ func preflightWireMessageDepth(data []byte, descriptor protoreflect.MessageDescr
 			if valueLength < 0 {
 				return fmt.Errorf("invalid protobuf group field %d", fieldNumber)
 			}
-			if err := preflightWireMessageDepth(nested, field.Message(), depth+1); err != nil {
+			if err := p.message(nested, field.Message(), depth+1); err != nil {
 				return fmt.Errorf("invalid protobuf group field %d: %w", fieldNumber, err)
 			}
 			data = data[valueLength:]
 			continue
 		}
 
-		valueLength := protowire.ConsumeFieldValue(fieldNumber, wireType, data)
+		valueLength := p.scalar(data, expected, field.Kind())
 		if valueLength < 0 {
 			return fmt.Errorf("invalid protobuf field %d", fieldNumber)
 		}
@@ -952,23 +964,43 @@ func isPackableProtobufKind(kind protoreflect.Kind) bool {
 	}
 }
 
-func preflightPackedValues(data []byte, wireType protowire.Type) bool {
+// packedValues reports whether data holds whole values of a packed field of
+// kind, whose values have wireType.
+func (p preflight) packedValues(data []byte, wireType protowire.Type, kind protoreflect.Kind) bool {
 	for len(data) > 0 {
-		var valueLength int
-		switch wireType {
-		case protowire.VarintType:
-			_, valueLength = protowire.ConsumeVarint(data)
-		case protowire.Fixed64Type:
-			_, valueLength = protowire.ConsumeFixed64(data)
-		case protowire.Fixed32Type:
-			_, valueLength = protowire.ConsumeFixed32(data)
-		default:
-			return false
-		}
+		valueLength := p.scalar(data, wireType, kind)
 		if valueLength < 0 {
 			return false
 		}
 		data = data[valueLength:]
 	}
 	return true
+}
+
+// scalar returns the length of the value of kind, which has wireType and is not
+// a message or a group, at the start of data, or a negative number if data does
+// not start with one.
+func (p preflight) scalar(data []byte, wireType protowire.Type, kind protoreflect.Kind) int {
+	if wireType != protowire.VarintType {
+		// Only a group's length depends on the field number.
+		return protowire.ConsumeFieldValue(1, wireType, data)
+	}
+	value, valueLength := protowire.ConsumeVarint(data)
+	if valueLength >= 0 && p.integerRanges && !fitsKind(value, kind) {
+		return -1
+	}
+	return valueLength
+}
+
+// fitsKind reports whether a varint holds a value of the integer kind. A bool
+// is true for every varint but zero, so it takes them all.
+func fitsKind(value uint64, kind protoreflect.Kind) bool {
+	switch kind {
+	case protoreflect.Uint32Kind, protoreflect.Sint32Kind:
+		return value <= math.MaxUint32
+	case protoreflect.Int32Kind, protoreflect.EnumKind:
+		return fitsInt32(value)
+	default:
+		return true
+	}
 }

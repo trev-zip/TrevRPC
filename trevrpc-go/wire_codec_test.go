@@ -38,7 +38,8 @@ func randomMetadata(rng *rand.Rand) Metadata {
 }
 
 // TestWireCodecMatchesProtobuf checks that the direct codec decodes and
-// encodes exactly as the protobuf runtime does, including on garbage.
+// encodes exactly as the protobuf runtime does, including on garbage, once
+// decodePayload has checked the payload.
 func TestWireCodecMatchesProtobuf(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for range 20000 {
@@ -54,7 +55,7 @@ func TestWireCodecMatchesProtobuf(t *testing.T) {
 		}
 
 		var want wireRequest
-		wantErr := unmarshalMessage(payload, &want)
+		wantErr := decodePayload(payload, &want)
 		var got wireRequest
 		if err := decodeRequest(payload, &got); (err == nil) != (wantErr == nil) {
 			t.Fatalf("request %x: err = %v, protobuf err = %v", payload, err, wantErr)
@@ -63,7 +64,7 @@ func TestWireCodecMatchesProtobuf(t *testing.T) {
 		}
 
 		var wantStatus wireStatus
-		wantStatusErr := unmarshalMessage(payload, &wantStatus)
+		wantStatusErr := decodePayload(payload, &wantStatus)
 		status, err := decodeStatus(payload)
 		if len(payload) == 0 {
 			continue
@@ -78,7 +79,7 @@ func TestWireCodecMatchesProtobuf(t *testing.T) {
 		}
 
 		var wantHeaders wireHeaders
-		wantHeadersErr := unmarshalMessage(payload, &wantHeaders)
+		wantHeadersErr := decodePayload(payload, &wantHeaders)
 		headers, err := decodeHeaders(payload)
 		if (err == nil) != (wantHeadersErr == nil) {
 			t.Fatalf("headers %x: err = %v, protobuf err = %v", payload, err, wantHeadersErr)
@@ -88,7 +89,7 @@ func TestWireCodecMatchesProtobuf(t *testing.T) {
 		}
 
 		var wantAnswer wireAnswer
-		wantAnswerErr := unmarshalMessage(payload, &wantAnswer)
+		wantAnswerErr := decodePayload(payload, &wantAnswer)
 		answer, err := decodeAnswer(payload)
 		if (err == nil) != (wantAnswerErr == nil) {
 			t.Fatalf("answer %x: err = %v, protobuf err = %v", payload, err, wantAnswerErr)

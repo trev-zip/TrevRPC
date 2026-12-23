@@ -607,6 +607,12 @@ func skipField(num protowire.Number, typ protowire.Type, b []byte) (int, bool) {
 	return n, n >= 0
 }
 
+// fitsInt32 reports whether a varint holds a value of an int32 or enum field,
+// which a sender extends to 64 bits with its sign.
+func fitsInt32(value uint64) bool {
+	return uint64(int32(value)) == value
+}
+
 // decodeFast decodes a REQUEST payload into m, which must be empty.
 func (m *wireRequest) decodeFast(b []byte) bool {
 	for len(b) > 0 {
@@ -635,7 +641,7 @@ func (m *wireRequest) decodeFast(b []byte) bool {
 			b = b[n:]
 		case num == requestKindField && typ == protowire.VarintType:
 			value, n := protowire.ConsumeVarint(b)
-			if n < 0 {
+			if n < 0 || !fitsInt32(value) {
 				return false
 			}
 			m.Kind = RPCKind(int32(value))
@@ -670,7 +676,7 @@ func (m *wireRequest) decodeFast(b []byte) bool {
 			b = b[n:]
 		case num == requestStreamField && typ == protowire.VarintType:
 			value, n := protowire.ConsumeVarint(b)
-			if n < 0 {
+			if n < 0 || !fitsInt32(value) {
 				return false
 			}
 			m.StreamCompression = streamCompressionMode(int32(value))
@@ -824,7 +830,7 @@ func (m *wireStatus) decodeFast(b []byte) bool {
 		switch {
 		case num == statusCodeField && typ == protowire.VarintType:
 			value, n := protowire.ConsumeVarint(b)
-			if n < 0 {
+			if n < 0 || value > math.MaxUint32 {
 				return false
 			}
 			m.Code = uint32(value)

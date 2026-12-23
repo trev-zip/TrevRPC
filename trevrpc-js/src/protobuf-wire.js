@@ -20,12 +20,28 @@ export function setMapEntry(record, key, value) {
 }
 
 /**
- * Whether the varint read from `bytes[start..end)` overflows 32 bits: it is longer than 5 bytes,
+ * Whether the tag read from `bytes[start..end)` overflows 32 bits: it is longer than 5 bytes,
  * or its fifth byte carries more than the top 4 bits.
  */
 export function overflowsUint32(bytes, start, end) {
   const length = end - start;
   return length > 5 || (length === 5 && bytes[end - 1] > 0x0f);
+}
+
+/**
+ * Whether the value of the varint read from `bytes[start..end)` is above 2^32 - 1. Unlike a tag, a
+ * field's value may be padded to more bytes than it needs.
+ */
+export function exceedsUint32(bytes, start, end) {
+  if (end - start < 5) {
+    return false;
+  }
+  // The fifth byte holds bits 28 to 34, and those after it only higher ones.
+  let high = bytes[start + 4] & 0x70;
+  for (let pos = start + 5; pos < end; pos += 1) {
+    high |= bytes[pos] & 0x7f;
+  }
+  return high !== 0;
 }
 
 /** Returns `tag`, or throws if its field number is 0 or its wire type invalid. */

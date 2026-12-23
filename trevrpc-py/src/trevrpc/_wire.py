@@ -2,7 +2,8 @@
 
 Senders write fields in field-number order, leave out default values and sort map entries by key,
 so the bytes match the golden vectors. Receivers skip unknown fields of every wire type, and
-refuse a known field with a wire type its declared type does not use.
+refuse a known field with a wire type its declared type does not use, or a value that does not fit
+it.
 """
 
 from __future__ import annotations
@@ -247,7 +248,11 @@ def _int(value: FieldValue) -> int:
 
 
 def _uint32(value: FieldValue) -> int:
-    return _int(value) & 0xFFFF_FFFF
+    number = _int(value)
+    if number > 0xFFFF_FFFF:
+        # Its low 32 bits, which protobuf would keep, could turn a failure into OK.
+        raise WireError("uint32 field with a value over 32 bits")
+    return number
 
 
 def _map_entry(value: FieldValue, into: dict[str, bytes]) -> None:

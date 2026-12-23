@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::control_message::{ControlMessage, Field, Fields};
+
 pub type Metadata = HashMap<String, Vec<u8>>;
 
 pub const MAX_METADATA_ENTRIES: usize = 64;
@@ -161,6 +163,21 @@ pub struct RpcRequest {
     pub field_compression: bool,
 }
 
+impl Fields for RpcRequest {
+    fn field(number: u64) -> Field {
+        match number {
+            3 | 8 => Field::Enum,
+            6 => Field::Uint32,
+            7 => Field::Message(DictionaryInfo::field),
+            9 => Field::Message(ConnectionMetadata::field),
+            10 => Field::Message(RpcPriority::field),
+            _ => Field::Other,
+        }
+    }
+}
+
+impl ControlMessage for RpcRequest {}
+
 /// A request's priority as it travels, with the meaning of RFC 9218's urgency and incremental
 /// parameters; [`crate::Priority`] is the normalized value runtimes work with.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
@@ -171,6 +188,17 @@ pub struct RpcPriority {
     #[prost(bool, tag = "2")]
     pub incremental: bool,
 }
+
+impl Fields for RpcPriority {
+    fn field(number: u64) -> Field {
+        match number {
+            1 => Field::Uint32,
+            _ => Field::Other,
+        }
+    }
+}
+
+impl ControlMessage for RpcPriority {}
 
 /// A request's connection metadata; see `ChannelConfig::with_connection_metadata`.
 ///
@@ -184,6 +212,15 @@ pub struct ConnectionMetadata {
     pub metadata: Metadata,
 }
 
+impl Fields for ConnectionMetadata {
+    fn field(number: u64) -> Field {
+        match number {
+            1 => Field::Uint32,
+            _ => Field::Other,
+        }
+    }
+}
+
 /// A compression dictionary in the negotiation fields: its `Dictionary_ID` and its fingerprint,
 /// the first 8 bytes of its SHA-256 digest.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -192,6 +229,15 @@ pub struct DictionaryInfo {
     pub id: u32,
     #[prost(bytes = "vec", tag = "2")]
     pub fingerprint: Vec<u8>,
+}
+
+impl Fields for DictionaryInfo {
+    fn field(number: u64) -> Field {
+        match number {
+            1 => Field::Uint32,
+            _ => Field::Other,
+        }
+    }
 }
 
 /// Whether a client takes part in stream compression on a call, the `stream_compression` of its
@@ -335,6 +381,10 @@ pub struct RpcHeaders {
     pub metadata: Metadata,
 }
 
+impl Fields for RpcHeaders {}
+
+impl ControlMessage for RpcHeaders {}
+
 /// The ANSWER frame payload: the server's answer to the negotiation fields of the REQUEST,
 /// sent at most once, before anything else on the response stream. A field it leaves out means
 /// no, or none.
@@ -360,6 +410,18 @@ pub struct RpcAnswer {
     pub field_compression: bool,
 }
 
+impl Fields for RpcAnswer {
+    fn field(number: u64) -> Field {
+        match number {
+            1 => Field::Message(DictionaryInfo::field),
+            3 => Field::Uint32,
+            _ => Field::Other,
+        }
+    }
+}
+
+impl ControlMessage for RpcAnswer {}
+
 /// The STATUS frame payload: the terminal status and trailing metadata.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct RpcStatus {
@@ -377,6 +439,17 @@ pub struct RpcStatus {
     #[prost(message, repeated, tag = "5")]
     pub details: Vec<crate::status::Detail>,
 }
+
+impl Fields for RpcStatus {
+    fn field(number: u64) -> Field {
+        match number {
+            1 => Field::Uint32,
+            _ => Field::Other,
+        }
+    }
+}
+
+impl ControlMessage for RpcStatus {}
 
 /// Bounds the bytes of a STATUS payload other than its message when it has no metadata or
 /// details: the code, the refusal flag, and the message's tag and length.
@@ -410,11 +483,10 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::fmt::Debug;
 
-    use prost::Message;
-
     use bytes::Bytes;
 
     use crate::compression::Accept;
+    use crate::control_message::ControlMessage;
     use crate::datagram::Expected;
     use crate::framed::{
         Counts, RequestFrame, ResponseReading, next_known_header, read_payload, read_request,
@@ -739,7 +811,7 @@ mod tests {
         frame_type: u64,
         logical: &M,
     ) where
-        M: Message + Default + PartialEq + Debug + 'static,
+        M: ControlMessage + PartialEq + Debug + 'static,
     {
         let payload = logical.encode_to_vec();
         let frame = encode_protobuf_frame(frame_type, logical, DEFAULT_MAX_FRAME_SIZE)
@@ -1419,7 +1491,7 @@ mod tests {
 
     #[test]
     fn malformed_golden_payloads_do_not_decode() {
-        fn refuses<M: Message + Default>(payload: &[u8]) -> bool {
+        fn refuses<M: ControlMessage>(payload: &[u8]) -> bool {
             decode_payload::<M>(payload).is_err()
         }
 

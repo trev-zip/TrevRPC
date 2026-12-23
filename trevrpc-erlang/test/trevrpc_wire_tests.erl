@@ -522,8 +522,7 @@ pb_varint_test() ->
 
 pb_int32_test() ->
     ?assertEqual(-1, trevrpc_pb:to_int32(16#FFFFFFFFFFFFFFFF)),
-    ?assertEqual(3, trevrpc_pb:to_int32(16#100000003)),
-    ?assertEqual(16#FFFFFFFF, trevrpc_pb:to_uint32(16#1FFFFFFFF)).
+    ?assertEqual(3, trevrpc_pb:to_int32(16#100000003)).
 
 pb_utf8_test() ->
     ?assert(trevrpc_pb:valid_utf8(<<"/svc/m">>)),
@@ -612,6 +611,34 @@ malformed_groups_test() ->
 request_rejects_wrong_wire_type_test() ->
     Bin = request([trevrpc_pb:varint_field(1, 5), <<16#0a, 2, "/x">>]),
     ?assertEqual(error, trevrpc_wire:decode_request(Bin)).
+
+%% A uint32 takes values up to 2^32 - 1, and an enum those of an int32, a
+%% negative one extended to 64 bits. A larger varint is malformed.
+integer_ranges_test() ->
+    Status = fun(Code) -> trevrpc_wire:decode_status(trevrpc_pb:varint_field(1, Code)) end,
+    ?assertMatch({ok, #{code := unknown}}, Status(16#FFFFFFFF)),
+    ?assertEqual(error, Status(16#100000000)),
+    ?assertEqual(error, Status(16#FFFFFFFFFFFFFFFF)),
+    Request = fun(Kind) -> trevrpc_wire:decode_request(trevrpc_pb:varint_field(3, Kind)) end,
+    ?assertMatch({ok, #{kind := client_streaming}}, Request(1)),
+    ?assertMatch({ok, _}, Request(16#7FFFFFFF)),
+    ?assertMatch({ok, _}, Request(16#FFFFFFFFFFFFFFFF)),
+    ?assertMatch({ok, _}, Request(16#FFFFFFFF80000000)),
+    ?assertEqual(error, Request(16#80000000)),
+    ?assertEqual(error, Request(16#FFFFFFFF)),
+    ?assertEqual(error, Request(16#FFFFFFFF7FFFFFFF)),
+    Accept = fun(Id) ->
+        Packed = iolist_to_binary(trevrpc_pb:bytes_field(6, trevrpc_pb:encode_varint(Id))),
+        [trevrpc_wire:decode_request(F) || F <- [trevrpc_pb:varint_field(6, Id), Packed]]
+    end,
+    ?assertMatch(
+        [
+            {ok, #{accept_dictionaries := [16#FFFFFFFF]}},
+            {ok, #{accept_dictionaries := [16#FFFFFFFF]}}
+        ],
+        Accept(16#FFFFFFFF)
+    ),
+    ?assertEqual([error, error], Accept(16#100000001)).
 
 request_last_scalar_wins_test() ->
     Bin = request([<<16#0a, 2, "/a">>, <<16#0a, 2, "/b">>, <<16#20, 1>>, <<16#20, 2>>]),

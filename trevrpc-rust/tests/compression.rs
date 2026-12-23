@@ -981,7 +981,7 @@ async fn the_server_answers_before_reading_a_request_message() -> TestResult {
         let rest = within!(TEST_TIMEOUT, recv.read_to_end(1 << 20))??;
         let frames = parse_frames(&rest)?;
         ensure_eq!(types(&frames), [frame_type::MESSAGE, frame_type::STATUS]);
-        let reply: Echo = decode_payload(&frames[0].payload)?;
+        let reply: Echo = prost::Message::decode(&frames[0].payload[..])?;
         ensure_eq!(
             reply.value,
             format!("{}{}", sample(0).value, sample(1).value)

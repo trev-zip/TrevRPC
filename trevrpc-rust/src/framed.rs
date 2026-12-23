@@ -12,6 +12,7 @@ use crate::compression::{
     Accept, ClientCompression, Dict, Inflater, MessageEncoder, StreamEnable, inflate,
 };
 use crate::connection_metadata::OfferedSet;
+use crate::control_message::ControlMessage;
 use crate::datagram::Packable;
 use crate::datagram::{Announced, FlowSender};
 use crate::framing::{
@@ -926,7 +927,7 @@ impl ResponseReading {
 /// A payload that does not decode is the server's protocol error, so it is `Internal` like every
 /// other on a response stream. [`decode_payload`] on its own reports `InvalidArgument`, which is
 /// what a server answers a malformed request with.
-fn decode_response_payload<M: prost::Message + Default>(name: &str, payload: &[u8]) -> Result<M> {
+fn decode_response_payload<M: ControlMessage>(name: &str, payload: &[u8]) -> Result<M> {
     decode_payload(payload).map_err(|error| {
         Error::from(Status::internal(format!(
             "response stream contained a malformed {name} frame: {error}"

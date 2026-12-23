@@ -105,6 +105,7 @@ not use.
     details => [detail()]
 }.
 
+-define(UINT32_MAX, 16#FFFFFFFF).
 -define(UINT64_MASK, 16#FFFFFFFFFFFFFFFF).
 %% Whether a message whose fields are 1 to `Last` has field `Number`. Each
 %% `*_field/3` function matches its message's fields with their wire types
@@ -205,13 +206,13 @@ request_field(2, {bytes, Entry}, #{metadata := Metadata} = Request) ->
         error -> error
     end;
 request_field(3, {varint, Value}, Request) ->
-    Request#{kind := kind_from_int(trevrpc_pb:to_int32(Value))};
+    enum_value(Value, fun(Kind) -> Request#{kind := kind_from_int(Kind)} end);
 request_field(4, {varint, Value}, Request) ->
     Request#{timeout_nanos := Value};
 request_field(5, {varint, Value}, Request) ->
     Request#{datagram_flow := Value};
 request_field(6, {varint, Value}, #{accept_dictionaries := Accept} = Request) ->
-    Request#{accept_dictionaries := [trevrpc_pb:to_uint32(Value) | Accept]};
+    uint32_value(Value, fun(Id) -> Request#{accept_dictionaries := [Id | Accept]} end);
 request_field(6, {bytes, Packed}, #{accept_dictionaries := Accept} = Request) ->
     case packed_uint32s(Packed, Accept) of
         error -> error;
@@ -223,7 +224,9 @@ request_field(7, {bytes, Bin}, #{dictionary_query := Query} = Request) ->
         error -> error
     end;
 request_field(8, {varint, Value}, Request) ->
-    Request#{stream_compression := stream_compression_from_int(trevrpc_pb:to_int32(Value))};
+    enum_value(Value, fun(Mode) ->
+        Request#{stream_compression := stream_compression_from_int(Mode)}
+    end);
 request_field(9, {bytes, Bin}, #{connection_metadata := Previous} = Request) ->
     Base =
         case Previous of
@@ -254,7 +257,7 @@ request_field(_, _, Request) ->
     Request.
 
 connection_metadata_field(1, {varint, Value}, Set) ->
-    Set#{id := trevrpc_pb:to_uint32(Value)};
+    uint32_value(Value, fun(Id) -> Set#{id := Id} end);
 connection_metadata_field(2, {bytes, Entry}, #{metadata := Metadata} = Set) ->
     case map_entry(Entry) of
         {Key, Value} -> Set#{metadata := Metadata#{Key => Value}};
@@ -337,7 +340,7 @@ decode_priority(Bin, Base) ->
     trevrpc_pb:decode_message(Bin, fun priority_field/3, Base).
 
 priority_field(1, {varint, Value}, Priority) ->
-    Priority#{urgency := min(trevrpc_pb:to_uint32(Value), 7)};
+    uint32_value(Value, fun(Urgency) -> Priority#{urgency := min(Urgency, 7)} end);
 priority_field(2, {varint, Value}, Priority) ->
     Priority#{incremental := Value =/= 0};
 priority_field(Number, _, _) when ?IS_KNOWN(Number, 2) ->
@@ -416,7 +419,7 @@ answer_field(1, {bytes, Bin}, #{dictionaries := Dictionaries} = Answer) ->
 answer_field(2, {varint, Value}, Answer) ->
     Answer#{stream_compression := Value =/= 0};
 answer_field(3, {varint, Value}, Answer) ->
-    Answer#{connection_metadata := trevrpc_pb:to_uint32(Value)};
+    uint32_value(Value, fun(Id) -> Answer#{connection_metadata := Id} end);
 answer_field(4, {varint, Value}, Answer) ->
     Answer#{message_streams := Value =/= 0};
 answer_field(5, {varint, Value}, Answer) ->
@@ -436,7 +439,7 @@ decode_dictionary_info(Bin) ->
     trevrpc_pb:decode_message(Bin, fun dictionary_info_field/3, #{id => 0, fingerprint => <<>>}).
 
 dictionary_info_field(1, {varint, Value}, Info) ->
-    Info#{id := trevrpc_pb:to_uint32(Value)};
+    uint32_value(Value, fun(Id) -> Info#{id := Id} end);
 dictionary_info_field(2, {bytes, Value}, Info) ->
     Info#{fingerprint := Value};
 dictionary_info_field(Number, _, _) when ?IS_KNOWN(Number, 2) ->
@@ -492,7 +495,7 @@ decode_status(Bin) ->
     end.
 
 status_field(1, {varint, Value}, Status) ->
-    Status#{code := trevrpc_pb:to_uint32(Value)};
+    uint32_value(Value, fun(Code) -> Status#{code := Code} end);
 status_field(2, {bytes, Message}, Status) ->
     string_value(Message, fun(Value) -> Status#{message := Value} end);
 status_field(3, {bytes, Entry}, #{metadata := Metadata} = Status) ->
@@ -535,6 +538,18 @@ string_value(Bin, Set) ->
         false -> error
     end.
 
+%% The varint of a uint32 field, which is malformed when it does not fit one.
+%% Its low 32 bits, which protobuf would keep, could turn a failure into OK.
+uint32_value(Value, Set) when Value =< ?UINT32_MAX -> Set(Value);
+uint32_value(_, _) -> error.
+
+%% The varint of an enum field, an int32: a negative one is extended to 64 bits.
+enum_value(Value, Set) ->
+    case trevrpc_pb:to_int64(Value) of
+        Int when Int >= -16#80000000, Int =< 16#7FFFFFFF -> Set(Int);
+        _ -> error
+    end.
+
 %% A map<string, bytes> entry. A missing key or value is empty.
 map_entry(Bin) ->
     case trevrpc_pb:decode_message(Bin, fun map_entry_field/3, {<<>>, <<>>}) of
@@ -555,8 +570,8 @@ packed_uint32s(<<>>, Acc) ->
     Acc;
 packed_uint32s(Bin, Acc) ->
     case trevrpc_pb:decode_varint(Bin) of
-        {Value, Rest} -> packed_uint32s(Rest, [trevrpc_pb:to_uint32(Value) | Acc]);
-        error -> error
+        {Value, Rest} when Value =< ?UINT32_MAX -> packed_uint32s(Rest, [Value | Acc]);
+        _ -> error
     end.
 
 %% Both fields of a map entry are always written, even when empty, as

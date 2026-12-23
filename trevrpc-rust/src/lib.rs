@@ -24,6 +24,7 @@ pub mod compression;
 mod congestion;
 mod connection_metadata;
 mod connection_stats;
+mod control_message;
 pub mod crypto;
 mod datagram;
 mod delivery;

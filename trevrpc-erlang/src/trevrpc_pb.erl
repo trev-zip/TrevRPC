@@ -18,7 +18,6 @@ through here; they are opaque bytes to the runtime.
     decode_field/1,
     decode_message/3,
     valid_utf8/1,
-    to_uint32/1,
     to_int32/1,
     to_int64/1
 ]).
@@ -168,10 +167,6 @@ runs in C, which is faster than matching code points one at a time.
 -spec valid_utf8(binary()) -> boolean().
 valid_utf8(Bin) ->
     is_binary(unicode:characters_to_binary(Bin, utf8, utf8)).
-
--doc "The low 32 bits of a decoded varint, as a `uint32` field holds.".
--spec to_uint32(non_neg_integer()) -> non_neg_integer().
-to_uint32(Value) -> Value band 16#FFFFFFFF.
 
 -doc """
 A decoded varint as an `int32` (or enum) field holds it: its low 32

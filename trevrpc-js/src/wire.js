@@ -2,15 +2,15 @@
 // format directly, as the Go and Kotlin runtimes do (see "Protocol and Wire Format" in the wiki).
 // Encoding is canonical proto3: fields in number order, zero values left out, and both fields of a
 // map entry always written. Decoding accepts only what a conforming sender produces: a known field
-// with another wire type, a uint32 above 2^32 - 1, a varint above 64 bits, invalid UTF-8 and
-// truncated data are all errors, while unknown fields of every wire type are skipped.
+// with another wire type, a uint32 or enum that does not fit 32 bits, a varint above 64 bits,
+// invalid UTF-8 and truncated data are all errors, while unknown fields of every wire type are skipped.
 //
 // Every call encodes a REQUEST and decodes a STATUS, so both avoid per-payload allocations: one
 // writer is shared across encodes (making a protobuf-es BinaryWriter costs more than encoding a
 // typical REQUEST), and decoding reads nested messages on the payload's one reader.
 import { BinaryReader, BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
 
-import { checkTag, overflowsUint32, setMapEntry } from "./protobuf-wire.js";
+import { checkTag, exceedsUint32, overflowsUint32, setMapEntry } from "./protobuf-wire.js";
 
 export const RpcKind = Object.freeze({
   Unary: 0,
@@ -363,9 +363,14 @@ export class WireReader {
     return this.#reader.bool();
   }
 
+  /** An int32 or enum value, whose negative values are extended to 64 bits. */
   int32(wireType, name) {
     expectWireType(wireType, WireType.Varint, name);
-    return this.#reader.int32();
+    const value = BigInt(this.#reader.int64());
+    if (BigInt.asIntN(32, value) !== value) {
+      throw new Error(`protobuf field ${name} exceeded int32`);
+    }
+    return Number(value);
   }
 
   uint32(wireType, name) {
@@ -486,12 +491,12 @@ export class WireReader {
     throw new Error("protobuf varint exceeded 64 bits");
   }
 
-  /** Reads a varint that must fit in 32 bits: at most 5 bytes, the last at most 0x0f. */
+  /** Reads a varint whose value must fit in 32 bits. */
   #uint32Value(name) {
     const reader = this.#reader;
     const start = reader.pos;
     const value = reader.uint32();
-    if (overflowsUint32(this.#bytes, start, reader.pos)) {
+    if (exceedsUint32(this.#bytes, start, reader.pos)) {
       throw new Error(`protobuf field ${name} exceeded uint32`);
     }
     return value;

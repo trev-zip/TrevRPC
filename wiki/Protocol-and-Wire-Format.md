@@ -91,6 +91,8 @@ The payloads of REQUEST, HEADERS, ANSWER, STATUS and PRIORITY_UPDATE are protobu
 
 A known field whose wire type is not one its declared type uses is not an unknown field: it makes the whole payload malformed, in the control message and in the messages nested in it. Some protobuf libraries skip such a field, which would read a STATUS whose `code` was sent as a `fixed32` as `OK`. `accept_dictionaries` is a repeated scalar field, so it may arrive packed or not.
 
+A known field whose varint holds a value its declared type cannot hold makes the payload malformed too. Protobuf keeps the low 32 bits of such a varint, which would read a STATUS whose `code` is 2^32 as `OK`, and an `urgency` of 2^32 as the most urgent. A `uint32` field takes values up to 2^32 - 1. An enum field is an `int32`, which a sender extends to 64 bits with its sign, so -1 is the varint 2^64 - 1; one that fits is no decoding error, even if the enum does not define it. A `bool` field is true for every varint but 0. Only a field's value counts, not its encoding: the varint of a value may be padded, up to ten bytes. A receiver may refuse a tag of more than five bytes. These rules are for control messages only; an application message is decoded as its protobuf library does.
+
 A control message that does not decode, for this or any other reason, is a protocol error: `InvalidArgument` on a request stream, `Internal` on a response stream.
 
 ## Wire Version
@@ -780,7 +782,7 @@ name.received  = another payload a conforming receiver decodes as name.payload
 name.malformed = payload of a control message a conforming receiver refuses
 ```
 
-The names of received and malformed payloads start with the frame type they are for, and every runtime checks those of the frames it receives. Received payloads hold unknown fields of every wire type. Malformed ones hold known fields with another wire type, strings that are not UTF-8, truncated fields and broken groups (see [Control Messages](#control-messages)).
+The names of received and malformed payloads start with the frame type they are for, and every runtime checks those of the frames it receives. Received payloads hold unknown fields of every wire type, or padded varints. Malformed ones hold known fields with another wire type or an integer that does not fit, strings that are not UTF-8, truncated fields and broken groups (see [Control Messages](#control-messages)).
 
 Compression entries (`zstd-golden-vectors.txt`), which every runtime's tests check, hold a dictionary and its fingerprint, the negotiation fields of REQUEST and ANSWER, ZSTD_MESSAGE payloads with the messages they decode to, sequences of ZSTD_STREAM_MESSAGE payloads with theirs, and payloads a conforming receiver must reject. They lock decoding only: encoders may produce different, equally valid frames, so senders are not checked against fixed compressed bytes.
 

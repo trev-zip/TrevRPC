@@ -18,6 +18,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/quicvarint"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 type testMessage struct {
@@ -98,6 +99,29 @@ func TestTypedProtobufPreflightRejectsKnownWireTypesAndAllowsUnknownFields(t *te
 		if err := unmarshalMessage(body, &wireStatus{}); err != nil {
 			t.Fatalf("valid unknown field %x was rejected: %v", body, err)
 		}
+	}
+}
+
+// TestIntegerRangesAreCheckedInControlMessagesOnly checks that a varint too
+// large for its field is refused in a control message, and keeps its low 32 bits
+// in an application message, as protobuf specifies.
+func TestIntegerRangesAreCheckedInControlMessagesOnly(t *testing.T) {
+	code := protowire.AppendVarint([]byte{0x08}, 1<<32|5)
+	if status, err := decodeStatus(code); err == nil {
+		t.Fatalf("STATUS with code 2^32 + 5 decoded as %v", status)
+	}
+	var message wireStatus
+	if err := unmarshalMessage(code, &message); err != nil || message.Code != 5 {
+		t.Fatalf("application message = %+v, %v; want the low 32 bits", &message, err)
+	}
+
+	// The largest uint32, and a negative enum value, which is extended to 64 bits.
+	if status, err := decodeStatus(protowire.AppendVarint([]byte{0x08}, math.MaxUint32)); err != nil || status.Code != CodeUnknown {
+		t.Fatalf("STATUS with code 2^32 - 1 = %v, %v; want Unknown", status, err)
+	}
+	var request wireRequest
+	if err := decodeRequest(protowire.AppendVarint([]byte{0x18}, math.MaxUint64), &request); err != nil || request.Kind != -1 {
+		t.Fatalf("REQUEST with kind -1 = %+v, %v", &request, err)
 	}
 }
 

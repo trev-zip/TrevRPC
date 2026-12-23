@@ -94,10 +94,18 @@
 #   status.details         RpcStatus{code:3, message:"bad", details:[{type:"x.Y", value:0801}]}
 #   received payloads      the payload with unknown fields around it: field 15 of every
 #                          wire type, as a group one that holds fields and a group.
-#                          headers.metadata has the group in its map entry too
+#                          headers.metadata has the group in its map entry too.
+#                          request.bidi_timeout and status.metadata have varints padded
+#                          to ten bytes instead, and answer.message_streams its bool as
+#                          2^32, which is true like every varint but 0
 #   <frame>.<field>_<wire type>.malformed
 #                          a known field with a wire type its declared type does not
 #                          use, in a payload that is well-formed without the field
+#   <frame>.<field>_over_32_bits.malformed
+#                          a uint32 or enum field of 2^32 or 2^32 + 1, whose low 32 bits
+#                          would be a valid value
+#   request.kind_not_sign_extended.malformed
+#                          kind -1 as the varint 2^32 - 1, where an enum's -1 is 2^64 - 1
 #   other malformed payloads
 #                          a string that is not UTF-8, truncated data, a varint over
 #                          64 bits, field number 0, and groups (of fields 14 and 15,
@@ -153,6 +161,7 @@ request.unary.frame = 01080a062f7376632f6d
 
 request.bidi_timeout.payload = 0a062f7376632f6d180320c0c407
 request.bidi_timeout.frame = 010e0a062f7376632f6d180320c0c407
+request.bidi_timeout.received = 0a062f7376632f6d188380808080808080800020c0c48780808080808000
 
 request.metadata.payload = 0a062f7376632f6d12130a0d617574686f72697a6174696f6e12026f6b
 request.metadata.frame = 011d0a062f7376632f6d12130a0d617574686f72697a6174696f6e12026f6b
@@ -198,6 +207,7 @@ answer.empty.frame = 0600
 
 answer.message_streams.payload = 2001
 answer.message_streams.frame = 06022001
+answer.message_streams.received = 208080808010
 
 datagram_count.one.payload = 01
 datagram_count.one.frame = 070101
@@ -227,6 +237,7 @@ status.unavailable.received = 78017900000000000000007a01617d00000000080e1204646f
 
 status.metadata.payload = 0809120473746f701a080a03782d74120132
 status.metadata.frame = 03120809120473746f701a080a03782d74120132
+status.metadata.received = 0889808080808080808000120473746f701a080a03782d74120132
 
 status.details.payload = 080312036261642a090a03782e5912020801
 status.details.frame = 0312080312036261642a090a03782e5912020801
@@ -254,6 +265,14 @@ request.field_compression_bytes.malformed = 0a062f7376632f6d6200
 request.field_compression_group.malformed = 0a062f7376632f6d6364
 request.method_not_utf8.malformed = 0a01ff
 request.method_truncated.malformed = 0a032f61
+request.kind_over_32_bits.malformed = 0a062f7376632f6d188080808010
+request.kind_not_sign_extended.malformed = 0a062f7376632f6d18ffffffff0f
+request.accept_dictionaries_over_32_bits.malformed = 0a062f7376632f6d308180808010
+request.accept_dictionaries_packed_over_32_bits.malformed = 0a062f7376632f6d32058180808010
+request.dictionary_query_id_over_32_bits.malformed = 0a062f7376632f6d3a06088180808010
+request.stream_compression_over_32_bits.malformed = 0a062f7376632f6d408180808010
+request.connection_metadata_id_over_32_bits.malformed = 0a062f7376632f6d4a06088180808010
+request.priority_urgency_over_32_bits.malformed = 0a062f7376632f6d5206088080808010
 
 headers.metadata_varint.malformed = 0801
 headers.metadata_group.malformed = 0b0c
@@ -271,6 +290,8 @@ answer.connection_metadata_group.malformed = 1b1c
 answer.message_streams_bytes.malformed = 2200
 answer.field_compression_bytes.malformed = 2a00
 answer.dictionaries_truncated.malformed = 0a05
+answer.dictionaries_id_over_32_bits.malformed = 0a06088180808010
+answer.connection_metadata_over_32_bits.malformed = 188180808010
 
 status.code_fixed32.malformed = 0d05000000
 status.code_fixed64.malformed = 090500000000000000
@@ -289,6 +310,7 @@ status.message_not_utf8.malformed = 08051201ff
 status.metadata_key_not_utf8.malformed = 08051a030a01ff
 status.code_truncated.malformed = 08
 status.code_over_64_bits.malformed = 08ffffffffffffffffff02
+status.code_over_32_bits.malformed = 088080808010
 status.field_number_zero.malformed = 08050001
 status.group_field_number_zero.malformed = 08057b00017c
 status.unterminated_group.malformed = 08057b
@@ -300,6 +322,7 @@ priority_update.urgency_bytes.malformed = 0a00
 priority_update.urgency_group.malformed = 0b0c
 priority_update.incremental_bytes.malformed = 1200
 priority_update.urgency_truncated.malformed = 08
+priority_update.urgency_over_32_bits.malformed = 088080808010
 
 grease.two_byte_type.payload = 000102
 grease.two_byte_type.frame = 404003000102

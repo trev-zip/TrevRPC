@@ -290,6 +290,27 @@ class WireCodecTest {
     }
 
     @Test
+    fun `an enum decodes only from a varint that holds an int32`() {
+        fun kind(value: Long): ByteArray {
+            var rest = value.toULong()
+            var bytes = byteArrayOf(0x18)
+            while (rest >= 0x80u) {
+                bytes += ((rest and 0x7fu) or 0x80u).toByte()
+                rest = rest shr 7
+            }
+            return bytes + rest.toByte()
+        }
+
+        for (value in listOf(Int.MIN_VALUE, -1, 0, Int.MAX_VALUE)) {
+            assertEquals(value, WireCodec.decodeRequest(kind(value.toLong())).kindValue)
+        }
+        for (value in listOf(1L shl 31, (1L shl 32) - 1, 1L shl 32, Long.MIN_VALUE)) {
+            val error = assertThrows(TrevRpcException::class.java) { WireCodec.decodeRequest(kind(value)) }
+            assertEquals(Code.INVALID_ARGUMENT, error.status.code, "$value")
+        }
+    }
+
+    @Test
     fun `metadata validation remains distinguishable from malformed metadata utf8`() {
         val invalidMetadata =
             assertThrows(TrevRpcException::class.java) {

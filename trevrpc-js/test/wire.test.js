@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
+
 import { EchoRequestSchema } from "../build/interop/gen/interop_pb.js";
 import { SampleSchema } from "../build/test/gen/types_pb.js";
 import { encodeMessage } from "../src/compression.js";
@@ -692,6 +694,7 @@ test("well-formed wire payloads decode, including unknown fields of every wire t
   const status = (payload) => decodeWireMessage(RpcStatus, new Uint8Array(payload));
   assert.equal(status([0x08, 0xff, 0xff, 0xff, 0xff, 0x0f]).code, 0xffffffff);
   assert.equal(status([0x08, 0x81, 0x80, 0x80, 0x80, 0x00]).code, 1); // padded but within uint32
+  assert.equal(status([0x08, 0x81, ...Array(8).fill(0x80), 0x00]).code, 1); // padded to 10 bytes
   assert.equal(status(nestedGroups(64)).code, 0);
 
   const unknown = [
@@ -719,6 +722,22 @@ test("well-formed wire payloads decode, including unknown fields of every wire t
   assert.deepEqual(Object.keys(request.metadata), ["k"]);
   assert.equal(hex(request.metadata.k), "32");
   assert.equal(request.timeoutNanos, 2n ** 64n - 1n);
+});
+
+test("an enum decodes only from a varint that holds an int32", () => {
+  const kind = (value) =>
+    decodeWireMessage(RpcRequest, new BinaryWriter().tag(3, WireType.Varint).uint64(value).finish())
+      .kind;
+  for (const value of [-(2n ** 31n), -1n, 0n, 2n ** 31n - 1n]) {
+    assert.equal(kind(BigInt.asUintN(64, value)), Number(value));
+  }
+  for (const value of [2n ** 31n, 2n ** 32n - 1n, 2n ** 32n, 2n ** 63n]) {
+    assert.throws(
+      () => kind(value),
+      (error) => error.code === Code.Internal,
+      `${value}`,
+    );
+  }
 });
 
 test("payloads encode the same whatever was encoded before", () => {

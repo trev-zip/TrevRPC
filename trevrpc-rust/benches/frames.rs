@@ -14,7 +14,7 @@
 use divan::counter::{BytesCount, ItemsCount};
 use divan::{Bencher, black_box};
 use trevrpc::framing::{self, DEFAULT_MAX_FRAME_SIZE, frame_type};
-use trevrpc::varint;
+use trevrpc::{Metadata, RpcHeaders, varint};
 
 #[global_allocator]
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
@@ -63,10 +63,13 @@ fn encode_protobuf_frame(bencher: Bencher, size: usize) {
 
 #[divan::bench(args = SIZES)]
 fn decode_payload(bencher: Bencher, size: usize) {
-    let payload = prost::Message::encode_to_vec(&Payload::of_size(size));
+    let headers = RpcHeaders {
+        metadata: Metadata::from([("key".to_owned(), vec![0xa5; size])]),
+    };
+    let payload = prost::Message::encode_to_vec(&headers);
     bencher
         .counter(BytesCount::new(size))
-        .bench(|| framing::decode_payload::<Payload>(black_box(&payload)));
+        .bench(|| framing::decode_payload::<RpcHeaders>(black_box(&payload)));
 }
 
 /// Values that encode in one, two, four and eight bytes.

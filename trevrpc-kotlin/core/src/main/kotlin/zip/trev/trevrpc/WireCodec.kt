@@ -478,9 +478,12 @@ private class Reader(
         return value.toUInt()
     }
 
+    /** Reads an int32 or enum, whose negative values are extended to 64 bits. */
     fun int32(tag: Tag): Int {
         requireWireType(tag, 0)
-        return varint().toInt()
+        val value = varint().toLong()
+        if (value != value.toInt().toLong()) malformed("protobuf int32 exceeded 32 bits")
+        return value.toInt()
     }
 
     fun uint64(tag: Tag): ULong {

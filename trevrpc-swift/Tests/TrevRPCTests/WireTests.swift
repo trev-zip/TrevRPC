@@ -186,14 +186,16 @@ func check(_ name: String, _ type: FrameType, _ payload: [UInt8]) {
         }
     }
 
-    /// Unknown fields of every wire type are skipped.
+    /// Unknown fields of every wire type are skipped, and varints may be padded.
     @Test func receivedPayloadsDecodeAsTheSentOnes() throws {
         func same<T: Equatable>(_ name: String, _ decode: ([UInt8]) throws -> T) throws {
             #expect(try decode(golden["\(name).received"]!) == decode(golden["\(name).payload"]!), "\(name)")
         }
         try same("headers.metadata") { try RpcHeaders.decode($0) }
         try same("answer.connection_metadata") { try RpcAnswer.decode($0) }
+        try same("answer.message_streams") { try RpcAnswer.decode($0) }
         try same("status.unavailable") { try RpcStatus.decode($0) }
+        try same("status.metadata") { try RpcStatus.decode($0) }
         try same("priority_update.background") { try RpcPriority.decode($0) }
     }
 
