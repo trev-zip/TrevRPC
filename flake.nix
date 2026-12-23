@@ -418,6 +418,20 @@
             licenseFile = ./LICENSE;
             # The sources of the crates the rust release job publishes (see nix/crate-source.nix).
             crateSource = pkgs.callPackage ./nix/crate-source.nix { inherit licenseFile; };
+
+            trevrpc-cli = pkgs.callPackage ./cli {
+              inherit
+                interopProto
+                trevrpcProto
+                licenseFile
+                ;
+            };
+            # The flake's trevrpc-cli has the cross builds, but its packages can't take their
+            # versions and meta from the flake's: it reads those to list them.
+            cliRegistries = pkgs.callPackage ./cli/registries {
+              inherit trevrpc-cli licenseFile;
+              crossBuilds = self.packages.${system}.trevrpc-cli;
+            };
           in
           {
             # go
@@ -596,14 +610,14 @@
 
             # code generator
             # nix run .#trevrpc-cli -- generate ...: the code generator; see cli/README.md. Its static
-            # executable is trevrpc-cli.x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl).
-            trevrpc-cli = pkgs.callPackage ./cli {
-              inherit
-                interopProto
-                trevrpcProto
-                licenseFile
-                ;
-            };
+            # executable is trevrpc-cli.x86_64-unknown-linux-musl (or aarch64-unknown-linux-musl), the
+            # Windows one trevrpc-cli.x86_64-w64-mingw32, and the macOS one, from Linux,
+            # trevrpc-cli.arm64-apple-darwin.
+            inherit trevrpc-cli;
+            # trevrpc-cli's executables as npm and PyPI packages, whose sources the release publishes;
+            # see cli/registries.
+            trevrpc-cli-npm = cliRegistries.npm;
+            trevrpc-cli-pypi = cliRegistries.pypi;
             # The source of the libprotoc crate, which the release publishes to crates.io; trevrpc-cli
             # builds and tests it.
             trevrpc-cli-libprotoc = pkgs.callPackage ./cli/libprotoc {

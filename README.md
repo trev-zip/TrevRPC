@@ -428,8 +428,8 @@ nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-swift   # protoc-gen-trev
 
 https://trev.zip/llc/TrevRPC/releases
 
-[`trevrpc`](cli), which generates every language's code without protoc or buf, has static Linux executables on its
-`cli/v*` releases.
+[`trevrpc`](cli), which generates every language's code without protoc or buf, is `@trevrpc/cli` on npm and
+`trevrpc-cli` on PyPI, and has Linux, macOS and Windows executables on its `cli/v*` releases.
 
 the [website](web) is a container image on its `web/v*` releases: `docker run -p 8080:8080 trev.zip/llc/trevrpc/web`.
 

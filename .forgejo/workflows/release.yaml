@@ -277,21 +277,33 @@ jobs:
           fetch_depth: 0
           shell: release
 
-      # The static executables, as trevrpc-cli_<version>_linux_<arch>.tar.xz on the cli/v<version>
-      # release, which keeps its own version. They link libprotoc, libprotobuf and Abseil
-      # statically, so they run on any Linux. The Windows and macOS cross builds fail in nixpkgs
-      # (Abseil under mingw, the Darwin cross linker), so there are none for those yet.
-      # trevrpc-cli isn't published (see cli/Cargo.toml), so no registry token is passed; the rust
-      # job publishes the libprotoc crate.
-      - name: Release to Forgejo
+      # The executables, as trevrpc-cli_<version>_linux_<arch>.tar.xz, _darwin_arm64.tar.xz and
+      # _windows_amd64.zip on the cli/v<version> release, which keeps its own version. They link
+      # libprotoc, libprotobuf and Abseil statically, so they run on any Linux, and on macOS and
+      # Windows with only the system's libraries. All are cross-compiled here.
+      # The npm and PyPI packages carry the same executables (see cli/registries). npm's platform
+      # packages go first: @trevrpc/cli depends on them at its own version. The trevrpc-cli crate
+      # isn't published (see cli/Cargo.toml); the rust job publishes the libprotoc crate.
+      - name: Release to Forgejo, npm and pypi.org
         run: flake-release
         env:
           GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+          NPMJS_TOKEN: ${{ secrets.NPM_TOKEN }}
+          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
           PACKAGES: |
             packages.x86_64-linux.trevrpc-cli.x86_64-unknown-linux-musl
             packages.x86_64-linux.trevrpc-cli.aarch64-unknown-linux-musl
+            packages.x86_64-linux.trevrpc-cli.x86_64-w64-mingw32
+            packages.x86_64-linux.trevrpc-cli.arm64-apple-darwin
+            packages.x86_64-linux.trevrpc-cli-npm.linux-x64
+            packages.x86_64-linux.trevrpc-cli-npm.linux-arm64
+            packages.x86_64-linux.trevrpc-cli-npm.win32-x64
+            packages.x86_64-linux.trevrpc-cli-npm.darwin-arm64
+            packages.x86_64-linux.trevrpc-cli-npm
+            packages.x86_64-linux.trevrpc-cli-pypi
 
   web:
     # zizmor: ignore[excessive-permissions]

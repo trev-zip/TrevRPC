@@ -31,7 +31,7 @@ The protos are those of the project's `trevrpc.toml`, in the directory of `tscon
 inputs = ["proto"]
 ```
 
-Protos are compiled by [`trevrpc`](https://trev.zip/llc/TrevRPC/src/branch/main/cli) or else `protoc`, whichever is on `PATH`: install one. `trevrpc` carries `trevrpc/options.proto` and `buf/validate/validate.proto`; with `protoc`, schemas that import them need them in one of the roots.
+Protos are compiled by [`trevrpc`](https://trev.zip/llc/TrevRPC/src/branch/main/cli) or else `protoc`, whichever is on `PATH`: install one. `npm install --save-dev @trevrpc/cli` puts `trevrpc` on the `PATH` of `npx` and of `package.json`'s scripts, but not on Windows, where npm makes it a `trevrpc.cmd` that can't run here: install it with `uv tool install trevrpc-cli` there, or name `node_modules/@trevrpc/cli-win32-x64/bin/trevrpc.exe` with the `compiler` option. `trevrpc` carries `trevrpc/options.proto` and `buf/validate/validate.proto`; with `protoc`, schemas that import them need them in one of the roots.
 
 Add the plugin to `vite.config.ts`:
 

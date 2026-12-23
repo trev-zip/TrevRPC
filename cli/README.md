@@ -193,7 +193,17 @@ A git repository has no manifest, so its own dependencies aren't followed: `deps
 
 ## Install
 
-Each release of the CLI, tagged `cli/v<version>`, has static Linux executables for x86_64 and aarch64 on the [releases page](https://trev.zip/llc/TrevRPC/releases), as `trevrpc-cli_<version>_linux_amd64.tar.xz` and `trevrpc-cli_<version>_linux_arm64.tar.xz`. They link libprotoc statically, so they need neither it nor protoc installed, and `--rust`, whose generators are built in, needs nothing else; the other languages' generators are found or installed as [Finding generators](#finding-generators) says:
+From npm, as [`@trevrpc/cli`](https://www.npmjs.com/package/@trevrpc/cli), or from PyPI, as [`trevrpc-cli`](https://pypi.org/project/trevrpc-cli/):
+
+```sh
+npm install --save-dev @trevrpc/cli # then npx trevrpc, or trevrpc in package.json's scripts
+uv add --dev trevrpc-cli            # then uv run trevrpc
+uv tool install trevrpc-cli         # or pipx install trevrpc-cli: trevrpc on PATH
+```
+
+Both carry a native executable for Linux on x86-64 and ARM64, whichever its libc, for macOS 14 or later on Apple silicon, and for Windows on x86-64. npm installs it from an optional dependency, one for each platform, so `--omit=optional` leaves it out. The PyPI project has the runtime's name with `-cli`: `trevrpc` is the [Python runtime](../trevrpc-py).
+
+Each release of the CLI, tagged `cli/v<version>`, also has the executables on the [releases page](https://trev.zip/llc/TrevRPC/releases), as `trevrpc-cli_<version>_linux_amd64.tar.xz`, `trevrpc-cli_<version>_linux_arm64.tar.xz`, `trevrpc-cli_<version>_darwin_arm64.tar.xz` and `trevrpc-cli_<version>_windows_amd64.zip`:
 
 ```sh
 version=0.1.0 # the latest cli/v* release
@@ -201,11 +211,15 @@ curl -fsSL "https://trev.zip/llc/TrevRPC/releases/download/cli%2Fv$version/trevr
 "./trevrpc-cli_${version}_linux_amd64/bin/trevrpc" --version
 ```
 
-There are no macOS or Windows executables yet. The `trevrpc-cli` crate isn't on crates.io either: it builds against the system's libprotoc. Build it from a checkout, or with Nix:
+The executables link libprotoc statically, so they need neither it nor protoc installed, and `--rust`, whose generators are built in, needs nothing else; the other languages' generators are found or installed as [Finding generators](#finding-generators) says.
+
+There are none for Macs with Intel processors, and the `trevrpc-cli` crate isn't on crates.io: it builds against the system's libprotoc. Build it from a checkout, or with Nix:
 
 ```sh
 nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli                            # result/bin/trevrpc
 nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli.x86_64-unknown-linux-musl  # a static executable
+nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli.x86_64-w64-mingw32         # for Windows
+nix build git+https://trev.zip/llc/TrevRPC.git#trevrpc-cli.arm64-apple-darwin         # for macOS, from Linux
 cargo install --path cli
 ```
 

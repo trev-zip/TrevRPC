@@ -1,0 +1,5 @@
+GCC's libstdc++ and libgcc (https://gcc.gnu.org) are under the GNU General Public License, version 3
+or later, and MCF Gthread (https://github.com/lhmouse/mcfgthread) under the GNU Lesser General Public
+License, version 3 or later, both with the GCC Runtime Library Exception, version 3.1
+(https://www.gnu.org/licenses/gcc-exception-3.1.html). The exception permits conveying executables
+that contain them under other terms, as these are.
