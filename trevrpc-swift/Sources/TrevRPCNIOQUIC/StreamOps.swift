@@ -1,8 +1,8 @@
-// Work that calls hand to their streams on the connection's event loop, batched: what calls queue
-// while a batch is pending runs in that batch, so a busy connection pays one hop onto its event
-// loop for many calls' writes and reads rather than one for each. A hop runs what calls queue while
-// it runs too, up to `hopOperations` in all; the rest waits for the next hop, so that the event
-// loop's packets, timers and ACKs run in between.
+// Work that calls hand to their streams on the connection's event loop, batched (see `HopQueue`), so
+// a busy connection pays one hop onto its event loop for many calls' writes and reads.
+//
+// Its hops need no pauses for the event loop to poll the socket: a stream writes only what the
+// server's ACKs make room for, and reads only what arrived, so its operations run out by themselves.
 
 import NIOCore
 import NIOQUIC
@@ -34,20 +34,11 @@ final class StreamOps: Sendable {
         let op: StreamOp
     }
 
-    private struct State {
-        var connection: QUICStreamConnection<StreamConsumer>?
-        var queued: [Queued] = []
-        /// The storage of the last batch, emptied, which the next batch runs from.
-        var spare: [Queued] = []
-        /// A batch will run what is queued.
-        var scheduled = false
-        /// The most operations one hop runs: `hopOperations`, but for tests.
-        var hopLimit = hopOperations
-        /// The hops run so far, for tests.
-        var hops = 0
-    }
-
-    private let state = Mutex(State())
+    private let queue = HopQueue<Queued>()
+    /// The connection the operations run on, once attached.
+    private let connection = Mutex<QUICStreamConnection<StreamConsumer>?>(nil)
+    /// The most operations one hop runs: `hopOperations`, but for tests.
+    private let hopLimit = Atomic(hopOperations)
     /// The bytes the connection's streams handed the stack and took from it, which only the event
     /// loop adds to.
     private let moved = Atomic(0)
@@ -59,13 +50,11 @@ final class StreamOps: Sendable {
 
     /// Has each hop run at most `limit` operations, for tests.
     func setHopLimit(_ limit: Int) {
-        state.withLock { $0.hopLimit = max(limit, 1) }
+        hopLimit.store(max(limit, 1), ordering: .relaxed)
     }
 
     /// The hops run so far, and whether a hop is scheduled, for tests.
-    var hopsRun: (hops: Int, scheduled: Bool) {
-        state.withLock { ($0.hops, $0.scheduled) }
-    }
+    var hopsRun: (hops: Int, scheduled: Bool) { queue.hopsRun }
 
     /// Counts `count` bytes a stream handed the stack or took from it, on the event loop.
     func count(_ count: Int) {
@@ -74,20 +63,14 @@ final class StreamOps: Sendable {
 
     /// The connection the operations run on, which the stack hands over when it makes the consumer.
     func attach(_ connection: QUICStreamConnection<StreamConsumer>) {
-        state.withLock { $0.connection = connection }
+        self.connection.withLock { $0 = connection }
     }
 
     /// Runs `op` on `stream`, whose stack handle is `handle`, in the connection's next batch; a
     /// stream the stack no longer has hears of it through ``QUICClientStream/gone()``.
     func run(_ op: StreamOp, on stream: QUICClientStream, handle: QUICStreamHandle) {
-        let connection = state.withLock { state -> QUICStreamConnection<StreamConsumer>?? in
-            state.queued.append(Queued(stream: stream, handle: handle, op: op))
-            guard !state.scheduled else { return .none }
-            state.scheduled = true
-            return .some(state.connection)
-        }
-        guard case .some(let connection) = connection else { return }
-        guard let connection else {
+        guard queue.append(Queued(stream: stream, handle: handle, op: op)) else { return }
+        guard let connection = connection.withLock({ $0 }) else {
             failQueued()
             return
         }
@@ -110,37 +93,10 @@ final class StreamOps: Sendable {
         }
     }
 
-    /// Runs what is queued, on the event loop, until nothing is or it ran `hopOperations`, and
-    /// returns whether operations are left for another hop.
+    /// Runs what is queued, on the event loop, up to the hop's limit, and returns whether operations
+    /// are left for another hop.
     private func runBatch(_ streams: inout QUICStreams<StreamConsumer>) -> Bool {
-        // Two arrays take turns, the queue and the batch being run, so batches allocate nothing.
-        var batch = state.withLock { state in
-            state.hops += 1
-            defer { state.spare = [] }
-            return state.spare
-        }
-        var ran = 0
-        while true {
-            let more = state.withLock { state -> Bool? in
-                if state.queued.isEmpty {
-                    state.scheduled = false
-                    swap(&state.spare, &batch)
-                    return false
-                }
-                let room = state.hopLimit - ran
-                if room <= 0 {
-                    swap(&state.spare, &batch)
-                    return true
-                }
-                if state.queued.count <= room {
-                    swap(&batch, &state.queued)
-                } else {
-                    batch.append(contentsOf: state.queued[..<room])
-                    state.queued.removeFirst(room)
-                }
-                return nil
-            }
-            if let more { return more }
+        queue.runHop(limit: hopLimit.load(ordering: .relaxed)) { batch in
             for queued in batch {
                 let reached = streams.withStream(handle: queued.handle) { stream, _ -> Bool in
                     queued.stream.perform(queued.op, on: &stream)
@@ -148,18 +104,11 @@ final class StreamOps: Sendable {
                 }
                 if reached == nil { queued.stream.gone() }
             }
-            ran += batch.count
-            batch.removeAll(keepingCapacity: true)
-        }
+        }.more
     }
 
     /// Fails the streams of everything queued, which no batch will run.
     private func failQueued() {
-        let queued = state.withLock { state in
-            state.scheduled = false
-            defer { state.queued = [] }
-            return state.queued
-        }
-        for item in queued { item.stream.gone() }
+        for item in queue.takeAll() { item.stream.gone() }
     }
 }

@@ -2,8 +2,9 @@
 // `FlowTransport`.
 //
 // swift-nio-quic hands the connection's datagrams to its channel's pipeline, where `DatagramReader`
-// passes them on, and takes datagrams written to that channel. The server's unidirectional streams
-// reach the stream consumer, which makes each a `QUICClientStream` and passes it on.
+// passes them on, and takes datagrams written to that channel, which `DatagramSends` batches. The
+// server's unidirectional streams reach the stream consumer, which makes each a `QUICClientStream`
+// and passes it on.
 
 import NIOCore
 import NIOQUIC
@@ -87,15 +88,9 @@ extension QUICClientConnection: FlowTransport {
 
     func sendDatagram(_ datagram: [UInt8]) async -> Bool {
         guard isOpen else { return false }
-        do {
-            try await connection.channel.writeAndFlush(ByteBuffer(bytes: datagram)).get()
-            return true
-        } catch let error as QUICError where error == .peerDoesNotAcceptDatagrams {
-            refuseDatagrams()
-            return false
-        } catch {
-            return false
-        }
+        guard let error = await datagrams.send(ByteBuffer(bytes: datagram)) else { return true }
+        if error as? QUICError == .peerDoesNotAcceptDatagrams { refuseDatagrams() }
+        return false
     }
 
     func openUnidirectionalStream(priority: Priority?) async throws -> any ClientStream {

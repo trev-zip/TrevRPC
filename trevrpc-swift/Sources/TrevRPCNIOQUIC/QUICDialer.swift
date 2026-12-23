@@ -125,6 +125,8 @@ final class QUICClientConnection: ClientConnection {
     let connection: QUICStreamConnection<StreamConsumer>
     /// Runs the operations of the connection's streams.
     let ops: StreamOps
+    /// Sends the datagrams of the connection's calls.
+    let datagrams: DatagramSends
     /// Where the connection's datagrams and the server's unidirectional streams go.
     let sink: FlowSink
     /// Where the connection's stats come from.
@@ -139,6 +141,7 @@ final class QUICClientConnection: ClientConnection {
         self.channel = channel
         self.connection = connection
         self.ops = ops
+        datagrams = DatagramSends(channel: connection.channel)
         self.sink = sink
         self.stats = stats
         // The connection's channel closes with the connection, by either side or on idle timeout.
