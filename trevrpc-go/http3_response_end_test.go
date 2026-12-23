@@ -57,7 +57,9 @@ func serveHTTP3TakeOver(t *testing.T, pki testPKI, handle func(*http3.Stream)) s
 // addr over a connection of its own, and returns the request stream and the
 // response body, which the test's cleanup closes, or the error that ended the
 // response before its header. GET leaves the request without a
-// content-length, so the client can go on writing to the stream.
+// content-length, so the client can go on writing to the stream. The body is
+// left to the test, because the server's STOP_SENDING may fail any write once
+// the header is out.
 func openHTTP3TestRequest(ctx context.Context, t *testing.T, pki testPKI, addr string) (*http3.RequestStream, io.Reader, error) {
 	t.Helper()
 	tlsConfig := clientTLSConfig(pki.client, "localhost")
@@ -76,9 +78,6 @@ func openHTTP3TestRequest(ctx context.Context, t *testing.T, pki testPKI, addr s
 		t.Fatal(err)
 	}
 	if err := stream.SendRequestHeader(request); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stream.Write([]byte("request")); err != nil {
 		t.Fatal(err)
 	}
 	response, err := stream.ReadResponse()
