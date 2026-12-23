@@ -171,6 +171,11 @@ in
               "quic"
             ];
             bin.trevrpc = "bin/trevrpc.js";
+            main = "index.js";
+            files = [
+              "bin"
+              "index.js"
+            ];
             engines.node = ">=18";
             optionalDependencies = lib.listToAttrs (
               map (target: lib.nameValuePair target.npmName version) targets
@@ -181,6 +186,7 @@ in
           LICENSE = licenseFile;
           "README.md" = ./README.md;
           "bin/trevrpc.js" = ./trevrpc.js;
+          "index.js" = ./index.js;
         };
 
     doInstallCheck = true;
@@ -200,6 +206,10 @@ in
       # The sandbox has no /usr/bin/env.
       patchShebangs --build node_modules/@trevrpc/cli/bin
       ${testInstalled "node_modules/.bin/trevrpc"}
+
+      # Tools such as @trevrpc/proto-import run the executable itself.
+      test "$(node -p 'require("@trevrpc/cli").findExecutable()')" = \
+        "$PWD/node_modules/@trevrpc/cli-linux-x64/bin/trevrpc"
 
       # Runs trevrpc watch until $1, a signal, is sent to the launcher or to trevrpc, as $2 says, and
       # checks that neither is left and that the launcher ended with status $3.

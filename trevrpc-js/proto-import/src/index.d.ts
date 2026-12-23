@@ -7,8 +7,9 @@ export interface ProtoImportOptions {
    */
   roots?: string | readonly string[] | undefined;
   /**
-   * The program that compiles the protos: `trevrpc` or `protoc`, by a name on `PATH` or a path. By
-   * default, `trevrpc` if it is on `PATH`, or else `protoc`.
+   * The program that compiles the protos: `trevrpc` or `protoc`, by a name or a path. Names are
+   * looked up on `PATH`, but `trevrpc` in the project's `@trevrpc/cli` first. By default, `trevrpc`
+   * if it is found, or else `protoc`.
    */
   compiler?: string | undefined;
 }

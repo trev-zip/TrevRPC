@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, rm, symlink, utimes } from "node:fs/promises";
+import { delimiter } from "node:path";
 import test from "node:test";
 
 import {
@@ -10,7 +11,7 @@ import {
   ProtoCompiler,
   ProtoError,
 } from "../src/compiler.js";
-import { compilers, createProject, protos } from "./project.js";
+import { compilers, createProject, installCli, protos } from "./project.js";
 
 const Greeter = "proto/app/v1/greeter.proto";
 const Common = "shared/common/v1/common.proto";
@@ -99,7 +100,72 @@ exit 2
   const { PATH } = process.env;
   process.env.PATH = project.path("empty");
   t.after(() => (process.env.PATH = PATH));
-  await assert.rejects(findRoots(protoc, project.directory), /trevrpc is not on PATH/);
+  await assert.rejects(
+    findRoots(protoc, project.directory),
+    /trevrpc was not found; install @trevrpc/,
+  );
+});
+
+test("the trevrpc of the project's @trevrpc/cli comes before those on PATH", async (t) => {
+  const script = (version) => `#!/bin/sh
+if [ "$1" = --version ]; then echo trevrpc ${version}; else echo '{"roots":["/${version}"],"deps":[]}'; fi
+`;
+  const project = await createProject(t, { "bin/trevrpc": script("path") });
+  await chmod(project.path("bin/trevrpc"), 0o755);
+  const { PATH } = process.env;
+  process.env.PATH = `${project.path("bin")}:${PATH}`;
+  t.after(() => (process.env.PATH = PATH));
+  const web = project.path("web");
+  assert.equal((await findCompiler(undefined, web)).version, "trevrpc path");
+
+  const executable = await installCli(project, script("npm"));
+  for (const command of [undefined, "trevrpc"]) {
+    const found = await findCompiler(command, web);
+    assert.deepEqual([found.command, found.version], [executable, "trevrpc npm"]);
+  }
+  await mkdir(project.path("web/src"));
+  assert.equal((await findCompiler(undefined, project.path("web/src"))).command, executable);
+  const protoc = await findCompiler("protoc", web);
+  assert.match(protoc.version, /^libprotoc /);
+  assert.deepEqual((await findRoots(protoc, web)).roots, ["/npm"]);
+  // Outside the project that has it, the one on PATH is used.
+  assert.equal((await findCompiler(undefined, project.directory)).version, "trevrpc path");
+});
+
+test("without the executable of @trevrpc/cli, a compiler on PATH is used", async (t) => {
+  const project = await createProject(t, {
+    // The launcher of the same @trevrpc/cli, as package managers put it on PATH in scripts.
+    "launcher/trevrpc": "#!/bin/sh\nexit 1\n",
+    "bin/trevrpc": `#!/bin/sh
+if [ "$1" = --version ]; then echo trevrpc path; else echo '{"roots":["/path"],"deps":[]}'; fi
+`,
+    "protoc/protoc": "#!/bin/sh\necho libprotoc 99\n",
+  });
+  for (const name of ["launcher/trevrpc", "bin/trevrpc", "protoc/protoc"]) {
+    await chmod(project.path(name), 0o755);
+  }
+  await installCli(project);
+  const web = project.path("web");
+  const { PATH } = process.env;
+  t.after(() => (process.env.PATH = PATH));
+  const setPath = (...names) => (process.env.PATH = names.map(project.path).join(delimiter));
+
+  setPath("launcher", "bin", "protoc");
+  for (const command of [undefined, "trevrpc"]) {
+    const found = await findCompiler(command, web);
+    assert.deepEqual([found.command, found.version], [project.path("bin/trevrpc"), "trevrpc path"]);
+  }
+  assert.deepEqual((await findRoots(await findCompiler("protoc", web), web)).roots, ["/path"]);
+
+  // Its error shows where nothing else does.
+  const missing = /@trevrpc\/cli-\S+ isn't installed; reinstall @trevrpc\/cli/;
+  setPath("launcher", "protoc");
+  const protoc = await findCompiler(undefined, web);
+  assert.equal(protoc.version, "libprotoc 99");
+  await assert.rejects(findRoots(protoc, web), missing);
+  await assert.rejects(findCompiler("trevrpc", web), missing);
+  setPath("launcher");
+  await assert.rejects(findCompiler(undefined, web), missing);
 });
 
 for (const compiler of compilers) {

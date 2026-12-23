@@ -8,8 +8,19 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import { promisify } from "node:util";
 
 import { create, fromBinary } from "@bufbuild/protobuf";
@@ -41,15 +52,66 @@ export class ProtoError extends Error {
 }
 
 /**
- * Finds the program that compiles protos: `command`, a name on PATH or a path relative to `base`,
- * or else `trevrpc`, or else `protoc`.
+ * The command that runs `trevrpc`: the executable of @trevrpc/cli, where `base` or a directory above
+ * it has that from npm, or else the one on PATH. npm puts its own on PATH only in scripts, not in
+ * editors, and on Windows as a .cmd file, which execFile() can't run.
+ *
+ * Where @trevrpc/cli has no executable, such as on a platform it isn't built for, this is the first
+ * `trevrpc` on PATH that runs. In scripts, the launcher of the same @trevrpc/cli comes before it,
+ * which doesn't. Throws @trevrpc/cli's error if there is none.
+ */
+async function trevrpcCommand(base) {
+  const require = createRequire(join(base, "index.js"));
+  let cli;
+  try {
+    cli = require.resolve("@trevrpc/cli");
+  } catch {
+    return "trevrpc";
+  }
+  try {
+    return require(cli).findExecutable();
+  } catch (error) {
+    const file = process.platform === "win32" ? "trevrpc.exe" : "trevrpc";
+    const directories = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
+    for (const path of directories.map((directory) => resolve(directory, file))) {
+      if (existsSync(path) && (await runs(path))) {
+        return path;
+      }
+    }
+    throw error;
+  }
+}
+
+/** Whether the program at `path` runs. */
+async function runs(path) {
+  try {
+    await run(path, ["--version"]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Finds the program that compiles protos: `command`, a name or a path relative to `base`, or else
+ * `trevrpc`, or else `protoc`. Names are looked up on PATH, and `trevrpc` in the project first.
  */
 export async function findCompiler(command, base) {
   const commands =
     command === undefined
       ? ["trevrpc", "protoc"]
       : [/[/\\]/.test(command) ? resolve(base, command) : command];
-  for (const candidate of commands) {
+  let missing;
+  for (const name of commands) {
+    let candidate = name;
+    if (name === "trevrpc") {
+      try {
+        candidate = await trevrpcCommand(base);
+      } catch (error) {
+        missing = error;
+        continue;
+      }
+    }
     let version;
     try {
       version = (await run(candidate, ["--version"])).stdout.trim();
@@ -67,9 +129,12 @@ export async function findCompiler(command, base) {
     }
     throw new Error(`${candidate} is neither trevrpc nor protoc: its version is "${version}"`);
   }
+  if (missing !== undefined) {
+    throw missing;
+  }
   throw new Error(
     command === undefined
-      ? "neither trevrpc nor protoc is on PATH; install one, or name one with the compiler option"
+      ? "found neither trevrpc nor protoc; install @trevrpc/cli from npm, or put one of them on PATH"
       : `the compiler ${commands[0]} was not found`,
   );
 }
@@ -80,13 +145,14 @@ export async function findCompiler(command, base) {
  * is from findCompiler().
  */
 export async function findRoots(compiler, base) {
-  const command = compiler.args === trevrpcArgs ? compiler.command : "trevrpc";
+  let command;
   try {
+    command = compiler.args === trevrpcArgs ? compiler.command : await trevrpcCommand(base);
     return JSON.parse((await run(command, ["roots"], { cwd: base })).stdout);
   } catch (error) {
     let reason = error.stderr?.trim().replace(/^trevrpc: /, "") || error.message;
     if (error.code === "ENOENT") {
-      reason = "trevrpc is not on PATH";
+      reason = "trevrpc was not found; install @trevrpc/cli from npm, or put trevrpc on PATH";
     } else if (reason.includes("unrecognized subcommand")) {
       reason = `${command} is too old and has no roots command`;
     }

@@ -1,14 +1,10 @@
 #!/usr/bin/env node
-// Runs the trevrpc executable, which npm installs from the package of this platform, one of
-// @trevrpc/cli's optional dependencies.
+// Runs the trevrpc executable that npm installed for this platform.
 "use strict";
 
 const { spawn } = require("node:child_process");
 const { constants } = require("node:os");
-const { optionalDependencies } = require("../package.json");
-
-const platform = `${process.platform}-${process.arch}`;
-const name = `@trevrpc/cli-${platform}`;
+const { findExecutable } = require("../index.js");
 
 /** Stops with trevrpc's exit code for errors. */
 function fail(message) {
@@ -16,22 +12,11 @@ function fail(message) {
   process.exit(1);
 }
 
-function findExecutable() {
-  if (!Object.hasOwn(optionalDependencies, name)) {
-    fail(
-      `@trevrpc/cli has no executable for ${platform}; see ` +
-        "https://trev.zip/llc/TrevRPC/src/branch/main/cli#install for other ways to install it",
-    );
-  }
-  const file = process.platform === "win32" ? "trevrpc.exe" : "trevrpc";
-  try {
-    return require.resolve(`${name}/bin/${file}`);
-  } catch {
-    return fail(
-      `${name} isn't installed; reinstall @trevrpc/cli with its optional dependencies, on the ` +
-        "platform that runs it",
-    );
-  }
+let executable;
+try {
+  executable = findExecutable();
+} catch (error) {
+  fail(error.message);
 }
 
 // A terminal interrupts trevrpc too, but npm and process managers may signal only this process,
@@ -43,7 +28,7 @@ for (const signal of signals) {
   process.on(signal, () => child.kill(signal));
 }
 
-child = spawn(findExecutable(), process.argv.slice(2), { stdio: "inherit" });
+child = spawn(executable, process.argv.slice(2), { stdio: "inherit" });
 child.on("error", (error) => fail(error.message));
 child.on("exit", (code, signal) => {
   if (signal === null) {

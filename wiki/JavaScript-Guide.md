@@ -88,10 +88,10 @@ import { Greeter, GreeterCodecs, type HelloReply } from "../proto/greeter.proto"
 ```
 
 ```sh
-npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js
+npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js @trevrpc/cli
 ```
 
-It runs `protoc-gen-es` and `protoc-gen-trevrpc-js` in memory, on what the `trevrpc` [code generator](https://trev.zip/llc/TrevRPC/src/branch/main/cli) compiles. The protos are those of the project's `trevrpc.toml`, its `deps` included. A bundler plugin loads the imports as JavaScript:
+It runs `protoc-gen-es` and `protoc-gen-trevrpc-js` in memory, on what the `trevrpc` [code generator](https://trev.zip/llc/TrevRPC/src/branch/main/cli) compiles, which `@trevrpc/cli` installs. The protos are those of the project's `trevrpc.toml`, its `deps` included. A bundler plugin loads the imports as JavaScript:
 
 ```ts
 // vite.config.ts

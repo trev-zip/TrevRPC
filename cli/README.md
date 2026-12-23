@@ -201,7 +201,7 @@ uv add --dev trevrpc-cli            # then uv run trevrpc
 uv tool install trevrpc-cli         # or pipx install trevrpc-cli: trevrpc on PATH
 ```
 
-Both carry a native executable for Linux on x86-64 and ARM64, whichever its libc, for macOS 14 or later on Apple silicon, and for Windows on x86-64. npm installs it from an optional dependency, one for each platform, so `--omit=optional` leaves it out. The PyPI project has the runtime's name with `-cli`: `trevrpc` is the [Python runtime](../trevrpc-py).
+Both carry a native executable for Linux on x86-64 and ARM64, whichever its libc, for macOS 14 or later on Apple silicon, and for Windows on x86-64. npm installs it from an optional dependency, one for each platform, so `--omit=optional` leaves it out. JavaScript tools that run `trevrpc` can get the executable's path from `require("@trevrpc/cli").findExecutable()`, which throws if there is none, instead of starting the `trevrpc` launcher. The PyPI project has the runtime's name with `-cli`: `trevrpc` is the [Python runtime](../trevrpc-py).
 
 Each release of the CLI, tagged `cli/v<version>`, also has the executables on the [releases page](https://trev.zip/llc/TrevRPC/releases), as `trevrpc-cli_<version>_linux_amd64.tar.xz`, `trevrpc-cli_<version>_linux_arm64.tar.xz`, `trevrpc-cli_<version>_darwin_arm64.tar.xz` and `trevrpc-cli_<version>_windows_amd64.zip`:
 

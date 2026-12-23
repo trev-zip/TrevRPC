@@ -22,7 +22,7 @@ An imported file exports what [`protoc-gen-es`](https://github.com/bufbuild/prot
 
 ```sh
 npm install @trevrpc/trevrpc-js @bufbuild/protobuf
-npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js
+npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js @trevrpc/cli
 ```
 
 The protos are those of the project's `trevrpc.toml`, in the directory of `tsconfig.json` and Vite's root or above it, as [`trevrpc generate`](https://trev.zip/llc/TrevRPC/src/branch/main/cli#trevrpctoml) finds it. [`trevrpc init`](https://trev.zip/llc/TrevRPC/src/branch/main/cli#trevrpc-init) writes one:
@@ -31,7 +31,7 @@ The protos are those of the project's `trevrpc.toml`, in the directory of `tscon
 inputs = ["proto"]
 ```
 
-Protos are compiled by [`trevrpc`](https://trev.zip/llc/TrevRPC/src/branch/main/cli) or else `protoc`, whichever is on `PATH`: install one. `npm install --save-dev @trevrpc/cli` puts `trevrpc` on the `PATH` of `npx` and of `package.json`'s scripts, but not on Windows, where npm makes it a `trevrpc.cmd` that can't run here: install it with `uv tool install trevrpc-cli` there, or name `node_modules/@trevrpc/cli-win32-x64/bin/trevrpc.exe` with the `compiler` option. `trevrpc` carries `trevrpc/options.proto` and `buf/validate/validate.proto`; with `protoc`, schemas that import them need them in one of the roots.
+[`trevrpc`](https://trev.zip/llc/TrevRPC/src/branch/main/cli), which [`@trevrpc/cli`](https://www.npmjs.com/package/@trevrpc/cli) installs, compiles the protos. It is used wherever it is installed in the project or above it, in editors too. Without it, or on a platform that it has no executable for, `trevrpc` on `PATH` is used, or else `protoc`. `trevrpc` carries `trevrpc/options.proto` and `buf/validate/validate.proto`; with `protoc`, schemas that import them need them in one of the roots.
 
 Add the plugin to `vite.config.ts`:
 
@@ -68,7 +68,7 @@ Neither part needs any. Both take the same ones, and need the same values:
 | Option     | Value                    | Default                                               | Meaning                                                                                                                                                    |
 | ---------- | ------------------------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `roots`    | a path or a list of them | the `inputs`, `includes` and `deps` of `trevrpc.toml` | The directories that hold protos, which import each other by their paths within them, as with `protoc -I`. Relative to Vite's root, and to `tsconfig.json` |
-| `compiler` | a name or a path         | `trevrpc` on `PATH`, or `protoc` if it isn't          | The program that compiles protos: a `trevrpc` or a `protoc`                                                                                                |
+| `compiler` | a name or a path         | `trevrpc`, or `protoc` if it isn't found              | The program that compiles protos: a `trevrpc` or a `protoc`. Names are looked up on `PATH`, but `trevrpc` in the project's `@trevrpc/cli` first            |
 
 In `tsconfig.json` they go in the mapper's `options`:
 
@@ -76,7 +76,7 @@ In `tsconfig.json` they go in the mapper's `options`:
 "contentMappers": [{ "package": "@trevrpc/proto-import", "options": { "roots": "../proto" } }]
 ```
 
-`trevrpc` reads `trevrpc.toml`, with `trevrpc roots`, and downloads the `deps` that `trevrpc.lock` pins if its cache lacks them. A project without it on `PATH`, which compiles with `protoc`, sets `roots`. Of `trevrpc.toml`, only the roots apply: the options of `[js]` are those of generated files.
+`trevrpc` reads `trevrpc.toml`, with `trevrpc roots`, and downloads the `deps` that `trevrpc.lock` pins if its cache lacks them. A project without it, which compiles with `protoc`, sets `roots`. Of `trevrpc.toml`, only the roots apply: the options of `[js]` are those of generated files.
 
 The roots may be outside the project, such as `../proto` in a monorepo: generated code uses the project's `@bufbuild/protobuf` and `@trevrpc/trevrpc-js`.
 

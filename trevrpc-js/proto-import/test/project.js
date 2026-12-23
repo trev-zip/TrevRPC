@@ -1,7 +1,17 @@
 // A project in a temporary directory, as a monorepo has it: protos in proto/ and shared/, which have
 // no node_modules above them, and the app that imports them in web/.
 import { execFile, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,6 +113,25 @@ export async function createProject(t, files = {}) {
     await symlink(join(packageDirectory, target), link, "dir");
   }
   return project;
+}
+
+/**
+ * Installs @trevrpc/cli in web/ as npm does, with `script`, a shell script, as its executable for
+ * this platform, or without one, as `--omit=optional` does. Returns the executable's path.
+ */
+export async function installCli(project, script) {
+  const name = `@trevrpc/cli-${process.platform}-${process.arch}`;
+  const cli = "web/node_modules/@trevrpc/cli";
+  const manifest = { main: "index.js", optionalDependencies: { [name]: "0.1.0" } };
+  await project.write(`${cli}/package.json`, JSON.stringify(manifest));
+  const source = new URL("../../../cli/registries/index.js", import.meta.url);
+  await copyFile(source, project.path(`${cli}/index.js`));
+  if (script === undefined) {
+    return undefined;
+  }
+  const path = await project.write(`web/node_modules/${name}/bin/trevrpc`, script);
+  await chmod(path, 0o755);
+  return path;
 }
 
 /** For tests of what only `trevrpc` does. */
