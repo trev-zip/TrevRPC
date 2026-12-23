@@ -1397,9 +1397,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=0.0,
         metavar="SECONDS",
         help="run the native clients' first-call-early cells through a relay that holds back the "
-        "server's datagrams to each new connection for SECONDS, so that every call goes early "
-        "however busy the machine is; for checks, not measurements; 0 (the default) dials the "
-        "server directly, as does --remote, which starts no server to relay to",
+        "server's datagrams to each new connection until SECONDS after its first early data, or "
+        "for SECONDS without any, so that calls go early on a busy machine too; for checks, not "
+        "measurements; 0 (the default) dials the server directly, as does --remote, which starts "
+        "no server to relay to",
     )
     _ = parser.add_argument(
         "--validations",
@@ -1677,7 +1678,13 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
             relay = None
             try:
                 if args.early_hold > 0:
-                    relay = EarlyDataRelay(("127.0.0.1", server.port("native")), args.early_hold)
+                    # A worker's first connection resumes no session, so it waits no longer for
+                    # early data than a resumed one is held.
+                    relay = EarlyDataRelay(
+                        ("127.0.0.1", server.port("native")),
+                        hold=args.early_hold,
+                        wait=args.early_hold,
+                    )
                     runner.early_addr = f"127.0.0.1:{relay.port}"
                 if link is not None:
                     link.serve(server.ports.values())

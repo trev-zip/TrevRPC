@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::future::join_all;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use trevrpc::client::{
     BidirectionalCall, CallOptions, Channel, ClientStreamingCall, RequestCheck,
@@ -25,6 +24,7 @@ use trevrpc::client::{
 use trevrpc::wire::MAX_METADATA_VALUE_LEN;
 use trevrpc::{Error, Metadata, Priority};
 
+use crate::connect::{CLOSE_GRACE, drain};
 use crate::live::{self, WallWindow};
 use crate::proto::{
     CompressedEchoClient, EchoClient, EchoRequest, EchoResponse, LiveRequest, LiveShed, LogRecord,
@@ -46,12 +46,6 @@ const ERROR_BREAKDOWN_LEN: usize = 5;
 /// How long past the end of the window an operation may run before it counts as failed, so a
 /// hung call cannot stall the run.
 const STRAGGLER_GRACE: Duration = Duration::from_secs(10);
-
-/// How long closing the channels may wait for their connections to drain. quinn keeps a closed
-/// connection for three probe timeouts to resend its close, and over a link whose queue held
-/// packets for seconds, the round-trip estimate makes that longer than the run itself: the report
-/// is measured by then, and the server learns of the close from the first copy that gets through.
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// The longest `--pause`: a day, far longer than any window, as every bench client takes it.
 const MAX_PAUSE: Duration = Duration::from_hours(24);
@@ -713,27 +707,14 @@ impl Link {
         for (channel, _) in &self.channels {
             channel.close();
         }
-        if !drain(
-            self.channels.iter().map(|(_, endpoint)| endpoint),
-            CLOSE_GRACE,
-        )
-        .await
-        {
+        let endpoints = self.channels.iter().map(|(_, endpoint)| endpoint);
+        if !drain(endpoints, CLOSE_GRACE).await {
             eprintln!(
                 "closing: the connections did not drain within {}s",
                 CLOSE_GRACE.as_secs()
             );
         }
     }
-}
-
-/// Waits up to `grace` for every connection of the endpoints to drain, and says whether they did.
-async fn drain<'a>(
-    endpoints: impl IntoIterator<Item = &'a quinn::Endpoint>,
-    grace: Duration,
-) -> bool {
-    let drained = join_all(endpoints.into_iter().map(quinn::Endpoint::wait_idle));
-    tokio::time::timeout(grace, drained).await.is_ok()
 }
 
 /// The measured window, as instants.
@@ -2596,14 +2577,11 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use quinn::rustls::RootCertStore;
-    use trevrpc::client::ChannelConfig;
-
     use trevrpc::Code;
 
     use super::{
         BurstRun, BurstStream, Messages, Moments, Outcome, PACED_DEADLINE, Params, Payload, Report,
-        Timeline, Window, WireSample, Worker, WorkerResult, burst_work, drain, error_breakdown,
+        Timeline, Window, WireSample, Worker, WorkerResult, burst_work, error_breakdown,
         measured_window, payload_bytes, record_echo, unix_micros,
     };
     use crate::live;
@@ -2611,43 +2589,6 @@ mod tests {
     use crate::validation::ClientValidation;
     use crate::validation_tests::RecordingTransport;
     use crate::{BoxError, Flags};
-
-    /// A client endpoint whose one connection never drains: it is still trying to reach a socket
-    /// that reads nothing, which the caller keeps open.
-    fn undrained_endpoint() -> (quinn::Endpoint, quinn::Connecting, std::net::UdpSocket) {
-        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let remote = silent.local_addr().unwrap();
-        let tls = trevrpc::crypto::client_config_builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
-        let endpoint = crate::connect::client_endpoint(remote, &ChannelConfig::new(), tls).unwrap();
-        let connecting = endpoint.connect(remote, "localhost").unwrap();
-        (endpoint, connecting, silent)
-    }
-
-    #[tokio::test]
-    async fn drain_gives_up_on_connections_that_do_not_drain_after_its_grace() {
-        let (endpoint, _connecting, _silent) = undrained_endpoint();
-        let started = std::time::Instant::now();
-
-        assert!(!drain([&endpoint], Duration::from_millis(200)).await);
-        let waited = started.elapsed();
-        assert!(
-            waited >= Duration::from_millis(200) && waited < Duration::from_secs(5),
-            "waited {waited:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn drain_returns_once_every_endpoint_is_idle() {
-        let (busy, connecting, _silent) = undrained_endpoint();
-        drop(connecting);
-        busy.close(0u32.into(), b"");
-        let idle = undrained_endpoint().0;
-        idle.close(0u32.into(), b"");
-
-        assert!(drain([&busy, &idle], Duration::from_secs(30)).await);
-    }
 
     fn worker(errors: &[(&str, u64)]) -> WorkerResult {
         WorkerResult {

@@ -24,6 +24,8 @@ tests(Env) ->
      || Transport <- ["quic", "tcp"]
     ] ++
         [
+            {"early-data reports a resumed connection that fails as a failure of the scenario",
+                {timeout, 60, fun() -> early_data_failure(Env) end}},
             {"the client skips editions, which the runtime cannot generate, and the server leaves it out",
                 {timeout, 60, fun() -> editions_unsupported(Env) end}},
             {"Echo.ServerStream sends the priority it has after 5 s without the update",
@@ -43,6 +45,28 @@ scenarios(#{flags := Flags}, Transport) ->
     ?assertEqual([], [Line || "fail " ++ _ = Line <- Lines]),
     ?assertEqual(["ok " ++ Name || Name <- ?SCENARIOS], [Line || "ok " ++ _ = Line <- Lines]),
     ?assertEqual(0, Status).
+
+%% The first connection of early-data goes to --addr and the resumed one to
+%% --early-addr, where a socket that never answers fails it.
+early_data_failure(#{flags := Flags}) ->
+    {ok, Silent} = gen_udp:open(0, [{ip, {127, 0, 0, 1}}]),
+    try
+        {ok, Port} = inet:port(Silent),
+        {Status, Output} = captured(fun() ->
+            trevrpc_interop_client:run(Flags#{
+                "scenarios" => "early-data",
+                "early-addr" => "127.0.0.1:" ++ integer_to_list(Port)
+            })
+        end),
+        Lines = string:split(Output, "\n", all),
+        ?assertMatch(
+            ["fail early-data: resumed connection: status " ++ _],
+            [Line || "fail " ++ _ = Line <- Lines]
+        ),
+        ?assertEqual(1, Status)
+    after
+        gen_udp:close(Silent)
+    end.
 
 %% The editions scenario is the one skip interop/harness.py allows the Erlang
 %% client: it says why it does not run it, even when asked for it. Its server

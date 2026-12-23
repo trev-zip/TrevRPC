@@ -1,7 +1,9 @@
 //! Connection flags shared by the `client` and `bench` subcommands.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
+use futures_util::future::join_all;
 use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::pki_types::pem::PemObject;
 use trevrpc::Code;
@@ -123,6 +125,22 @@ pub fn client_endpoint(
     Ok(endpoint)
 }
 
+/// How long closing channels may wait for their connections to drain. quinn keeps a closed
+/// connection for three probe timeouts to resend its close, and over a link whose queue held
+/// packets for seconds, or through the early-data relay, which holds back a server's flight, the
+/// round-trip estimate makes that longer than the run itself: its results are in by then, and the
+/// server learns of the close from the first copy that gets through.
+pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// Waits up to `grace` for every connection of the endpoints to drain, and says whether they did.
+pub async fn drain<'a>(
+    endpoints: impl IntoIterator<Item = &'a quinn::Endpoint>,
+    grace: Duration,
+) -> bool {
+    let drained = join_all(endpoints.into_iter().map(quinn::Endpoint::wait_idle));
+    tokio::time::timeout(grace, drained).await.is_ok()
+}
+
 /// The message types the interop compression dictionary compresses.
 const MESSAGE_TYPES: [&str; 2] = [
     "trevrpc.interop.v1.EchoRequest",
@@ -138,4 +156,51 @@ pub fn compression(flags: &Flags) -> Result<trevrpc::Compression, BoxError> {
         );
     }
     Ok(compression)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use quinn::rustls::RootCertStore;
+    use trevrpc::client::ChannelConfig;
+
+    use super::{client_endpoint, drain};
+
+    /// A client endpoint whose one connection never drains: it is still trying to reach a socket
+    /// that reads nothing, which the caller keeps open.
+    fn undrained_endpoint() -> (quinn::Endpoint, quinn::Connecting, std::net::UdpSocket) {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = silent.local_addr().unwrap();
+        let tls = trevrpc::crypto::client_config_builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let endpoint = client_endpoint(remote, &ChannelConfig::new(), tls).unwrap();
+        let connecting = endpoint.connect(remote, "localhost").unwrap();
+        (endpoint, connecting, silent)
+    }
+
+    #[tokio::test]
+    async fn drain_gives_up_on_connections_that_do_not_drain_after_its_grace() {
+        let (endpoint, _connecting, _silent) = undrained_endpoint();
+        let started = std::time::Instant::now();
+
+        assert!(!drain([&endpoint], Duration::from_millis(200)).await);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(200) && waited < Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_returns_once_every_endpoint_is_idle() {
+        let (busy, connecting, _silent) = undrained_endpoint();
+        drop(connecting);
+        busy.close(0u32.into(), b"");
+        let idle = undrained_endpoint().0;
+        idle.close(0u32.into(), b"");
+
+        assert!(drain([&busy, &idle], Duration::from_secs(30)).await);
+    }
 }

@@ -186,9 +186,12 @@ type scenarioEnv struct {
 	editions   *interoppb.EditionsEchoClient
 	// channel is the channel the clients above call on.
 	channel *trevrpc.Channel
-	// dialEarly opens a QUIC channel with early data through the relay of
-	// --early-addr, whose TLS sessions go to sessions, or is nil without one.
-	dialEarly func(ctx context.Context, sessions tls.ClientSessionCache) (*trevrpc.Channel, error)
+	// addr is the server's address, and earlyAddr that of the relay of
+	// --early-addr in front of it.
+	addr, earlyAddr string
+	// dialEarly opens a QUIC channel with early data to addr, whose TLS
+	// sessions go to sessions. It is nil without --early-addr.
+	dialEarly func(ctx context.Context, addr string, sessions tls.ClientSessionCache) (*trevrpc.Channel, error)
 	// transport is the transport of the connection.
 	transport trevrpc.TransportKind
 	// currentTransport returns the transport of the channel's connection now,
@@ -255,8 +258,9 @@ func runClient(ctx context.Context, config clientConfig, out io.Writer) (bool, e
 	if config.earlyAddr != "" {
 		early := config.connectionConfig
 		early.transport = "quic"
-		env.dialEarly = func(ctx context.Context, sessions tls.ClientSessionCache) (*trevrpc.Channel, error) {
-			return early.dialAddr(ctx, config.earlyAddr, trevrpc.DialOptions{Compression: compression, EarlyData: true}, sessions)
+		env.addr, env.earlyAddr = config.addr, config.earlyAddr
+		env.dialEarly = func(ctx context.Context, addr string, sessions tls.ClientSessionCache) (*trevrpc.Channel, error) {
+			return early.dialAddr(ctx, addr, trevrpc.DialOptions{Compression: compression, EarlyData: true}, sessions)
 		}
 	}
 	return runScenarios(ctx, env, config.selected, out)

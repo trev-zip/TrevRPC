@@ -75,10 +75,8 @@ only: a server takes each ticket once.
 
 -ifdef(TEST).
 -export([tcp_opts/1, tls_opts/2, connect_tls/6]).
--export([session_ticket/1, update_session_ticket/2]).
+-export([early_state/1, session_ticket/1, update_session_ticket/2]).
 -endif.
-%% Read by the interop client's early-data scenario.
--export([early_state/1]).
 
 -export([
     start_link/1,
@@ -2909,22 +2907,6 @@ closed_status() ->
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
-%% What the tests of early data and the interop client's early-data scenario
-%% watch: whether the channel holds a session ticket, whether a resumed
-%% connection takes early calls, and the connection of the ready generation.
-%% Not part of the API: it reads the state of the channel's process.
--doc false.
--spec early_state(pid()) -> #{atom() => term()}.
-early_state(Channel) ->
-    #state{ticket = Ticket, early = Early, transport = Transport, status = Status} =
-        sys:get_state(Channel),
-    #{
-        ticket => Ticket =/= undefined,
-        early => Early =/= undefined,
-        transport => Transport,
-        status => Status
-    }.
-
 -doc """
 The session the channel's next QUIC connection would resume, for another
 channel's `session` option, or `undefined` while it holds none: before its
@@ -2943,6 +2925,19 @@ session_of(#state{}) ->
     undefined.
 
 -ifdef(TEST).
+%% What the tests of early data watch: whether the channel holds a session
+%% ticket, whether a resumed connection takes early calls, and the connection
+%% of the ready generation.
+early_state(Channel) ->
+    #state{ticket = Ticket, early = Early, transport = Transport, status = Status} =
+        sys:get_state(Channel),
+    #{
+        ticket => Ticket =/= undefined,
+        early => Early =/= undefined,
+        transport => Transport,
+        status => Status
+    }.
+
 %% The session ticket the channel holds for its next connection, or
 %% `undefined`.
 session_ticket(Channel) ->

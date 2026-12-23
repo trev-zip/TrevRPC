@@ -50,8 +50,8 @@ runCommand "trevrpc-bench-check"
     # The first-call scenarios, which the default matrix leaves out. The early-data relay holds
     # back the server's answer to each first-call-early connection, so that its calls go early on
     # a busy builder too, which loses the race to the handshake over loopback. Each worker's first
-    # connection, which has no session to resume, falls in the warmup: through the relay its full
-    # handshake can take two holds, as the Go client's does.
+    # connection, which has no session to resume, falls in the warmup: its full handshake through
+    # the relay takes a whole hold.
     trevrpc-bench --baseline-pairs home --out "$out/first-call" --duration 1 --warmup 1 --concurrency 2 \
       --scenarios first-call,first-call-resumed,first-call-early --early-hold 0.25
     # Every compression mode, on a unary and a streaming scenario.

@@ -329,11 +329,12 @@ connection has nothing to resume, so it falls in the warmup.
   in the flake check's short runs on a busy builder. `--early-hold SECONDS` runs the native
   clients' `first-call-early` cells through the interop runner's early-data relay
   ([`relay.py`](../interop/relay.py)), which holds back the server's datagrams to each new
-  connection for that long, so that every call made meanwhile goes early. The flake check runs
-  the first-call scenarios with a hold of 0.25 s, the relay's own, and a warmup that holds each
-  worker's first connection, which has nothing to resume. It adds the hold to every operation, so
-  it is for checks, not measurements; on the bench host every call went early without it. A run
-  with `--remote` starts no server to relay to, so it dials the remote server directly.
+  connection until that long after its first 0-RTT packet, or for that long if it sends none, so
+  that every call made meanwhile goes early. The flake check runs the first-call scenarios with a
+  hold of 0.25 s and a warmup that holds each worker's first connection, which has nothing to
+  resume. It adds the hold to every operation, so it is for checks, not measurements; on the bench
+  host every call went early without it. A run with `--remote` starts no server to relay to, so it
+  dials the remote server directly.
 - The matrix runs them only when `--scenarios` or `--table first-call` names them: they open a
   connection for every call, which shows little over loopback.
 

@@ -73,9 +73,8 @@ option), which stands in for the session cache of the other clients.
 -define(EARLY_DATA, <<"interop-early-data">>).
 %% How long a first-call operation waits for its channel to connect, and, in
 %% the resumed scenarios, after its response, for the connection to receive a
-%% new session ticket, in milliseconds, and how often it looks for the ticket.
+%% new session ticket, in milliseconds.
 -define(FIRST_CALL_WAIT, 5000).
--define(TICKET_POLL, 1).
 -define(SECOND, 1000000000).
 %% The longest --pause, in seconds: a day, far longer than any window, as every
 %% bench client takes it.
@@ -1348,32 +1347,9 @@ early_report(true, #{}) ->
 session_handover(Config, Channel) ->
     case resumes(Config) of
         true ->
-            new_session(Channel, erlang:monotonic_time(millisecond) + ?FIRST_CALL_WAIT);
+            trevrpc_interop_client:await_session(Channel, ?FIRST_CALL_WAIT);
         false ->
             {ok, undefined}
-    end.
-
-new_session(Channel, Deadline) ->
-    Session =
-        try
-            trevrpc_channel:session(Channel)
-        catch
-            exit:_ -> undefined
-        end,
-    case Session of
-        #{} ->
-            {ok, Session};
-        undefined ->
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                true ->
-                    {error,
-                        iolist_to_binary(
-                            io_lib:format("no new session ticket within ~b ms", [?FIRST_CALL_WAIT])
-                        )};
-                false ->
-                    timer:sleep(?TICKET_POLL),
-                    new_session(Channel, Deadline)
-            end
     end.
 
 %%% The burst-stream scenario

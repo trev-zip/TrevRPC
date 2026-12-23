@@ -767,18 +767,17 @@ async def call_early_data(client: EarlyDataEchoClient, message: str, early: str)
 async def early_data(clients: Clients) -> None:
     """Without an early address, a call on the scenarios' channel, which sends no early data, that
     the server says did not run from it. With one, a call on a QUIC channel that has no session
-    yet, then, once its session ticket is in, a call at once on a second channel that resumes
-    that session, which the server says ran from early data: the relay in front of the address
-    holds back the server's first flight, so the handshake cannot complete before the call goes
-    out."""
+    yet, then, once its session ticket is in, a call at once on a second channel, to the early
+    address, that resumes that session, which the server says ran from early data: the relay at
+    that address holds back the server's first flight until the call is out, so the handshake
+    cannot complete before. The first channel connects past the relay, which would wait in vain
+    for early data."""
     if clients.early_addr is None:
         await call_early_data(clients.early_data, "late", "0")
         return
     store = SessionStore()
     try:
-        async with clients.new_channel(
-            clients.early_addr, transport="quic", early_data=True
-        ) as channel:
+        async with clients.new_channel(transport="quic", early_data=True) as channel:
             await call_early_data(EarlyDataEchoClient(channel), "prime", "0")
             try:
                 await store.keep_from(channel, SESSION_TICKET_TIMEOUT)

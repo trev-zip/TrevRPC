@@ -34,11 +34,11 @@ func (earlyDataEchoServer) Unary(ctx context.Context, request *interoppb.EchoReq
 // runEarlyData is the early-data scenario. Without --early-addr it calls
 // EarlyDataEcho.Unary on the scenarios' channel, which does not send early
 // data, and expects the server to say the call did not run from it. With
-// it, it connects through the relay at that address once, for a session
-// ticket, and then again, resuming the session, and expects the call it
+// it, it connects to the server once, for a session ticket, and then through
+// the relay at that address, resuming the session, and expects the call it
 // makes at once to run from early data: the relay holds back the server's
-// first flight, so the client cannot complete the handshake before the call
-// goes out.
+// first flight until the call is out, so the client cannot complete the
+// handshake before.
 func runEarlyData(ctx context.Context, env *scenarioEnv) error {
 	if env.dialEarly == nil {
 		return callEarlyData(ctx, interoppb.NewEarlyDataEchoClient(env.channel), "late", "0")
@@ -47,7 +47,7 @@ func runEarlyData(ctx context.Context, env *scenarioEnv) error {
 	if err := primeEarlyData(ctx, env, sessions); err != nil {
 		return fmt.Errorf("first connection: %w", err)
 	}
-	channel, err := env.dialEarly(ctx, sessions)
+	channel, err := env.dialEarly(ctx, env.earlyAddr, sessions)
 	if err != nil {
 		return fmt.Errorf("resumed connection: %w", err)
 	}
@@ -60,9 +60,10 @@ func runEarlyData(ctx context.Context, env *scenarioEnv) error {
 
 // primeEarlyData connects once with sessions, which holds no session yet, so
 // that its call cannot run from early data, and waits until sessions holds
-// the ticket the server sends after the handshake.
+// the ticket the server sends after the handshake. It connects past the
+// relay, which would wait in vain for early data.
 func primeEarlyData(ctx context.Context, env *scenarioEnv, sessions *ticketCache) error {
-	channel, err := env.dialEarly(ctx, sessions)
+	channel, err := env.dialEarly(ctx, env.addr, sessions)
 	if err != nil {
 		return err
 	}

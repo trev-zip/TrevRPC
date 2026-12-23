@@ -10,10 +10,11 @@ use trevrpc::server::RequestContext;
 use trevrpc::{Metadata, Status};
 
 use crate::client::{self, Scenario, expect_response};
+use crate::connect::{self, CLOSE_GRACE, drain};
 use crate::proto::{EarlyDataEcho, EarlyDataEchoClient, EchoRequest, EchoResponse};
 use crate::server::answer_header;
 use crate::sessions::SignalledTickets;
-use crate::{BoxError, Flags, connect};
+use crate::{BoxError, Flags};
 
 /// The trailing metadata key that says whether the call ran from early data.
 pub(crate) const EARLY_DATA_METADATA_KEY: &str = "interop-early-data";
@@ -53,8 +54,9 @@ impl EarlyDataEcho for EarlyDataEchoService {
 }
 
 /// The `early-data` scenario. Without `--early-addr`, one call on the scenarios' own channel,
-/// which sends no early data. With it, two connections to that address, the second of which
-/// resumes the first's session and sends its call as 0-RTT early data.
+/// which sends no early data. With it, two connections, one to `--addr` and one to that address,
+/// the second of which resumes the first's session and sends its call as 0-RTT early data. The
+/// first connects past the relay at that address, which would wait in vain for early data.
 pub(crate) async fn scenario(flags: &Flags, client: &EarlyDataEchoClient<Channel>) -> Scenario {
     if flags.get("early-addr").is_none() {
         return call(client, "late", false).await;
@@ -64,7 +66,7 @@ pub(crate) async fn scenario(flags: &Flags, client: &EarlyDataEchoClient<Channel
     let mut tls = tls;
     tls.resumption = sessions.resumption();
 
-    let first = dial(flags, &tls)
+    let first = dial(flags, "addr", &tls)
         .await
         .map_err(|error| format!("first connection: {error}"))?;
     let outcome = async {
@@ -75,27 +77,28 @@ pub(crate) async fn scenario(flags: &Flags, client: &EarlyDataEchoClient<Channel
     .await
     .map_err(|error| format!("first connection: {error}"));
     first.1.close();
-    first.2.wait_idle().await;
+    drain([&first.2], CLOSE_GRACE).await;
     outcome?;
 
-    let second = dial(flags, &tls)
+    let second = dial(flags, "early-addr", &tls)
         .await
         .map_err(|error| format!("resumed connection: {error}"))?;
     let outcome = call(&second.0, "early", true)
         .await
         .map_err(|error| format!("resumed connection: {error}"));
     second.1.close();
-    second.2.wait_idle().await;
+    drain([&second.2], CLOSE_GRACE).await;
     outcome
 }
 
-/// Dials the QUIC-only channel to `--early-addr`, with early data on and `tls`'s session store,
-/// and returns its client, the channel and its endpoint.
+/// Dials a QUIC-only channel to the address in the flag `name`, with early data on and `tls`'s
+/// session store, and returns its client, the channel and its endpoint.
 async fn dial(
     flags: &Flags,
+    name: &str,
     tls: &rustls::ClientConfig,
 ) -> Result<(EarlyDataEchoClient<Channel>, Channel, quinn::Endpoint), BoxError> {
-    let addr = connect::resolve(flags, "early-addr").await?;
+    let addr = connect::resolve(flags, name).await?;
     let config = ChannelConfig::new()
         .with_compression(connect::compression(flags)?)
         .with_transport_policy(TransportPolicy::QuicOnly)

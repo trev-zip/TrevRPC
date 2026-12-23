@@ -5,7 +5,7 @@ QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>`, `fail <name
 `skip <name>: <reason>` for each.
 """.
 
--export([run/1, connect/2, connect/3, channel_options/3]).
+-export([run/1, connect/2, connect/3, channel_options/3, await_session/2]).
 
 -define(ECHO, trevrpc_interop_v1_echo).
 -define(COMPRESSED_ECHO, trevrpc_interop_v1_compressed_echo).
@@ -16,10 +16,9 @@ QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>`, `fail <name
 -define(EARLY_DATA_ECHO, trevrpc_interop_v1_early_data_echo).
 -define(EARLY_DATA, <<"interop-early-data">>).
 %% How long the early-data scenario waits for the session ticket of its first
-%% connection, and for its channel to resume the session, and how often it
-%% looks, in milliseconds.
--define(EARLY_WAIT, 5000).
--define(EARLY_POLL, 10).
+%% connection, and how often await_session/2 looks for one, in milliseconds.
+-define(SESSION_WAIT, 5000).
+-define(SESSION_POLL, 1).
 %% The unreliable scenario's small requests, and the size of the one that
 %% cannot be a datagram.
 -define(UNRELIABLE_REQUESTS, 50).
@@ -930,71 +929,84 @@ validation(Channel) ->
 
 %% EarlyDataEcho.Unary says in its trailing metadata whether the call ran from
 %% 0-RTT early data. Without --early-addr, the call goes on the scenarios'
-%% channel, which sends none. With it, a channel of its own dials that
-%% address, the relay's, with early data: its first call goes after a full
-%% handshake, then its connection is closed, so that the channel resumes the
-%% session with the ticket it kept, and the relay's delay of the server's
-%% flight leaves the second call, which goes at once, no choice but to go as
-%% early data. The channel keeps the ticket itself, which stands in for the
-%% session cache the contract names.
+%% channel, which sends none. With it, a channel of its own calls the server
+%% after a full handshake, and a second one, to that address, the relay's,
+%% resumes its session: the relay holds back the server's flight until the
+%% call is out, which leaves the call no choice but to go as early data. The
+%% first channel connects past the relay, which would wait in vain for early
+%% data. The session a channel hands over stands in for the session cache the
+%% contract names.
 early_data(_Channel, #{"early-addr" := EarlyAddr} = Flags) ->
-    case connect(Flags#{"addr" => EarlyAddr}, quic, #{early_data => true}) of
-        {ok, Early} ->
-            try
-                maybe
-                    ok ?= early_prime(Early),
-                    early_resumed(Early)
-                end
-            after
-                trevrpc_channel:close(Early)
-            end;
+    case early_prime(Flags) of
+        {ok, Session} ->
+            prefixed(<<"resumed connection: ">>, early_resumed(Flags, EarlyAddr, Session));
         Error ->
-            {error, prefixed(<<"first connection: ">>, describe(Error))}
+            prefixed(<<"first connection: ">>, Error)
     end;
 early_data(Channel, #{}) ->
     early_call(Channel, <<"late">>, <<"0">>).
 
-%% The first connection: a full handshake, so nothing runs early, and a wait
-%% for the session ticket that follows it.
-early_prime(Early) ->
-    maybe
-        ok ?= early_call(Early, <<"prime">>, <<"0">>),
-        ok ?= await_early(Early, ticket)
-    else
-        {error, Reason} -> {error, prefixed(<<"first connection: ">>, {error, Reason})}
+%% The first connection: a full handshake, so nothing runs early. Returns its
+%% session, once the server's ticket is in.
+early_prime(Flags) ->
+    case connect(Flags, quic, #{early_data => true}) of
+        {ok, Channel} ->
+            try
+                maybe
+                    ok ?= early_call(Channel, <<"prime">>, <<"0">>),
+                    await_session(Channel, ?SESSION_WAIT)
+                end
+            after
+                trevrpc_channel:close(Channel)
+            end;
+        Error ->
+            describe(Error)
     end.
 
-%% Closes the channel's connection, which it replaces by one that resumes the
-%% session, waits until that one takes early calls, and makes one.
-early_resumed(Early) ->
-    maybe
-        #{transport := {quic, Connection}} ?= trevrpc_channel:early_state(Early),
-        ok ?= quic:close(Connection, normal),
-        ok ?= await_early(Early, early),
-        ok ?= early_call(Early, <<"early">>, <<"1">>)
-    else
-        {error, Reason} -> {error, prefixed(<<"resumed connection: ">>, {error, Reason})};
-        Other -> {error, prefixed(<<"resumed connection: ">>, describe(Other))}
+%% Resumes the session, which names the address it dials, through the relay,
+%% and calls at once: the channel holds the call only until it has 0-RTT keys.
+early_resumed(Flags, EarlyAddr, Session) ->
+    Opts = #{early_data => true, session => Session#{addr := host_port(EarlyAddr)}},
+    case trevrpc_channel:start_link(channel_options(Flags#{"addr" => EarlyAddr}, quic, Opts)) of
+        {ok, Channel} ->
+            try
+                early_call(Channel, <<"early">>, <<"1">>)
+            after
+                trevrpc_channel:close(Channel)
+            end;
+        Error ->
+            describe(Error)
     end.
 
-%% Waits for the channel's `early_state/1` to say `Key`.
-await_early(Early, Key) ->
-    await_early(Early, Key, erlang:monotonic_time(millisecond) + ?EARLY_WAIT).
+-doc """
+The session of a channel with early data, once its connection has received a
+session ticket, for which this waits up to `Timeout` milliseconds.
+""".
+-spec await_session(pid(), non_neg_integer()) ->
+    {ok, trevrpc_channel:session()} | {error, binary()}.
+await_session(Channel, Timeout) ->
+    await_session(Channel, Timeout, erlang:monotonic_time(millisecond) + Timeout).
 
-await_early(Early, Key, Deadline) ->
-    case trevrpc_channel:early_state(Early) of
-        #{Key := true} ->
-            ok;
+await_session(Channel, Timeout, Deadline) ->
+    Session =
+        try
+            trevrpc_channel:session(Channel)
+        catch
+            exit:_ -> undefined
+        end,
+    case Session of
         #{} ->
+            {ok, Session};
+        undefined ->
             case erlang:monotonic_time(millisecond) >= Deadline of
                 true ->
                     {error,
                         iolist_to_binary(
-                            io_lib:format("no ~s within ~b ms", [Key, ?EARLY_WAIT])
+                            io_lib:format("no new session ticket within ~b ms", [Timeout])
                         )};
                 false ->
-                    timer:sleep(?EARLY_POLL),
-                    await_early(Early, Key, Deadline)
+                    timer:sleep(?SESSION_POLL),
+                    await_session(Channel, Timeout, Deadline)
             end
     end.
 
@@ -1011,6 +1023,9 @@ early_call(Channel, Message, Early) ->
             describe(Other)
     end.
 
+%% Puts `Prefix` in front of a scenario's failure.
+prefixed(_Prefix, ok) ->
+    ok;
 prefixed(Prefix, {error, Reason}) when is_binary(Reason) ->
     {error, <<Prefix/binary, Reason/binary>>}.
 
