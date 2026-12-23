@@ -169,6 +169,13 @@ test("every golden vector has a documented logical value", async () => {
       );
       continue;
     }
+    if (kind === "malformed") {
+      continue;
+    }
+    if (kind === "received") {
+      assert.ok(goldenCases[name]?.[1] !== undefined, `unknown entry ${key}`);
+      continue;
+    }
     (name.startsWith("stream.") ? streams : names).add(name);
     assert.ok(["payload", "frame", "stream", "frames"].includes(kind), `unknown entry ${key}`);
   }
@@ -219,6 +226,10 @@ test("wire encodings match the shared golden vectors and decode back", async () 
     if (codec !== undefined) {
       const decoded = decodeWireMessage(codec, read.payload);
       assert.equal(hex(encodeWireMessage(codec, decoded)), hex(payload), `${name} round trip`);
+      const received = vectors.get(`${name}.received`);
+      if (received !== undefined) {
+        assert.deepEqual(decodeWireMessage(codec, fromHex(received)), decoded, `${name} received`);
+      }
     }
   }
   assert.equal(
@@ -241,6 +252,31 @@ test("wire encodings match the shared golden vectors and decode back", async () 
     hex(encodePriorityUpdateFrame({ urgency: 0, incremental: false })),
     vectors.get("priority_update.urgent.frame"),
   );
+});
+
+test("malformed golden payloads do not decode", async () => {
+  const codecs = {
+    request: RpcRequest,
+    headers: RpcHeaders,
+    answer: RpcAnswer,
+    status: RpcStatus,
+    priority_update: RpcPriority,
+  };
+  const checked = new Set();
+  for (const [key, payload] of await readGoldenVectors("wire-golden-vectors.txt")) {
+    if (!key.endsWith(".malformed")) {
+      continue;
+    }
+    const frame = key.slice(0, key.indexOf("."));
+    assert.ok(frame in codecs, `no codec for ${key}`);
+    checked.add(frame);
+    assert.throws(
+      () => decodeWireMessage(codecs[frame], fromHex(payload)),
+      (error) => error.code === Code.Internal,
+      key,
+    );
+  }
+  assert.deepEqual(checked, new Set(Object.keys(codecs)));
 });
 
 test("golden payloads decode to their logical fields", async () => {

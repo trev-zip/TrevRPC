@@ -572,8 +572,6 @@ unknown_groups_are_skipped_test() ->
     Plain = trevrpc_wire:decode_request(Method),
     ?assertMatch({ok, #{method := <<"/a">>}}, Plain),
     ?assertEqual(Plain, trevrpc_wire:decode_request(<<Group/binary, Method/binary, Group/binary>>)),
-    %% A known field number as a group is as unknown as another wire type is.
-    ?assertEqual(Plain, trevrpc_wire:decode_request(<<Method/binary, 16#0B, 8, 1, 16#0C>>)),
     %% In a map entry, and in the other control messages.
     Entry = <<Group/binary, 16#0A, 1, "k", 16#12, 1, "v">>,
     Metadata = #{<<"k">> => <<"v">>},
@@ -609,10 +607,11 @@ malformed_groups_test() ->
     ?assertEqual(error, Decode(Nested(101))),
     ?assertEqual(error, Decode(Nested(1 bsl 20))).
 
-request_wrong_wire_type_is_unknown_test() ->
-    %% method (field 1) as a varint is an unknown field, as protobuf-go treats it.
+%% A known field with another wire type is malformed, not unknown, even when
+%% the field follows with its own.
+request_rejects_wrong_wire_type_test() ->
     Bin = request([trevrpc_pb:varint_field(1, 5), <<16#0a, 2, "/x">>]),
-    ?assertMatch({ok, #{method := <<"/x">>}}, trevrpc_wire:decode_request(Bin)).
+    ?assertEqual(error, trevrpc_wire:decode_request(Bin)).
 
 request_last_scalar_wins_test() ->
     Bin = request([<<16#0a, 2, "/a">>, <<16#0a, 2, "/b">>, <<16#20, 1>>, <<16#20, 2>>]),

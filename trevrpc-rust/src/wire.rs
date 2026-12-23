@@ -752,6 +752,13 @@ mod tests {
             logical,
             "{name}"
         );
+        if let Some(received) = vectors.bytes.get(&format!("{name}.received")) {
+            assert_eq!(
+                &decode_payload::<M>(received).expect("received payload should decode"),
+                logical,
+                "{name}"
+            );
+        }
         assert_eq!(
             read_known_frames(&frame, 2).await,
             [(frame_type, payload)],
@@ -1408,6 +1415,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn malformed_golden_payloads_do_not_decode() {
+        fn refuses<M: Message + Default>(payload: &[u8]) -> bool {
+            decode_payload::<M>(payload).is_err()
+        }
+
+        let vectors = Vectors::load();
+        let mut checked = BTreeSet::new();
+        for (name, payload) in &vectors.bytes {
+            let Some(name) = name.strip_suffix(".malformed") else {
+                continue;
+            };
+            let (frame, _) = name.split_once('.').expect("a frame's name");
+            let refused = match frame {
+                "request" => refuses::<RpcRequest>(payload),
+                "headers" => refuses::<RpcHeaders>(payload),
+                "answer" => refuses::<RpcAnswer>(payload),
+                "status" => refuses::<RpcStatus>(payload),
+                "priority_update" => refuses::<RpcPriority>(payload),
+                _ => panic!("no decoder for {name}"),
+            };
+            assert!(refused, "{name} decoded");
+            checked.insert(frame);
+        }
+        assert_eq!(
+            checked,
+            BTreeSet::from(["request", "headers", "answer", "status", "priority_update"])
+        );
     }
 
     #[tokio::test]

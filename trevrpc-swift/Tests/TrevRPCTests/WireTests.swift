@@ -168,7 +168,6 @@ func check(_ name: String, _ type: FrameType, _ payload: [UInt8]) {
         #expect(try RpcPriority.decode(hex("1001")) == RpcPriority(urgency: 3, incremental: true))
         #expect(try RpcPriority.decode(hex("0808")) == RpcPriority(urgency: 7))
         #expect(try RpcPriority.decode(hex("08ffffffff0f")) == RpcPriority(urgency: 7))
-        #expect(throws: WireError.self) { try RpcPriority.decode(hex("0a00")) }
         for name in ["priority_update.background", "priority_update.urgent"] {
             var reader = FrameReader()
             reader.feed(golden["\(name).frame"]!)
@@ -176,6 +175,26 @@ func check(_ name: String, _ type: FrameType, _ payload: [UInt8]) {
             #expect(frame.type == .priorityUpdate)
             #expect(try RpcPriority.decode(frame.payload).encode() == golden["\(name).payload"])
         }
+    }
+
+    /// Those of the frames a server sends are in MalformedResponseTests; the client decodes no REQUEST.
+    @Test func malformedPriorities() {
+        let names = golden.keys.filter { $0.hasPrefix("priority_update.") && $0.hasSuffix(".malformed") }
+        #expect(!names.isEmpty)
+        for name in names {
+            #expect(throws: WireError.self, "\(name)") { try RpcPriority.decode(golden[name]!) }
+        }
+    }
+
+    /// Unknown fields of every wire type are skipped.
+    @Test func receivedPayloadsDecodeAsTheSentOnes() throws {
+        func same<T: Equatable>(_ name: String, _ decode: ([UInt8]) throws -> T) throws {
+            #expect(try decode(golden["\(name).received"]!) == decode(golden["\(name).payload"]!), "\(name)")
+        }
+        try same("headers.metadata") { try RpcHeaders.decode($0) }
+        try same("answer.connection_metadata") { try RpcAnswer.decode($0) }
+        try same("status.unavailable") { try RpcStatus.decode($0) }
+        try same("priority_update.background") { try RpcPriority.decode($0) }
     }
 
     @Test func statuses() throws {

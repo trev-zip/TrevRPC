@@ -317,6 +317,7 @@ e2e(Transport) ->
                 {"stream counts on request streams", fun stream_count_request_test/1},
                 {"stream counts on response streams", fun stream_count_response_test/1},
                 {"priority updates on response streams", fun priority_update_response_test/1},
+                {"a control field of another wire type fails the call", fun wrong_wire_type_test/1},
                 {"optimistic stream compression is refused", fun optimistic_test/1},
                 {"compression without a dictionary", fun plain_test/1},
                 {"many concurrent calls", fun concurrent_test/1},
@@ -1117,6 +1118,42 @@ priority_update_response_test(#{channel := Channel}) ->
             }}
         ],
         Play([Headers, trevrpc_frame:encode_stream_count(0), Update, Status])
+    ).
+
+%% A known field of a control message with another wire type fails the call: a
+%% STATUS whose code is a fixed32 is not an OK one.
+wrong_wire_type_test(#{channel := Channel}) ->
+    Upload = request(#{method => ?CLIENT_STREAM, kind => client_streaming}),
+    ?assertMatch(
+        ?INVALID(<<"invalid RPC request frame: malformed RpcRequest">>),
+        raw_frames(Channel, [
+            trevrpc_frame:encode(request, [
+                trevrpc_wire:encode_request(#{method => ?UNARY}), <<16#1A, 0>>
+            ])
+        ])
+    ),
+    ?assertMatch(
+        ?INVALID(<<"malformed PRIORITY_UPDATE">>),
+        raw_frames(Channel, [Upload, trevrpc_frame:encode(priority_update, <<16#0D, 1:32/little>>)])
+    ),
+    Play = fun(Frames) ->
+        {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 5000}),
+        self() ! {trevrpc_stream, call_ref(Call), {data, iolist_to_binary(Frames), false}},
+        read_to_end(Call)
+    end,
+    Internal = fun(Text) -> [{error, #{code => internal, message => Text}}] end,
+    Status = trevrpc_frame:encode(status, <<>>),
+    [
+        ?assertEqual(
+            Internal(<<"malformed STATUS">>), Play([trevrpc_frame:encode(status, Payload)])
+        )
+     || Payload <- [<<16#0D, 5:32/little>>, <<16#0A, 1, 5>>, <<16#0B, 16#0C>>]
+    ],
+    ?assertEqual(
+        Internal(<<"malformed HEADERS">>), Play([trevrpc_frame:encode(headers, <<8, 1>>), Status])
+    ),
+    ?assertMatch(
+        [{error, #{code := internal}}], Play([trevrpc_frame:encode(answer, <<16#12, 0>>), Status])
     ).
 
 %% Everything a call's recv returns, up to its end.

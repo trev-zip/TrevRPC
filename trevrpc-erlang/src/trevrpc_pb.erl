@@ -33,7 +33,7 @@ through here; they are opaque bytes to the runtime.
 
 %% A decoded field value by wire type: a varint, a length-delimited payload,
 %% the raw bytes of a fixed-width value, or a group. No message decoded here
-%% has a group, so its content is skipped.
+%% has a group field, so a group's content is skipped.
 -type field_value() ::
     {varint, non_neg_integer()}
     | {bytes, binary()}

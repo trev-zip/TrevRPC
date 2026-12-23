@@ -1,7 +1,8 @@
 """The protobuf control messages, coded by hand so the runtime needs no generated code for them.
 
 Senders write fields in field-number order, leave out default values and sort map entries by key,
-so the bytes match the golden vectors. Receivers skip unknown fields of every wire type.
+so the bytes match the golden vectors. Receivers skip unknown fields of every wire type, and
+refuse a known field with a wire type its declared type does not use.
 """
 
 from __future__ import annotations
@@ -150,11 +151,11 @@ class RpcRequest:
 
 type FieldValue = int | bytes | None
 """A field's value: an `int` for a varint, `bytes` for a length-delimited field, and `None` for a
-fixed-width one, which no field of the control messages is."""
+fixed-width one or a group, which no field of the control messages is."""
 
 
 def read_fields(data: bytes) -> Iterator[tuple[int, int, FieldValue]]:
-    """Yields each field's number, wire type and value. Groups are skipped."""
+    """Yields each field's number, wire type and value. What a group holds is skipped."""
     pos = 0
     end = len(data)
     while pos < end:
@@ -183,6 +184,7 @@ def read_fields(data: bytes) -> Iterator[tuple[int, int, FieldValue]]:
             pos += 4
         elif wire_type == 3:
             pos = _skip_group(data, pos, number)
+            yield number, wire_type, None
         else:
             raise WireError(f"invalid wire type {wire_type}")
 
@@ -200,6 +202,8 @@ def _skip_group(data: bytes, pos: int, number: int) -> int:
     while depth:
         key, pos = _read_uvarint(data, pos)
         field_number, wire_type = key >> 3, key & 7
+        if field_number == 0:
+            raise WireError("field number 0")
         if wire_type == 0:
             _, pos = _read_uvarint(data, pos)
         elif wire_type == 1:

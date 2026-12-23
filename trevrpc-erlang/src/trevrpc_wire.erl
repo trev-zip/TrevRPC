@@ -10,7 +10,8 @@ request's `method` and take proto3 defaults for the rest. Decoders return
 every field, follow protobuf's rules (unknown fields are skipped, the last
 value of a scalar wins, repeated fields accept packed and unpacked
 encodings, a repeated embedded message merges) and reject strings that are
-not valid UTF-8.
+not valid UTF-8 and known fields with a wire type their declared type does
+not use.
 """.
 
 -export([
@@ -105,6 +106,11 @@ not valid UTF-8.
 }.
 
 -define(UINT64_MASK, 16#FFFFFFFFFFFFFFFF).
+%% Whether a message whose fields are 1 to `Last` has field `Number`. Each
+%% `*_field/3` function matches its message's fields with their wire types
+%% first, so a known field that gets past those has another one. Skipping it
+%% would read a STATUS whose code did not decode as OK.
+-define(IS_KNOWN(Number, Last), (Number =< Last)).
 %% What a received `RpcPriority` leaves out.
 -define(DEFAULT_PRIORITY, #{urgency => 3, incremental => false}).
 
@@ -242,6 +248,8 @@ request_field(11, {varint, Value}, Request) ->
     Request#{message_streams := Value =/= 0};
 request_field(12, {varint, Value}, Request) ->
     Request#{field_compression := Value =/= 0};
+request_field(Number, _, _) when ?IS_KNOWN(Number, 12) ->
+    error;
 request_field(_, _, Request) ->
     Request.
 
@@ -252,6 +260,8 @@ connection_metadata_field(2, {bytes, Entry}, #{metadata := Metadata} = Set) ->
         {Key, Value} -> Set#{metadata := Metadata#{Key => Value}};
         error -> error
     end;
+connection_metadata_field(Number, _, _) when ?IS_KNOWN(Number, 2) ->
+    error;
 connection_metadata_field(_, _, Set) ->
     Set.
 
@@ -330,6 +340,8 @@ priority_field(1, {varint, Value}, Priority) ->
     Priority#{urgency := min(trevrpc_pb:to_uint32(Value), 7)};
 priority_field(2, {varint, Value}, Priority) ->
     Priority#{incremental := Value =/= 0};
+priority_field(Number, _, _) when ?IS_KNOWN(Number, 2) ->
+    error;
 priority_field(_, _, Priority) ->
     Priority.
 
@@ -350,6 +362,8 @@ headers_field(1, {bytes, Entry}, #{metadata := Metadata} = Headers) ->
         {Key, Value} -> Headers#{metadata := Metadata#{Key => Value}};
         error -> error
     end;
+headers_field(Number, _, _) when ?IS_KNOWN(Number, 1) ->
+    error;
 headers_field(_, _, Headers) ->
     Headers.
 
@@ -407,6 +421,8 @@ answer_field(4, {varint, Value}, Answer) ->
     Answer#{message_streams := Value =/= 0};
 answer_field(5, {varint, Value}, Answer) ->
     Answer#{field_compression := Value =/= 0};
+answer_field(Number, _, _) when ?IS_KNOWN(Number, 5) ->
+    error;
 answer_field(_, _, Answer) ->
     Answer.
 
@@ -423,6 +439,8 @@ dictionary_info_field(1, {varint, Value}, Info) ->
     Info#{id := trevrpc_pb:to_uint32(Value)};
 dictionary_info_field(2, {bytes, Value}, Info) ->
     Info#{fingerprint := Value};
+dictionary_info_field(Number, _, _) when ?IS_KNOWN(Number, 2) ->
+    error;
 dictionary_info_field(_, _, Info) ->
     Info.
 
@@ -489,6 +507,8 @@ status_field(5, {bytes, Bin}, #{details := Details} = Status) ->
         {ok, Detail} -> Status#{details := [Detail | Details]};
         error -> error
     end;
+status_field(Number, _, _) when ?IS_KNOWN(Number, 5) ->
+    error;
 status_field(_, _, Status) ->
     Status.
 
@@ -502,6 +522,8 @@ detail_field(1, {bytes, Type}, Detail) ->
     string_value(Type, fun(Value) -> Detail#{type := Value} end);
 detail_field(2, {bytes, Value}, Detail) ->
     Detail#{value := Value};
+detail_field(Number, _, _) when ?IS_KNOWN(Number, 2) ->
+    error;
 detail_field(_, _, Detail) ->
     Detail.
 
@@ -524,6 +546,8 @@ map_entry_field(1, {bytes, Key}, {_, Value}) ->
     string_value(Key, fun(Valid) -> {Valid, Value} end);
 map_entry_field(2, {bytes, Value}, {Key, _}) ->
     {Key, Value};
+map_entry_field(Number, _, _) when ?IS_KNOWN(Number, 2) ->
+    error;
 map_entry_field(_, _, Entry) ->
     Entry.
 

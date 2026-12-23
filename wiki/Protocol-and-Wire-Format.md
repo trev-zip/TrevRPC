@@ -85,6 +85,14 @@ The grease types `0x1f*N+0x21` (`0x21`, `0x40`, `0x5f`, …) are never assigned,
 
 A known frame type in a position the grammar below does not allow is a protocol error: `InvalidArgument` when it arrives on a request stream, `Internal` when it arrives on a response stream.
 
+### Control Messages
+
+The payloads of REQUEST, HEADERS, ANSWER, STATUS and PRIORITY_UPDATE are protobuf messages of the protocol itself, its control messages. A receiver skips the fields of a control message that it does not know, whatever their wire type, so later versions can add fields. That includes groups, with all they hold; a receiver may refuse groups that nest more than 64 deep.
+
+A known field whose wire type is not one its declared type uses is not an unknown field: it makes the whole payload malformed, in the control message and in the messages nested in it. Some protobuf libraries skip such a field, which would read a STATUS whose `code` was sent as a `fixed32` as `OK`. `accept_dictionaries` is a repeated scalar field, so it may arrive packed or not.
+
+A control message that does not decode, for this or any other reason, is a protocol error: `InvalidArgument` on a request stream, `Internal` on a response stream.
+
 ## Wire Version
 
 The current wire version is `1`. Frames carry no version: each transport fixes it for the whole connection or request while negotiating, so a mismatch fails before any RPC runs.
@@ -233,7 +241,7 @@ A unary call is therefore `REQUEST MESSAGE FIN` from the client and `[ANSWER] [H
 - Every response stream ends with exactly one STATUS. `OK` means success; a non-OK status becomes the call's error. EOF before STATUS is an `Internal` protocol error, as is a known frame after STATUS. A client may report the call's outcome as soon as STATUS arrives; if a known frame then follows, it aborts the stream instead of changing the reported outcome.
 - Unary and client-streaming responses are `[ANSWER] [HEADERS] MESSAGE STATUS(OK)` on success or `[ANSWER] [HEADERS] STATUS(non-OK)` on failure.
 - Failures before dispatch (a malformed REQUEST, an unknown method, overload) are a lone STATUS for every kind.
-- An ANSWER, HEADERS or STATUS payload that does not decode, or whose [metadata](#metadata) breaks the limits or key rules, is an `Internal` protocol error, as every other protocol error on a response stream is: the client reports the call as `Internal`, whatever code a STATUS it could not accept carried.
+- An ANSWER, HEADERS or STATUS payload that [does not decode](#control-messages), or whose [metadata](#metadata) breaks the limits or key rules, is an `Internal` protocol error, as every other protocol error on a response stream is: the client reports the call as `Internal`, whatever code a STATUS it could not accept carried.
 
 ### Termination
 
@@ -764,11 +772,15 @@ Shared golden vectors live in `testdata/wire-golden-vectors.txt`. The tests of e
 The fixture format is intentionally simple (values are hex; an empty value is zero bytes):
 
 ```text
-name.payload = frame payload
-name.frame   = complete frame as a conforming sender writes it
-name.stream  = byte stream a conforming receiver must accept
-name.frames  = known frames read from name.stream, as type:payload, comma separated
+name.payload   = frame payload
+name.frame     = complete frame as a conforming sender writes it
+name.stream    = byte stream a conforming receiver must accept
+name.frames    = known frames read from name.stream, as type:payload, comma separated
+name.received  = another payload a conforming receiver decodes as name.payload
+name.malformed = payload of a control message a conforming receiver refuses
 ```
+
+The names of received and malformed payloads start with the frame type they are for, and every runtime checks those of the frames it receives. Received payloads hold unknown fields of every wire type. Malformed ones hold known fields with another wire type, strings that are not UTF-8, truncated fields and broken groups (see [Control Messages](#control-messages)).
 
 Compression entries (`zstd-golden-vectors.txt`), which every runtime's tests check, hold a dictionary and its fingerprint, the negotiation fields of REQUEST and ANSWER, ZSTD_MESSAGE payloads with the messages they decode to, sequences of ZSTD_STREAM_MESSAGE payloads with theirs, and payloads a conforming receiver must reject. They lock decoding only: encoders may produce different, equally valid frames, so senders are not checked against fixed compressed bytes.
 

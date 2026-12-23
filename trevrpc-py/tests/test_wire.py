@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from typing import ClassVar
 
 from trevrpc._frames import FrameReader, FrameType, encode_frame, encode_priority_update_frame
 from trevrpc._message_stream import (
@@ -248,6 +250,37 @@ class GoldenDecodingTest(unittest.TestCase):
         details = RpcStatus.decode(GOLDEN["status.details.payload"])
         self.assertEqual((details.code, details.message), (3, "bad"))
         self.assertEqual(details.details, (StatusDetail("x.Y", bytes.fromhex("0801")),))
+
+    # The client decodes no REQUEST.
+    DECODERS: ClassVar[dict[str, Callable[[bytes], object]]] = {
+        "headers": RpcHeaders.decode,
+        "answer": RpcAnswer.decode,
+        "status": RpcStatus.decode,
+        "priority_update": RpcPriority.decode,
+    }
+
+    def control_vectors(self, kind: str) -> list[tuple[str, Callable[[bytes], object]]]:
+        """The names of the `kind` entries of the control messages the client decodes, with their
+        decoders."""
+        found = [
+            (name.removesuffix(f".{kind}"), self.DECODERS[frame])
+            for name in GOLDEN
+            if name.endswith(f".{kind}") and (frame := name.partition(".")[0]) in self.DECODERS
+        ]
+        self.assertEqual({name.partition(".")[0] for name, _ in found}, set(self.DECODERS))
+        return found
+
+    def test_malformed_payloads(self) -> None:
+        for name, decode in self.control_vectors("malformed"):
+            with self.subTest(name), self.assertRaises(WireError):
+                decode(GOLDEN[f"{name}.malformed"])
+
+    def test_received_payloads_decode_as_the_sent_ones(self) -> None:
+        for name, decode in self.control_vectors("received"):
+            with self.subTest(name):
+                self.assertEqual(
+                    decode(GOLDEN[f"{name}.received"]), decode(GOLDEN[f"{name}.payload"])
+                )
 
     def test_streams_yield_their_known_frames_at_every_split(self) -> None:
         names = sorted(n.removesuffix(".stream") for n in GOLDEN if _is_frame_stream(n))
@@ -576,30 +609,6 @@ class ControlMessageTest(unittest.TestCase):
             RpcStatus.decode(bytes.fromhex("1205"))
         with self.assertRaises(WireError):
             list(read_fields(bytes.fromhex("08")))
-
-    def test_rejects_known_fields_of_another_wire_type(self) -> None:
-        # code as fixed32, fixed64 and bytes, message as a varint and fixed32,
-        # refused_stream_compression as fixed64, a detail's type as fixed32.
-        for data in (
-            "0d05000000",
-            "090500000000000000",
-            "0a0105",
-            "1005",
-            "1505000000",
-            "210100000000000000",
-            "2a050d05000000",
-        ):
-            with self.subTest(data), self.assertRaises(WireError):
-                RpcStatus.decode(bytes.fromhex(data))
-        for data in ("1501000000", "1d01000000", "0a050d01000000"):
-            with self.subTest(data), self.assertRaises(WireError):
-                RpcAnswer.decode(bytes.fromhex(data))
-        with self.assertRaises(WireError):
-            RpcPriority.decode(bytes.fromhex("0d01000000"))
-
-    def test_rejects_invalid_utf8_strings(self) -> None:
-        with self.assertRaises(WireError):
-            RpcStatus.decode(bytes.fromhex("1201ff"))
 
     def test_last_map_entry_wins(self) -> None:
         data = bytes.fromhex("0a080a03782d611201310a080a03782d61120132")

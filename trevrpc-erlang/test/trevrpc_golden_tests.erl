@@ -162,6 +162,35 @@ logical_complete_test() ->
     ],
     ?assertEqual(lists:sort(Control), lists:sort(maps:keys(logical()))).
 
+%% Other payloads that decode as the one a sender writes.
+received_payloads_test_() ->
+    Received = with_suffix(all_vectors(), <<"received">>),
+    [
+        {Name, ?_assertEqual({ok, full(Kind, Value)}, decode(Kind, hex(maps:get(Name, Received))))}
+     || Name := {Kind, Value} <- logical(), is_map_key(Name, Received)
+    ].
+
+malformed_payloads_test_() ->
+    [
+        {Name, ?_assertEqual(error, decode(frame_kind(Name), hex(Payload)))}
+     || Name := Payload <- with_suffix(all_vectors(), <<"malformed">>)
+    ].
+
+%% Every control message has received and malformed payloads.
+received_and_malformed_complete_test() ->
+    Vectors = all_vectors(),
+    Kinds = [answer, headers, priority_update, request, status],
+    Received = with_suffix(Vectors, <<"received">>),
+    ?assertEqual(
+        Kinds, lists:usort([Kind || Name := {Kind, _} <- logical(), is_map_key(Name, Received)])
+    ),
+    Malformed = maps:keys(with_suffix(Vectors, <<"malformed">>)),
+    ?assertEqual(Kinds, lists:usort([frame_kind(Name) || Name <- Malformed])).
+
+frame_kind(Name) ->
+    {known, Kind} = frame_type(hd(string:split(Name, <<".">>))),
+    Kind.
+
 encode(request, Value) -> trevrpc_wire:encode_request(Value);
 encode(headers, Value) -> trevrpc_wire:encode_headers(Value);
 encode(answer, Value) -> trevrpc_wire:encode_answer(Value);

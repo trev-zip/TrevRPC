@@ -451,6 +451,9 @@ private class Writer {
     }
 }
 
+/** How deep the groups of an unknown field may nest, as deep as protobuf's own decoders let messages nest. */
+private const val MAX_GROUP_DEPTH = 100
+
 private class Reader(
     private val bytes: ByteArray,
 ) {
@@ -641,13 +644,34 @@ private class Reader(
         target[key] = value
     }
 
-    fun skip(tag: Tag) {
+    /** Skips the value of the unknown field of [tag], a group whole. [depth] is how many groups it is in. */
+    fun skip(
+        tag: Tag,
+        depth: Int = 0,
+    ) {
         when (tag.wireType) {
             0 -> varint()
             1 -> advance(8)
             2 -> advance(length())
+            3 -> skipGroup(tag.field, depth + 1)
             5 -> advance(4)
             else -> malformed("unsupported protobuf wire type ${tag.wireType}")
+        }
+    }
+
+    /** Skips the fields of the group [field], up to its end tag. */
+    private fun skipGroup(
+        field: Int,
+        depth: Int,
+    ) {
+        if (depth > MAX_GROUP_DEPTH) malformed("protobuf groups nested more than $MAX_GROUP_DEPTH deep")
+        while (true) {
+            val tag = tag()
+            if (tag.wireType == 4) {
+                if (tag.field != field) malformed("protobuf group $field ended as ${tag.field}")
+                return
+            }
+            skip(tag, depth)
         }
     }
 

@@ -24,6 +24,7 @@ class WireCodecTest {
             assertArrayEquals(vectors.getValue("$name.payload"), payload, "$name payload")
             assertEquals(value, decode(payload), "$name decoded value")
             assertArrayEquals(payload, encode(decode(payload)), "$name re-encoded")
+            vectors["$name.received"]?.let { assertEquals(value, decode(it), "$name received") }
 
             val frame = encodeFrame(type, payload)
             assertArrayEquals(vectors.getValue("$name.frame"), frame, "$name frame")
@@ -111,6 +112,13 @@ class WireCodecTest {
         assertEquals(payloadNames.toSet() - "grease.two_byte_type", entries.keys)
         assertEquals(payloadNames.toSet(), frameNames.toSet())
         entries.forEach { (name, entry) -> entry.assertMatches(name, vectors) }
+        assertEquals(
+            setOf("request", "headers", "answer", "status", "priority_update"),
+            entries.keys
+                .filter { "$it.received" in vectors }
+                .map { it.substringBefore('.') }
+                .toSet(),
+        )
 
         // Grease frames are well formed on the wire but never surface from a decoder.
         val grease = vectors.getValue("grease.two_byte_type.payload")
@@ -263,6 +271,25 @@ class WireCodecTest {
     }
 
     @Test
+    fun `shared malformed payloads are refused with the code of their stream's direction`() {
+        val decoders: Map<String, Pair<Code, (ByteArray) -> Any?>> =
+            mapOf(
+                "request" to (Code.INVALID_ARGUMENT to WireCodec::decodeRequest),
+                "priority_update" to (Code.INVALID_ARGUMENT to WireCodec::decodePriority),
+                "headers" to (Code.INTERNAL to { WireCodec.decodeResponseFrame(Frame(FrameType.HEADERS, it)) }),
+                "answer" to (Code.INTERNAL to { WireCodec.decodeResponseFrame(Frame(FrameType.ANSWER, it)) }),
+                "status" to (Code.INTERNAL to { WireCodec.decodeResponseFrame(Frame(FrameType.STATUS, it)) }),
+            )
+        val malformed = goldenVectors().filterKeys { it.endsWith(".malformed") }
+        assertEquals(decoders.keys, malformed.keys.map { it.substringBefore('.') }.toSet())
+        malformed.forEach { (name, payload) ->
+            val (code, decode) = decoders.getValue(name.substringBefore('.'))
+            val error = assertThrows(TrevRpcException::class.java, { decode(payload) }, name)
+            assertEquals(code, error.status.code, name)
+        }
+    }
+
+    @Test
     fun `metadata validation remains distinguishable from malformed metadata utf8`() {
         val invalidMetadata =
             assertThrows(TrevRpcException::class.java) {
@@ -315,6 +342,16 @@ class WireCodecTest {
 
         val negativeKind = RpcRequest("/svc/method", kindValue = -1)
         assertEquals(-1, WireCodec.decodeRequest(WireCodec.encode(negativeKind)).kindValue)
+    }
+
+    @Test
+    fun `unknown groups are skipped up to 100 deep`() {
+        fun nested(depth: Int) = ByteArray(depth) { 0x7b } + ByteArray(depth) { 0x7c }
+        assertEquals(RpcStatus(), WireCodec.decodeStatus(nested(100)))
+        for (depth in listOf(101, 1 shl 20)) {
+            val error = assertThrows(TrevRpcException::class.java) { WireCodec.decodeStatus(nested(depth)) }
+            assertEquals(Code.INTERNAL, error.status.code)
+        }
     }
 
     @Test

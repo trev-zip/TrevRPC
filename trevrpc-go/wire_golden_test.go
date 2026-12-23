@@ -297,6 +297,81 @@ func TestWireGoldenVectors(t *testing.T) {
 	})
 }
 
+// controlPayloadDecoders decode the payloads of the control frames, by the name
+// their vectors start with, as the runtime does when it reads one.
+var controlPayloadDecoders = map[string]func([]byte) (any, error){
+	"request": func(payload []byte) (any, error) {
+		var request wireRequest
+		err := decodeRequest(payload, &request)
+		return &request, err
+	},
+	"headers": func(payload []byte) (any, error) { return decodeHeaders(payload) },
+	"answer":  func(payload []byte) (any, error) { return decodeAnswer(payload) },
+	"status":  func(payload []byte) (any, error) { return decodeStatus(payload) },
+	"priority_update": func(payload []byte) (any, error) {
+		var priority callPriority
+		frame := append(appendFrameHeader(nil, frameTypePriorityUpdate, len(payload)), payload...)
+		reader := newFrameReader(bytes.NewReader(frame), DefaultMaxFrameSize, -1)
+		reader.priorityUpdate = func(p callPriority) { priority = p }
+		if _, err := reader.next(); !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		return priority, nil
+	},
+}
+
+// forEachControlVector runs check on every vector of the control frames whose
+// name ends in .kind, and fails if a frame has none.
+func forEachControlVector(t *testing.T, vectors map[string][]byte, kind string, check func(t *testing.T, name string, payload []byte, decode func([]byte) (any, error))) {
+	t.Helper()
+	checked := map[string]bool{}
+	for key, payload := range vectors {
+		name, ok := strings.CutSuffix(key, "."+kind)
+		if !ok {
+			continue
+		}
+		frame, _, _ := strings.Cut(name, ".")
+		decode, ok := controlPayloadDecoders[frame]
+		if !ok {
+			t.Fatalf("no decoder for the payload of %q", key)
+		}
+		checked[frame] = true
+		t.Run(name, func(t *testing.T) { check(t, name, payload, decode) })
+	}
+	for frame := range controlPayloadDecoders {
+		if !checked[frame] {
+			t.Errorf("no .%s vectors of %s were found", kind, frame)
+		}
+	}
+}
+
+// TestWireGoldenReceivedPayloads checks that the .received payloads of the
+// control frames, which hold unknown fields, decode as their .payload does.
+func TestWireGoldenReceivedPayloads(t *testing.T) {
+	vectors := loadWireGoldenVectors(t)
+	forEachControlVector(t, vectors, "received", func(t *testing.T, name string, payload []byte, decode func([]byte) (any, error)) {
+		want, err := decode(vectors[name+".payload"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := decode(payload)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("decode %x = %+v, %v, want %+v", payload, got, err, want)
+		}
+	})
+}
+
+// TestWireGoldenMalformedPayloads checks that the .malformed payloads of the
+// control frames are refused as a frameDecodeError, which the stream's
+// direction maps to a status.
+func TestWireGoldenMalformedPayloads(t *testing.T) {
+	forEachControlVector(t, loadWireGoldenVectors(t), "malformed", func(t *testing.T, _ string, payload []byte, decode func([]byte) (any, error)) {
+		if _, err := decode(payload); !errors.As(err, new(*frameDecodeError)) {
+			t.Fatalf("decode %x = %v, want a frameDecodeError", payload, err)
+		}
+	})
+}
+
 // TestWireGoldenDatagrams checks every datagram.* vector: the flow ID is a hex
 // integer and the messages are comma separated hex. An entry with a .datagram
 // is sent from its messages by the real sender, byte for byte, and received;

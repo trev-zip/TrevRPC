@@ -18,25 +18,15 @@ struct BadFrame: CustomTestStringConvertible {
     }
 }
 
-let undecodableFrames = [
-    BadFrame(.status, hex("08"), "truncated"),
-    BadFrame(.status, hex("0a00"), "code as bytes"),
-    BadFrame(.status, hex("0d05000000"), "code as fixed32"),
-    BadFrame(.status, hex("090500000000000000"), "code as fixed64"),
-    BadFrame(.status, hex("0805") + hex("1001"), "message as a varint"),
-    BadFrame(.status, hex("0805") + hex("1201ff"), "message not UTF-8"),
-    BadFrame(.status, hex("0805") + hex("1a030a01ff"), "metadata key not UTF-8"),
-    BadFrame(.status, hex("0805") + hex("2501000000"), "refused_stream_compression as fixed32"),
-    BadFrame(.status, hex("0805") + hex("2a020801"), "detail type as a varint"),
-    BadFrame(.headers, hex("0a05"), "truncated"),
-    BadFrame(.headers, hex("0801"), "metadata as a varint"),
-    BadFrame(.headers, hex("0a030a01ff"), "metadata key not UTF-8"),
-    BadFrame(.answer, hex("0a05"), "truncated"),
-    BadFrame(.answer, hex("0a050d01000000"), "dictionary ID as fixed32"),
-    BadFrame(.answer, hex("1200"), "stream_compression as bytes"),
-    BadFrame(.answer, hex("1501000000"), "stream_compression as fixed32"),
-    BadFrame(.answer, hex("1d01000000"), "connection_metadata as fixed32"),
-]
+/// The `.malformed` golden vectors of the frames a server sends.
+let undecodableFrames: [BadFrame] = {
+    let types: [String: FrameType] = ["headers": .headers, "answer": .answer, "status": .status]
+    return golden.keys.sorted().compactMap { name in
+        let parts = name.split(separator: ".").map(String.init)
+        guard parts.last == "malformed", let type = types[parts[0]] else { return nil }
+        return BadFrame(type, golden[name]!, parts[1])
+    }
+}()
 
 let badMetadataFrames: [BadFrame] = {
     let metadata: [(String, Metadata)] = [
@@ -57,6 +47,12 @@ let badMetadataFrames: [BadFrame] = {
 
 @Suite(.timeLimit(.minutes(1)))
 struct MalformedResponseTests {
+    @Test func everyFrameHasMalformedVectors() {
+        for type in [FrameType.headers, .answer, .status] {
+            #expect(undecodableFrames.contains { $0.type == type }, "\(type)")
+        }
+    }
+
     @Test(arguments: undecodableFrames + badMetadataFrames)
     func aFrameThatBreaksTheProtocolIsInternal(frame: BadFrame) async throws {
         let (channel, connection) = try makeChannel()

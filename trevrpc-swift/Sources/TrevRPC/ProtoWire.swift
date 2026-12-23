@@ -1,7 +1,7 @@
 // The protobuf wire format, coded by hand for the protocol's control messages, so the runtime needs
 // no generated code for them. Senders write fields in field-number order, leave out default values
 // and sort map entries by key, so the bytes match the golden vectors. Receivers skip unknown fields
-// of every wire type.
+// of every wire type, and refuse a known field with a wire type its declared type does not use.
 
 /// A control message that does not decode.
 struct WireError: Error, CustomStringConvertible {
@@ -129,13 +129,15 @@ struct ProtoField {
         case fixed64(UInt64)
         case fixed32(UInt32)
         case bytes(ArraySlice<UInt8>)
+        /// A group, which no field of the control messages is, so what it holds is skipped.
+        case group
     }
 
     var number: UInt32
     var value: Value
 }
 
-/// Reads a message's fields in order. Groups are skipped.
+/// Reads a message's fields in order.
 struct ProtoReader {
     private let data: [UInt8]
     private var offset: Int
@@ -150,44 +152,42 @@ struct ProtoReader {
     }
 
     mutating func next() throws(WireError) -> ProtoField? {
-        // A loop, since a message may hold any number of groups to skip.
-        while offset < data.count {
-            let key = try uvarint()
-            let number = key >> 3
-            let wireType = key & 7
-            guard number != 0 else { throw WireError("field number 0") }
-            guard number <= UInt64(UInt32.max >> 3) else { throw WireError("field number out of range") }
-            let fieldNumber = UInt32(number)
-            switch wireType {
-            case 0:
-                return ProtoField(number: fieldNumber, value: .varint(try uvarint()))
-            case 1:
-                guard data.count - offset >= 8 else { throw WireError("truncated fixed64") }
-                var value: UInt64 = 0
-                for i in (0..<8).reversed() { value = value << 8 | UInt64(data[offset + i]) }
-                offset += 8
-                return ProtoField(number: fieldNumber, value: .fixed64(value))
-            case 2:
-                let length = try uvarint()
-                guard length <= UInt64(data.count - offset) else {
-                    throw WireError("truncated length-delimited field")
-                }
-                let end = offset + Int(length)
-                defer { offset = end }
-                return ProtoField(number: fieldNumber, value: .bytes(data[offset..<end]))
-            case 5:
-                guard data.count - offset >= 4 else { throw WireError("truncated fixed32") }
-                var value: UInt32 = 0
-                for i in (0..<4).reversed() { value = value << 8 | UInt32(data[offset + i]) }
-                offset += 4
-                return ProtoField(number: fieldNumber, value: .fixed32(value))
-            case 3:
-                try skipGroup(fieldNumber)
-            default:
-                throw WireError("invalid wire type \(wireType)")
+        guard offset < data.count else { return nil }
+        let key = try uvarint()
+        let number = key >> 3
+        let wireType = key & 7
+        guard number != 0 else { throw WireError("field number 0") }
+        guard number <= UInt64(UInt32.max >> 3) else { throw WireError("field number out of range") }
+        let fieldNumber = UInt32(number)
+        switch wireType {
+        case 0:
+            return ProtoField(number: fieldNumber, value: .varint(try uvarint()))
+        case 1:
+            guard data.count - offset >= 8 else { throw WireError("truncated fixed64") }
+            var value: UInt64 = 0
+            for i in (0..<8).reversed() { value = value << 8 | UInt64(data[offset + i]) }
+            offset += 8
+            return ProtoField(number: fieldNumber, value: .fixed64(value))
+        case 2:
+            let length = try uvarint()
+            guard length <= UInt64(data.count - offset) else {
+                throw WireError("truncated length-delimited field")
             }
+            let end = offset + Int(length)
+            defer { offset = end }
+            return ProtoField(number: fieldNumber, value: .bytes(data[offset..<end]))
+        case 5:
+            guard data.count - offset >= 4 else { throw WireError("truncated fixed32") }
+            var value: UInt32 = 0
+            for i in (0..<4).reversed() { value = value << 8 | UInt32(data[offset + i]) }
+            offset += 4
+            return ProtoField(number: fieldNumber, value: .fixed32(value))
+        case 3:
+            try skipGroup(fieldNumber)
+            return ProtoField(number: fieldNumber, value: .group)
+        default:
+            throw WireError("invalid wire type \(wireType)")
         }
-        return nil
     }
 
     private mutating func uvarint() throws(WireError) -> UInt64 {
@@ -210,6 +210,7 @@ struct ProtoReader {
         while let open = depth.last {
             let key = try uvarint()
             let fieldNumber = key >> 3
+            guard fieldNumber != 0 else { throw WireError("field number 0") }
             switch key & 7 {
             case 0: _ = try uvarint()
             case 1: offset += 8
