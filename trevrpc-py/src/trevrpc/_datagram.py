@@ -71,32 +71,14 @@ class DatagramReceiver(Protocol):
 class DatagramRoom:
     """What a call holds of datagram messages, from their arrival until its caller takes them,
     within `HELD_MESSAGES` and `HELD_BYTES`. A message of any size the call accepts has room while
-    it holds no other."""
+    it holds no other. `DatagramFlow.on_datagram` counts messages in and the call's `recv()` counts
+    them out, both on the counters themselves: a method call per message would cost throughput."""
 
     __slots__ = ("bytes", "messages")
 
     def __init__(self) -> None:
         self.messages = 0
         self.bytes = 0
-
-    def limit(self, max_size: int) -> int:
-        """The size of the largest message there is room for, at most `max_size`; negative when
-        there is room for none."""
-        if not self.messages:
-            return max_size
-        if self.messages >= HELD_MESSAGES:
-            return -1
-        return min(max_size, HELD_BYTES - self.bytes)
-
-    def take(self, size: int) -> None:
-        """Counts a message of `size` bytes as held."""
-        self.messages += 1
-        self.bytes += size
-
-    def release(self, size: int) -> None:
-        """Gives back what `take` counted."""
-        self.messages -= 1
-        self.bytes -= size
 
 
 _CONTEXT_MESSAGES = (
@@ -172,7 +154,7 @@ class DatagramFlow:
         send: bool,
         receive: bool,
         max_size: int,
-        size: Callable[[int, bytes], int],
+        size: Callable[[bytes], int],
         decode: Callable[[int, bytes], bytes],
         deliver: Callable[[list[bytes], list[Arrival] | None], None],
         timed: bool = False,
@@ -188,10 +170,10 @@ class DatagramFlow:
         self._max_size = max_size
         """The largest message the call accepts."""
         self._size = size
-        """The size of a message frame's payload once decompressed, which it declares; raises for
-        one to drop."""
+        """The size of a ZSTD_MESSAGE's payload once decompressed, which it declares; raises for one
+        to drop."""
         self._decode = decode
-        """A message frame's payload, decompressed; raises for one to drop."""
+        """A compressed message frame's payload, decompressed; raises for one to drop."""
         self._deliver = deliver
         """Takes the decompressed messages of a datagram, or those held, and their arrivals when the
         flow is `timed`. They hold their `room` until the taker releases it."""
@@ -247,26 +229,30 @@ class DatagramFlow:
         # Messages of a datagram arrive at once.
         at = self._connection.arrival_time() if self._timed else None
         room = self.room
+        held, held_bytes = room.messages, room.bytes
         messages: list[bytes] = []
         arrivals: list[Arrival] = []
         try:
             for frame_type, data, wire_size in frames:
-                limit = room.limit(self._max_size)
-                # The decoder checks a compressed message against the call's own limit.
-                if limit < self._max_size and self._size(frame_type, data) > limit:
+                compressed = frame_type != FrameType.MESSAGE
+                if held:
+                    size = self._size(data) if compressed else len(data)
+                    if held >= HELD_MESSAGES or held_bytes + size > HELD_BYTES:
+                        continue
+                message = self._decode(frame_type, data) if compressed else data
+                size = len(message)
+                if size > self._max_size:
                     continue
-                message = self._decode(frame_type, data)
-                if len(message) > self._max_size:
-                    continue
-                room.take(len(message))
+                held += 1
+                held_bytes += size
                 messages.append(message)
                 if at is not None:
                     arrivals.append(datagram_arrival(at, wire_size))
         except Exception:
-            # A message that cannot be decompressed drops its datagram whole.
-            for message in messages:
-                room.release(len(message))
+            # A message that cannot be decompressed drops its datagram whole, which then holds no
+            # room.
             return
+        room.messages, room.bytes = held, held_bytes
         if not self._open:
             self._held += messages
             self._held_arrivals += arrivals

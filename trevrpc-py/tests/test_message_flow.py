@@ -840,7 +840,7 @@ class UniStreamRoutingTest(unittest.IsolatedAsyncioTestCase):
             send=False,
             receive=True,
             max_size=1000,
-            size=lambda frame_type, payload: len(payload),
+            size=len,
             decode=lambda frame_type, payload: payload,
             deliver=lambda payloads, arrivals: None,
         )

@@ -599,12 +599,10 @@ class CallCompression:
         if answer.field_compression and self._field_sender is not None:
             self._fields_enabled = True
 
-    def size(self, frame_type: int, payload: bytes, max_size: int) -> int:
-        """The size of the message a MESSAGE or ZSTD_MESSAGE frame carries, decompressed, which it
-        declares, so that a receiver without room for it need not decompress it. Raises
-        `CompressionError` for a ZSTD_MESSAGE that `decode` refuses by its header."""
-        if frame_type == FrameType.MESSAGE:
-            return len(payload)
+    def size(self, payload: bytes, max_size: int) -> int:
+        """The size of the message a ZSTD_MESSAGE carries, decompressed, which it declares, so that
+        a receiver without room for it need not decompress it. Raises `CompressionError` for one
+        that `decode` refuses by its header."""
         return message_size(payload, self._lookup, max_size)
 
     def decode(self, frame_type: int, payload: bytes, max_size: int) -> bytes:

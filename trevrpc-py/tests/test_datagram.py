@@ -52,6 +52,11 @@ def zstd_frame(value: str) -> bytes:
     return encode_frame(FrameType.ZSTD_MESSAGE, payload)
 
 
+def message_frame(value: str) -> bytes:
+    """An uncompressed MESSAGE of a response."""
+    return encode_frame(FrameType.MESSAGE, StringValue(value=value).to_binary())
+
+
 class DatagramTest(unittest.IsolatedAsyncioTestCase):
     server: TestServer
     channel: trevrpc.Channel
@@ -185,7 +190,7 @@ class ReceiveTest(DatagramTest):
             send=False,
             receive=True,
             max_size=1000,
-            size=lambda frame_type, payload: len(payload),
+            size=len,
             decode=lambda frame_type, payload: payload,
             deliver=lambda messages, arrivals: delivered.append(messages),
         )
@@ -285,6 +290,40 @@ class RoomTest(DatagramTest):
         responses = await self.receive(*[zstd_frame(str(i) * 300) for i in range(5)])
         self.assertEqual(responses, [str(i) * 300 for i in range(3)])
         self.assertEqual(len(self.decompressed), 3)
+
+    async def test_uncompressed_messages_are_held_to_the_same_limits(self) -> None:
+        with mock.patch("trevrpc._datagram.HELD_MESSAGES", 3):
+            responses = await self.receive(*[message_frame(str(i)) for i in range(5)])
+        self.assertEqual(responses, ["0", "1", "2"])
+        # The first may be of any size, and later ones fit exactly or not at all.
+        small, large = "s" * 100, "x" * 600
+        size = len(StringValue(value=small).to_binary())
+        with mock.patch("trevrpc._datagram.HELD_BYTES", 3 * size):
+            first = await self.receive(message_frame(large) + message_frame(small))
+            later = await self.receive(
+                message_frame(small) + message_frame(large),
+                *[message_frame(small)] * 3,
+            )
+        self.assertEqual(first, [large])
+        self.assertEqual(later, [small] * 3)
+
+    async def test_an_uncompressed_message_above_the_calls_limit_is_dropped_alone(self) -> None:
+        delivered: list[list[bytes]] = []
+        flow = DatagramFlow(
+            mock.Mock(),
+            send=False,
+            receive=True,
+            max_size=10,
+            size=len,
+            decode=lambda frame_type, payload: payload,
+            deliver=lambda messages, arrivals: delivered.append(messages),
+        )
+        flow.open()
+        fits, above = b"f" * 10, b"a" * 11
+        frames = [encode_frame(FrameType.MESSAGE, m) for m in (above, fits, above, fits)]
+        flow.on_datagram(b"".join(frames))
+        self.assertEqual(delivered, [[fits, fits]])
+        self.assertEqual((flow.room.messages, flow.room.bytes), (2, 20))
 
     async def test_an_invalid_message_drops_its_datagram_and_holds_no_room(self) -> None:
         large = "x" * (1024 * 1024)

@@ -679,10 +679,10 @@ class _StreamingCall[Req: Message, Resp: Message]:
         self._flow = flow
         return flow
 
-    def _message_size(self, frame_type: int, payload: bytes) -> int:
+    def _message_size(self, payload: bytes) -> int:
         compression = self._compression
         assert compression is not None
-        return compression.size(frame_type, payload, self._max_frame_size)
+        return compression.size(payload, self._max_frame_size)
 
     def _decode_message(self, frame_type: int, payload: bytes) -> bytes:
         compression = self._compression
@@ -1055,7 +1055,9 @@ class _StreamingCall[Req: Message, Resp: Message]:
                 size = received[1]
                 self._queued_bytes -= size
                 if received[2] and self._flow is not None:
-                    self._flow.room.release(size)
+                    room = self._flow.room
+                    room.messages -= 1
+                    room.bytes -= size
                 self._take_room()
                 return received
             end = self._end
