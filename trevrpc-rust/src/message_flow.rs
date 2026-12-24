@@ -10,9 +10,10 @@
 //!   [`MAX_OPEN_STREAMS`] of them open (not yet fully delivered) at a time, and it keeps what
 //!   [`StreamSender::seal`] needs to write the direction's `STREAM_COUNT`. A writer task writes
 //!   the messages it queues while the streams not yet acknowledged fit a budget of about two
-//!   congestion windows. [`Supersede`] drops the messages that wait and resets the stream being
-//!   written, and none that was finished; given [`SupersedeFilter`]s, only the messages whose
-//!   [`MessageOptions`] they select.
+//!   congestion windows, or the connection has sent all it was given, as far as its congestion
+//!   controller knows (see [`Progress`]). [`Supersede`] drops the messages that wait and resets
+//!   the stream being written, and none that was finished; given [`SupersedeFilter`]s, only the
+//!   messages whose [`MessageOptions`] they select.
 //! - [`read_stream`] reads one incoming stream: its prefix, then, if the call takes it, its
 //!   message, which goes to the call's [`Inbox`]. [`crate::datagram::Demux`] runs it for every
 //!   stream of its connection, each on a task of its own, so a slow stream holds up no other.
@@ -29,6 +30,7 @@ use futures_util::task::AtomicWaker;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::compression::{Accept, CallDict, inflate};
+use crate::congestion::{self, Progress};
 use crate::datagram::{Arrivals, MessageCount, Packable};
 use crate::framing::{self, MAX_FRAME_HEADER_LEN, frame_type};
 use crate::limits::SharedTally;
@@ -497,6 +499,8 @@ pub(crate) async fn read_stream(
 /// one that QUIC sends as the first is acknowledged. quinn takes a write into its own buffer at
 /// once, however long it then waits behind the congestion window, and a stream that is finished
 /// cannot be abandoned any more. Held back, a message that went stale is still the call's to drop.
+/// A connection known to have sent everything it was given takes one message regardless; see
+/// [`Control::admits`].
 const BUDGET_WINDOWS: u64 = 2;
 
 /// A message waiting for the writer: its stream's bytes.
@@ -554,6 +558,8 @@ struct ControlState {
     /// The streams finished with FIN. Superseding never takes one back: a stream that was
     /// finished may already be read, and counted, by the receiver.
     finished: u64,
+    /// What the connection's congestion controller tells, if it is this crate's.
+    progress: Option<Arc<Progress>>,
     /// What the messages sent from now on take their streams' priorities from: the call's stream
     /// priority, which a message without an urgency of its own takes as it is.
     priority: Option<StreamPriority>,
@@ -588,6 +594,16 @@ impl std::fmt::Debug for ControlState {
             .field("sealed", &self.sealed)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether a message may go; see [`Control::admits`].
+enum Admitted {
+    /// It fits the budget.
+    Budget,
+    /// It took the room of a drained connection, which it gives back if it is dropped before it is
+    /// written.
+    Room(Arc<Progress>),
+    No,
 }
 
 /// How the writer got on with a message.
@@ -674,13 +690,52 @@ impl Control {
         }
     }
 
-    /// Whether a stream of `len` bytes fits the budget of a connection whose congestion window is
-    /// `cwnd`: it does when no stream is outstanding, so that a message larger than the budget
-    /// still goes, alone.
-    fn within_budget(&self, len: u64, cwnd: u64) -> bool {
-        let state = self.state.lock_unpoisoned();
-        state.outstanding == 0
-            || state.outstanding.saturating_add(len) <= cwnd.saturating_mul(BUDGET_WINDOWS)
+    /// Whether a stream of `len` bytes may go now: when no stream is outstanding, so that a message
+    /// larger than the budget still goes, alone, when it fits the budget of [`BUDGET_WINDOWS`], and
+    /// when the connection is drained: as of its last acknowledgements it had sent everything it
+    /// was given and has room for more, and no message stream was handed to it since. Quinn then
+    /// starts to send the message at once, unless the connection's other traffic came first since,
+    /// however long the last acknowledgements of the streams before it take: a stream counts whole
+    /// until its last byte is acknowledged, so after a loss shrank the window, one could otherwise
+    /// hold up the next message with next to nothing in flight.
+    fn admits(&self, len: u64, link: &StreamLink) -> Admitted {
+        let outstanding = self.state.lock_unpoisoned().outstanding;
+        if outstanding == 0 {
+            return Admitted::Budget;
+        }
+        let window = link.connection.stats().path.cwnd;
+        if outstanding.saturating_add(len) <= window.saturating_mul(BUDGET_WINDOWS) {
+            return Admitted::Budget;
+        }
+        let Some(progress) = self.progress(link, window) else {
+            return Admitted::No;
+        };
+        if progress.claim() {
+            Admitted::Room(progress)
+        } else {
+            Admitted::No
+        }
+    }
+
+    /// What the connection's controller tells, fetched again if it is not of the controller whose
+    /// congestion window is `window`.
+    fn progress(&self, link: &StreamLink, window: u64) -> Option<Arc<Progress>> {
+        let mut state = self.state.lock_unpoisoned();
+        if state.progress.as_ref()?.window() != window {
+            state.progress = congestion::progress(&link.connection);
+        }
+        state.progress.clone()
+    }
+
+    /// Lets another writer of the connection go in place of this one, whose message was dropped
+    /// before it was written, `admitted` or while it waited. An acknowledgement wakes one writer
+    /// alone, which may have been this one, whatever it was admitted for in the end.
+    fn give_up(&self, admitted: &Admitted) {
+        if let Admitted::Room(progress) = admitted {
+            progress.release();
+        } else if let Some(progress) = &self.state.lock_unpoisoned().progress {
+            progress.pass_on();
+        }
     }
 
     /// The writer's next message, or `None`, and the writer stops, when there is none or the
@@ -810,17 +865,18 @@ enum Room {
 /// Abandons the message streams of a call's direction that are not finished yet, all of them or
 /// those that [`SupersedeFilter`]s select by the [`MessageOptions`] the messages were sent with.
 ///
-/// A message is abandoned if no stream was finished for it when this is called. The writer of
-/// the direction holds a message back while the call's streams that are finished and not yet
-/// acknowledged add up to about two congestion windows, since quinn would take it into its buffer
-/// at once and the stream could not be abandoned any more however long it then waited there. A
-/// message that waits is dropped, and the stream of the one being written, which flow control may
-/// hold up, is reset with the cancelled code. A stream that was finished stays: it is delivered
-/// however long it takes, and it stays in the direction's `STREAM_COUNT`, since the receiver may
-/// have read and counted it already; taking it back could end the receiver's direction before the
-/// newest message. A message sent afterwards is not affected, and always arrives, and neither is
-/// a message that no filter selects, whether it waits, is being written or is finished. An
-/// abandoned message is not counted.
+/// A message is abandoned if no stream was finished for it when this is called. The writer of the
+/// direction holds a message back while the call's streams that are finished and not yet
+/// acknowledged add up to about two congestion windows, unless the connection had sent everything
+/// it was given as of its last acknowledgements, since quinn would take it into its buffer at once
+/// and the stream could not be abandoned any more however long it then waited there. A message that
+/// waits is dropped, and the stream of the one being written, which flow control may hold up, is
+/// reset with the cancelled code. A stream that was finished stays: it is delivered however long it
+/// takes, and it stays in the direction's `STREAM_COUNT`, since the receiver may have read and
+/// counted it already; taking it back could end the receiver's direction before the newest message.
+/// A message sent afterwards is not affected, and always arrives, and neither is a message that no
+/// filter selects, whether it waits, is being written or is finished. An abandoned message is not
+/// counted.
 ///
 /// A [`SupersedeFilter::before_group`] lasts, though: the direction keeps the highest group it was
 /// given, and drops every message of a lower group that it takes afterwards, with no stream and
@@ -959,11 +1015,6 @@ impl StreamLink {
         }
         Ok(writing)
     }
-
-    /// The connection's congestion window, in bytes.
-    fn congestion_window(&self) -> u64 {
-        self.connection.stats().path.cwnd
-    }
 }
 
 /// Sends the messages of one call's direction, each on a message stream of its own.
@@ -998,6 +1049,7 @@ impl StreamSender {
         prefix.extend_from_slice(&link.header);
         message_stream::put_prefix(&mut prefix, flow).ok()?;
         let control = supersede.map_or_else(Control::new, |supersede| Arc::clone(&supersede.0));
+        control.state.lock_unpoisoned().progress = congestion::progress(&link.connection);
         Some(Self {
             link,
             prefix: prefix.freeze(),
@@ -1187,25 +1239,53 @@ async fn write_queue(control: Arc<Control>, link: StreamLink) {
     }
 }
 
-/// Writes `message` on a stream of its own once the budget allows, unless it is dropped first.
-async fn write_message(control: &Arc<Control>, link: &StreamLink, mut message: Queued) -> Written {
-    // The budget, which a stream that the peer acknowledges makes room in.
+/// Waits until a message of `len` bytes may go, or returns `None` once it is to be dropped.
+async fn admitted(control: &Control, link: &StreamLink, len: u64) -> Option<Admitted> {
     loop {
         let changed = control.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
         if control.interrupted_now() {
-            return Written::Dropped;
+            return None;
         }
-        if control.within_budget(message.len, link.congestion_window()) {
-            break;
+        match control.admits(len, link) {
+            Admitted::No => {}
+            admitted => return Some(admitted),
         }
-        changed.await;
+        // Wait for a stream to be delivered, or for acknowledgements that leave room on a drained
+        // connection, which may have come before the wait for them began.
+        let progress = control.state.lock_unpoisoned().progress.clone();
+        let Some(progress) = progress else {
+            changed.await;
+            continue;
+        };
+        let room = progress.room();
+        tokio::pin!(room);
+        room.as_mut().enable();
+        match control.admits(len, link) {
+            Admitted::No => {}
+            admitted => return Some(admitted),
+        }
+        tokio::select! {
+            () = changed => {}
+            () = room => {}
+        }
     }
+}
+
+/// Writes `message` on a stream of its own once the budget allows, unless it is dropped first.
+async fn write_message(control: &Arc<Control>, link: &StreamLink, mut message: Queued) -> Written {
+    let Some(admitted) = admitted(control, link, message.len).await else {
+        control.give_up(&Admitted::No);
+        return Written::Dropped;
+    };
 
     let mut writing = tokio::select! {
         biased;
-        () = control.interrupted() => return Written::Dropped,
+        () = control.interrupted() => {
+            control.give_up(&admitted);
+            return Written::Dropped;
+        }
         opened = link.open_stream(message.priority) => match opened {
             Ok(writing) => writing,
             Err(error) => return Written::Failed(error),
@@ -1214,6 +1294,12 @@ async fn write_message(control: &Arc<Control>, link: &StreamLink, mut message: Q
     let Some(chunks) = message.chunks.get_mut(..message.used) else {
         return Written::Failed(Error::from(Status::internal("message stream chunks")));
     };
+    if let Some(progress) = &control.state.lock_unpoisoned().progress {
+        progress.handing();
+    }
+    if let Admitted::Room(progress) = &admitted {
+        progress.handing_claimed();
+    }
     let written = tokio::select! {
         biased;
         // Dropping the stream half written resets it.
@@ -2026,6 +2112,225 @@ mod tests {
         let bytes = read_stream_to_end(&mut recv).await.expect("not reset");
         assert_eq!(bytes.get(bytes.len() - message.len()..), Some(&message[..]));
         assert_eq!(seal(&sender).await, 1);
+    }
+
+    /// A pair whose client has this crate's congestion controller, and sends nothing of its own
+    /// once the handshake is over.
+    async fn controlled_pair() -> (
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::Connection,
+    ) {
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .congestion_controller_factory(congestion::factory())
+            .mtu_discovery_config(None);
+        crate::test_io::quic_pair_with(transport).await
+    }
+
+    /// Sends a stream of no call on `client`, and waits until it was acknowledged, which leaves
+    /// the connection drained.
+    async fn exchange(client: &quinn::Connection, server: &quinn::Connection) {
+        let mut send = client.open_uni().await.expect("a stream");
+        send.write_all(b"other").await.expect("a write");
+        send.finish().expect("a finish");
+        let mut recv = server.accept_uni().await.expect("a stream");
+        read_stream_to_end(&mut recv).await.expect("not reset");
+        assert_eq!(send.stopped().await.expect("delivered"), None);
+    }
+
+    fn queued(message: &'static [u8]) -> Queued {
+        let len = u8::try_from(message.len()).expect("a short message");
+        // The stream's prefix, for flow 1, and the frame's header.
+        let head = [0, 1, 0, len];
+        Queued {
+            chunks: [Bytes::copy_from_slice(&head), Bytes::from_static(message)],
+            used: 2,
+            len: u64::from(len).saturating_add(4),
+            options: MessageOptions::default(),
+            priority: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_goes_once_everything_before_it_was_sent_although_a_stream_is_not_delivered()
+    {
+        let (_client, _server, client, server) = controlled_pair().await;
+        let mut sender = sender(&client, 1);
+        // A stream whose last acknowledgement never comes, as after a loss: all of it was sent,
+        // and its other packets were acknowledged.
+        let held = exhaust_budget(&sender);
+        exchange(&client, &server).await;
+
+        let mut never = std::pin::pin!(std::future::pending::<()>());
+        sender
+            .send(
+                &Bytes::from_static(b"goes"),
+                MessageOptions::default(),
+                never.as_mut(),
+            )
+            .await
+            .expect("a send");
+        assert_eq!(next_message(&server).await, b"goes");
+        sender.control.reap(held);
+        assert_eq!(seal(&sender).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_waits_goes_when_acknowledgements_leave_the_connection_drained() {
+        let (_client, _server, client, server) = controlled_pair().await;
+        let mut sender = sender(&client, 1);
+        exchange(&client, &server).await;
+        let held = exhaust_budget(&sender);
+        // Something was handed over that quinn has not sent.
+        let progress = sender.control.state.lock().unwrap().progress.clone();
+        progress.expect("this crate's controller").handing();
+        queue_behind_the_budget(&mut sender, &[(b"waits", tagged(0, 0))]).await;
+        assert!(
+            no_stream_arrives(&server).await,
+            "a stream was opened behind what quinn had not sent"
+        );
+
+        // No stream of the call is delivered, and nothing else changes for it.
+        exchange(&client, &server).await;
+        let message = tokio::time::timeout(Duration::from_secs(10), next_message(&server))
+            .await
+            .expect("the acknowledgement wakes the writer");
+        assert_eq!(message, b"waits");
+        sender.control.reap(held);
+        assert_eq!(seal(&sender).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_was_just_handed_over_holds_the_next_until_acknowledgements() {
+        // Whether the first goes within the budget, or on a drained connection.
+        for within_budget in [true, false] {
+            let (_client, _server, client, server) = controlled_pair().await;
+            let sender = sender(&client, 1);
+            let (control, link) = (&sender.control, &sender.link);
+            exchange(&client, &server).await;
+            if !within_budget {
+                exhaust_budget(&sender);
+            }
+            // The write is done at once, before the connection's task on this runtime sends it.
+            let first = write_message(control, link, queued(b"first")).now_or_never();
+            assert!(matches!(first, Some(Written::Finished)));
+            if within_budget {
+                exhaust_budget(&sender);
+            }
+            let mut second = std::pin::pin!(write_message(control, link, queued(b"second")));
+            assert!(
+                second.as_mut().now_or_never().is_none(),
+                "it went behind a message that was not sent, within budget: {within_budget}"
+            );
+
+            assert_eq!(next_message(&server).await, b"first");
+            let second = tokio::time::timeout(Duration::from_secs(10), second).await;
+            assert!(matches!(second, Ok(Written::Finished)));
+            assert_eq!(next_message(&server).await, b"second");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_dropped_while_it_waits_for_stream_credit_gives_its_room_back() {
+        let (_client, _server, client, server) = controlled_pair().await;
+        let sender = sender(&client, 1);
+        exchange(&client, &server).await;
+        exhaust_budget(&sender);
+        // Streams that the peer does not read take all of its credit.
+        let mut open = Vec::new();
+        while let Some(stream) = client.open_uni().now_or_never() {
+            open.push(stream.expect("a stream"));
+        }
+        let progress = sender.control.state.lock().unwrap().progress.clone();
+        let progress = progress.expect("this crate's controller");
+        let mut message = std::pin::pin!(write_message(
+            &sender.control,
+            &sender.link,
+            queued(b"dropped")
+        ));
+        assert!(message.as_mut().now_or_never().is_none());
+        assert!(!progress.claim(), "the message has the room");
+        sender.control.abort();
+        assert!(matches!(message.await, Written::Dropped));
+        assert!(progress.claim(), "the room was not given back");
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_gives_up_passes_its_wakeup_on() {
+        let (_client, _server, client, server) = controlled_pair().await;
+        // The writer that is woken picks at random between that and its call's end, and only the
+        // first loses the wakeup if it is not passed on.
+        for _ in 0..20 {
+            exchange(&client, &server).await;
+            let (ends, waits) = (sender(&client, 1), sender(&client, 1));
+            exhaust_budget(&ends);
+            exhaust_budget(&waits);
+            let progress = ends.control.state.lock().unwrap().progress.clone();
+            let progress = progress.expect("this crate's controller");
+            assert!(progress.claim(), "the connection is drained");
+            let mut ended =
+                std::pin::pin!(write_message(&ends.control, &ends.link, queued(b"ends")));
+            assert!(ended.as_mut().now_or_never().is_none());
+            // A task of its own, which runs again only once it is woken.
+            let (control, link) = (Arc::clone(&waits.control), waits.link.clone());
+            let waiting =
+                tokio::spawn(async move { write_message(&control, &link, queued(b"waits")).await });
+            tokio::task::yield_now().await;
+
+            // The room is free, which wakes the first, whose call ends before it runs.
+            progress.release();
+            ends.control.abort();
+            assert!(matches!(ended.now_or_never(), Some(Written::Dropped)));
+            let written = tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("the other writer was not woken");
+            assert!(matches!(written, Ok(Written::Finished)));
+            assert_eq!(next_message(&server).await, b"waits");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_within_the_budget_that_is_dropped_before_it_is_written_wakes_another_writer()
+    {
+        let (_client, _server, client, server) = controlled_pair().await;
+        exchange(&client, &server).await;
+        let sender = sender(&client, 1);
+        let mut open = Vec::new();
+        while let Some(stream) = client.open_uni().now_or_never() {
+            open.push(stream.expect("a stream"));
+        }
+        let progress = sender.control.state.lock().unwrap().progress.clone();
+        let progress = progress.expect("this crate's controller");
+        // The wakeup of the acknowledgements so far, which nobody waited for.
+        let _ = progress.room().now_or_never();
+        let mut message = std::pin::pin!(write_message(
+            &sender.control,
+            &sender.link,
+            queued(b"dropped")
+        ));
+        assert!(message.as_mut().now_or_never().is_none());
+        sender.control.abort();
+        assert!(matches!(message.now_or_never(), Some(Written::Dropped)));
+        assert!(
+            progress.room().now_or_never().is_some(),
+            "no other writer would wake"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_writer_follows_the_connection_to_a_new_congestion_controller() {
+        let (_client, _server, client, server) = controlled_pair().await;
+        let sender = sender(&client, 1);
+        exhaust_budget(&sender);
+        exchange(&client, &server).await;
+        // What a controller that the connection no longer uses told last: it never tells more.
+        sender.control.state.lock().unwrap().progress = Some(Arc::default());
+        assert!(matches!(
+            sender.control.admits(1, &sender.link),
+            Admitted::Room(_)
+        ));
     }
 
     #[tokio::test]

@@ -899,13 +899,14 @@ impl<T, C> RequestSender<T, C> {
     /// streams. Call it before sending the newer message.
     ///
     /// The writer holds a message back while the call's streams that are finished and not yet
-    /// acknowledged add up to about two congestion windows: quinn would take it into its buffer at
-    /// once, and its stream could not be abandoned any more however long it then waited there. A
-    /// message that is held back, or waits for stream credit, is dropped, and the stream of one
-    /// being written, which flow control may hold up, is reset with the cancelled code. Neither
-    /// counts in the request stream's `STREAM_COUNT`. A message whose stream was finished
-    /// arrives, however long it takes, and stays counted, since the server may have read it
-    /// already: the server never ends the requests before the newest message.
+    /// acknowledged add up to about two congestion windows, unless the connection had sent
+    /// everything it was given as of its last acknowledgements: quinn would otherwise take it into
+    /// its buffer at once, and its stream could not be abandoned any more however long it then
+    /// waited there. A message that is held back, or waits for stream credit, is dropped, and the
+    /// stream of one being written, which flow control may hold up, is reset with the cancelled
+    /// code. Neither counts in the request stream's `STREAM_COUNT`. A message whose stream was
+    /// finished arrives, however long it takes, and stays counted, since the server may have read
+    /// it already: the server never ends the requests before the newest message.
     ///
     /// A message still queued in the call, which the writer has not taken yet, is not affected,
     /// and neither is a message sent after this call, except for what

@@ -740,13 +740,14 @@ impl RequestContext {
     /// message streams. Call it before returning the newer message.
     ///
     /// The runtime holds a message back while the call's streams that are finished and not yet
-    /// acknowledged add up to about two congestion windows: quinn would take it into its buffer at
-    /// once, and its stream could not be abandoned any more however long it then waited there. A
-    /// message that is held back, or waits for stream credit, is dropped, and the stream of one
-    /// being written, which flow control may hold up, is reset with the cancelled code. Neither
-    /// counts in the response's `STREAM_COUNT`. A message whose stream was finished arrives,
-    /// however long it takes, and stays counted, since the receiver may have read it already: the
-    /// receiver never ends the responses before the newest message.
+    /// acknowledged add up to about two congestion windows, unless the connection had sent
+    /// everything it was given as of its last acknowledgements: quinn would otherwise take it into
+    /// its buffer at once, and its stream could not be abandoned any more however long it then
+    /// waited there. A message that is held back, or waits for stream credit, is dropped, and the
+    /// stream of one being written, which flow control may hold up, is reset with the cancelled
+    /// code. Neither counts in the response's `STREAM_COUNT`. A message whose stream was finished
+    /// arrives, however long it takes, and stays counted, since the receiver may have read it
+    /// already: the receiver never ends the responses before the newest message.
     ///
     /// Messages still in the handler's own stream, which the runtime has not taken yet, are not
     /// affected, and neither is any message the handler returns after this call, nor datagrams,

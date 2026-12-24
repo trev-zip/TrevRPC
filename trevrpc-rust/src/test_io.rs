@@ -250,6 +250,18 @@ pub async fn quic_pair() -> (
     quinn::Connection,
     quinn::Connection,
 ) {
+    quic_pair_with(quinn::TransportConfig::default()).await
+}
+
+/// Like [`quic_pair`], with `transport` as the client's transport configuration.
+pub async fn quic_pair_with(
+    transport: quinn::TransportConfig,
+) -> (
+    quinn::Endpoint,
+    quinn::Endpoint,
+    quinn::Connection,
+    quinn::Connection,
+) {
     let (server, cert) = quic_server(&[]);
     let mut roots = quinn::rustls::RootCertStore::empty();
     roots.add(cert).expect("the certificate is a root");
@@ -259,7 +271,9 @@ pub async fn quic_pair() -> (
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("a QUIC config");
     let mut client = quinn::Endpoint::client(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("a client endpoint");
-    client.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    client.set_default_client_config(config);
     let addr = server.local_addr().expect("the server's address");
     let accepting = server.clone();
     let accepted = tokio::spawn(async move {
