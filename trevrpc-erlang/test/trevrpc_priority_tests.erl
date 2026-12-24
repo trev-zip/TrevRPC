@@ -89,25 +89,33 @@ hand_over_test() ->
     %% The reader returns the credit of all three data events, as it reads
     %% or gives up; the writer returns none.
     ok = trevrpc_stream:release(Writing),
-    ?assertEqual(0, consumed(0)),
+    ?assertEqual(0, consumed(Session)),
     ok = trevrpc_stream:release(Reading),
-    ?assertEqual(3 * byte_size(Update) + byte_size(Message), consumed(0)),
+    ?assertEqual(3 * byte_size(Update) + byte_size(Message), consumed(Session)),
     unlink(Session),
     exit(Session, kill).
 
 %% A QMux session that takes credit, and tells the test how much.
 fake_session(Test) ->
     receive
-        {'$gen_call', From, {consume, 0, Bytes}} ->
+        {'$gen_cast', {consume, 0, Bytes}} ->
             Test ! {consumed, Bytes},
-            gen_server:reply(From, ok),
+            fake_session(Test);
+        {told, Ref} ->
+            Test ! {told, Ref},
             fake_session(Test)
     end.
 
-consumed(Sum) ->
+%% The credit the test returned to the session since it last asked.
+consumed(Session) ->
+    Ref = make_ref(),
+    Session ! {told, Ref},
+    told(Ref, 0).
+
+told(Ref, Sum) ->
     receive
-        {consumed, Bytes} -> consumed(Sum + Bytes)
-    after 100 -> Sum
+        {consumed, Bytes} -> told(Ref, Sum + Bytes);
+        {told, Ref} -> Sum
     end.
 
 %%% Calls

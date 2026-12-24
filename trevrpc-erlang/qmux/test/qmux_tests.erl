@@ -64,6 +64,7 @@ tests() ->
         {"a writer blocked at the close holds it until the send timeout", fun blocked_close/1},
         {"auto streams return credit as data is delivered", fun auto_credit/1},
         {"auto streams hold credit back while the owner is behind", fun owner_behind/1},
+        {"returning credit does not wait for the session", fun consume_async/1},
         {"a stream switches between auto and manual", fun switch_flow_control/1},
         {"the peer's unidirectional streams are receive-only", fun peer_uni_streams/1},
         {"our unidirectional streams are send-only", fun local_uni_streams/1},
@@ -972,6 +973,26 @@ flush_mailbox() ->
     after 0 -> ok
     end.
 
+%% Credit returned while the session is busy is granted once it gets to it, what
+%% was too little to tell the peer of included, and is dropped once it ended.
+consume_async(Setup) ->
+    {Session, Socket} = connected(Setup, #{}),
+    send(Socket, [qmux_frame:stream(0, 0, [binary:copy(<<"a">>, 60)], false)]),
+    ?assertEqual({stream_opened, 0}, event(Session)),
+    ?assertMatch({stream_data, 0, _, false}, event(Session)),
+    ok = qmux:consume(Session, 0, 40),
+    quiet(Socket, 50),
+    ok = sys:suspend(Session),
+    ok = qmux:consume(Session, 0, 20),
+    ok = sys:resume(Session),
+    ?assertEqual({max_stream_data, 0, 160}, await(Socket, is_frame(max_stream_data))),
+    Monitor = monitor(process, Session),
+    exit(Session, kill),
+    receive
+        {'DOWN', Monitor, process, Session, _} -> ok
+    end,
+    ok = qmux:consume(Session, 0, 1).
+
 %% A manual stream switched to auto returns the credit for what was
 %% delivered at once; switched back, it waits for consume/3 again.
 switch_flow_control(Setup) ->
@@ -1003,7 +1024,8 @@ peer_uni_streams(Setup) ->
     ?assertEqual({stream_opened, 2}, event(Session)),
     ?assertEqual({stream_data, 2, <<"uni">>, true}, event(Session)),
     %% Its receiving side ended, and it has no other: it is gone.
-    ?assertEqual({error, unknown_stream}, qmux:consume(Session, 2, 3)),
+    ?assertEqual({error, unknown_stream}, qmux:get_stream_priority(Session, 2)),
+    ok = qmux:consume(Session, 2, 3),
     ok = send_data(Session, 2, <<"dropped">>, true),
     ?assertEqual({max_streams, uni, 2}, await(Socket, is_frame(max_streams))),
     send(Socket, [qmux_frame:stream(6, 0, [<<"more">>], false)]),

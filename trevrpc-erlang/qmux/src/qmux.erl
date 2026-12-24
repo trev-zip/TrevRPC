@@ -356,11 +356,14 @@ set_stream_flow_control(Session, Id, Mode) when Mode =:= auto; Mode =:= manual -
 
 -doc """
 Returns receive credit for `Bytes` of a `manual` stream the owner
-processed; a no-op on an `auto` stream.
+processed; a no-op on an `auto` stream, and on one that is gone.
+
+It does not wait for the session: an owner returns credit for nearly
+every message it reads, and has no use for an answer.
 """.
--spec consume(pid(), non_neg_integer(), non_neg_integer()) -> ok | {error, term()}.
+-spec consume(pid(), non_neg_integer(), non_neg_integer()) -> ok.
 consume(Session, Id, Bytes) ->
-    call(Session, {consume, Id, Bytes}).
+    gen_server:cast(Session, {consume, Id, Bytes}).
 
 -doc "Resets the sending side of a stream.".
 -spec reset_stream(pid(), non_neg_integer(), non_neg_integer()) -> ok | {error, term()}.
@@ -525,12 +528,6 @@ init({Transport, Role, Owner, Queue, Opts}) ->
     {reply, term(), #state{}} | {stop, term(), term(), #state{}}.
 handle_call(_Request, _From, #state{closing = true} = State) ->
     {reply, {error, closed}, State};
-handle_call({consume, Id, Bytes}, _From, State) ->
-    case State#state.streams of
-        #{Id := #stream{auto = true}} -> {reply, ok, State};
-        #{Id := Stream} -> reply(ok, consumed(Bytes, Stream, State));
-        #{} -> {reply, {error, unknown_stream}, State}
-    end;
 handle_call({flow_control, Id, Auto}, _From, State) ->
     case State#state.streams of
         #{Id := #stream{received = Received, read = Read} = Stream} when Auto ->
@@ -627,6 +624,11 @@ handle_cast(_Request, #state{closing = true} = State) ->
     {noreply, State};
 handle_cast({send, Id, Bin, Fin}, State) ->
     noreply(write(Id, Bin, Fin, State));
+handle_cast({consume, Id, Bytes}, State) ->
+    case State#state.streams of
+        #{Id := #stream{auto = false} = Stream} -> noreply(consumed(Bytes, Stream, State));
+        #{} -> {noreply, State}
+    end;
 handle_cast({priority, Id, Urgency, Incremental}, #state{streams = Streams} = State) ->
     case is_map_key(Id, Streams) of
         true ->
