@@ -8,7 +8,7 @@
 
 -export([trace_credit_requests/0, await_credit_request/0, stop_credit_requests/1]).
 -export([read_streams/3, with_peer/3, request_and_rest/2]).
--export([conn/0, consumed/1, stopped/1, nothing_else/0]).
+-export([conn/0, consumed/1, stopped/1, credit_returned/0, held/0, nothing_else/0]).
 
 %% Tells the calling process, as the senders of message streams the processes
 %% it starts, and the processes they start, ask for stream credit that the
@@ -134,13 +134,16 @@ request_and_rest(Conn, MaxFrame) ->
 
 %% A stand-in for a connection that answers the calls the receiving side
 %% makes, telling the calling process of each: `{consume, Id, Bytes}`,
-%% `{stop_sending, Id, Code}` and `{flow_control, Id}` (a stream in manual
-%% flow control).
+%% `{stop_sending, Id, Code}`, `{flow_control, Id}` (a stream in manual
+%% flow control), `credit_returned`, `{hold_credit, Unread}` and
+%% `{release_credit, Unread}`.
 -spec conn() -> pid().
 conn() ->
     trevrpc_test_support:flush(),
     Test = self(),
-    spawn_link(fun() -> conn_loop(Test) end).
+    Conn = spawn_link(fun() -> conn_loop(Test) end),
+    _ = put(?MODULE, Conn),
+    Conn.
 
 conn_loop(Test) ->
     receive
@@ -151,9 +154,52 @@ conn_loop(Test) ->
             Test ! {stop_sending, Id, Code},
             gen:reply(From, ok);
         {'$gen_cast', {set_stream_flow_control, Id, {manual, 0}}} ->
-            Test ! {flow_control, Id}
+            Test ! {flow_control, Id};
+        {'$gen_cast', credit_returned} ->
+            Test ! credit_returned;
+        {'$gen_cast', {Held, Unread}} when Held =:= hold_credit; Held =:= release_credit ->
+            Test ! {Held, Unread};
+        {sync, From, Tag} ->
+            From ! Tag
     end,
     conn_loop(Test).
+
+%% Waits until the last connection `conn/0` started has told of what was asked
+%% of it without waiting.
+sync() ->
+    Tag = make_ref(),
+    get(?MODULE) ! {sync, self(), Tag},
+    receive
+        Tag -> ok
+    after 5000 -> erlang:error(no_sync)
+    end.
+
+%% How often the connection was told that credit of streams that ended was
+%% returned.
+-spec credit_returned() -> non_neg_integer().
+credit_returned() ->
+    ok = sync(),
+    count_returned(0).
+
+count_returned(Count) ->
+    receive
+        credit_returned -> count_returned(Count + 1)
+    after 0 -> Count
+    end.
+
+%% The counters the connection was asked to hold credit back for, or no
+%% longer to, in order.
+-spec held() -> [{hold_credit | release_credit, counters:counters_ref()}].
+held() ->
+    ok = sync(),
+    take_held().
+
+take_held() ->
+    receive
+        {Held, Unread} when Held =:= hold_credit; Held =:= release_credit ->
+            [{Held, Unread} | take_held()]
+    after 0 -> []
+    end.
 
 %% The bytes of stream `Id` that were returned as credit so far.
 -spec consumed(non_neg_integer()) -> non_neg_integer().

@@ -6,14 +6,21 @@
 %% A message stream starts with its type and its call's flow ID (see `m:trevrpc_message_stream`), and which call it belongs to is known from the
 %% flow alone. So this module reads only those first bytes of each stream,
 %% and routes the stream, header included, to the process reading the call
-%% as `{trevrpc_uni, Ref, {data, Id, Bytes, Fin}}` messages (with the time they
+%% as `{trevrpc_uni, Ref, {data, Id, Bytes, End}}` messages (with the time they
 %% were routed, in `erlang:monotonic_time(microsecond)` units, as a fifth element
-%% when the call reads when they arrived) and, if the peer
-%% resets it, `{trevrpc_uni, Ref, {reset, Id}}`. The reader (`m:trevrpc_message_stream_reader`) parses the frames, checks them against the
+%% when the call reads when they arrived), where `End` is `false` or, with the
+%% stream's last bytes, `{fin, Size}`, and, if the peer
+%% resets it, `{trevrpc_uni, Ref, {reset, Id, Size}}`; `Size` is how many bytes of
+%% the stream were routed in all. The reader (`m:trevrpc_message_stream_reader`) parses the frames, checks them against the
 %% call's limits and returns the credit of the bytes it read with
 %% `trevrpc_transport:consume/3`, which is what holds a peer back while the
 %% call does not read: the stream's bytes count against the connection's
-%% flow control window from the moment it is routed.
+%% flow control window from the moment it is routed. That lasts until the
+%% stream ends, when the connection forgets it. From then on the router counts it
+%% in the flow's credit, until the reader takes it off, and the connection
+%% holds back the peer's credit for what is counted there (see
+%% `trevrpc_transport:hold_credit/2`): most message streams end with the first
+%% bytes that arrive.
 %%
 %% A stream that belongs to no call that reads message streams is stopped
 %% (`STOP_SENDING`, code 1) and ignored: one of an unknown type, one that
@@ -44,7 +51,7 @@
 -module(trevrpc_message_streams).
 -moduledoc false.
 
--export([new/0, handles/2, data/6, reset/3]).
+-export([new/0, handles/2, data/6, reset/4, release/3]).
 -export([await_credit/5, cancel_credit/2, streams_available/2, credit_waiters/1, waiters/1]).
 -export([await_acked/4, cancel_acked/3, released/2]).
 -export([discard/5]).
@@ -56,11 +63,15 @@
 
 %% What is known of a peer stream: the bytes of its header so far (at most
 %% 16, with the type and the flow ID each a varint of up to 8 bytes), the
-%% flow it was routed on, or that it is ignored.
--type state() :: {header, binary()} | {flow, pos_integer()} | ignored.
+%% flow it was routed on and how many of its bytes were, or that it is
+%% ignored.
+-type state() :: {header, binary()} | {flow, pos_integer(), non_neg_integer()} | ignored.
 
 -record(router, {
     streams = #{} :: #{non_neg_integer() => state()},
+    %% The flows whose unread streams the connection holds back credit for,
+    %% with the credit that counts them.
+    held = #{} :: #{pos_integer() => trevrpc_datagram_flows:credit()},
     %% The writers waiting for stream credit, and the reference their
     %% stream's events carry.
     waiters = [] :: [{pid(), reference()}],
@@ -100,104 +111,167 @@ with `Fin`. `Flows` are the connection's flows.
     router()
 ) -> router().
 data(Transport, Id, Bin, Fin, Flows, #router{streams = Streams} = Router) ->
-    Router#router{streams = stream_data(Transport, Id, Bin, Fin, Flows, Streams)}.
-
-stream_data(Transport, Id, Bin, Fin, Flows, Streams) ->
     case Streams of
         #{Id := {header, Buffered}} ->
-            header(Transport, Id, <<Buffered/binary, Bin/binary>>, Fin, Flows, Streams);
-        #{Id := {flow, Flow}} ->
-            forward(Transport, Id, Flow, Bin, Fin, Flows, Streams);
+            header(Transport, Id, <<Buffered/binary, Bin/binary>>, Fin, Flows, Router);
+        #{Id := {flow, Flow, Size}} ->
+            forward(Transport, Id, Flow, Size, Bin, Fin, Flows, Router);
         #{Id := ignored} ->
-            drop(Transport, Id, Bin, Fin, Streams);
+            drop(Transport, Id, Bin, Fin, Router);
         #{} ->
-            header(Transport, Id, Bin, Fin, Flows, Streams)
+            header(Transport, Id, Bin, Fin, Flows, Router)
     end.
 
 -doc """
 The peer reset stream `Id`: the call of its flow, if it was routed,
 hears that the stream is gone.
 """.
--spec reset(non_neg_integer(), trevrpc_datagram_flows:flows(), router()) -> router().
-reset(Id, Flows, #router{streams = Streams} = Router) ->
-    _ =
+-spec reset(
+    trevrpc_transport:t(), non_neg_integer(), trevrpc_datagram_flows:flows(), router()
+) -> router().
+reset(Transport, Id, Flows, #router{streams = Streams} = Router) ->
+    Told =
         case Streams of
-            #{Id := {flow, Flow}} ->
+            #{Id := {flow, Flow, Size}} ->
                 case trevrpc_datagram_flows:message_streams(Flow, Flows) of
-                    {ok, Pid, Ref, _Timed} -> Pid ! {trevrpc_uni, Ref, {reset, Id}};
-                    error -> ok
+                    {ok, Pid, Ref, _Timed, Credit} ->
+                        Held = ended(Transport, Id, Flow, Size, Credit, Router),
+                        Pid ! {trevrpc_uni, Ref, {reset, Id, Size}},
+                        Held;
+                    error ->
+                        Router
                 end;
             #{} ->
-                ok
+                Router
         end,
-    Router#router{streams = maps:remove(Id, Streams)}.
+    forget(Id, Told).
+
+-doc """
+The call of `Flow` ended: the streams it did not read no longer hold back the
+peer's credit. The flow was released before (`trevrpc_datagram_flows:release/2`),
+so no stream is routed to it any more.
+""".
+-spec release(trevrpc_transport:t() | undefined, pos_integer(), router()) -> router().
+release(Transport, Flow, #router{held = Held} = Router) ->
+    case maps:take(Flow, Held) of
+        {Credit, Rest} ->
+            _ =
+                case Transport of
+                    %% The connection is gone, and its credit with it.
+                    undefined ->
+                        ok;
+                    _ ->
+                        trevrpc_transport:release_credit(
+                            Transport, trevrpc_datagram_flows:unread(Credit)
+                        )
+                end,
+            Router#router{held = Rest};
+        error ->
+            Router
+    end.
 
 %% The type, then the flow ID, once both arrived.
-header(Transport, Id, Bin, Fin, Flows, Streams) ->
+header(Transport, Id, Bin, Fin, Flows, Router) ->
     case qmux_varint:decode(Bin) of
         more ->
-            wait(Transport, Id, Bin, Fin, Streams);
+            wait(Transport, Id, Bin, Fin, Router);
         {?TYPE, Rest} ->
             case qmux_varint:decode(Rest) of
                 more ->
-                    wait(Transport, Id, Bin, Fin, Streams);
+                    wait(Transport, Id, Bin, Fin, Router);
                 {0, _} ->
-                    ignore(Transport, Id, Bin, Fin, Streams);
+                    ignore(Transport, Id, Bin, Fin, Router);
                 {Flow, _} ->
-                    routed(Transport, Id, Flow, Bin, Fin, Flows, Streams)
+                    routed(Transport, Id, Flow, Bin, Fin, Flows, Router)
             end;
         {_Unknown, _} ->
-            ignore(Transport, Id, Bin, Fin, Streams)
+            ignore(Transport, Id, Bin, Fin, Router)
     end.
 
 %% A header that is not whole yet stays here; a stream that ends before it
 %% is whole belongs to no call.
-wait(Transport, Id, Bin, true, Streams) ->
-    ignore(Transport, Id, Bin, true, Streams);
-wait(_Transport, Id, Bin, false, Streams) ->
-    Streams#{Id => {header, Bin}}.
+wait(Transport, Id, Bin, true, Router) ->
+    ignore(Transport, Id, Bin, true, Router);
+wait(_Transport, Id, Bin, false, Router) ->
+    store(Id, {header, Bin}, Router).
 
-routed(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
+routed(Transport, Id, Flow, Bin, Fin, Flows, Router) ->
     case trevrpc_datagram_flows:message_streams(Flow, Flows) of
-        {ok, _Pid, _Ref, _Timed} ->
+        {ok, _Pid, _Ref, _Timed, _Credit} ->
             %% From now on its unread bytes count against the connection's
-            %% window too, as the call that reads it returns them.
-            ok = trevrpc_transport:manual_flow_control(Transport, Id),
-            forward(Transport, Id, Flow, Bin, Fin, Flows, Streams);
+            %% window too, as the call that reads it returns them. One that
+            %% ended is no longer the connection's to track (see ended/6).
+            ok =
+                case Fin of
+                    true -> ok;
+                    false -> trevrpc_transport:manual_flow_control(Transport, Id)
+                end,
+            forward(Transport, Id, Flow, 0, Bin, Fin, Flows, Router);
         error ->
-            ignore(Transport, Id, Bin, Fin, Streams)
+            ignore(Transport, Id, Bin, Fin, Router)
     end.
 
-%% Hands the stream's bytes to the call of its flow, which may have ended
-%% since the stream started. They may wait in its mailbox, so they do not keep
-%% the packet they came in (see qmux_binary).
-forward(Transport, Id, Flow, Bin, Fin, Flows, Streams) ->
+%% Hands the stream's bytes, `Size` of which were routed before these, to the
+%% call of its flow, which may have ended since the stream started. They may
+%% wait in its mailbox, so they do not keep the packet they came in (see
+%% qmux_binary).
+forward(Transport, Id, Flow, Size, Bin, Fin, Flows, Router) ->
     case trevrpc_datagram_flows:message_streams(Flow, Flows) of
-        {ok, Pid, Ref, Timed} ->
-            Pid ! {trevrpc_uni, Ref, uni_data(Id, qmux_binary:unpin(Bin), Fin, Timed)},
-            case Fin of
-                true -> maps:remove(Id, Streams);
-                false -> Streams#{Id => {flow, Flow}}
-            end;
+        {ok, Pid, Ref, Timed, Credit} ->
+            Routed = Size + byte_size(Bin),
+            {End, Next} =
+                case Fin of
+                    true ->
+                        Held = ended(Transport, Id, Flow, Routed, Credit, Router),
+                        {{fin, Routed}, forget(Id, Held)};
+                    false ->
+                        {false, store(Id, {flow, Flow, Routed}, Router)}
+                end,
+            Pid ! {trevrpc_uni, Ref, uni_data(Id, qmux_binary:unpin(Bin), End, Timed)},
+            Next;
         error ->
-            ignore(Transport, Id, Bin, Fin, Streams)
+            %% The call may not have read what it was sent before.
+            ok = trevrpc_transport:forget(Transport, Id),
+            ignore(Transport, Id, Bin, Fin, Router)
+    end.
+
+%% A stream of `Size` bytes ended, and its call is told next. The connection
+%% forgot it, but the call has not read it yet: it counts as unread, which
+%% holds back the peer's credit from the flow's first such stream on, until
+%% the call has read it.
+ended(Transport, Id, Flow, Size, Credit, #router{held = Held} = Router) ->
+    Unread = trevrpc_datagram_flows:unread(Credit),
+    ok = trevrpc_datagram_flows:stream_ended(Credit, Size),
+    ok = trevrpc_transport:message_stream_ended(Transport, Id, Unread),
+    case Held of
+        #{Flow := _} ->
+            Router;
+        #{} ->
+            ok = trevrpc_transport:hold_credit(Transport, Unread),
+            Router#router{held = Held#{Flow => Credit}}
     end.
 
 %% The event of a stream's bytes, with the time they were routed if the call
 %% reads when they arrived.
-uni_data(Id, Bin, Fin, false) -> {data, Id, Bin, Fin};
-uni_data(Id, Bin, Fin, true) -> {data, Id, Bin, Fin, erlang:monotonic_time(microsecond)}.
+uni_data(Id, Bin, End, false) -> {data, Id, Bin, End};
+uni_data(Id, Bin, End, true) -> {data, Id, Bin, End, erlang:monotonic_time(microsecond)}.
 
 %% A stream of no call: dropped and stopped.
-ignore(Transport, Id, Bin, Fin, Streams) ->
-    track(Id, discard(Transport, Id, Bin, Fin, false), Streams).
+ignore(Transport, Id, Bin, Fin, Router) ->
+    track(Id, discard(Transport, Id, Bin, Fin, false), Router).
 
 %% More bytes of a stream that is ignored.
-drop(Transport, Id, Bin, Fin, Streams) ->
-    track(Id, discard(Transport, Id, Bin, Fin, true), Streams).
+drop(Transport, Id, Bin, Fin, Router) ->
+    track(Id, discard(Transport, Id, Bin, Fin, true), Router).
 
-track(Id, true, Streams) -> Streams#{Id => ignored};
-track(Id, false, Streams) -> maps:remove(Id, Streams).
+track(Id, true, Router) -> store(Id, ignored, Router);
+track(Id, false, Router) -> forget(Id, Router).
+
+store(Id, Stream, #router{streams = Streams} = Router) ->
+    Router#router{streams = Streams#{Id => Stream}}.
+
+forget(Id, #router{streams = Streams} = Router) ->
+    Router#router{streams = maps:remove(Id, Streams)}.
 
 -doc """
 Drops `Bin`, the bytes of stream `Id` that nothing reads, returning

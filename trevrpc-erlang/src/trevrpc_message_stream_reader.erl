@@ -18,14 +18,16 @@
 %% stream was charged are returned with its message, for the call to deduct
 %% from the limit its message streams share.
 %%
-%% Every byte read is returned to the connection as credit at once. A
+%% Every byte read is returned to the connection as credit at once, and a
+%% stream that ended is taken off the unread ones the flow's credit counts (see
+%% `m:trevrpc_message_streams`) as its last bytes are read or dropped. A
 %% stream the call stops reading (its direction ended, the call ended, a
 %% limit broke) is stopped with `STOP_SENDING` code 1 and ignored from then
 %% on, and so is any that arrives after.
 -module(trevrpc_message_stream_reader).
 -moduledoc false.
 
--export([new/2, new/3, event/3, take/2, stop/1, counted/1]).
+-export([new/4, event/3, take/2, stop/1, counted/1]).
 
 -export_type([reader/0, event/0, failure/0]).
 
@@ -35,11 +37,14 @@
 
 %% The bytes of a stream, with the time the router sent them, in
 %% `erlang:monotonic_time(microsecond)` units, if the call reads when they
-%% arrived (see `new/3`).
+%% arrived (see `new/4`), or its reset, with how many bytes came before it.
 -type event() ::
-    {data, non_neg_integer(), binary(), boolean()}
-    | {data, non_neg_integer(), binary(), boolean(), integer()}
-    | {reset, non_neg_integer()}.
+    {data, non_neg_integer(), binary(), fin()}
+    | {data, non_neg_integer(), binary(), fin(), integer()}
+    | {reset, non_neg_integer(), non_neg_integer()}.
+
+%% Whether the bytes are the stream's last, and then how many it had in all.
+-type fin() :: false | {fin, non_neg_integer()}.
 
 %% What fails the call.
 -type failure() ::
@@ -49,6 +54,8 @@
 
 -record(reader, {
     transport :: trevrpc_transport:t(),
+    %% The flow's credit, which counts the streams that ended unread.
+    credit :: trevrpc_datagram_flows:credit(),
     max_frame :: non_neg_integer(),
     %% Whether the call reads when the streams' bytes arrived, which makes
     %% their messages timed.
@@ -58,7 +65,7 @@
     %% The streams that arrived while that many were being read, oldest
     %% first, and what they sent, newest first.
     waiting = queue:new() :: queue:queue(non_neg_integer()),
-    held = #{} :: #{non_neg_integer() => [{binary(), boolean(), integer() | undefined}]},
+    held = #{} :: #{non_neg_integer() => [{binary(), fin(), integer() | undefined}]},
     %% The messages of streams read to FIN that nothing took yet, and the
     %% bytes each was charged.
     ready = queue:new() :: queue:queue(
@@ -76,21 +83,16 @@
 -opaque reader() :: #reader{}.
 
 -doc """
-A reader of the message streams of a call on `Transport`, whose
-frames may be up to `MaxFrameSize` bytes.
+A reader of the message streams of a call on `Transport`, whose flow has
+credit `Credit` and whose frames may be up to `MaxFrameSize` bytes. Its
+messages carry the arrival of their bytes if `Timed` is set: the router then
+sends the time with each of the stream's bytes.
 """.
--spec new(trevrpc_transport:t(), non_neg_integer()) -> reader().
-new(Transport, MaxFrameSize) ->
-    new(Transport, MaxFrameSize, false).
-
--doc """
-A reader as `new/2` makes one, whose messages carry the arrival of their
-bytes if `Timed` is set. The router then sends the time with each of the
-stream's bytes.
-""".
--spec new(trevrpc_transport:t(), non_neg_integer(), boolean()) -> reader().
-new(Transport, MaxFrameSize, Timed) ->
-    #reader{transport = Transport, max_frame = MaxFrameSize, timed = Timed}.
+-spec new(
+    trevrpc_transport:t(), trevrpc_datagram_flows:credit(), non_neg_integer(), boolean()
+) -> reader().
+new(Transport, Credit, MaxFrameSize, Timed) ->
+    #reader{transport = Transport, credit = Credit, max_frame = MaxFrameSize, timed = Timed}.
 
 -doc "How many streams were read to FIN.".
 -spec counted(reader()) -> non_neg_integer().
@@ -114,8 +116,8 @@ handle({data, Id, Bin, Fin}, Budget, Reader) ->
     data(Id, Bin, Fin, undefined, Budget, Reader);
 handle({data, Id, Bin, Fin, At}, Budget, Reader) ->
     data(Id, Bin, Fin, At, Budget, Reader);
-handle({reset, Id}, _Budget, #reader{} = Reader) ->
-    {ok, forget(Id, Reader)}.
+handle({reset, Id, Size}, _Budget, #reader{} = Reader) ->
+    {ok, forget(Id, Size, Reader)}.
 
 %% The bytes of stream `Id`, which arrived at `At` if the call reads when they
 %% did.
@@ -175,10 +177,13 @@ read_all(Id, [{Bin, Fin, At} | Rest], Receiver, Reader) ->
 read(Id, Bin, Fin, At, Receiver, #reader{active = Active, transport = Transport} = Reader) ->
     case trevrpc_message_stream:feed(Bin, At, Receiver) of
         {more, Next} ->
-            _ = trevrpc_transport:consume(Transport, Id, byte_size(Bin)),
             case Fin of
-                false -> {ok, Reader#reader{active = Active#{Id => Next}}};
-                true -> finish(Id, Next, Reader#reader{active = maps:remove(Id, Active)})
+                false ->
+                    _ = trevrpc_transport:consume(Transport, Id, byte_size(Bin)),
+                    {ok, Reader#reader{active = Active#{Id => Next}}};
+                {fin, Size} ->
+                    ok = ended(Id, byte_size(Bin), Size, Reader),
+                    finish(Next, Reader#reader{active = maps:remove(Id, Active)})
             end;
         ignored ->
             %% No call's stream, as the router would have said: dropped.
@@ -188,9 +193,13 @@ read(Id, Bin, Fin, At, Receiver, #reader{active = Active, transport = Transport}
                 drop(Id, Bin, Fin, Reader#reader{active = maps:remove(Id, Active)})}
     end.
 
-finish(
-    _Id, Receiver, #reader{ready = Ready, counted = Counted} = Reader
-) ->
+%% Stream `Id` ended, `Size` bytes long, and its last `Bytes` were read or
+%% dropped: it is no longer one of the flow's unread streams.
+ended(Id, Bytes, Size, #reader{transport = Transport, credit = Credit}) ->
+    ok = trevrpc_datagram_flows:stream_read(Credit, Size),
+    trevrpc_transport:message_stream_read(Transport, Id, Bytes).
+
+finish(Receiver, #reader{ready = Ready, counted = Counted} = Reader) ->
     case trevrpc_message_stream:finish(Receiver) of
         {ok, _Flow, Message, Charged} ->
             {ok, Reader#reader{ready = queue:in({Message, Charged}, Ready), counted = Counted + 1}};
@@ -253,57 +262,61 @@ already read stay for `take/2`.
 stop(#reader{done = true} = Reader) ->
     Reader;
 stop(#reader{active = Active, held = Held, stopped = Stopped, transport = Transport} = Reader) ->
-    _ = [stop_sending(Transport, Id) || Id <- maps:keys(Active)],
-    _ = [
-        begin
-            _ = stop_sending(Transport, Id),
-            _ = trevrpc_transport:consume(
-                Transport, Id, lists:sum([byte_size(Bin) || {Bin, _, _} <- Events])
-            )
-        end
-     || Id := Events <- Held
-    ],
+    Open = maps:filter(fun(Id, Events) -> not drop_held(Id, Events, Reader) end, Held),
+    Stopping = maps:keys(Active) ++ maps:keys(Open),
+    _ = [stop_sending(Transport, Id) || Id <- Stopping],
     %% What they still send is dropped, and they are not stopped again.
     Reader#reader{
         active = #{},
         waiting = queue:new(),
         held = #{},
-        stopped = maps:merge(Stopped, maps:from_keys(maps:keys(Active) ++ maps:keys(Held), true)),
+        stopped = maps:merge(Stopped, maps:from_keys(Stopping, true)),
         done = true
     }.
 
-%% The peer reset stream `Id`: it is dropped, whatever was read of it.
+%% Drops what stream `Id`, which waits its turn, sent so far: `Events`, newest
+%% first. The result says whether the stream ended.
+drop_held(Id, [{_, Fin, _} | _] = Events, #reader{transport = Transport} = Reader) ->
+    Bytes = held_bytes(Events),
+    case Fin of
+        {fin, Size} ->
+            ok = ended(Id, Bytes, Size, Reader),
+            true;
+        false ->
+            _ = trevrpc_transport:consume(Transport, Id, Bytes),
+            false
+    end.
+
+held_bytes(Events) ->
+    lists:sum([byte_size(Bin) || {Bin, _, _} <- Events]).
+
+%% The peer reset stream `Id` after `Size` bytes: it is dropped, whatever was
+%% read of it.
 forget(
     Id,
-    #reader{
-        active = Active, held = Held, waiting = Waiting, stopped = Stopped, transport = Transport
-    } =
-        Reader
+    Size,
+    #reader{active = Active, held = Held, waiting = Waiting, stopped = Stopped} = Reader
 ) ->
-    case {Active, Held} of
-        {#{Id := _}, _} ->
-            Reader#reader{active = maps:remove(Id, Active)};
-        _ when is_map_key(Id, Stopped) ->
-            Reader#reader{stopped = maps:remove(Id, Stopped)};
-        {_, #{Id := Events}} ->
-            _ = trevrpc_transport:consume(
-                Transport, Id, lists:sum([byte_size(Bin) || {Bin, _, _} <- Events])
-            ),
+    Unread = held_bytes(maps:get(Id, Held, [])),
+    ok = ended(Id, Unread, Size, Reader),
+    case Held of
+        #{Id := _} ->
             Reader#reader{
                 held = maps:remove(Id, Held),
                 waiting = queue:filter(fun(W) -> W =/= Id end, Waiting)
             };
-        _ ->
-            Reader
+        #{} ->
+            Reader#reader{active = maps:remove(Id, Active), stopped = maps:remove(Id, Stopped)}
     end.
 
 %% Drops `Bin`, the bytes of a stream that is not read any more, and stops
 %% the stream, once, unless it ended.
-drop(Id, Bin, Fin, #reader{transport = Transport, stopped = Stopped} = Reader) ->
-    case trevrpc_message_streams:discard(Transport, Id, Bin, Fin, is_map_key(Id, Stopped)) of
-        true -> Reader#reader{stopped = Stopped#{Id => true}};
-        false -> Reader#reader{stopped = maps:remove(Id, Stopped)}
-    end.
+drop(Id, Bin, {fin, Size}, #reader{stopped = Stopped} = Reader) ->
+    ok = ended(Id, byte_size(Bin), Size, Reader),
+    Reader#reader{stopped = maps:remove(Id, Stopped)};
+drop(Id, Bin, false, #reader{transport = Transport, stopped = Stopped} = Reader) ->
+    true = trevrpc_message_streams:discard(Transport, Id, Bin, false, is_map_key(Id, Stopped)),
+    Reader#reader{stopped = Stopped#{Id => true}}.
 
 stop_sending(Transport, Id) ->
     trevrpc_transport:stop_sending(Transport, Id, ?CANCELLED).

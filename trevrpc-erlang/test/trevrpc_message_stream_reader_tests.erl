@@ -5,7 +5,9 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
--import(trevrpc_test_message_streams, [consumed/1, stopped/1, nothing_else/0]).
+-import(trevrpc_test_message_streams, [
+    consumed/1, stopped/1, credit_returned/0, held/0, nothing_else/0
+]).
 
 -define(MAX_FRAME, 1000).
 -define(CANCELLED, 1).
@@ -14,7 +16,17 @@
 %%% Helpers
 
 reader() ->
-    trevrpc_message_stream_reader:new({quic, trevrpc_test_message_streams:conn()}, ?MAX_FRAME).
+    reader(trevrpc_datagram_flows:credit()).
+
+reader(Credit) ->
+    trevrpc_message_stream_reader:new(
+        {quic, trevrpc_test_message_streams:conn()}, Credit, ?MAX_FRAME, false
+    ).
+
+%% The bytes and the number of the streams that `Credit` counts as unread.
+unread(Credit) ->
+    Unread = trevrpc_datagram_flows:unread(Credit),
+    {counters:get(Unread, 1), counters:get(Unread, 2)}.
 
 %% The bytes of a stream carrying `Message`.
 stream_bytes(Message) ->
@@ -24,10 +36,13 @@ stream_bytes(Message) ->
 
 %% Gives the reader the whole of stream `Id`.
 whole(Id, Message, Reader) ->
-    {ok, Next} = trevrpc_message_stream_reader:event(
-        {data, Id, stream_bytes(Message), true}, infinity, Reader
-    ),
+    {ok, Next} = trevrpc_message_stream_reader:event(whole(Id, Message), infinity, Reader),
     Next.
+
+%% The event of the whole of stream `Id`.
+whole(Id, Message) ->
+    Bytes = stream_bytes(Message),
+    {data, Id, Bytes, {fin, byte_size(Bytes)}}.
 
 %% The messages the reader has, in order, with their charges.
 all(Reader) ->
@@ -39,12 +54,73 @@ all(Reader) ->
 %%% The reader
 
 a_stream_is_a_message_test() ->
-    Reader = whole(2, <<"hello">>, reader()),
+    Credit = trevrpc_datagram_flows:credit(),
+    ok = trevrpc_datagram_flows:stream_ended(Credit, byte_size(stream_bytes(<<"hello">>))),
+    Reader = whole(2, <<"hello">>, reader(Credit)),
     ?assertEqual(1, trevrpc_message_stream_reader:counted(Reader)),
     ?assertEqual([{{message, <<"hello">>}, 5}], all(Reader)),
-    %% Its bytes were returned as credit, whole.
-    ?assertEqual(byte_size(stream_bytes(<<"hello">>)), consumed(2)),
+    %% It is unread no longer, and the connection, which knows the stream no
+    %% more, was told to look at the credit.
+    ?assertEqual({0, 0}, unread(Credit)),
+    ?assertEqual(1, credit_returned()),
     nothing_else().
+
+%% A stream that waits its turn is unread until it is read, dropped as the
+%% call stops reading, or reset, whether or not it ended.
+a_waiting_stream_is_unread_test_() ->
+    Ends = [
+        {"read", fun(Reader) -> all(Reader) end},
+        {"stopped", fun(Reader) -> trevrpc_message_stream_reader:stop(Reader) end}
+    ],
+    [
+        {Name, fun() ->
+            Credit = trevrpc_datagram_flows:credit(),
+            Size = byte_size(stream_bytes(<<"m">>)),
+            _ = [ok = trevrpc_datagram_flows:stream_ended(Credit, Size) || _ <- [2, 6, 10]],
+            Waiting = lists:foldl(
+                fun(Id, Acc) -> whole(Id, <<"m">>, Acc) end, reader(Credit), [2, 6, 10]
+            ),
+            %% The first is read, and the others wait until its message is taken.
+            ?assertEqual({2 * Size, 2}, unread(Credit)),
+            ?assertEqual(1, credit_returned()),
+            _ = End(Waiting),
+            ?assertEqual({0, 0}, unread(Credit)),
+            ?assertEqual(2, credit_returned()),
+            %% They ended: nothing is stopped.
+            nothing_else()
+        end}
+     || {Name, End} <- Ends
+    ].
+
+a_reset_stream_is_unread_until_the_call_hears_of_it_test_() ->
+    Part = binary:part(stream_bytes(<<"half">>), 0, 4),
+    Event = fun(Next, Reader) ->
+        {ok, Read} = trevrpc_message_stream_reader:event(Next, infinity, Reader),
+        Read
+    end,
+    States = [
+        {"being read", fun(Reader) -> Event({data, 2, Part, false}, Reader) end},
+        {"waiting", fun(Reader) -> Event({data, 2, Part, false}, whole(6, <<"m">>, Reader)) end},
+        {"stopped", fun(Reader) ->
+            trevrpc_message_stream_reader:stop(Event({data, 2, Part, false}, Reader))
+        end},
+        {"after the end of the reading", fun(Reader) ->
+            Event({data, 2, Part, false}, trevrpc_message_stream_reader:stop(Reader))
+        end}
+    ],
+    [
+        {Name, fun() ->
+            Credit = trevrpc_datagram_flows:credit(),
+            Before = To(reader(Credit)),
+            Counted = unread(Credit),
+            _ = credit_returned(),
+            ok = trevrpc_datagram_flows:stream_ended(Credit, 4),
+            _ = Event({reset, 2, 4}, Before),
+            ?assertEqual(Counted, unread(Credit)),
+            ?assertEqual(1, credit_returned())
+        end}
+     || {Name, To} <- States
+    ].
 
 %% A stream's bytes come in chunks of any size.
 a_stream_comes_in_chunks_test() ->
@@ -63,17 +139,22 @@ a_stream_comes_in_chunks_test() ->
     ),
     ?assertEqual([], all(Reader)),
     {ok, Done} = trevrpc_message_stream_reader:event(
-        {data, 2, list_to_binary(Chunks), true}, infinity, Reader
+        {data, 2, list_to_binary(Chunks), {fin, byte_size(Bytes)}}, infinity, Reader
     ),
     ?assertEqual([{{message, <<"in pieces">>}, 9}], all(Done)),
-    ?assertEqual(byte_size(Bytes), consumed(2)).
+    %% The bytes before the last were returned as they came, and the last ended
+    %% the stream, which the connection forgot.
+    ?assertEqual(byte_size(Bytes) - 1, consumed(2)),
+    ?assertEqual(1, credit_returned()).
 
 %% A compressed message costs nothing here: whoever decompresses it charges.
 a_compressed_message_is_not_charged_test() ->
     Bytes = iolist_to_binary(
         trevrpc_message_stream:encode(?FLOW, trevrpc_frame:encode(zstd_message, <<"zstd">>))
     ),
-    {ok, Reader} = trevrpc_message_stream_reader:event({data, 2, Bytes, true}, infinity, reader()),
+    {ok, Reader} = trevrpc_message_stream_reader:event(
+        {data, 2, Bytes, {fin, byte_size(Bytes)}}, infinity, reader()
+    ),
     ?assertEqual([{{zstd_message, <<"zstd">>}, 0}], all(Reader)).
 
 %% At most 16 streams are read at a time: the others wait, unread, with their
@@ -99,7 +180,7 @@ sixteen_streams_are_read_at_a_time_test() ->
     %% is taken.
     Rest = fun(N) -> binary:part(stream_bytes(<<N>>), 3, byte_size(stream_bytes(<<N>>)) - 3) end,
     {ok, One} = trevrpc_message_stream_reader:event(
-        {data, 2, Rest(0), true}, infinity, Opened
+        {data, 2, Rest(0), {fin, 3 + byte_size(Rest(0))}}, infinity, Opened
     ),
     ?assertEqual(0, consumed(2 + 4 * 16)),
     {ok, <<0>>, 1, _Taken} = taken(One),
@@ -121,14 +202,13 @@ a_reset_makes_room_once_test() ->
         lists:seq(0, 16)
     ),
     ?assertEqual(0, consumed(2 + 4 * 16)),
-    Room = Event({reset, 2}, Full),
+    Room = Event({reset, 2, 3}, Full),
     ?assertEqual([], all(Room)),
     ?assertEqual([], all(Room)),
     ?assertEqual(3, consumed(2 + 4 * 16)),
     Size = byte_size(stream_bytes(<<16>>)),
-    Done = Event({data, 2 + 4 * 16, Part(16, 3, Size - 3), true}, Room),
-    ?assertEqual([{{message, <<16>>}, 1}], all(Done)),
-    ?assertEqual(Size - 3, consumed(2 + 4 * 16)).
+    Done = Event({data, 2 + 4 * 16, Part(16, 3, Size - 3), {fin, Size}}, Room),
+    ?assertEqual([{{message, <<16>>}, 1}], all(Done)).
 
 taken(Reader) ->
     {ok, {message, Message}, Charged, Next} = trevrpc_message_stream_reader:take(infinity, Reader),
@@ -142,7 +222,9 @@ a_malformed_stream_fails_test_() ->
             Bytes = iolist_to_binary(trevrpc_message_stream:encode(?FLOW, Frames)),
             ?assertMatch(
                 {error, invalid, _},
-                trevrpc_message_stream_reader:event({data, 2, Bytes, true}, infinity, reader())
+                trevrpc_message_stream_reader:event(
+                    {data, 2, Bytes, {fin, byte_size(Bytes)}}, infinity, reader()
+                )
             )
         end}
      || {Name, Frames} <- [
@@ -168,9 +250,7 @@ a_frame_past_the_limit_fails_test() ->
 a_stream_past_the_budget_fails_test() ->
     ?assertMatch(
         {error, {body_too_large, 4}, _},
-        trevrpc_message_stream_reader:event(
-            {data, 2, stream_bytes(<<"hello">>), true}, 4, reader()
-        )
+        trevrpc_message_stream_reader:event(whole(2, <<"hello">>), 4, reader())
     ).
 
 %% A stream the peer reset is dropped, and so is one that waits.
@@ -179,7 +259,7 @@ a_reset_stream_is_dropped_test() ->
     {ok, Reading} = trevrpc_message_stream_reader:event(
         {data, 2, binary:part(stream_bytes(<<"half">>), 0, 4), false}, infinity, Reader0
     ),
-    {ok, Reset} = trevrpc_message_stream_reader:event({reset, 2}, infinity, Reading),
+    {ok, Reset} = trevrpc_message_stream_reader:event({reset, 2, 4}, infinity, Reading),
     ?assertEqual([], all(Reset)),
     ?assertEqual(0, trevrpc_message_stream_reader:counted(Reset)),
     %% Not stopped: the peer ended it.
@@ -238,12 +318,15 @@ router_conn() ->
 %% Registers a call that reads message streams on `Flow`, whose events come to
 %% the test.
 flows(Flow, Streams) ->
+    flows(Flow, Streams, trevrpc_datagram_flows:credit()).
+
+flows(Flow, Streams, Credit) ->
     Ref = make_ref(),
     {ok, Flows} = trevrpc_datagram_flows:register(
         Flow,
         self(),
         Ref,
-        trevrpc_datagram_flows:credit(),
+        Credit,
         true,
         Streams,
         trevrpc_datagram_flows:new(server, 8)
@@ -287,9 +370,63 @@ the_router_routes_a_stream_to_its_call_test() ->
     end,
     %% Later bytes are routed as they come, and the end of the stream ends it.
     Ended = trevrpc_message_streams:data(Transport, 2, <<"more">>, true, Flows, Routed),
-    ?assertEqual({trevrpc_uni, Ref, {data, 2, <<"more">>, true}}, receive_uni(Ref)),
-    ?assertEqual(Ended, trevrpc_message_streams:new()),
+    Size = byte_size(Bytes) + 4,
+    ?assertEqual({trevrpc_uni, Ref, {data, 2, <<"more">>, {fin, Size}}}, receive_uni(Ref)),
+    %% Nothing is left of it once the call ended.
+    ?assertEqual(
+        trevrpc_message_streams:new(), trevrpc_message_streams:release(Transport, ?FLOW, Ended)
+    ),
     nothing_else().
+
+%% A stream that ended is unread until its call read it, whole or in parts,
+%% ended by FIN or by a reset. The connection holds back credit for the flow
+%% from its first such stream until the call ends.
+the_router_counts_the_unread_streams_test() ->
+    Transport = router_conn(),
+    Credit = trevrpc_datagram_flows:credit(),
+    {Ref, Flows} = flows(?FLOW, true, Credit),
+    Bytes = stream_bytes(<<"unread">>),
+    Size = byte_size(Bytes),
+    Data = fun(Id, Bin, Fin, Router) ->
+        trevrpc_message_streams:data(Transport, Id, Bin, Fin, Flows, Router)
+    end,
+    Open = Data(2, Bytes, false, trevrpc_message_streams:new()),
+    %% The connection's own flow control counts a stream until it ends.
+    ?assertEqual({0, 0}, unread(Credit)),
+    ?assertEqual([], held()),
+    Reset = trevrpc_message_streams:reset(Transport, 2, Flows, Open),
+    ?assertEqual({Size, 1}, unread(Credit)),
+    Unread = trevrpc_datagram_flows:unread(Credit),
+    ?assertEqual([{hold_credit, Unread}], held()),
+    Whole = Data(6, Bytes, true, Reset),
+    Parts = Data(10, <<"-">>, true, Data(10, Bytes, false, Whole)),
+    ?assertEqual({3 * Size + 1, 3}, unread(Credit)),
+    ?assertEqual([], held()),
+    Events = [receive_uni(Ref) || _ <- lists:seq(1, 5)],
+    ?assertEqual(
+        [{reset, 2, Size}, {data, 6, Bytes, {fin, Size}}, {data, 10, <<"-">>, {fin, Size + 1}}],
+        [Event || {_, _, Event} <- Events, element(size(Event), Event) =/= false]
+    ),
+    ?assertEqual(
+        trevrpc_message_streams:new(), trevrpc_message_streams:release(Transport, ?FLOW, Parts)
+    ),
+    ?assertEqual([{release_credit, Unread}], held()).
+
+%% A stream that is not routed is not counted: nothing would read it.
+the_router_counts_no_ignored_stream_test() ->
+    Transport = router_conn(),
+    Credit = trevrpc_datagram_flows:credit(),
+    {_Ref, Flows} = flows(?FLOW, true, Credit),
+    ok = trevrpc_datagram_flows:close_streams(Credit),
+    Router = trevrpc_message_streams:data(
+        Transport, 2, stream_bytes(<<"late">>), true, Flows, trevrpc_message_streams:new()
+    ),
+    ?assertEqual(trevrpc_message_streams:new(), Router),
+    ?assertEqual({0, 0}, unread(Credit)),
+    ?assertEqual([], held()),
+    %% A call that had none leaves nothing to release.
+    ?assertEqual(Router, trevrpc_message_streams:release(Transport, ?FLOW, Router)),
+    ?assertEqual([], held()).
 
 receive_uni(Ref) ->
     receive
@@ -306,8 +443,8 @@ the_router_tells_the_call_of_a_reset_test() ->
         Transport, 2, Bytes, false, Flows, trevrpc_message_streams:new()
     ),
     _ = receive_uni(Ref),
-    ?assertEqual(trevrpc_message_streams:new(), trevrpc_message_streams:reset(2, Flows, Streams)),
-    ?assertEqual({trevrpc_uni, Ref, {reset, 2}}, receive_uni(Ref)).
+    _ = trevrpc_message_streams:reset(Transport, 2, Flows, Streams),
+    ?assertEqual({trevrpc_uni, Ref, {reset, 2, byte_size(Bytes)}}, receive_uni(Ref)).
 
 %% A stream of a type no one assigned, of flow 0, of a flow no call has, of a
 %% call that reads no message streams, or whose call ended them, is stopped,

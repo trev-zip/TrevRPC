@@ -305,6 +305,35 @@ a_stop_is_passed_on_test() ->
     {ok, _} = trevrpc_webtransport:handle_stream_closed(7, {stop_sending, 3}, Opened),
     ?assert(lists:member({trevrpc_wt, self(), {stop_sending, 7, 3}}, mailbox())).
 
+%% The client's message streams that ended keep the session's credit until
+%% they are consumed: the call consumes those it reads, and the handler the
+%% ones that are left once the call is gone, but not those of other calls.
+unread_streams_test() ->
+    [Counter, Other] = [counters:new(2, []), counters:new(2, [])],
+    Session = self(),
+    Transport = {wt, Session, spawn(fun() -> ok end), 1},
+    ok = trevrpc_transport:message_stream_ended(Transport, 2, Counter),
+    ok = trevrpc_transport:message_stream_ended(Transport, 6, Counter),
+    ok = trevrpc_transport:message_stream_ended(Transport, 10, Other),
+    ok = trevrpc_transport:message_stream_read(Transport, 2, 5),
+    ok = trevrpc_transport:release_credit(Transport, Counter),
+    ok = trevrpc_transport:release_credit(Transport, Other),
+    {ok, State} = trevrpc_webtransport:init(Session, #{}, #{
+        conn => self(), quic => self(), session_id => 0
+    }),
+    {_, Actions} = lists:foldl(
+        fun(Message, {Before, Done}) ->
+            {ok, Next, Actions} = trevrpc_webtransport:handle_info(Message, Before),
+            {Next, [Actions | Done]}
+        end,
+        {State, []},
+        [Message || {trevrpc_wt, _} = Message <- mailbox()]
+    ),
+    ?assertMatch(
+        [[], [], [], [{consume, 2, 5}], [{consume, 6, All}], [{consume, 10, All}]],
+        lists:reverse(Actions)
+    ).
+
 %% A WebTransport session's streams are watched for acknowledgements as native
 %% QUIC's are, and held to the budget of the congestion window of the QUIC
 %% connection under the session.

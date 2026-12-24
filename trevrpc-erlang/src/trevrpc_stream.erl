@@ -366,7 +366,7 @@ Reads the message streams of the call's flow, whose credit is
 message_streams(Credit, MaxFrameSize, #stream{transport = Transport, reader = Reader} = Stream) ->
     Stream#stream{
         uni = trevrpc_message_stream_reader:new(
-            Transport, MaxFrameSize, trevrpc_frame:timed(Reader)
+            Transport, Credit, MaxFrameSize, trevrpc_frame:timed(Reader)
         ),
         uni_credit = Credit
     }.

@@ -55,7 +55,10 @@
 %%
 %% erlang-webtransport keeps a stream until its bytes are all consumed. A
 %% call that ends without reading what was sent to it, or whose process was
-%% killed, has `forget/2` consume the rest.
+%% killed, has `forget/2` consume the rest. Its message streams that ended,
+%% which are streams of their own, are known by the counter of the flow's
+%% unread streams (`unread/3`), and `release_unread/2` consumes those the call
+%% left.
 %%
 %% == Stopping a stream ==
 %%
@@ -98,6 +101,9 @@
     notify_send_ready/1,
     consume/3,
     forget/2,
+    unread/3,
+    read/3,
+    release_unread/2,
     reset_stream/3,
     stop_sending/3,
     send_datagram/2,
@@ -143,6 +149,9 @@
     stop_timeout :: non_neg_integer(),
     conn_monitor :: reference(),
     streams = #{} :: #{non_neg_integer() => #stream{}},
+    %% The client's message streams that ended and were not read yet, with the
+    %% counter that counts them.
+    unread = #{} :: #{non_neg_integer() => counters:counters_ref()},
     %% The timer of the next retry of refused writes.
     retry :: reference() | undefined
 }).
@@ -248,6 +257,28 @@ holds for it, so that the stream's credit goes back to the client.
 -spec forget(pid(), non_neg_integer()) -> ok.
 forget(Session, Id) ->
     Session ! {trevrpc_wt, {forget, Id}},
+    ok.
+
+-doc """
+The client's message stream `Id` ended and is on its way to its call, whose
+unread streams `Unread` counts: the session consumes it when `Unread` is
+released, unless `read/3` came before.
+""".
+-spec unread(pid(), non_neg_integer(), counters:counters_ref()) -> ok.
+unread(Session, Id, Unread) ->
+    Session ! {trevrpc_wt, {unread, Id, Unread}},
+    ok.
+
+-doc "The call read message stream `Id`, which ended, to its last `Bytes` bytes.".
+-spec read(pid(), non_neg_integer(), non_neg_integer()) -> ok.
+read(Session, Id, Bytes) ->
+    Session ! {trevrpc_wt, {read, Id, Bytes}},
+    ok.
+
+-doc "The call that `Unread` counts the unread streams of is gone: it reads none.".
+-spec release_unread(pid(), counters:counters_ref()) -> ok.
+release_unread(Session, Unread) ->
+    Session ! {trevrpc_wt, {release_unread, Unread}},
     ok.
 
 -spec reset_stream(pid(), non_neg_integer(), non_neg_integer()) -> ok.
@@ -551,6 +582,16 @@ op(send_ready, #state{conn = Conn} = State) ->
 op({forget, Id}, State) ->
     ok = settle_later(Id),
     {State, [{consume, Id, ?ALL}]};
+op({unread, Id, Counter}, #state{unread = Unread} = State) ->
+    {State#state{unread = Unread#{Id => Counter}}, []};
+op({read, Id, Bytes}, #state{unread = Unread} = State) ->
+    {State#state{unread = maps:remove(Id, Unread)}, [{consume, Id, Bytes}]};
+op({release_unread, Counter}, #state{unread = Unread} = State) ->
+    Left = maps:filter(fun(_Id, Counts) -> Counts =/= Counter end, Unread),
+    {State#state{unread = Left}, [
+        {consume, Id, ?ALL}
+     || Id <- maps:keys(maps:without(maps:keys(Left), Unread))
+    ]};
 op({cancel, Alias}, #state{streams = Streams} = State) ->
     Cancelled = maps:map(
         fun(_Id, #stream{queue = Queue} = Stream) ->

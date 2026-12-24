@@ -16,7 +16,20 @@
 -define(URGENCIES, <<"/test.MessageStreams/Urgencies">>).
 -define(MIXED, <<"/test.MessageStreams/Mixed">>).
 -define(UNARY, <<"/test.MessageStreams/Unary">>).
+-define(STALLED, <<"/test.MessageStreams/Stalled">>).
 -define(GATE, trevrpc_message_stream_gate).
+%% The most unidirectional streams a client may have open on a connection of
+%% the test server, which has the default options: 4 times
+%% `max_streams_per_connection` plus 8 (see trevrpc_quic:transport_opts/3); and
+%% those a server may have open on a channel's.
+-define(SERVER_STREAMS, (4 * 64 + 8)).
+-define(CLIENT_STREAMS, (64 + 8)).
+%% How many more may wait for a call that reads nothing than the peer may
+%% have open: erlang_quic grants credit for the streams it delivered and the
+%% connection's owner has not counted yet, but no longer once 1,000 messages
+%% wait for the owner (`max_owner_queue`). It is a handful unless the owner is
+%% kept from running.
+-define(UNCOUNTED, 1400).
 -define(DROPPABLE, #{requests => droppable, responses => droppable}).
 -define(UNRELIABLE, #{requests => unreliable, responses => droppable}).
 
@@ -63,6 +76,18 @@ routes() ->
             kind => bidirectional_streaming,
             handler => fun bidi/1,
             delivery => #{requests => unreliable, responses => droppable}
+        },
+        %% The same as ?SINK, but reads nothing until the test, which
+        %% registers as the gate, tells it to go.
+        ?STALLED => #{
+            kind => client_streaming,
+            handler => fun(Call) ->
+                ?GATE ! {stalled, self()},
+                receive
+                    go -> sink(Call, 0)
+                end
+            end,
+            delivery => #{requests => droppable}
         },
         ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
     }.
@@ -170,6 +195,14 @@ tests(Transport) ->
                 {"the server's connection process hears of acknowledged and stopped streams",
                     fun server_events_test/1},
                 {"messages with an urgency of their own", fun urgency_test/1},
+                {"a server call that reads nothing holds its client back",
+                    fun stalled_server_test/1},
+                {"large requests are held back by their bytes", fun stalled_server_bytes_test/1},
+                {"a call that ends unread holds back no other", fun stalled_server_ends_test/1},
+                {"a client call that reads nothing holds its server back",
+                    fun stalled_client_test/1},
+                {"a client call that ends unread holds back no other",
+                    fun stalled_client_ends_test/1},
                 {"requests before the ANSWER stay on the stream", fun before_answer_test/1},
                 {"large unreliable messages on message streams", fun unreliable_large_test/1}
             ]
@@ -447,6 +480,154 @@ unreliable_large_test(#{transport := Transport} = Env) ->
         tcp -> ?assertEqual(0, Streams)
     end.
 
+%%% Backpressure
+
+%% A server's call that reads none of its requests takes no more of them than
+%% the client may have streams open: each request is a stream that ends with
+%% it, which flow control must go on counting until the call reads it (#1337).
+%% The client then waits, and the call gets every request once it reads.
+stalled_server_test(#{transport := tcp}) ->
+    %% The messages stay on the call's stream.
+    ok;
+stalled_server_test(Env) ->
+    with_stalled(Env, 5000, 100, fun(Client, Handler, Sent) ->
+        ?assert(settled(Sent) < 5000),
+        ?assert(waiting_streams(Handler) =< ?SERVER_STREAMS + ?UNCOUNTED),
+        Handler ! go,
+        ?assertMatch({ok, <<"5000:", _/binary>>}, answer(Client))
+    end).
+
+%% The bytes of the requests hold the client back too: a hundred of these are
+%% 10 MB, and the connection's window is 16 MiB.
+stalled_server_bytes_test(#{transport := tcp}) ->
+    ok;
+stalled_server_bytes_test(Env) ->
+    with_stalled(Env, 1000, 100000, fun(Client, Handler, Sent) ->
+        ?assert(settled(Sent) < 1000),
+        Handler ! go,
+        ?assertMatch({ok, <<"1000:", _/binary>>}, answer(Client))
+    end).
+
+%% What a call that was killed had not read holds back the rest of its
+%% connection no longer, as over a WebTransport session.
+stalled_server_ends_test(#{transport := tcp}) ->
+    ok;
+stalled_server_ends_test(Env) ->
+    with_stalled(Env, 5000, 100, fun(Client, Handler, Sent) ->
+        ?assert(settled(Sent) < 5000),
+        exit(Handler, kill),
+        ?assertMatch({error, _}, answer(Client))
+    end),
+    with_stalled(Env, 5000, 100, fun(Client, Handler, _Sent) ->
+        Handler ! go,
+        ?assertMatch({ok, <<"5000:", _/binary>>}, answer(Client))
+    end).
+
+%% Runs `Fun(Client, Handler, Sent)`: `Client` sends `Count` requests of `Size`
+%% bytes on a call to ?STALLED, counting them in `Sent`, and then sends the
+%% test its answer, and `Handler` is the process of the call on the server.
+with_stalled(Env, Count, Size, Fun) ->
+    true = register(?GATE, self()),
+    Sent = counters:new(1, []),
+    Test = self(),
+    Channel = env_channel(Env),
+    try
+        Client = spawn_link(fun() ->
+            {ok, Call} = trevrpc_client:client_stream(Channel, ?STALLED, #{
+                delivery => #{requests => droppable}
+            }),
+            Test ! {answer, self(), send_requests(Call, Count, binary:copy(<<"r">>, Size), Sent)}
+        end),
+        receive
+            {stalled, Handler} -> Fun(Client, Handler, Sent)
+        after 10000 -> erlang:error(not_called)
+        end
+    after
+        true = unregister(?GATE)
+    end.
+
+send_requests(Call, 0, _Request, _Sent) ->
+    trevrpc_client:close_and_recv(Call);
+send_requests(Call, Left, Request, Sent) ->
+    case trevrpc_client:send(Call, Request) of
+        ok ->
+            ok = counters:add(Sent, 1, 1),
+            send_requests(Call, Left - 1, Request, Sent);
+        {error, _} = Error ->
+            Error
+    end.
+
+answer(Client) ->
+    receive
+        {answer, Client, Answer} -> Answer
+    after 30000 -> erlang:error(no_answer)
+    end.
+
+%% What `Sent` counts, once it has not changed for half a second.
+settled(Sent) ->
+    settled(Sent, counters:get(Sent, 1)).
+
+settled(Sent, Before) ->
+    timer:sleep(500),
+    case counters:get(Sent, 1) of
+        Before when Before > 0 -> Before;
+        More -> settled(Sent, More)
+    end.
+
+%% How many message streams ended in the mailbox of `Pid`.
+waiting_streams(Pid) ->
+    {messages, Messages} = process_info(Pid, messages),
+    length([Id || {trevrpc_uni, _Ref, {data, Id, _, {fin, _}}} <- Messages]).
+
+%% A client's call that reads none of its responses holds the server back
+%% likewise, and gets them all once it reads.
+stalled_client_test(#{transport := tcp}) ->
+    ok;
+stalled_client_test(Env) ->
+    {ok, Call} = trevrpc_client:server_stream(
+        env_channel(Env), ?FLOOD, <<"5000:100">>, #{delivery => ?DROPPABLE}
+    ),
+    ok = await_streams(?CLIENT_STREAMS div 2),
+    timer:sleep(500),
+    ?assert(waiting_streams(self()) =< ?CLIENT_STREAMS + ?UNCOUNTED),
+    {Responses, _Trailers} = drain(Call, []),
+    ?assertEqual(lists:seq(1, 5000), lists:sort([N || <<N:32, _/binary>> <- Responses])).
+
+%% A client's call that ends without reading its responses holds back the
+%% next call of the connection no longer, however many ended so: more than
+%% the connection has streams for.
+stalled_client_ends_test(#{transport := tcp}) ->
+    ok;
+stalled_client_ends_test(Env) ->
+    _ = [
+        begin
+            {ok, Call} = trevrpc_client:server_stream(
+                env_channel(Env), ?FLOOD, <<"1000:100">>, #{delivery => ?DROPPABLE}
+            ),
+            ok = await_streams(?CLIENT_STREAMS div 2),
+            ok = trevrpc_client:cancel(Call)
+        end
+     || _ <- lists:seq(1, 4)
+    ],
+    {ok, Last} = trevrpc_client:server_stream(
+        env_channel(Env), ?FLOOD, <<"200:100">>, #{delivery => ?DROPPABLE}
+    ),
+    {Responses, _Trailers} = drain(Last, []),
+    ?assertEqual(200, length(Responses)).
+
+%% Waits until `Count` message streams wait in the test's mailbox.
+await_streams(Count) ->
+    await_streams(Count, 1000).
+
+await_streams(Count, Tries) when Tries > 0 ->
+    case waiting_streams(self()) >= Count of
+        true ->
+            ok;
+        false ->
+            timer:sleep(10),
+            await_streams(Count, Tries - 1)
+    end.
+
 %%% WebTransport
 
 %% The server's message streams over WebTransport, read by erlang-webtransport's
@@ -472,6 +653,8 @@ webtransport_test_() ->
                 {"the client's acknowledgements release the message streams", fun wt_acked_test/2,
                     Both},
                 %% Draft-02 has no WebTransport limit of its own to grant.
+                {"a call that reads nothing holds its client back", fun wt_stalled_test/2, Both},
+                {"a call that ends unread holds back no other", fun wt_stalled_ends_test/2, Both},
                 {"message streams wait for the client's stream credit", fun wt_credit_test/2, [
                     latest
                 ]}
@@ -541,6 +724,92 @@ wt_credit_test(#{port := Port}, Mode) ->
         _ = erlang:trace_pattern(Refused, false, [local]),
         _ = erlang:trace_pattern(Credit, false, [local, call_count]),
         flush_traces()
+    end.
+
+%% A call that reads none of its requests holds its client back over
+%% WebTransport as it does over native QUIC. Draft-02 has no limit of the
+%% session's own: the QUIC connection's are the only ones. The client opens
+%% a stream for each request until it is refused one, and the rest once the
+%% call reads.
+wt_stalled_test(Env, Mode) ->
+    with_wt_stalled(Env, Mode, fun(Session, Call) ->
+        {Stream, Handler} = Call(1),
+        Taken = wt_send(Session, 1, 5000, 500),
+        ?assert(Taken > 0),
+        ?assert(Taken =< ?SERVER_STREAMS + ?UNCOUNTED),
+        Handler ! go,
+        ?assertEqual(5000 - Taken, wt_send(Session, 1, 5000 - Taken, 10000)),
+        ?assertEqual([<<"5000:5000">>], wt_answer(Session, Stream, 5000))
+    end).
+
+%% What a call that was killed had not read holds back the session's next call
+%% no longer.
+wt_stalled_ends_test(Env, Mode) ->
+    with_wt_stalled(Env, Mode, fun(Session, Call) ->
+        {_, Killed} = Call(1),
+        ?assert(wt_send(Session, 1, 5000, 500) > 0),
+        exit(Killed, kill),
+        {Stream, Handler} = Call(2),
+        Handler ! go,
+        ?assertEqual(1000, wt_send(Session, 2, 1000, 10000)),
+        ?assertEqual([<<"1000:1000">>], wt_answer(Session, Stream, 1000))
+    end).
+
+%% Runs `Fun(Session, Call)` with a session in `Mode`: `Call(Flow)` starts a
+%% call to ?STALLED, and returns its stream and its process on the server.
+with_wt_stalled(#{port := Port}, Mode, Fun) ->
+    true = register(?GATE, self()),
+    {ok, Session} = webtransport:connect(
+        "127.0.0.1",
+        Port,
+        <<"/trevrpc">>,
+        #{transport => h3, verify => verify_none, timeout => 5000, compat_mode => Mode}
+    ),
+    try
+        Fun(Session, fun(Flow) ->
+            {ok, Stream} = webtransport:open_stream(Session, bidi),
+            Request = trevrpc_wire:encode_request(#{
+                method => ?STALLED,
+                kind => client_streaming,
+                datagram_flow => Flow,
+                message_streams => true
+            }),
+            ok = webtransport:send(Session, Stream, trevrpc_frame:encode(request, Request), nofin),
+            receive
+                {stalled, Handler} -> {Stream, Handler}
+            after 10000 -> erlang:error(not_called)
+            end
+        end)
+    after
+        webtransport:close_session(Session),
+        true = unregister(?GATE)
+    end.
+
+%% Ends the requests of a call that sent `Count` on message streams, and
+%% returns the messages of its answer.
+wt_answer(Session, Stream, Count) ->
+    ok = webtransport:send(Session, Stream, trevrpc_frame:encode_stream_count(Count), fin),
+    {Frames, _} = wt_read(Session, Stream, trevrpc_frame:reader(65536), [], #{}, auto),
+    [Message || {message, Message} <- Frames].
+
+%% Sends `Count` requests on message streams of `Flow`, and returns how many
+%% went before the client was refused a stream for `Timeout` ms.
+wt_send(Session, Flow, Count, Timeout) ->
+    Bytes = trevrpc_message_stream:encode(Flow, trevrpc_frame:encode(message, <<"request">>)),
+    wt_send(Session, Count, Bytes, Timeout, 0, Timeout).
+
+wt_send(_Session, Count, _Bytes, _Timeout, Count, _Left) ->
+    Count;
+wt_send(_Session, _Count, _Bytes, _Timeout, Sent, Left) when Left =< 0 ->
+    Sent;
+wt_send(Session, Count, Bytes, Timeout, Sent, Left) ->
+    case webtransport:open_stream(Session, uni) of
+        {ok, Id} ->
+            ok = webtransport:send(Session, Id, Bytes, fin),
+            wt_send(Session, Count, Bytes, Timeout, Sent + 1, Timeout);
+        {error, _} ->
+            timer:sleep(5),
+            wt_send(Session, Count, Bytes, Timeout, Sent, Left - 5)
     end.
 
 %% Drops the call traces left in the mailbox.

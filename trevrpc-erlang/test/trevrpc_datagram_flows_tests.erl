@@ -255,7 +255,7 @@ message_streams_test() ->
     Ref = make_ref(),
     Credit = ?F:credit(),
     {ok, Flows} = ?F:register(5, self(), Ref, Credit, true, true, ?F:new(server, 8)),
-    ?assertEqual({ok, self(), Ref, false}, ?F:message_streams(5, Flows)),
+    ?assertEqual({ok, self(), Ref, false, Credit}, ?F:message_streams(5, Flows)),
     ?assertEqual(error, ?F:message_streams(6, Flows)),
     %% They end apart from the datagrams, which are still read.
     ok = ?F:close_streams(Credit),
@@ -268,7 +268,7 @@ a_call_without_message_streams_has_none_test() ->
     {_Ref, _Credit, Flows} = reg(5, ?F:new(server, 8)),
     ?assertEqual(error, ?F:message_streams(5, Flows)),
     {Flow, _Credit2, Allocated} = ?F:allocate(self(), make_ref(), true, true, ?F:new(client, 0)),
-    ?assertMatch({ok, _, _, false}, ?F:message_streams(Flow, Allocated)),
+    ?assertMatch({ok, _, _, false, _}, ?F:message_streams(Flow, Allocated)),
     {Other, _, Plain} = ?F:allocate(self(), make_ref(), true, ?F:new(client, 0)),
     ?assertEqual(error, ?F:message_streams(Other, Plain)).
 
@@ -278,7 +278,7 @@ a_call_without_message_streams_has_none_test() ->
 a_timed_flow_stamps_its_datagrams_test() ->
     Ref = make_ref(),
     {ok, Flows} = ?F:register(5, self(), Ref, ?F:credit(), true, true, true, ?F:new(client, 0)),
-    ?assertMatch({ok, _, Ref, true}, ?F:message_streams(5, Flows)),
+    ?assertMatch({ok, _, Ref, true, _}, ?F:message_streams(5, Flows)),
     Before = erlang:monotonic_time(microsecond),
     _ = ?F:dispatch(datagram(5, [<<"a">>, <<"b">>]), 0, Flows),
     After = erlang:monotonic_time(microsecond),
