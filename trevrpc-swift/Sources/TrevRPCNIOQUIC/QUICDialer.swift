@@ -70,6 +70,7 @@ public struct QUICDialer: Dialer {
         let channel: any NIOCore.Channel
         do {
             channel = try await DatagramBootstrap(group: eventLoopGroup)
+                .channelOption(.maxMessagesPerRead, value: UInt(packetsPerPoll))
                 .bind(host: local, port: 0)
                 .flatMapThrowing { channel -> any NIOCore.Channel in
                     let verifier =

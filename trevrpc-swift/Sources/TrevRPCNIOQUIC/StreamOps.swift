@@ -1,16 +1,11 @@
 // Work that calls hand to their streams on the connection's event loop, batched (see `HopQueue`), so
-// a busy connection pays one hop onto its event loop for many calls' writes and reads.
-//
-// Its hops need no pauses for the event loop to poll the socket: a stream writes only what the
-// server's ACKs make room for, and reads only what arrived, so its operations run out by themselves.
+// a busy connection pays one hop onto its event loop for many calls' writes and reads. Between bursts
+// the event loop gets to poll the socket (see `LoopBursts`).
 
 import NIOCore
 import NIOQUIC
 import NIOQUICHelpers
 import Synchronization
-
-/// The most operations one hop onto the event loop runs.
-let hopOperations = 256
 
 /// What a call has one of its streams do on the event loop.
 enum StreamOp {
@@ -37,8 +32,8 @@ final class StreamOps: Sendable {
     private let queue = HopQueue<Queued>()
     /// The connection the operations run on, once attached.
     private let connection = Mutex<QUICStreamConnection<StreamConsumer>?>(nil)
-    /// The most operations one hop runs: `hopOperations`, but for tests.
-    private let hopLimit = Atomic(hopOperations)
+    /// The bursts the hops run in: those that the connections of the event loop share, but for tests.
+    private let bursts = Mutex<LoopBursts?>(nil)
     /// The bytes the connection's streams handed the stack and took from it, which only the event
     /// loop adds to.
     private let moved = Atomic(0)
@@ -48,9 +43,9 @@ final class StreamOps: Sendable {
     /// The bytes the connection's streams sent and received so far.
     var bytesMoved: Int { moved.load(ordering: .relaxed) }
 
-    /// Has each hop run at most `limit` operations, for tests.
-    func setHopLimit(_ limit: Int) {
-        hopLimit.store(max(limit, 1), ordering: .relaxed)
+    /// Has the hops run in `bursts`, for tests.
+    func setBursts(_ bursts: LoopBursts) {
+        self.bursts.withLock { $0 = bursts }
     }
 
     /// The hops run so far, and whether a hop is scheduled, for tests.
@@ -77,13 +72,14 @@ final class StreamOps: Sendable {
         hop(connection)
     }
 
-    /// Runs the next batch on the event loop, and hops again, as a task of its own, while calls
-    /// queued more.
+    /// Runs the next batch on the event loop, and hops again while calls queued more.
     private func hop(_ connection: QUICStreamConnection<StreamConsumer>) {
-        connection.withStreams { streams in self.runBatch(&streams) }.whenComplete { result in
+        connection.withStreams { streams in self.runBatch(&streams, on: connection) }.whenComplete { result in
             switch result {
             case .success(true?):
-                connection.eventLoop.execute { self.hop(connection) }
+                // A hop ends with more queued only once it filled the burst, so this waits for the
+                // pause.
+                self.hop(connection)
             case .success(false?):
                 return
             default:
@@ -93,10 +89,15 @@ final class StreamOps: Sendable {
         }
     }
 
-    /// Runs what is queued, on the event loop, up to the hop's limit, and returns whether operations
-    /// are left for another hop.
-    private func runBatch(_ streams: inout QUICStreams<StreamConsumer>) -> Bool {
-        queue.runHop(limit: hopLimit.load(ordering: .relaxed)) { batch in
+    /// Runs what is queued, on the event loop, as far as the burst has room, and returns whether
+    /// operations are left for another hop. During a pause it runs nothing, and the pause hops again
+    /// once it ends.
+    private func runBatch(
+        _ streams: inout QUICStreams<StreamConsumer>, on connection: QUICStreamConnection<StreamConsumer>
+    ) -> Bool {
+        let bursts = bursts.withLock { $0 } ?? .current
+        guard let room = bursts.room(for: { self.hop(connection) }) else { return false }
+        let (ran, more) = queue.runHop(limit: room) { batch in
             for queued in batch {
                 let reached = streams.withStream(handle: queued.handle) { stream, _ -> Bool in
                     queued.stream.perform(queued.op, on: &stream)
@@ -104,7 +105,9 @@ final class StreamOps: Sendable {
                 }
                 if reached == nil { queued.stream.gone() }
             }
-        }.more
+        }
+        bursts.ran(ran, on: connection.eventLoop)
+        return more
     }
 
     /// Fails the streams of everything queued, which no batch will run.

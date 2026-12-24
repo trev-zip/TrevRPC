@@ -477,7 +477,7 @@ struct QUICTransportTests {
         #expect(asked > 0)
     }
 
-    @Test func aHopRunsAtMostItsLimitAndLetsTheEventLoopRunInBetween() async throws {
+    @Test func aBurstOfStreamOperationsLetsTheConnectionReadBeforeTheRest() async throws {
         let server = try await TestServer(certificates: certificates)
         defer { server.channel.close(promise: nil) }
         let connection = try #require(try await connect(server) as? QUICClientConnection)
@@ -485,13 +485,12 @@ struct QUICTransportTests {
         let streams = try await (0..<2).asyncMap { _ in try await opened(connection, server) }
         let handles = try streams.map { try #require($0.handle) }
         let ops = connection.ops
-        ops.setHopLimit(4)
 
-        // The event loop is busy while 10 operations queue, so one hop takes them, and a task
-        // submitted after that hop waits behind it. It's made busy once the connection's ops are
-        // idle: opening the streams leaves a hop running or scheduled for a while, which would
+        // The event loop is busy while 10 operations queue. It's made busy once the connection's ops
+        // are idle: opening the streams leaves a hop running or scheduled for a while, which would
         // take some of the 10 and count before them.
         let eventLoop = connection.connection.eventLoop
+        let pauses = ManualPauses()
         let busy = DispatchSemaphore(value: 0)
         defer { busy.signal() }
         // Not a promise: waiting on a future off the event loop needs a task on it.
@@ -501,6 +500,7 @@ struct QUICTransportTests {
             let run = ops.hopsRun
             // A scheduled hop runs before a task queued now.
             guard !run.scheduled else { return eventLoop.execute(blockOnceIdle) }
+            ops.setBursts(LoopBursts(limit: 4, pause: pauses.pause))
             hopsIdle.withLock { $0 = run.hops }
             idle.open()
             busy.wait()
@@ -511,21 +511,25 @@ struct QUICTransportTests {
         for index in 0..<10 {
             ops.run(.read, on: streams[index % 2], handle: handles[index % 2])
         }
-        // Tasks run in the order they were queued: each hop queues the next as it ends, so a task
-        // that each of the tasks after a hop queues runs after the following hop.
-        let after = eventLoop.makePromise(of: (hops: Int, scheduled: Bool).self)
-        let between = eventLoop.submit {
-            let hops = ops.hopsRun.hops
-            eventLoop.execute { eventLoop.execute { after.succeed(ops.hopsRun) } }
-            return hops
-        }
         busy.signal()
 
-        // The first hop ran 4 of them and gave the event loop back, so the task ran next; the rest
-        // took two more hops, and nothing is left scheduled.
-        let hopsBetween = try await between.get()
-        #expect(hopsBetween == before + 1)
-        let end = try await after.futureResult.get()
+        // The first hop ran 4 of them, the rest waits, and meanwhile the connection reads: what the
+        // server sends arrives.
+        var resume = await pauses.next()
+        try await answer(server, [1, 2, 3], end: false)
+        let received = try await streams[0].read()
+        #expect(received == [1, 2, 3])
+        let paused = ops.hopsRun
+        #expect(paused.hops == before + 1)
+        #expect(paused.scheduled)
+
+        // Each pause that ends lets another burst go, and the last hop leaves nothing scheduled.
+        eventLoop.execute(resume)
+        resume = await pauses.next()
+        let hopsRun = ops.hopsRun.hops
+        #expect(hopsRun == before + 2)
+        try await eventLoop.submit(resume).get()
+        let end = ops.hopsRun
         #expect(end.hops == before + 3)
         #expect(!end.scheduled)
     }

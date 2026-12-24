@@ -73,6 +73,38 @@ final class ServerDatagrams: ChannelInboundHandler, Sendable {
     }
 }
 
+/// Counts the datagrams a connection reads each time its event loop polls.
+final class PollCounter: ChannelInboundHandler, Sendable {
+    typealias InboundIn = ByteBuffer
+    private let counts = Mutex((total: 0, poll: 0, most: 0))
+    private let expected: Int
+    private let read = Latch()
+
+    init(expected: Int) {
+        self.expected = expected
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let total = counts.withLock { counts in
+            counts.total += 1
+            counts.poll += 1
+            counts.most = max(counts.most, counts.poll)
+            return counts.total
+        }
+        if total == expected { read.open() }
+    }
+
+    func channelReadComplete(context: ChannelHandlerContext) {
+        counts.withLock { $0.poll = 0 }
+    }
+
+    /// The most datagrams one poll read, once the connection read all that the test expects.
+    func most() async -> Int {
+        await read.wait()
+        return counts.withLock { $0.most }
+    }
+}
+
 /// Pauses that end when a test says so.
 final class ManualPauses: Sendable {
     private struct State {
@@ -82,7 +114,7 @@ final class ManualPauses: Sendable {
 
     private let state = Mutex(State())
 
-    /// The `pause` of a `DatagramBursts`.
+    /// The `pause` of a `LoopBursts`.
     func pause(_ eventLoop: any EventLoop, _ resume: @escaping @Sendable () -> Void) {
         state.withLock {
             $0.resume = resume
@@ -204,7 +236,7 @@ struct QUICFlowTests {
         let eventLoop = connection.connection.eventLoop
         let pauses = ManualPauses()
         let sends = DatagramSends(
-            channel: connection.connection.channel, bursts: DatagramBursts(limit: 4, pause: pauses.pause))
+            channel: connection.connection.channel, bursts: LoopBursts(limit: 4, pause: pauses.pause))
         let results = await queue(10, on: sends, eventLoop)
         // The burst went out, the rest waits, and meanwhile the connection reads.
         var resume = await pauses.next()
@@ -228,8 +260,52 @@ struct QUICFlowTests {
         #expect(Set(received) == Set((0..<10).map { [UInt8($0)] }))
     }
 
-    /// Connections that share an event loop and always have datagrams queued still read theirs.
-    @Test(arguments: [1, 2, 4]) func connectionsThatNeverStopSendingStillRead(count: Int) async throws {
+    /// A burst brings back many packets, and one poll reads them all rather than NIO's default of 4.
+    @Test func onePollReadsWhatABurstBringsBack() async throws {
+        let server = try await TestServer(certificates: certificates)
+        defer { server.channel.close(promise: nil) }
+        // An event loop of its own, so that the server's runs while the connection's is busy.
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        do {
+            let connection = try await connect(server, on: group)
+            let peer = try serverConnection(server)
+            let polls = PollCounter(expected: 64)
+            let eventLoop = connection.connection.eventLoop
+            try await eventLoop.submit {
+                try connection.connection.channel.pipeline.syncOperations.addHandler(polls, position: .first)
+            }.get()
+            let blocked = Latch()
+            let busy = DispatchSemaphore(value: 0)
+            eventLoop.execute {
+                blocked.open()
+                busy.wait()
+            }
+            await blocked.wait()
+            // Each goes out in a packet of its own, and waits in the connection's socket.
+            for index in 0..<64 {
+                try await peer.channel.writeAndFlush(ByteBuffer(bytes: [UInt8(index)])).get()
+            }
+            busy.signal()
+            let most = await polls.most()
+            #expect(most == 64)
+            connection.close()
+            try await connection.closed.get()
+        }
+        try await group.shutdownGracefully()
+    }
+
+    /// What the connections of an event loop never run out of.
+    enum Endless: CaseIterable {
+        case datagrams, streamOperations, both
+
+        var datagrams: Bool { self != .streamOperations }
+        var streamOperations: Bool { self != .datagrams }
+    }
+
+    /// Connections that share an event loop and always have work queued on it still read their
+    /// sockets.
+    @Test(arguments: [1, 2, 4], Endless.allCases)
+    func connectionsThatNeverRunOutOfWorkStillRead(count: Int, endless: Endless) async throws {
         let server = try await TestServer(certificates: certificates)
         defer { server.channel.close(promise: nil) }
         // The connections have an event loop of their own, so that the server's runs meanwhile.
@@ -240,6 +316,9 @@ struct QUICFlowTests {
             connections.append((client, try serverConnection(server)))
         }
         let stopped = Atomic(false)
+        var streams: [QUICClientStream] = []
+        // What starts the work, once every connection has its stream.
+        var spinning: [() -> Void] = []
         // Every datagram the stack takes has another follow it, so the queues never run dry.
         @Sendable func resend(_ sends: DatagramSends) {
             sends.send(ByteBuffer(bytes: [0])) { _ in
@@ -247,8 +326,23 @@ struct QUICFlowTests {
             }
         }
         for (client, _) in connections {
-            for _ in 0..<(2 * datagramBurst) { resend(client.datagrams) }
+            if endless.streamOperations {
+                let stream = try #require(try await client.openStream() as? QUICClientStream)
+                let handle = try #require(stream.handle)
+                let ops = client.ops
+                // Every read the stream does has another follow it.
+                stream.observeReads { [weak stream] _, _ in
+                    guard let stream, !stopped.load(ordering: .relaxed) else { return }
+                    ops.run(.read, on: stream, handle: handle)
+                }
+                streams.append(stream)
+                spinning.append { ops.run(.read, on: stream, handle: handle) }
+            }
+            if endless.datagrams {
+                spinning.append { for _ in 0..<(2 * loopBurst) { resend(client.datagrams) } }
+            }
         }
+        for start in spinning { start() }
         for (client, peer) in connections {
             let receiver = RecordingReceiver()
             client.setReceiver(receiver)
@@ -262,6 +356,8 @@ struct QUICFlowTests {
             try await client.closed.get()
         }
         // A connection closes its channel as it goes, too, which needs the event loop.
+        spinning = []
+        streams = []
         connections = []
         try await group.shutdownGracefully()
     }

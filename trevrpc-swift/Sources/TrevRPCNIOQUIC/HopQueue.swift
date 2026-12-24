@@ -4,8 +4,8 @@
 // rest waits for the next hop, so that the event loop's other tasks run in between.
 //
 // Its other tasks, but not its socket: NIO runs tasks until none is ready before it polls the socket
-// again, so hops that follow each other keep the connection from reading. Work that no answer from
-// the server holds back needs pauses between its hops (see `DatagramBursts`).
+// again, so hops that follow each other keep the connection from reading. The hops' limit is the room
+// in their event loop's burst, which pauses once it is full (see `LoopBursts`).
 
 import Synchronization
 
