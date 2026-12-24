@@ -41,6 +41,16 @@ pub trait FrameWrite {
         chunks: &mut [Bytes],
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
+    /// Writes `chunks` like [`FrameWrite::write_frame_chunks`], as the last write of the stream, so
+    /// that a transport that can send the end of the stream with them does. The caller still
+    /// finishes the stream, which the other transports need.
+    fn write_final_chunks(
+        &mut self,
+        chunks: &mut [Bytes],
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.write_frame_chunks(chunks)
+    }
+
     /// Gives the stream the transport priority `priority`, as a
     /// [`PriorityOrder`](crate::priority::PriorityOrder) maps call priorities, for the data not
     /// written yet. A stream without priorities ignores it.
@@ -287,6 +297,12 @@ impl FrameChunks {
         self.seal_scratch();
         send.write_frame_chunks(&mut self.chunks).await
     }
+
+    /// Writes the frames that end the stream; see [`FrameWrite::write_final_chunks`].
+    pub async fn write_final<W: FrameWrite>(mut self, send: &mut W) -> Result<()> {
+        self.seal_scratch();
+        send.write_final_chunks(&mut self.chunks).await
+    }
 }
 
 /// What an ANSWER, HEADERS or STATUS frame is expected to need in the scratch buffer. Larger
@@ -342,6 +358,8 @@ pub async fn write_response_frames<W: FrameWrite>(
     if let Some(answer) = answer {
         chunks.protobuf(frame_type::ANSWER, &answer)?;
     }
+    // Nothing follows a STATUS.
+    let last = frames.last().is_some_and(ResponseFrame::is_status);
     for frame in frames.drain(..) {
         if frame.is_status() {
             if codec.datagrams > 0 {
@@ -353,19 +371,11 @@ pub async fn write_response_frames<W: FrameWrite>(
         }
         chunks.response_frame(frame, &mut codec.encoder)?;
     }
-    chunks.write(send).await
-}
-
-/// Writes a REQUEST frame followed by `messages` with one write, the messages encoded by
-/// `encoder`.
-pub async fn write_request<W: FrameWrite>(
-    send: &mut W,
-    request: &RpcRequest,
-    messages: Vec<Bytes>,
-    max_frame_size: usize,
-    encoder: &mut MessageEncoder,
-) -> Result<()> {
-    write_request_updated(send, request, None, messages, max_frame_size, encoder).await
+    if last {
+        chunks.write_final(send).await
+    } else {
+        chunks.write(send).await
+    }
 }
 
 /// The bytes a `PRIORITY_UPDATE` frame takes at most: a two-byte header and an `RpcPriority` of
@@ -374,7 +384,7 @@ const PRIORITY_UPDATE_ESTIMATE: usize = 8;
 
 /// Writes a REQUEST frame, then a `PRIORITY_UPDATE` of `update` if there is one, then `messages`,
 /// with one write, the messages encoded by `encoder`.
-async fn write_request_updated<W: FrameWrite>(
+async fn write_request<W: FrameWrite>(
     send: &mut W,
     request: &RpcRequest,
     update: Option<Priority>,
@@ -382,6 +392,19 @@ async fn write_request_updated<W: FrameWrite>(
     max_frame_size: usize,
     encoder: &mut MessageEncoder,
 ) -> Result<()> {
+    request_chunks(request, update, messages, max_frame_size, encoder)?
+        .write(send)
+        .await
+}
+
+/// The frames [`write_request`] writes.
+fn request_chunks(
+    request: &RpcRequest,
+    update: Option<Priority>,
+    messages: Vec<Bytes>,
+    max_frame_size: usize,
+    encoder: &mut MessageEncoder,
+) -> Result<FrameChunks> {
     let scratch = messages.iter().fold(
         MAX_FRAME_HEADER_LEN
             .saturating_add(request.encoded_len())
@@ -396,11 +419,11 @@ async fn write_request_updated<W: FrameWrite>(
     for message in messages {
         chunks.message(message, encoder)?;
     }
-    chunks.write(send).await
+    Ok(chunks)
 }
 
-/// Writes a REQUEST frame and the one request message of a unary call with one write,
-/// compressing the message with `compress` when set.
+/// Writes a REQUEST frame and the one request message of a unary call with one write, the
+/// stream's last, compressing the message with `compress` when set.
 pub async fn write_unary_request<W: FrameWrite>(
     send: &mut W,
     request: &RpcRequest,
@@ -409,7 +432,9 @@ pub async fn write_unary_request<W: FrameWrite>(
     compress: Option<&Arc<Dict>>,
 ) -> Result<()> {
     let mut encoder = MessageEncoder::new(compress.cloned());
-    write_request(send, request, vec![message], max_frame_size, &mut encoder).await
+    request_chunks(request, None, vec![message], max_frame_size, &mut encoder)?
+        .write_final(send)
+        .await
 }
 
 /// Writes `messages` as message frames with one write, draining them, encoded by `encoder`. Only
@@ -528,7 +553,7 @@ pub async fn write_request_stream<W: FrameWrite>(
     let mut batch = Vec::with_capacity(MESSAGE_FRAME_BATCH);
     let mut done = take_ready_messages(request_body, &mut batch, Bytes::from)?;
     let update = take_priority_change(send, priority.as_deref_mut(), None);
-    write_request_updated(
+    write_request(
         send,
         request,
         update,
@@ -609,7 +634,7 @@ pub async fn write_request_stream_flow<W: FrameWrite>(
     mut priority: Option<&mut RequestPriority>,
 ) -> Result<bool> {
     let update = take_priority_change(send, priority.as_deref_mut(), Some(&mut *flow));
-    write_request_updated(send, request, update, Vec::new(), max_frame_size, encoder).await?;
+    write_request(send, request, update, Vec::new(), max_frame_size, encoder).await?;
 
     let mut batch: Vec<Outgoing> = Vec::with_capacity(MESSAGE_FRAME_BATCH);
     let mut not_datagrams = Vec::new();
@@ -2922,6 +2947,60 @@ mod tests {
 
         fn set_stream_priority(&mut self, priority: i32) {
             self.seen.push(Written::StreamPriority(priority));
+        }
+    }
+
+    /// A stream that records which of its writes were the last.
+    #[derive(Default)]
+    struct FinalWrites(Vec<bool>);
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl super::FrameWrite for FinalWrites {
+        async fn write_frame_chunks(&mut self, _chunks: &mut [Bytes]) -> crate::Result<()> {
+            self.0.push(false);
+            Ok(())
+        }
+
+        async fn write_final_chunks(&mut self, _chunks: &mut [Bytes]) -> crate::Result<()> {
+            self.0.push(true);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unary_request_and_a_status_are_the_last_writes_of_their_streams() {
+        let mut writes = FinalWrites::default();
+        let request = RpcRequest::new("/svc/m");
+        super::write_unary_request(
+            &mut writes,
+            &request,
+            Bytes::from_static(b"m"),
+            DEFAULT_MAX_FRAME_SIZE,
+            None,
+        )
+        .await
+        .expect("the request");
+        assert_eq!(writes.0, [true]);
+
+        let headers = || ResponseFrame::Headers(crate::Metadata::new());
+        let message = || ResponseFrame::Message(Bytes::from_static(b"m"));
+        let status = || ResponseFrame::Status(crate::Status::ok());
+        for (mut frames, last) in [
+            (vec![headers(), message()], false),
+            (vec![message()], false),
+            (vec![message(), status()], true),
+            (vec![status()], true),
+        ] {
+            let mut writes = FinalWrites::default();
+            super::write_response_frames(
+                &mut writes,
+                &mut frames,
+                DEFAULT_MAX_FRAME_SIZE,
+                &mut super::ResponseCodec::default(),
+            )
+            .await
+            .expect("the frames");
+            assert_eq!(writes.0, [last]);
         }
     }
 

@@ -164,6 +164,14 @@ impl FrameWrite for QmuxSendStream {
         self.0.write_chunks(chunks).await.map_err(Error::transport)
     }
 
+    /// Queues the FIN with the chunks, for one STREAM frame.
+    async fn write_final_chunks(&mut self, chunks: &mut [Bytes]) -> Result<()> {
+        self.0
+            .write_final_chunks(chunks)
+            .await
+            .map_err(Error::transport)
+    }
+
     fn set_stream_priority(&mut self, priority: i32) {
         MuxSendStream::set_priority(self, priority);
     }
@@ -205,9 +213,46 @@ impl ChunkSource for QmuxRecvSource {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
+    use crate::framed::FrameWrite;
+    use crate::mux::MuxSendStream;
+    use crate::qmux::{Role, Session};
     use crate::server::ServerOptions;
 
-    use super::{client_config, server_config};
+    use super::{QmuxSendStream, client_config, server_config};
+
+    /// The FIN goes out with the last write, not when the stream is finished after it.
+    #[tokio::test]
+    async fn the_last_write_ends_the_stream() {
+        let (a, b) = tokio::io::duplex(1024);
+        let (client, server) = tokio::join!(
+            Session::over_stream(
+                tokio::io::BufReader::new(a),
+                Role::Client,
+                client_config(1024)
+            ),
+            Session::over_stream(
+                tokio::io::BufReader::new(b),
+                Role::Server,
+                server_config(&ServerOptions::new()),
+            ),
+        );
+        let (client, server) = (client.expect("client"), server.expect("server"));
+        let (send, _recv) = client.open_stream().await.expect("open");
+        let mut send = QmuxSendStream(send);
+        send.write_final_chunks(&mut [Bytes::from_static(b"last")])
+            .await
+            .expect("write");
+        let (_send, mut recv) = server.accept_stream().await.expect("accept");
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(10), recv.read_to_end(16))
+                .await
+                .expect("the stream ends")
+                .expect("read");
+        assert_eq!(&received[..], b"last");
+        send.finish_stream().expect("finish");
+    }
 
     #[test]
     fn client_windows_match_the_quic_client() {
