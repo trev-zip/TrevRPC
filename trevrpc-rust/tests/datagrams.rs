@@ -215,6 +215,71 @@ async fn native_quic_carries_unreliable_messages_in_datagrams_both_ways() -> Tes
 
 /// A call that asked for message timing gets the arrival of each datagram message, and a call that
 /// did not gets none. Datagram messages arrive at once.
+/// On a link slower than its sender, a call's datagrams must not queue behind the old ones: the
+/// newest message that arrives stays about as fresh however long the call sends.
+#[tokio::test]
+async fn unreliable_messages_stay_fresh_on_a_link_slower_than_their_sender() -> TestResult {
+    /// How much older than the call's start a message must be to come from sustained overload.
+    const OVERLOAD: Duration = Duration::from_secs(3);
+    /// Without a bound the newest echo is about two seconds old by then, and only gets older.
+    const FRESH: Duration = Duration::from_millis(1500);
+
+    let server = spawn_server(server_options()).await?;
+    // 256 kbit/s, which 1,000 bytes every 10 ms exceed three times over, behind a quarter of a
+    // second of queue.
+    let link = support::SlowLink::to(server.udp, 32_000, 8_000).await?;
+    let (endpoint, connection) = support::connect_quic(link.addr, &server.cert, &[]).await?;
+    let transport = QuicTransport::new(connection.clone());
+
+    let start = tokio::time::Instant::now();
+    // Each message starts with when it was due, which the interval keeps to however late the call
+    // takes it.
+    let requests = futures_util::stream::unfold(
+        tokio::time::interval(Duration::from_millis(10)),
+        move |mut interval| async move {
+            let due = interval.tick().await.saturating_duration_since(start);
+            let mut message = vec![b'x'; 1000];
+            message[..8].copy_from_slice(&u64::try_from(due.as_millis()).ok()?.to_be_bytes());
+            Some((Ok(message), interval))
+        },
+    );
+    let mut frames = transport
+        .streaming_call_with_info(
+            RpcRequest::new(ECHO_LIVE).with_kind(RpcKind::BidirectionalStreaming),
+            Box::pin(requests),
+            CallInfo::new(MethodDelivery::UNRELIABLE, None),
+        )
+        .await?;
+
+    let mut freshest = Duration::MAX;
+    let fresh = async {
+        while let Some(frame) = frames.next().await {
+            if let ResponseFrame::Message(body) = frame? {
+                let sent = body.get(..8).ok_or("an echo without its time")?;
+                let sent = Duration::from_millis(u64::from_be_bytes(sent.try_into()?));
+                if sent > OVERLOAD {
+                    freshest = freshest.min(start.elapsed().saturating_sub(sent));
+                    if freshest < FRESH {
+                        return TestResult::Ok(());
+                    }
+                }
+            }
+        }
+        Err("the call ended".into())
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(12), fresh).await;
+    ensure!(
+        outcome.is_ok(),
+        "the freshest echo under overload was {freshest:?} old"
+    );
+    outcome??;
+
+    drop(frames);
+    connection.close(0_u32.into(), b"done");
+    endpoint.wait_idle().await;
+    server.stop(TEST_TIMEOUT).await
+}
+
 #[tokio::test]
 async fn a_timed_call_gets_the_arrival_of_each_datagram_message() -> TestResult {
     let server = spawn_server(server_options()).await?;

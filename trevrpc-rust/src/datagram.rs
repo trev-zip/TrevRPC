@@ -14,7 +14,8 @@
 //!   flow, through a bounded queue that drops instead of blocking. A server also holds datagrams
 //!   that overtake their REQUEST for a moment, and remembers recently ended flows.
 //! - [`FlowSender`] sends one call's messages as datagrams, and reports when a message has to
-//!   travel on the stream instead, and how many datagrams the transport took.
+//!   travel on the stream instead, and how many datagrams the transport took. On a link slower
+//!   than the call it drops the messages that have waited too long, all but the newest.
 //! - [`MergedRequests`] and [`MergedResponses`] merge a call's datagram messages with the MESSAGE
 //!   frames of its stream, so the rest of the runtime sees one ordinary message stream. When the
 //!   stream's direction ends with a `DATAGRAM_COUNT` that announces more datagrams than the
@@ -67,6 +68,16 @@ pub const HELD_DATAGRAM_TTL: Duration = Duration::from_millis(500);
 /// every connection. Datagrams bypass flow control, so this bounds what a peer can make the
 /// transport buffer before the demultiplexer reads it.
 pub const DATAGRAM_RECEIVE_BUFFER: usize = 128 * 1024;
+/// The datagram send buffer, in bytes, that the QUIC configurations built by this crate set on
+/// every connection. Quinn sends what is in it in order and offers no way to take a datagram back,
+/// so on a link slower than its senders this is how much old data goes out ahead of every new
+/// message. Quinn's default of 1 MiB is half a minute of it at 256 kbit/s. It only has to hold
+/// what a connection sends between two wake-ups of the calls that wait for room.
+pub const DATAGRAM_SEND_BUFFER: usize = 16 * 1024;
+/// How long the datagrams of one batch of a call's messages may wait, together, for room in the
+/// transport's send buffer. After that the link is slower than the call, and only the newest is
+/// worth its place; see [`FlowSender::send_batch`].
+const MAX_BATCH_WAIT: Duration = Duration::from_millis(100);
 /// What a call queues of its datagram messages before it drops further ones: more messages than
 /// the call's stream queue holds, because a datagram sender is not paced by flow control and
 /// bursts of small messages are the common case, but the same bytes.
@@ -1373,8 +1384,15 @@ impl FlowSender {
     /// that finds room returns without suspending, and one that has to wait never holds up other
     /// calls.
     ///
+    /// Waiting paces a sender that is faster than its link, but the messages behind the one that
+    /// waits go stale meanwhile. So a batch waits for at most [`MAX_BATCH_WAIT`] in all: past it,
+    /// a datagram that finds no room is dropped with its messages, except the batch's last one,
+    /// which holds the newest messages and still waits. What a call sends is therefore never much
+    /// older than that, and its last message is never dropped here.
+    ///
     /// Returns how many datagrams the transport accepted, which the call announces in its
-    /// `DATAGRAM_COUNT`: a datagram that was refused, whose messages go to `on_stream`, is not one.
+    /// `DATAGRAM_COUNT`: a datagram that was refused, whose messages go to `on_stream`, is not one,
+    /// and neither is one that was dropped.
     pub async fn send_batch<M: Packable>(
         &self,
         batch: &mut Vec<M>,
@@ -1383,7 +1401,7 @@ impl FlowSender {
     ) -> u64 {
         let max = self.link.max_size();
         let mut cancelled = std::pin::pin!(cancelled);
-        let mut fired = false;
+        let mut wait = BatchWait::default();
         let mut sent = 0_u64;
         let total = batch.iter().fold(self.header.len(), |total, message| {
             total.saturating_add(message_frame_len(message.bytes().len()))
@@ -1417,7 +1435,8 @@ impl FlowSender {
                         &mut packed,
                         on_stream,
                         cancelled.as_mut(),
-                        &mut fired,
+                        &mut wait,
+                        false,
                     )
                     .await,
                 );
@@ -1436,7 +1455,8 @@ impl FlowSender {
                     &mut packed,
                     on_stream,
                     cancelled.as_mut(),
-                    &mut fired,
+                    &mut wait,
+                    true,
                 )
                 .await,
             );
@@ -1444,47 +1464,96 @@ impl FlowSender {
         sent
     }
 
-    /// Sends the datagram holding `packed`; its messages go to `on_stream` if that fails.
-    /// Returns how many datagrams the transport accepted, one or none.
+    /// Sends the datagram holding `packed`; its messages go to `on_stream` if that fails, and are
+    /// dropped if the batch has waited too long and this is not its `newest` datagram. Returns how
+    /// many datagrams the transport accepted, one or none.
     async fn flush<M>(
         &self,
         datagram: &mut BytesMut,
         packed: &mut Vec<M>,
         on_stream: &mut Vec<M>,
         cancelled: Pin<&mut impl Future<Output = ()>>,
-        fired: &mut bool,
+        wait: &mut BatchWait,
+        newest: bool,
     ) -> u64 {
         let datagram = datagram.split().freeze();
-        // `None` when `cancelled` gave up on a send that had to wait.
-        let sent = if let Some(sent) = self.link.transport.send_now(&datagram) {
-            Some(sent)
-        } else if *fired {
-            None
+        let flushed = if let Some(sent) = self.link.transport.send_now(&datagram) {
+            sent.into()
+        } else if wait.cancelled {
+            Flushed::Cancelled
         } else {
-            tokio::select! {
-                biased;
-                () = cancelled => {
-                    *fired = true;
-                    None
+            let waited = wait.since.get_or_insert_with(Instant::now).elapsed();
+            let left = MAX_BATCH_WAIT.saturating_sub(waited);
+            if !newest && left.is_zero() {
+                // Not a sleep of no time, which still waits for the timer's next tick.
+                Flushed::Stale
+            } else {
+                let stale = async {
+                    if newest {
+                        std::future::pending::<()>().await;
+                    } else {
+                        tokio::time::sleep(left).await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = cancelled => {
+                        wait.cancelled = true;
+                        Flushed::Cancelled
+                    }
+                    sent = self.link.transport.send_wait(datagram) => sent.into(),
+                    () = stale => Flushed::Stale,
                 }
-                sent = self.link.transport.send_wait(datagram) => Some(sent),
             }
         };
-        match sent {
-            Some(Ok(())) => {
+        match flushed {
+            Flushed::Sent => {
                 packed.clear();
                 1
             }
-            Some(Err(Unsent)) => {
+            Flushed::Refused => {
                 // The datagram may have outgrown a path that shrank since the size was read.
                 self.link.reread_max_size();
                 on_stream.append(packed);
                 0
             }
-            None => {
+            Flushed::Cancelled => {
                 on_stream.append(packed);
                 0
             }
+            Flushed::Stale => {
+                packed.clear();
+                0
+            }
+        }
+    }
+}
+
+/// How the datagrams of one batch have waited for room so far.
+#[derive(Default)]
+struct BatchWait {
+    /// The call was cancelled while one waited: none waits any more.
+    cancelled: bool,
+    /// When its first datagram found no room, from which [`MAX_BATCH_WAIT`] counts.
+    since: Option<Instant>,
+}
+
+/// What became of a datagram that [`FlowSender::flush`] had to send.
+enum Flushed {
+    Sent,
+    /// The transport cannot send it.
+    Refused,
+    /// The call was cancelled before there was room.
+    Cancelled,
+    /// There was no room in time, and newer messages are behind it.
+    Stale,
+}
+
+impl From<std::result::Result<(), Unsent>> for Flushed {
+    fn from(sent: std::result::Result<(), Unsent>) -> Self {
+        match sent {
+            Ok(()) => Self::Sent,
+            Err(Unsent) => Self::Refused,
         }
     }
 }
@@ -1839,6 +1908,8 @@ mod tests {
         /// The largest datagram, or zero for a peer without datagrams.
         max: AtomicU64,
         sent: Mutex<Vec<Bytes>>,
+        /// How often a send was tried or started to wait: twice for a datagram that waited.
+        attempts: AtomicU64,
         /// Sends wait while this is set.
         blocked: AtomicBool,
         unblocked: Notify,
@@ -1854,6 +1925,7 @@ mod tests {
                 prefix: Bytes::copy_from_slice(prefix),
                 max: AtomicU64::new(max),
                 sent: Mutex::new(Vec::new()),
+                attempts: AtomicU64::new(0),
                 blocked: AtomicBool::new(false),
                 unblocked: Notify::new(),
                 fail: AtomicBool::new(false),
@@ -1914,6 +1986,7 @@ mod tests {
         }
 
         async fn send(&self, datagram: Bytes) -> std::result::Result<(), Unsent> {
+            self.0.attempts.fetch_add(1, Ordering::SeqCst);
             loop {
                 let unblocked = self.0.unblocked.notified();
                 tokio::pin!(unblocked);
@@ -2469,6 +2542,82 @@ mod tests {
         fake.block_sends(false);
         assert_eq!(waiting.await.unwrap(), Vec::<Vec<u8>>::new());
         assert_eq!(fake.sent().len(), 1);
+    }
+
+    /// A server flow whose datagrams hold one message of 90 bytes each.
+    fn one_message_datagrams(fake: &Fake) -> (Demux, ServerFlow) {
+        let demux = server(fake);
+        let flow = demux.open_server_flow(1, BIDI, &Accept::None).unwrap();
+        (demux, flow)
+    }
+
+    /// Sends a batch of messages of 90 bytes filled with 1 to `count`, and returns how many
+    /// datagrams the transport accepted.
+    async fn send_numbered(sender: FlowSender, count: u8) -> u64 {
+        let mut batch: Vec<Bytes> = (1..=count).map(|n| vec![n; 90].into()).collect();
+        let mut on_stream = Vec::new();
+        let sent = sender
+            .send_batch(&mut batch, &mut on_stream, std::future::pending())
+            .await;
+        assert_eq!(on_stream, Vec::<Bytes>::new());
+        sent
+    }
+
+    /// The last byte of each datagram, which is the number of its message.
+    fn numbers(sent: &[Bytes]) -> Vec<u8> {
+        sent.iter()
+            .map(|datagram| *datagram.last().unwrap())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_waits_too_long_keeps_only_its_newest_datagram() {
+        let fake = Fake::new(&[], 100);
+        let (_demux, flow) = one_message_datagrams(&fake);
+        fake.block_sends(true);
+        let sending = tokio::spawn(send_numbered(flow.sender.clone(), 4));
+
+        // Room comes long after the messages went stale: only the newest was still waiting, and
+        // only it is announced to the peer.
+        tokio::time::sleep(MAX_BATCH_WAIT * 10).await;
+        assert!(!sending.is_finished());
+        fake.block_sends(false);
+        assert_eq!(sending.await.unwrap(), 1);
+        assert_eq!(numbers(&fake.sent()), [4]);
+
+        // The next batch may wait anew.
+        fake.0.sent.lock().unwrap().clear();
+        assert_eq!(send_numbered(flow.sender.clone(), 2).await, 2);
+        assert_eq!(numbers(&fake.sent()), [1, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_has_waited_too_long_drops_its_stale_datagrams_without_a_wait_each() {
+        let fake = Fake::new(&[], 100);
+        let (_demux, flow) = one_message_datagrams(&fake);
+        fake.block_sends(true);
+        let sending = tokio::spawn(send_numbered(flow.sender.clone(), 32));
+
+        tokio::time::sleep(MAX_BATCH_WAIT + Duration::from_millis(5)).await;
+        // Each was tried once, and only the first, for all of the batch's time, and the newest
+        // waited. Even a wait of no time would last until the timer's next tick.
+        assert_eq!(fake.0.attempts.load(Ordering::SeqCst), 32 + 2);
+        fake.block_sends(false);
+        assert_eq!(sending.await.unwrap(), 1);
+        assert_eq!(numbers(&fake.sent()), [32]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_that_waits_briefly_loses_nothing() {
+        let fake = Fake::new(&[], 100);
+        let (_demux, flow) = one_message_datagrams(&fake);
+        fake.block_sends(true);
+        let sending = tokio::spawn(send_numbered(flow.sender.clone(), 4));
+
+        tokio::time::sleep(MAX_BATCH_WAIT / 2).await;
+        fake.block_sends(false);
+        assert_eq!(sending.await.unwrap(), 4);
+        assert_eq!(numbers(&fake.sent()), [1, 2, 3, 4]);
     }
 
     #[tokio::test(start_paused = true)]

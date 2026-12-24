@@ -71,7 +71,9 @@ impl Server {
     /// bounds what the transport buffers for the datagram reader of each connection: 128 KiB,
     /// after which the oldest datagrams are dropped. A server therefore uses at most that much
     /// memory per connection for datagrams waiting to be read, plus the 64 datagrams and 64 KiB
-    /// it holds for calls whose request has not arrived yet.
+    /// it holds for calls whose request has not arrived yet. The datagrams it buffers to send are
+    /// bounded to 16 KiB per connection, so that new messages do not queue behind old ones on a
+    /// slow link.
     pub fn quic_config(&self, mut tls: quinn::rustls::ServerConfig) -> Result<quinn::ServerConfig> {
         self.check_compression()?;
         #[cfg(feature = "dev-certificate")]
@@ -376,6 +378,7 @@ fn apply_transport_limits(config: &mut quinn::TransportConfig, options: &ServerO
     config.stream_receive_window(varint(limits.stream_receive_window));
     config.receive_window(varint(limits.connection_receive_window));
     config.datagram_receive_buffer_size(Some(crate::datagram::DATAGRAM_RECEIVE_BUFFER));
+    config.datagram_send_buffer_size(crate::datagram::DATAGRAM_SEND_BUFFER);
     if let Some(idle) = options.connection_idle_timeout() {
         // An idle timeout too large for QUIC leaves Quinn's default.
         if let Ok(timeout) = quinn::IdleTimeout::try_from(idle) {

@@ -418,7 +418,8 @@ impl ChannelConfig {
     ///
     /// The configuration also bounds the datagrams the transport buffers for the connection's
     /// datagram reader, which datagram messages of methods with [`crate::Delivery::Unreliable`] messages bypass flow
-    /// control for: 128 KiB, after which the oldest datagrams are dropped.
+    /// control for: 128 KiB, after which the oldest datagrams are dropped. Those it buffers to send
+    /// are bounded to 16 KiB, so that new messages do not queue behind old ones on a slow link.
     pub fn quic_config(&self, mut tls: quinn::rustls::ClientConfig) -> Result<quinn::ClientConfig> {
         tls.alpn_protocols = vec![crate::ALPN.to_vec()];
         tls.enable_early_data = self.early_data;
@@ -432,6 +433,7 @@ impl ChannelConfig {
         transport.stream_receive_window(crate::quic::varint(stream_window));
         transport.receive_window(crate::quic::varint(connection_window));
         transport.datagram_receive_buffer_size(Some(crate::datagram::DATAGRAM_RECEIVE_BUFFER));
+        transport.datagram_send_buffer_size(crate::datagram::DATAGRAM_SEND_BUFFER);
         transport.max_concurrent_bidi_streams(0_u8.into());
         transport.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());
         config.transport_config(Arc::new(transport));

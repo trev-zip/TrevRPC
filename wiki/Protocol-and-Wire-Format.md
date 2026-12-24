@@ -316,7 +316,7 @@ Each MESSAGE or ZSTD_MESSAGE frame in a datagram is one message of the call. Rec
 - A sender that sent datagrams in a direction ends it with DATAGRAM_COUNT, so the receiver waits for those still on their way instead of dropping them (see [Datagram Count](#datagram-count)).
 - A client may send datagram messages only after it has flushed REQUEST to the transport, and stops when it finishes the request side.
 - A server flushes HEADERS (`02 00` if it has no header metadata), after any ANSWER, before its first datagram message, and sends none after STATUS.
-- Datagrams are congestion-controlled but not flow-controlled. A sender may wait for datagram send-buffer space, but the wait honours the call's cancellation and deadline; otherwise it drops the message.
+- Datagrams are congestion-controlled but not flow-controlled. A sender may wait for datagram send-buffer space, but the wait honours the call's cancellation and deadline; otherwise it drops the message. A sender may also give up on the wait to keep its messages fresh: it then drops the older ones, which DATAGRAM_COUNT leaves out.
 
 ### Receiving
 

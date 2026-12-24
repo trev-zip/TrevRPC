@@ -7,6 +7,7 @@
 #[macro_use]
 mod ensure;
 mod serving;
+mod slow_link;
 #[macro_use]
 mod wire;
 #[macro_use]
@@ -15,6 +16,7 @@ pub mod webtransport;
 
 pub use ensure::AssertionFailed;
 pub use serving::{Serving, client_tls, self_signed, self_signed_key, serve, serve_with};
+pub use slow_link::SlowLink;
 pub use wire::{WireRecv, WireSend};
 
 /// The result of a test, or of a helper that fails one with any error.
