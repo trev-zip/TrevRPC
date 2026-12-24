@@ -1,0 +1,34 @@
+# A prototype: TrevRPC's client behind a C ABI, for the bindings of game engines.
+[package]
+name = "trevrpc-ffi"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95.0"
+description = "C ABI for the TrevRPC client"
+license = "MIT"
+publish = false
+
+[lib]
+# The cdylib is what Unity and Unreal load on most platforms, and the staticlib what iOS links.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+rustls-pki-types = "1"
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time"] }
+# By path alone: bumper ignores this crate, so it would leave a version here behind.
+trevrpc = { path = "../.." }
+
+[dev-dependencies]
+# Checks that include/trevrpc.h is what the crate generates.
+cbindgen = { version = "0.29.4", default-features = false }
+# The same for the C# declarations, unity/Runtime/NativeMethods.g.cs.
+csbindgen = "1.9.8"
+quinn = { version = "0.11.8", default-features = false }
+tempfile = "3"
+tokio = { version = "1.48.0", features = ["macros", "process"] }
+trevrpc = { path = "../..", features = ["dev-certificate"] }

@@ -34,6 +34,8 @@
     "**/*.pb.swift",
     "**/*.trevrpc.swift",
     "trevrpc-erlang/interop/src/generated/**",
+    "**/*.g.cs",
+    "trevrpc-rust/crates/trevrpc-ffi/include/trevrpc.h",
     "interop/proto/buf/validate/validate.proto",
     "**/gradle-wrapper.jar"
   ],

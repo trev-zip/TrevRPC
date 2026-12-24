@@ -1,0 +1,7 @@
+{
+  "name": "zip.trev.trevrpc",
+  "displayName": "TrevRPC",
+  "version": "0.0.0",
+  "description": "A prototype of the TrevRPC client for Unity.",
+  "unity": "2021.3"
+}

@@ -31,6 +31,10 @@ trevrpc-py/tests/gen/** linguist-generated=true
 *.trevrpc.swift linguist-generated=true
 trevrpc-erlang/interop/src/generated/** linguist-generated=true
 
+# Linguist: generated declarations of trevrpc-ffi's C ABI
+*.g.cs linguist-generated=true
+trevrpc-rust/crates/trevrpc-ffi/include/trevrpc.h linguist-generated=true
+
 # Linguist: vendored copy of Buf's protovalidate rules
 interop/proto/buf/validate/validate.proto linguist-vendored=true
 
@@ -56,6 +60,9 @@ go.mod text linguist-language=Go
 
 # Swift source files use Swift diff driver
 *.swift text diff=swift
+
+# C# source files use C# diff driver
+*.cs text diff=csharp
 
 # Elixir source files use Elixir diff driver
 *.ex text diff=elixir

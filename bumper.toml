@@ -10,11 +10,15 @@ breaking-changes = false
 # bumper would rewrite crates.io's ring in cli/Cargo.lock too (llc/bumper#139). Its changes only
 # reach this workspace's own builds, never the published crates, so they release nothing.
 #
+# trevrpc-ffi is a prototype that nothing publishes. Its Unity package's package.json would otherwise
+# count as an npm package too.
+#
 # The benchmark baselines of the other languages (see bench/baseline/README.md) are never published
 # either, and their manifests' versions mean nothing; the Go one, which has no version in its
 # source, is in the group below.
 ignore-directories = [
   "trevrpc-rust/crates/ring-rind",
+  "trevrpc-rust/crates/trevrpc-ffi",
   "bench/baseline/erlang",
   "bench/baseline/python",
   "bench/baseline/rust",
