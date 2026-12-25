@@ -302,7 +302,7 @@ divan = "0.1.21"
 # The tests' certificates, on rcgen's ring backend, which the workspace patches with rind.
 rcgen = "0.14"
 # The ACME client of the TLS-ALPN-01 test, which gets a certificate from Pebble.
-rustls-acme = { version = "0.15.4", default-features = false, features = ["ring"] }
+rustls-acme = { version = "0.16.0", default-features = false, features = ["ring"] }
 tokio = { version = "1.48.0", features = [
   "macros",
   "net",
