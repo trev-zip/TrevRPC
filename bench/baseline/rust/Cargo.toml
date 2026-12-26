@@ -22,7 +22,7 @@ connectrpc = { version = "0.10.0", default-features = false, features = [
 ] }
 # The REST server's routes and JSON extractor; hyper-util serves them over TLS.
 axum = { version = "0.8", default-features = false, features = ["json"] }
-buffa = "0.9.2"
+buffa = "0.10.0"
 # gzips the REST client's request bodies at flate2's default level, as Go's net/http client does
 # with compress/gzip.
 flate2 = "1"

@@ -228,12 +228,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "buffa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b51dccc1a176916a7ae01ba0269c4684ea6c70bc741225d5d83f59f4452ac55e"
+dependencies = [
+ "bytes",
+ "foldhash",
+ "hashbrown 0.15.5",
+ "once_cell",
+ "rustversion",
+ "serde",
+ "serde_json",
+ "smoothutf8",
+ "thiserror",
+]
+
+[[package]]
 name = "buffa-codegen"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb4bea10ef85ea3d06a20412c67cb612527feb25f33367eab850139441fb5dd9"
 dependencies = [
- "buffa",
+ "buffa 0.9.2",
  "buffa-descriptor",
  "prettyplease 0.2.37",
  "proc-macro2",
@@ -248,7 +265,7 @@ version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b7dd79a6898e70dac8adae959c8ad2cae51ed96397935c91c996280cedcb55e"
 dependencies = [
- "buffa",
+ "buffa 0.9.2",
  "rustversion",
  "serde",
  "serde_json",
@@ -321,7 +338,7 @@ checksum = "179d899e8b2aa52194add45e0b7e66d6e47dfd46f56233c37b1b5770876cbf1e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
- "buffa",
+ "buffa 0.9.2",
  "bytes",
  "flate2",
  "futures",
@@ -357,7 +374,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "029b83b8982dffe347ff15e423636a310a08472b9d2893339625bc76c3663e14"
 dependencies = [
  "anyhow",
- "buffa",
+ "buffa 0.9.2",
  "buffa-codegen",
  "connectrpc-codegen",
  "tempfile",
@@ -370,7 +387,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c7c7da717d03412c04410a7ae7df484a0bbb6924bd61ec99ce81057889b06f6"
 dependencies = [
  "anyhow",
- "buffa",
+ "buffa 0.9.2",
  "buffa-codegen",
  "heck",
  "prettyplease 0.2.37",
@@ -501,7 +518,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1495,7 +1512,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1552,7 +1569,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1822,7 +1839,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2128,7 +2145,7 @@ name = "trevrpc-bench-baseline-rust"
 version = "0.0.0"
 dependencies = [
  "axum",
- "buffa",
+ "buffa 0.10.0",
  "connectrpc",
  "connectrpc-build",
  "flate2",

@@ -24,7 +24,7 @@ harness = false
 
 [dependencies]
 # The messages of the buffa codec tests, generated from interop.proto.
-buffa = "0.9.2"
+buffa = "0.10.0"
 futures-util = "0.3"
 prost = "0.14.4"
 # The well-known types of the generated buf.validate messages.
