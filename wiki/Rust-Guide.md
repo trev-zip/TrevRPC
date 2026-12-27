@@ -823,7 +823,7 @@ lto = "fat"
 codegen-units = 1
 ```
 
-These are messages per second on the [bench host](Benchmarks.md#the-bench-host), from the Rust client to the Rust server, with 64-byte messages and 64 workers (medians of five interleaved runs on 2026-12-27, [#1355](https://trev.zip/llc/TrevRPC/issues/1355)):
+These are messages per second on the [bench host](Benchmarks.md#the-bench-host), from the Rust client to the Rust server, with 64-byte messages and 64 workers (medians of five interleaved runs of `e9346c3f` on 2026-12-27; [#1355](https://trev.zip/llc/TrevRPC/issues/1355) has all the results):
 
 | Scenario, transport   | Default | `lto = "thin"` | `lto = "fat"`, `codegen-units = 1` |
 | --------------------- | ------- | -------------- | ---------------------------------- |
