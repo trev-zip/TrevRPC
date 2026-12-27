@@ -248,6 +248,97 @@ async fn close_stops_reconnect_and_rebind_preserves_generation() -> TestResult {
     server.shutdown().await
 }
 
+/// A wait for a connection dials at once instead of after the backoff, and fails with the dial.
+#[tokio::test]
+async fn waiting_for_a_connection_cuts_the_backoff_short() -> TestResult {
+    const WAITS: usize = 6;
+    let server = RawServer::spawn(true)?;
+    let endpoint = make_client_endpoint(&server.cert)?;
+    let client = Channel::connect_with_config(
+        endpoint,
+        server.addr,
+        "localhost",
+        ChannelConfig::new()
+            .with_reconnect_backoff(FixedBackoff(Duration::from_hours(1)))
+            .with_connect_timeout(Duration::from_millis(200)),
+    )
+    .await?;
+    // It returns at once while there is a connection.
+    within!(TEST_TIMEOUT, client.connected())??;
+
+    let lost = client.call(request(), b"first".to_vec()).await;
+    assert_unavailable(lost.expect_err("the server closes the first connection"));
+    // At once, whether or not the channel's state says yet that the connection is gone.
+    within!(TEST_TIMEOUT, client.connected())??;
+    ensure_eq!(client.state().generation(), 2);
+    let response = client.call(request(), b"second".to_vec()).await?;
+    ensure_eq!(response.message(), &bytes::Bytes::from_static(b"second"));
+
+    server.shutdown().await?;
+    wait_for_phase(&client, ChannelPhase::Reconnecting).await?;
+    let mut events = client.subscribe_events();
+    for _ in 0..WAITS {
+        let error = within!(TEST_TIMEOUT, client.connected())?;
+        assert_unavailable(error.expect_err("nobody answers"));
+    }
+    // Each wait made one dial, and left none behind for a later one to be made without a backoff.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut dials = 0;
+    while let Ok(event) = events.try_recv() {
+        dials += usize::from(matches!(event, ChannelEvent::ReconnectAttempt { .. }));
+    }
+    ensure_eq!(dials, WAITS);
+
+    client.close();
+    let error = within!(TEST_TIMEOUT, client.connected())?;
+    assert_unavailable(error.expect_err("the channel is closed"));
+    Ok(())
+}
+
+/// Connects a channel with an idle timeout of its own to `server`.
+async fn connect_with_idle_timeout(server: &RawServer, timeout: Duration) -> TestResult<Channel> {
+    let config = ChannelConfig::new()
+        .with_idle_timeout(timeout)
+        .with_reconnect_backoff(FixedBackoff(Duration::from_hours(1)));
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+    endpoint
+        .set_default_client_config(config.quic_config(support::client_tls(&server.cert, &[])?)?);
+    Ok(Channel::connect_with_config(endpoint, server.addr, "localhost", config).await?)
+}
+
+/// A server that vanishes is given up after the client's idle timeout.
+#[tokio::test]
+async fn the_clients_idle_timeout_ends_the_connection_to_a_server_that_vanished() -> TestResult {
+    // The server vanishes with its runtime: its socket closes, and nothing says goodbye.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let server = {
+        let _guard = runtime.enter();
+        RawServer::spawn(false)?
+    };
+    let client = connect_with_idle_timeout(&server, Duration::from_millis(300)).await?;
+    runtime.shutdown_background();
+    drop(server);
+    wait_for_phase(&client, ChannelPhase::Reconnecting).await?;
+    client.close();
+    Ok(())
+}
+
+/// A server that is there keeps its connection, however much longer than the client's idle timeout
+/// a call takes.
+#[tokio::test]
+async fn a_call_may_be_quiet_for_longer_than_the_clients_idle_timeout() -> TestResult {
+    let server = RawServer::spawn_with_delay(false, Duration::from_millis(1500))?;
+    let client = connect_with_idle_timeout(&server, Duration::from_millis(500)).await?;
+    let response = within!(TEST_TIMEOUT, client.call(request(), b"slow".to_vec()))??;
+    ensure_eq!(response.message(), &bytes::Bytes::from_static(b"slow"));
+    ensure_eq!(client.state().generation(), 1);
+    client.close();
+    server.shutdown().await
+}
+
 async fn connect_pooled(server: &RawServer, config: ChannelConfig) -> TestResult<Channel> {
     let endpoint = make_client_endpoint(&server.cert)?;
     Ok(Channel::connect_with_config(endpoint, server.addr, "localhost", config).await?)

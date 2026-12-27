@@ -308,6 +308,41 @@ async fn keep_alives_keep_a_quiet_session_open() {
     assert_eq!(&recv.read_to_end(16).await.expect("read")[..], b"x");
 }
 
+/// A configuration whose keep-alives must be answered, with an idle timeout of 3 seconds.
+fn answered_client_config() -> Config {
+    let mut config = client_config();
+    config.parameters.max_idle_timeout = Duration::from_secs(3);
+    config.keep_alive = Some(Duration::from_secs(1));
+    config.keep_alives_are_activity = false;
+    config
+}
+
+#[tokio::test(start_paused = true)]
+async fn answered_keep_alives_keep_a_quiet_session_open() {
+    // The server has neither an idle timeout nor keep-alives of its own.
+    let (client, _server) = pair(answered_client_config(), server_config()).await;
+    let quiet = tokio::time::timeout(Duration::from_secs(30), client.closed()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn keep_alives_that_nobody_answers_do_not_keep_a_session_open() {
+    let (a, b) = tokio::io::duplex(256 * 1024);
+    let (reader, writer) = record::stream(Buffered::new(a), 64 * 1024);
+    let mut peer = RawPeer { reader, writer };
+    let client = tokio::spawn(Session::over_stream(
+        Buffered::new(b),
+        Role::Client,
+        answered_client_config(),
+    ));
+    peer.send_parameters(&server_config().parameters).await;
+    let client = within(client).await.expect("join").expect("handshake");
+    let error = within(client.closed()).await;
+    assert!(matches!(error, Error::IdleTimeout), "{error}");
+    // It did ask.
+    peer.until(|frame| matches!(frame, Frame::Ping(_))).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_handshake_times_out_without_the_peers_parameters() {
     let (a, _b) = tokio::io::duplex(1024);

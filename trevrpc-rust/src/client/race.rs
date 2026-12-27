@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use tokio::time::Instant;
 
 use super::pool::QuicPool;
@@ -60,6 +61,15 @@ impl GenerationTransport {
         match self {
             Self::Quic(pool) => super::quic::quic_connection_stats(pool.primary()),
             Self::Qmux(transport) => transport.connection_stats(),
+        }
+    }
+
+    /// Whether the generation's own connection has ended, which the channel may not have acted on
+    /// yet. Connections the pool added do not count: calls go on without them.
+    pub(crate) fn has_ended(&self) -> bool {
+        match self {
+            Self::Quic(pool) => pool.primary().close_reason().is_some(),
+            Self::Qmux(transport) => transport.closed().now_or_never().is_some(),
         }
     }
 
@@ -148,6 +158,8 @@ pub struct TcpDialer {
     pub(crate) tls: quinn::rustls::ClientConfig,
     /// The connection's `TCP_USER_TIMEOUT`.
     pub(crate) user_timeout: Option<Duration>,
+    /// The client's idle timeout.
+    pub(crate) idle_timeout: Option<Duration>,
 }
 
 /// Dials every connection generation of a channel.
@@ -368,6 +380,7 @@ impl Dialer {
                 tcp.tls.clone(),
                 self.max_frame_size,
                 tcp.user_timeout,
+                tcp.idle_timeout,
             )
         })
         .await?;

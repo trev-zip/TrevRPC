@@ -4,6 +4,7 @@
 use bytes::Bytes;
 use std::future::pending;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use crate::connection_stats::StatsSource;
 use crate::datagram::NoDatagrams;
@@ -40,16 +41,21 @@ pub fn server_config(options: &ServerOptions) -> qmux::Config {
 }
 
 /// The `QMux` configuration of a client: it has the receive windows of a QUIC client and accepts
-/// no streams from the server, whose idle timeout and keep-alives govern the connection.
-pub fn client_config(max_frame_size: usize) -> qmux::Config {
+/// no streams from the server, whose idle timeout and keep-alives govern the connection, unless the
+/// client has an `idle_timeout` of its own. Then it sends keep-alives too, whatever the server does,
+/// and a server that does not answer them is given up.
+pub fn client_config(max_frame_size: usize, idle_timeout: Option<Duration>) -> qmux::Config {
     let (stream_window, connection_window) = crate::quic::client_receive_windows(max_frame_size);
     qmux::Config {
         parameters: Parameters {
+            max_idle_timeout: idle_timeout.unwrap_or_default(),
             initial_max_data: connection_window,
             initial_max_stream_data_bidi_local: stream_window,
             max_record_size: MAX_RECORD_SIZE,
             ..Parameters::default()
         },
+        keep_alive: idle_timeout.and_then(crate::quic::client_keep_alive),
+        keep_alives_are_activity: false,
         ..qmux::Config::default()
     }
 }
@@ -213,6 +219,8 @@ impl ChunkSource for QmuxRecvSource {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use bytes::Bytes;
 
     use crate::framed::FrameWrite;
@@ -230,7 +238,7 @@ mod tests {
             Session::over_stream(
                 tokio::io::BufReader::new(a),
                 Role::Client,
-                client_config(1024)
+                client_config(1024, None)
             ),
             Session::over_stream(
                 tokio::io::BufReader::new(b),
@@ -256,9 +264,21 @@ mod tests {
 
     #[test]
     fn client_windows_match_the_quic_client() {
-        let parameters = client_config(1024).parameters;
+        let parameters = client_config(1024, None).parameters;
         assert_eq!(parameters.initial_max_stream_data_bidi_local, 1040);
         assert_eq!(parameters.initial_max_data, 64 * 1040);
+    }
+
+    #[test]
+    fn a_client_sends_keep_alives_for_an_idle_timeout_of_its_own_only() {
+        assert_eq!(client_config(1024, None).keep_alive, None);
+        assert_eq!(client_config(1024, Some(Duration::ZERO)).keep_alive, None);
+        let config = client_config(1024, Some(Duration::from_secs(6)));
+        assert_eq!(config.keep_alive, Some(Duration::from_secs(2)));
+        assert_eq!(config.parameters.max_idle_timeout, Duration::from_secs(6));
+        // Often enough for a server whose own idle timeout is shorter.
+        let config = client_config(1024, Some(Duration::from_mins(2)));
+        assert_eq!(config.keep_alive, Some(Duration::from_secs(10)));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -61,6 +62,21 @@ pub fn client_receive_windows(max_frame_size: usize) -> (u64, u64) {
         MAX_CONNECTION_RECEIVE_WINDOW,
     );
     (stream_window, connection_window)
+}
+
+/// The longest a client with an idle timeout of its own goes without a keep-alive: well within the
+/// 30 seconds after which Quinn and quic-go give a connection up by default. Quinn does not adapt
+/// the interval to a server whose idle timeout is the shorter one.
+const MAX_CLIENT_KEEP_ALIVE: Duration = Duration::from_secs(10);
+
+/// How often a client whose connections have an idle timeout of its own, `idle_timeout`, sends
+/// keep-alives, QUIC or `QMux`: often enough that a lost or late answer does not end a connection.
+/// A zero timeout is none.
+pub fn client_keep_alive(idle_timeout: Duration) -> Option<Duration> {
+    idle_timeout
+        .checked_div(3)
+        .filter(|interval| !interval.is_zero())
+        .map(|interval| interval.min(MAX_CLIENT_KEEP_ALIVE))
 }
 
 pub fn saturating_usize_to_u64(value: usize) -> u64 {

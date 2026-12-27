@@ -468,6 +468,31 @@ async fn websocket_session_at(
     }
 }
 
+/// A TCP dial that fails is `Unavailable`, as a QUIC one is, whatever made it fail.
+#[tokio::test]
+async fn a_failed_qmux_dial_is_unavailable() -> TestResult {
+    let server = spawn_server(test_options()).await?;
+    let (other, _) = support::self_signed()?;
+    let dial = |addr| {
+        let tls = support::client_tls(&other, &[]);
+        async move {
+            TestResult::Ok(trevrpc::client::QmuxTransport::connect(addr, "localhost", tls?).await)
+        }
+    };
+    let Err(untrusted) = dial(server.tcp).await? else {
+        return Err("connected to a server whose certificate is not trusted".into());
+    };
+    ensure_eq!(untrusted.into_status().code(), Code::Unavailable);
+
+    // Nothing listens on a port that was just free.
+    let free = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?.local_addr()?;
+    let Err(refused) = dial(free).await? else {
+        return Err("connected to a port nobody listens on".into());
+    };
+    ensure_eq!(refused.into_status().code(), Code::Unavailable);
+    Ok(())
+}
+
 #[tokio::test]
 async fn qmux_over_websocket_serves_rpcs() -> TestResult {
     let server = spawn_server(test_options()).await?;
@@ -726,6 +751,22 @@ async fn channel_prefers_quic() -> TestResult {
     let server = spawn_server(test_options()).await?;
     let channel = channel(&server, server.udp, ChannelConfig::new()).await?;
     ensure_eq!(channel.transport(), Some(TransportKind::Quic));
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// Over `QMux` the client's own keep-alives keep a quiet connection open past its idle timeout, to a
+/// server that has neither.
+#[tokio::test]
+async fn a_quiet_qmux_channel_outlives_the_clients_idle_timeout() -> TestResult {
+    let server = spawn_server(test_options().with_connection_idle_timeout(None)).await?;
+    let config = ChannelConfig::new()
+        .with_transport_policy(TransportPolicy::TcpOnly)
+        .with_idle_timeout(Duration::from_millis(500));
+    let channel = channel(&server, server.udp, config).await?;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ensure!(channel.is_ready(), "the connection was given up");
+    ensure_eq!(channel.state().generation(), 1);
     channel.close();
     server.stop(TEST_TIMEOUT).await
 }

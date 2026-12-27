@@ -57,6 +57,10 @@ pub struct Config {
     pub parameters: Parameters,
     /// Sends a `QX_PING` after this long without sending a record, at most half the idle timeout.
     pub keep_alive: Option<Duration>,
+    /// Whether the keep-alives this endpoint sends restart its own idle timeout, as every record
+    /// does. Without it, a peer that does not answer them is given up after the idle timeout,
+    /// unless other records keep going out.
+    pub keep_alives_are_activity: bool,
     /// How long the peer's transport parameters may take to arrive.
     pub handshake_timeout: Option<Duration>,
     /// How long a closing session waits for the peer to end the connection.
@@ -73,6 +77,7 @@ impl Default for Config {
         Self {
             parameters: Parameters::default(),
             keep_alive: None,
+            keep_alives_are_activity: true,
             handshake_timeout: None,
             close_timeout: DEFAULT_CLOSE_TIMEOUT,
             stream_send_buffer: DEFAULT_STREAM_SEND_BUFFER,
@@ -107,6 +112,8 @@ pub(super) struct Shared {
     /// Milliseconds since `start` of the last record received and sent.
     last_received: AtomicU64,
     last_sent: AtomicU64,
+    /// Milliseconds since `start` of the last record sent that held more than a keep-alive.
+    last_sent_active: AtomicU64,
     pin_budget: Arc<PinBudget>,
 }
 
@@ -241,6 +248,8 @@ pub(super) struct State {
     ping_received: Option<u64>,
     send_ping: bool,
     send_ping_reply: bool,
+    /// The bytes of the last record built that are a `QX_PING` request.
+    ping_len: usize,
 }
 
 /// Hashes stream IDs. They are small integers that a peer can only open in order and up to the
@@ -411,6 +420,7 @@ impl State {
             ping_received: None,
             send_ping: false,
             send_ping_reply: false,
+            ping_len: 0,
         }
     }
 
@@ -943,6 +953,7 @@ impl State {
     /// reports whether the record ran out of room with more to send, and a mode other than
     /// [`Mode::Open`] once the session is done sending after these frames.
     fn build_record(&mut self, buf: &mut BytesMut) -> (bool, Mode) {
+        self.ping_len = 0;
         match self.mode {
             Mode::Abort | Mode::Quiet => return (false, self.mode),
             Mode::Open | Mode::Close => {}
@@ -1026,7 +1037,9 @@ impl State {
         }
         if self.send_ping && room(buf) {
             self.ping_sent = self.ping_sent.saturating_add(1);
+            let before = buf.len();
             frame::put_ping(buf, frame::PING, self.ping_sent);
+            self.ping_len = buf.len().saturating_sub(before);
             self.send_ping = false;
         }
     }
@@ -1221,20 +1234,23 @@ async fn write_records<W: RecordWrite>(shared: &Shared, writer: &mut W) -> Optio
         loop {
             record.clear();
             record.resize(HEADROOM, 0);
-            let (full, mode) = shared.with_state(|state| {
+            let (full, mode, ping_len) = shared.with_state(|state| {
                 let result = state.build_record(&mut record);
                 // Building the record may have queued frames, such as MAX_STREAMS, for the next.
                 let again = std::mem::take(&mut state.wake_writer);
-                (result.0 || again, result.1)
+                (result.0 || again, result.1, state.ping_len)
             });
-            if record.len() > HEADROOM {
+            let record_len = record.len();
+            if record_len > HEADROOM {
                 if let Err(error) = writer.write_record(&mut record).await {
                     shared.close_with(Error::connection_lost(error), None, Mode::Abort);
                     return None;
                 }
-                shared
-                    .last_sent
-                    .store(shared.now_millis(), Ordering::Relaxed);
+                let now = shared.now_millis();
+                shared.last_sent.store(now, Ordering::Relaxed);
+                if record_len > HEADROOM.saturating_add(ping_len) {
+                    shared.last_sent_active.store(now, Ordering::Relaxed);
+                }
             }
             if mode != Mode::Open {
                 return Some(mode);
@@ -1273,7 +1289,11 @@ fn fraction(duration: Duration, n: u32) -> Duration {
 }
 
 /// Enforces the idle timeout and sends keep-alives.
-async fn timer_loop(shared: Arc<Shared>, keep_alive: Option<Duration>) {
+async fn timer_loop(
+    shared: Arc<Shared>,
+    keep_alive: Option<Duration>,
+    keep_alives_are_activity: bool,
+) {
     let Some(idle) = shared
         .wait_for(|state| {
             if state.close.is_some() {
@@ -1313,7 +1333,12 @@ async fn timer_loop(shared: Arc<Shared>, keep_alive: Option<Duration>) {
             _ = interval.tick() => {}
         }
         let since_sent = shared.millis_since(&shared.last_sent);
-        let since_activity = since_sent.min(shared.millis_since(&shared.last_received));
+        let since_sent_active = if keep_alives_are_activity {
+            since_sent
+        } else {
+            shared.millis_since(&shared.last_sent_active)
+        };
+        let since_activity = since_sent_active.min(shared.millis_since(&shared.last_received));
         if idle.is_some_and(|idle| since_activity >= idle) {
             shared.close_with(Error::IdleTimeout, None, Mode::Quiet);
             return;
@@ -1403,11 +1428,16 @@ impl Session {
             start: Instant::now(),
             last_received: AtomicU64::new(0),
             last_sent: AtomicU64::new(0),
+            last_sent_active: AtomicU64::new(0),
             pin_budget: Arc::new(PinBudget::new(config.parameters.initial_max_data)),
         });
         tokio::spawn(read_loop(Arc::clone(&shared), reader));
         tokio::spawn(write_loop(Arc::clone(&shared), writer));
-        tokio::spawn(timer_loop(Arc::clone(&shared), config.keep_alive));
+        tokio::spawn(timer_loop(
+            Arc::clone(&shared),
+            config.keep_alive,
+            config.keep_alives_are_activity,
+        ));
 
         let mut guard = HandshakeGuard {
             shared: &shared,

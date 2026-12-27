@@ -1070,6 +1070,14 @@ impl<Req, Res, C> ClientStreamingCall<Req, Res, C> {
     const fn new(sender: RequestSender<Req, C>, response: ResponseStream<Res, C>) -> Self {
         Self { sender, response }
     }
+
+    /// Splits the call into independently movable request and response halves. The response half
+    /// does not check that the server answers with exactly one message, as
+    /// [`Self::close_and_recv`] does.
+    #[must_use]
+    pub fn split(self) -> (RequestSender<Req, C>, ResponseStream<Res, C>) {
+        (self.sender, self.response)
+    }
 }
 
 impl<Req, Res, C> ClientStreamingCall<Req, Res, C>

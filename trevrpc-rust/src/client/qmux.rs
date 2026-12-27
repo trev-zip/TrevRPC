@@ -22,6 +22,15 @@ use super::{CallInfo, RpcTransport, StreamingRpcTransport};
 /// never answers cannot stall a reconnect.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The error of a TCP connection or TLS handshake that failed. Whatever its kind, such as a refused
+/// connection or a certificate that is not trusted, no call reached the server, which is
+/// `Unavailable`, as it is for a QUIC connection that failed.
+fn dial_failed(error: &std::io::Error) -> Error {
+    Error::from(Status::unavailable(format!(
+        "transport unavailable: {error}"
+    )))
+}
+
 /// A native `TrevRPC` transport over one `QMux` over TLS connection ([`crate::QMUX_ALPN`]).
 ///
 /// The transport never reconnects. Most applications should use [`super::Channel`], which
@@ -55,24 +64,35 @@ impl QmuxTransport {
             tls,
             max_frame_size,
             Some(crate::tcp::DEFAULT_CLIENT_USER_TIMEOUT),
+            None,
         )
         .await
     }
 
     /// Connects like [`QmuxTransport::connect_with_max_frame_size`] with `user_timeout` as the TCP
-    /// connection's `TCP_USER_TIMEOUT`; see [`ChannelConfig::with_tcp_user_timeout`].
+    /// connection's `TCP_USER_TIMEOUT`, and the client's `idle_timeout`; see
+    /// [`ChannelConfig::with_tcp_user_timeout`] and [`ChannelConfig::with_idle_timeout`].
     ///
     /// [`ChannelConfig::with_tcp_user_timeout`]: super::ChannelConfig::with_tcp_user_timeout
+    /// [`ChannelConfig::with_idle_timeout`]: super::ChannelConfig::with_idle_timeout
     pub(crate) async fn connect_with_options(
         remote_addr: SocketAddr,
         server_name: &str,
         tls: quinn::rustls::ClientConfig,
         max_frame_size: usize,
         user_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
     ) -> Result<Self> {
         tokio::time::timeout(
             CONNECT_TIMEOUT,
-            Self::connect_unbounded(remote_addr, server_name, tls, max_frame_size, user_timeout),
+            Self::connect_unbounded(
+                remote_addr,
+                server_name,
+                tls,
+                max_frame_size,
+                user_timeout,
+                idle_timeout,
+            ),
         )
         .await
         .map_err(|_| {
@@ -88,18 +108,19 @@ impl QmuxTransport {
         mut tls: quinn::rustls::ClientConfig,
         max_frame_size: usize,
         user_timeout: Option<Duration>,
+        idle_timeout: Option<Duration>,
     ) -> Result<Self> {
         tls.alpn_protocols = vec![crate::QMUX_ALPN.to_vec()];
         let server_name = quinn::rustls::pki_types::ServerName::try_from(server_name.to_owned())
             .map_err(|_| Error::from(Status::invalid_argument("invalid TLS server name")))?;
         let stream = crate::tcp::connect(remote_addr, user_timeout)
             .await
-            .map_err(Error::transport)?;
+            .map_err(|error| dial_failed(&error))?;
         let (stream, stats) = StatsStream::new(stream);
         let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
             .connect(server_name, stream)
             .await
-            .map_err(Error::transport)?;
+            .map_err(|error| dial_failed(&error))?;
         if stream.get_ref().1.alpn_protocol() != Some(crate::QMUX_ALPN) {
             return Err(Error::from(Status::unavailable(
                 "transport unavailable: server did not negotiate TrevRPC over QMux",
@@ -108,7 +129,7 @@ impl QmuxTransport {
         let session = crate::qmux::Session::over_stream(
             stream,
             crate::qmux::Role::Client,
-            client_config(max_frame_size),
+            client_config(max_frame_size, idle_timeout),
         )
         .await
         .map_err(Error::transport)?;

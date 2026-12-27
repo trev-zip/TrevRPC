@@ -141,6 +141,7 @@ pub struct ChannelConfig {
     quic_byte_rate: u64,
     quic_crowded_dial_wait: Duration,
     tcp_user_timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
     early_data: bool,
 }
 
@@ -168,6 +169,7 @@ impl ChannelConfig {
             quic_byte_rate: DEFAULT_BYTE_RATE,
             quic_crowded_dial_wait: DEFAULT_CROWDED_DIAL_WAIT,
             tcp_user_timeout: Some(crate::tcp::DEFAULT_CLIENT_USER_TIMEOUT),
+            idle_timeout: None,
             early_data: false,
         }
     }
@@ -340,11 +342,29 @@ impl ChannelConfig {
     /// Sets how long data sent on the `QMux` over TLS connection may stay unacknowledged before
     /// the kernel drops it (`TCP_USER_TIMEOUT`, on Linux and Android; elsewhere it is not set), so
     /// that a server that vanishes is noticed: `QMux` restarts its idle timeout on every record
-    /// sent, keep-alives included. The default is 30 seconds, the server's default connection idle
-    /// timeout; `None` leaves it to the kernel.
+    /// sent. The default is 30 seconds, the server's default connection idle timeout; `None` leaves
+    /// it to the kernel.
     #[must_use]
     pub const fn with_tcp_user_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.tcp_user_timeout = timeout;
+        self
+    }
+
+    /// Sets how long the server may stay silent before the client gives a connection up and
+    /// reconnects, as after any other loss. The server's own idle timeout holds too if it is
+    /// shorter. The client sends keep-alives at a third of it, and at least every 10 seconds, so a
+    /// connection to a server that is there stays open however quiet its calls are. Only a server
+    /// whose own idle timeout is shorter than that, and which sends no keep-alives, can still end a
+    /// quiet QUIC connection.
+    ///
+    /// By default, and with a zero timeout, the client sends no keep-alives, and the timeout is
+    /// Quinn's 30 seconds over QUIC (none if zero) and the server's alone over `QMux` over TLS.
+    /// While the client keeps sending over `QMux`, a server that vanished is noticed by
+    /// [`Self::with_tcp_user_timeout`] instead. [`Self::quic_config`] carries the QUIC part, so set
+    /// this before that is called.
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = Some(timeout);
         self
     }
 
@@ -438,6 +458,13 @@ impl ChannelConfig {
         transport.datagram_send_buffer_size(crate::datagram::DATAGRAM_SEND_BUFFER);
         transport.max_concurrent_bidi_streams(0_u8.into());
         transport.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());
+        if let Some(timeout) = self.idle_timeout {
+            transport.keep_alive_interval(crate::quic::client_keep_alive(timeout));
+            let timeout = quinn::IdleTimeout::try_from(timeout).map_err(|_| {
+                Error::from(Status::invalid_argument("the idle timeout is too long"))
+            })?;
+            transport.max_idle_timeout(Some(timeout));
+        }
         config.transport_config(Arc::new(transport));
         Ok(config)
     }
@@ -548,6 +575,12 @@ struct Shared {
     slot: Mutex<Slot>,
     state_tx: watch::Sender<ChannelState>,
     event_tx: broadcast::Sender<ChannelEvent>,
+    /// The latest reconnect attempt, as its generation and number, that someone waits for, which
+    /// the supervisor makes without the backoff; see [`Channel::connected`]. Naming the attempt
+    /// keeps a wish that comes too late from cutting a later backoff short.
+    wanted_tx: watch::Sender<Option<(u64, u32)>>,
+    /// What the latest reconnect attempt that failed, failed with.
+    failure_tx: watch::Sender<Option<Error>>,
 }
 
 struct Slot {
@@ -611,6 +644,7 @@ impl Channel {
                 addr: config.tcp_addr,
                 tls,
                 user_timeout: config.tcp_user_timeout,
+                idle_timeout: config.idle_timeout,
             }),
             fallback_delay: config.fallback_delay,
             reprobe_interval: config.reprobe_interval,
@@ -639,6 +673,8 @@ impl Channel {
             }),
             state_tx,
             event_tx,
+            wanted_tx: watch::channel(None).0,
+            failure_tx: watch::channel(None).0,
         });
         let (shutdown, shutdown_rx) = watch::channel(false);
 
@@ -750,6 +786,60 @@ impl Channel {
                 .changed()
                 .await
                 .map_err(|_| unavailable("channel lifecycle observation stopped"))?;
+        }
+    }
+
+    /// Waits for a connection, like [`Self::wait_until_ready`], but dials at once instead of after
+    /// the rest of the reconnect backoff, and fails with what that dial failed with. It returns at
+    /// once while there is a connection, and knows of one that ended even before [`Self::state`]
+    /// does.
+    ///
+    /// It looks at the generation's own connection only. A call can also fail because a connection
+    /// added next to that one was lost ([`ChannelConfig::with_max_quic_connections`]), which says
+    /// nothing certain about the others: this returns at once then, and calls go on over what is
+    /// left until that is found to be lost too.
+    ///
+    /// It suits a client whose calls should each try to reach the server, such as an interactive
+    /// one. Every call of it during a reconnect cuts the backoff short, so do not retry it in a
+    /// loop.
+    ///
+    /// # Errors
+    ///
+    /// The error of the dial, or `Unavailable` once the channel is closed.
+    pub async fn connected(&self) -> Result<()> {
+        let shared = &self.inner.shared;
+        let live = || {
+            shared
+                .snapshot()
+                .is_ok_and(|transport| !transport.has_ended())
+        };
+        if live() {
+            return Ok(());
+        }
+        let mut states = shared.state_tx.subscribe();
+        // Failures from before are not this wait's.
+        let mut failures = shared.failure_tx.subscribe();
+        loop {
+            let state = *states.borrow_and_update();
+            match state.phase {
+                ChannelPhase::Ready if live() => return Ok(()),
+                // The supervisor is about to find that the connection ended.
+                ChannelPhase::Ready | ChannelPhase::Reconnecting => {}
+                ChannelPhase::Closed => return Err(unavailable("channel is closed")),
+            }
+            // Before asking for an attempt: the state moves on to the next one only after the
+            // failure of the last is known, and that failure is this wait's answer.
+            if failures.has_changed().unwrap_or(false) {
+                return Err(latest_failure(&mut failures));
+            }
+            if let Some(attempt) = state.reconnect_attempt {
+                shared.want((state.generation, attempt));
+            }
+            // Neither ends: the channel holds both senders.
+            tokio::select! {
+                _ = states.changed() => {}
+                _ = failures.changed() => return Err(latest_failure(&mut failures)),
+            }
         }
     }
 
@@ -926,7 +1016,20 @@ impl Shared {
         true
     }
 
-    fn reconnect_failed(&self, generation: u64, attempt: u32) {
+    /// Asks the supervisor to make `attempt` at once, if it still waits to make it.
+    fn want(&self, attempt: (u64, u32)) {
+        self.wanted_tx.send_if_modified(|wanted| {
+            // A wait that is behind must not replace the wish of one that is not.
+            let newer = *wanted < Some(attempt);
+            if newer {
+                *wanted = Some(attempt);
+            }
+            newer
+        });
+    }
+
+    fn reconnect_failed(&self, generation: u64, attempt: u32, error: Error) {
+        self.failure_tx.send_replace(Some(error));
         let _ = self.event_tx.send(ChannelEvent::ReconnectFailed {
             generation,
             attempt,
@@ -984,6 +1087,7 @@ async fn supervise(
     mut shutdown: watch::Receiver<bool>,
     mut transport: GenerationTransport,
 ) {
+    let mut wanted = shared.wanted_tx.subscribe();
     loop {
         tokio::select! {
             biased;
@@ -1004,6 +1108,7 @@ async fn supervise(
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => return,
+                _ = wanted.wait_for(|wanted| *wanted >= Some((generation, attempt))) => {}
                 () = tokio::time::sleep(delay) => {}
             }
             let _ = shared.event_tx.send(ChannelEvent::ReconnectAttempt {
@@ -1016,18 +1121,25 @@ async fn supervise(
                 _ = shutdown.changed() => return,
                 connected = dialer.dial() => connected,
             };
-            if let Ok(new_transport) = connected {
-                if shared.install(generation, new_transport.clone()).is_none() {
-                    new_transport.close(CLOSE_REASON);
-                    return;
+            match connected {
+                Ok(new_transport) => {
+                    if shared.install(generation, new_transport.clone()).is_none() {
+                        new_transport.close(CLOSE_REASON);
+                        return;
+                    }
+                    transport = new_transport;
+                    break;
                 }
-                transport = new_transport;
-                break;
+                Err(error) => shared.reconnect_failed(generation, attempt, error),
             }
-            shared.reconnect_failed(generation, attempt);
             attempt = attempt.saturating_add(1);
         }
     }
+}
+
+fn latest_failure(failures: &mut watch::Receiver<Option<Error>>) -> Error {
+    let failure = failures.borrow_and_update().clone();
+    failure.unwrap_or_else(|| unavailable("the reconnect failed"))
 }
 
 fn unavailable(message: &'static str) -> Error {

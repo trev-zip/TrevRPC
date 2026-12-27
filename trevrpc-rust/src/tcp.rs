@@ -65,8 +65,9 @@ pub(crate) async fn connect(
 /// Sets the socket options of a TCP connection, client or server: `TCP_NODELAY`, since `QMux`
 /// and HTTP/2 frame their own writes, and where the platform has them (Linux and Android)
 /// [`NOT_SENT_LOWAT`] and `user_timeout` as `TCP_USER_TIMEOUT`. `QMux` restarts its idle timeout
-/// on every record sent, keep-alives included, so the kernel's bound on unacknowledged data is
-/// what lets go of a peer that vanished. Any of them failing leaves the connection as it was.
+/// on every record sent, a server's keep-alives included, so the kernel's bound on unacknowledged
+/// data is what lets go of a peer that vanished. Any of them failing leaves the connection as it
+/// was.
 #[cfg_attr(
     not(any(target_os = "android", target_os = "linux")),
     allow(unused_variables)

@@ -65,6 +65,16 @@ impl Compression {
         self.level = level;
         self
     }
+
+    /// Checks the configuration, as connecting a channel or starting a server with it does.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a dictionary that is not in zstd's format, an ID that two dictionaries
+    /// share, or a message type that is invalid or in two dictionaries.
+    pub fn check(&self) -> Result<()> {
+        CompressionConfig::new(self).map(drop)
+    }
 }
 
 /// A zstd dictionary and the protobuf message types it compresses.
