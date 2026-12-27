@@ -392,7 +392,7 @@
             ];
             script = ''
               for manifest in trevrpc-js/*/package.json; do
-                jq -e '(.dependencies + .devDependencies)["@trevrpc/trevrpc-js"] == "file:.."' "$manifest" >/dev/null || continue
+                jq -e '(.dependencies + .devDependencies)["@trevrpc/client"] == "file:.."' "$manifest" >/dev/null || continue
                 npm install \
                   --prefix "$(dirname "$manifest")" \
                   --package-lock-only \
@@ -575,6 +575,10 @@
             };
             trevrpc-js-zstd = pkgs.callPackage ./trevrpc-js/zstd {
               inherit zstdGolden;
+            };
+            # @trevrpc/server, the server's entry point, whose code is in trevrpc-js.
+            trevrpc-js-server = pkgs.callPackage ./trevrpc-js/server {
+              inherit (self.packages.${system}) trevrpc-js;
             };
             trevrpc-js-effect = pkgs.callPackage ./trevrpc-js/effect {
               inherit (self.packages.${system}) trevrpc-js;

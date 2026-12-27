@@ -1,7 +1,7 @@
 import { deferred } from "./async.js";
 import { CallEngine } from "./call-engine.js";
 import { Call, EarlyOk, defaultCallOptions, mergeCallOptions } from "./call.js";
-import { codecsBySchema } from "./codecs.js";
+import { codecsOf } from "./codecs.js";
 import { DatagramCountWaitMs } from "./datagram.js";
 import {
   FrameType,
@@ -21,17 +21,18 @@ import { requestValidation } from "./validator.js";
 import { RpcAnswer, RpcHeaders, RpcStatus } from "./wire.js";
 
 /**
- * Creates a client for `service`, a service descriptor that protoc-gen-es generates, with one
+ * Creates a client for `service`, a service descriptor of protobuf-es, with one
  * function per method, named by the method's `localName`. Its calls run the interceptors of the
- * transport, then those of `options.interceptors`, `options.validator` checks the request
- * messages they send, and `options.codecs` encode and decode the messages of their types.
+ * transport, then those of `options.interceptors`, and `options.validator` checks the request
+ * messages they send. A service of protoc-gen-trevrpc-js encodes and decodes its messages with their
+ * generated codecs, and one of protoc-gen-es with protobuf-es.
  */
 export function createClient(service, transport, options = {}) {
   if (service?.kind !== "service" || !Array.isArray(service.methods)) {
     throw invalidArgument("createClient needs a protobuf-es service descriptor");
   }
-  const { interceptors: clientInterceptors, validator, codecs, ...callOptions } = options;
-  const codecOf = codecsBySchema(codecs);
+  const { interceptors: clientInterceptors, validator, ...callOptions } = options;
+  const codecOf = codecsOf(service);
   const defaults = mergeCallOptions(defaultCallOptions(transport.maxFrameSize), callOptions);
   const interceptors = [
     ...interceptorList(transport.interceptors, "transport interceptors"),

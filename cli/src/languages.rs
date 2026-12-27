@@ -28,6 +28,21 @@ pub struct Plugin {
     /// The files, by the start of their import names, that it doesn't generate whatever its scope,
     /// as a runtime its code runs with ships their code.
     pub shipped: &'static [&'static str],
+    /// The language's generators whose code it writes too, into the same files, so that it runs
+    /// in their place, with their options.
+    pub replaces: &'static [&'static str],
+    /// What it writes for every file it is given, which older versions don't.
+    pub writes: Option<Writes>,
+}
+
+/// A file that a generator writes for every proto it is given, for the error when it doesn't:
+/// an older version that generates something else would otherwise leave the code out silently.
+#[derive(Clone, Copy, Debug)]
+pub struct Writes {
+    /// What follows the proto's name without `.proto` in the file's, up to its extension.
+    pub suffix: &'static str,
+    /// What a version that doesn't write it does, and what to do about it.
+    pub otherwise: &'static str,
 }
 
 const fn external(name: &'static str, scope: Scope, install: Install) -> Plugin {
@@ -39,6 +54,8 @@ const fn external(name: &'static str, scope: Scope, install: Install) -> Plugin 
         trevrpc: false,
         companion: None,
         shipped: &[],
+        replaces: &[],
+        writes: None,
     }
 }
 
@@ -59,6 +76,8 @@ const fn builtin(builtin: plugin::Builtin, scope: Scope) -> Plugin {
         trevrpc: false,
         companion: None,
         shipped: &[],
+        replaces: &[],
+        writes: None,
     }
 }
 
@@ -94,11 +113,22 @@ const ES: Plugin = external(
     Scope::Imports,
     Install::Package(Package::Npm("@bufbuild/protoc-gen-es")),
 );
-const TREVRPC_JS: Plugin = trevrpc(
-    "trevrpc-js",
-    Scope::Imports,
-    Install::Package(Package::Npm("@trevrpc/protoc-gen-trevrpc-js")),
-);
+// It writes protoc-gen-es's code, with a codec for each message, so it takes protoc-gen-es's
+// options and runs in its place.
+const TREVRPC_JS: Plugin = Plugin {
+    replaces: &["es"],
+    writes: Some(Writes {
+        suffix: "_pb",
+        otherwise: "versions up to 1.14.1 write only the codecs, next to protoc-gen-es's code. \
+                    Update @trevrpc/protoc-gen-trevrpc-js, and the version in trevrpc.toml if it \
+                    pins one, or set codecs = false to run protoc-gen-es",
+    }),
+    ..trevrpc(
+        "trevrpc-js",
+        Scope::Imports,
+        Install::Package(Package::Npm("@trevrpc/protoc-gen-trevrpc-js")),
+    )
+};
 // Kotlin: protobuf-java code refers to the descriptors of every import. libprotoc runs protoc's
 // Java generator in-process, unless --protoc names a protoc to run it with.
 const JAVA: Plugin = Plugin {
@@ -112,6 +142,8 @@ const JAVA: Plugin = Plugin {
         rule: Rule::NotNewer,
     }),
     shipped: &[],
+    replaces: &[],
+    writes: None,
 };
 // With lite, its messages run on protobuf-javalite, or on protobuf-java, which holds it.
 const JAVA_LITE: Plugin = Plugin {
@@ -363,7 +395,8 @@ const JS_KEYS: &[Key] = &[
         "codecs",
         "codecs",
         Value::Flag,
-        "Whether to also generate TrevRPC's message codecs with protoc-gen-trevrpc-js",
+        "Whether protoc-gen-trevrpc-js generates the code, with TrevRPC's message codecs, which is \
+         the default: false runs protoc-gen-es instead, without them",
     ),
     typed(
         "json_types",
@@ -547,7 +580,7 @@ pub struct Language {
     /// Every generator that the language can run, whichever its options pick.
     pub generators: &'static [Plugin],
     /// The options that make the language run a generator it doesn't run by default, by the
-    /// generator's name: `codecs` for `trevrpc-js`, `codec=buffa` for `buffa`, `lite` and
+    /// generator's name: `codecs=false` for `es`, `codec=buffa` for `buffa`, `lite` and
     /// `validate` for `protovalidate-javalite`.
     pub enabling: &'static [(&'static str, &'static [&'static str])],
     /// The file options its options set (see [`crate::fileoptions`]), which `trevrpc` takes
@@ -601,13 +634,14 @@ pub const LANGUAGES: [Language; 9] = [
         name: "js",
         alias: None,
         opt_flag: "js-opt",
-        help: "JavaScript and TypeScript: messages and service descriptors with protoc-gen-es",
-        opt_help: "JavaScript option, such as target=ts, which goes to every generator but \
-                   json_types, valid_types and erasable_syntax, which go to protoc-gen-es; codecs \
-                   also generates TrevRPC's message codecs with protoc-gen-trevrpc-js",
-        runtime: Runtime::Npm("@trevrpc/trevrpc-js"),
+        help: "JavaScript and TypeScript: messages, codecs and service descriptors with \
+               protoc-gen-trevrpc-js",
+        opt_help: "JavaScript option, such as target=ts, which goes to protoc-gen-trevrpc-js, \
+                   which takes protoc-gen-es's options; codecs=false runs protoc-gen-es instead, \
+                   without TrevRPC's message codecs",
+        runtime: Runtime::Npm("@trevrpc/client"),
         generators: &[ES, TREVRPC_JS],
-        enabling: &[("trevrpc-js", &["codecs"])],
+        enabling: &[("es", &["codecs=false"])],
         file_options: &[],
         keys: JS_KEYS,
         plan: plan_js,
@@ -785,33 +819,18 @@ fn flag(language: &str, option: &str) -> Result<bool, String> {
 }
 
 fn plan_js(options: &[String]) -> Result<Plan, String> {
-    let mut codecs = false;
-    let mut messages = Vec::new();
-    let mut shared = Vec::new();
+    let mut codecs = true;
+    let mut others = Vec::new();
     for option in options {
-        match option.as_str() {
-            _ if key(option) == "codecs" => codecs = flag("JavaScript", option)?,
-            // protoc-gen-es's own options, which trevrpc-js refuses.
-            _ if matches!(
-                key(option),
-                "json_types" | "valid_types" | "erasable_syntax"
-            ) =>
-            {
-                messages.push(option.clone());
-            }
-            // trevrpc-js takes protoplugin's options, which protoc-gen-es takes too, and which
-            // must match.
-            _ => {
-                messages.push(option.clone());
-                shared.push(option.clone());
-            }
+        if key(option) == "codecs" {
+            codecs = flag("JavaScript", option)?;
+        } else {
+            others.push(option.clone());
         }
     }
-    let mut plan = vec![(ES, messages)];
-    if codecs {
-        plan.push((TREVRPC_JS, shared));
-    }
-    Ok(plan)
+    // protoc-gen-trevrpc-js takes protoc-gen-es's options, so either takes them all.
+    let generator = if codecs { TREVRPC_JS } else { ES };
+    Ok(vec![(generator, others)])
 }
 
 fn plan_kotlin(options: &[String]) -> Result<Plan, String> {
@@ -1014,41 +1033,26 @@ mod tests {
     }
 
     #[test]
-    fn js_codecs_are_opt_in_and_share_the_options() {
+    fn js_codecs_are_the_default_and_either_generator_takes_every_option() {
+        let options = [
+            "json_types=true",
+            "valid_types=legacy_required",
+            "erasable_syntax=true",
+            "target=ts",
+        ];
+        assert_eq!(plan("js", &options), [("trevrpc-js", strings(&options))]);
+        let with = |codecs| [&[codecs][..], &options].concat();
+        for codecs in ["codecs", "codecs=true"] {
+            assert_eq!(
+                plan("js", &with(codecs)),
+                [("trevrpc-js", strings(&options))]
+            );
+        }
         assert_eq!(
-            plan("js", &["target=ts"]),
-            [("es", strings(&["target=ts"]))]
+            plan("js", &with("codecs=false")),
+            [("es", strings(&options))]
         );
-        assert_eq!(
-            plan("js", &["codecs", "target=ts"]),
-            [
-                ("es", strings(&["target=ts"])),
-                ("trevrpc-js", strings(&["target=ts"]))
-            ]
-        );
-        // protoc-gen-es's own options go to it alone.
-        assert_eq!(
-            plan(
-                "js",
-                &[
-                    "codecs",
-                    "json_types=true",
-                    "valid_types=legacy_required",
-                    "target=ts"
-                ]
-            ),
-            [
-                (
-                    "es",
-                    strings(&[
-                        "json_types=true",
-                        "valid_types=legacy_required",
-                        "target=ts"
-                    ])
-                ),
-                ("trevrpc-js", strings(&["target=ts"]))
-            ]
-        );
+        assert!(LANGUAGES[2].plan(&strings(&["codecs=no"])).is_err());
     }
 
     /// The options of protobuf-py's plugin framework go to both generators, so that the client
@@ -1253,6 +1257,17 @@ mod tests {
                     "{options:?} runs {generator}"
                 );
                 variants.push(strings(options));
+            }
+            for replaced in language
+                .generators
+                .iter()
+                .flat_map(|plugin| plugin.replaces)
+            {
+                assert!(
+                    names.contains(replaced),
+                    "{} lists {replaced}",
+                    language.name
+                );
             }
             for options in variants {
                 for (plugin, _) in language.plan(&options).unwrap() {

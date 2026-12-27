@@ -47,7 +47,7 @@ buildNpmPackage (final: {
 
     npm test
 
-    # It generates a codec file per proto file, in each target.
+    # It generates a file per proto file, in each target, with protoc-gen-es's code and the codecs.
     for target in js+dts ts; do
       generated="$TMPDIR/generated-$target"
       mkdir -p "$generated"
@@ -57,14 +57,15 @@ buildNpmPackage (final: {
         interop.proto compressed.proto
       ls "$generated" | sort > generated.list
       if [ "$target" = ts ]; then
-        printf '%s\n' compressed_trevrpc.ts interop_trevrpc.ts | diff -u - generated.list
+        printf '%s\n' compressed_pb.ts interop_pb.ts | diff -u - generated.list
       else
-        printf '%s\n' compressed_trevrpc.d.ts compressed_trevrpc.js interop_trevrpc.d.ts \
-          interop_trevrpc.js | diff -u - generated.list
+        printf '%s\n' compressed_pb.d.ts compressed_pb.js interop_pb.d.ts interop_pb.js \
+          | diff -u - generated.list
         echo '{ "type": "module" }' > "$generated/package.json"
-        node --check "$generated/interop_trevrpc.js"
-        grep -q 'export const EchoCodecs = \[EchoRequestCodec, EchoResponseCodec\];' \
-          "$generated/interop_trevrpc.js"
+        node --check "$generated/interop_pb.js"
+        grep -q 'export const EchoRequestSchema = ' "$generated/interop_pb.js"
+        grep -q 'withCodecs(/\*@__PURE__\*/ serviceDesc(file_interop, 0), \[EchoRequestCodec, EchoResponseCodec\]);' \
+          "$generated/interop_pb.js"
       fi
     done
 
@@ -78,14 +79,14 @@ buildNpmPackage (final: {
     mkdir -p "$TMPDIR/installed"
     protoc --plugin=protoc-gen-trevrpc-js="$out/bin/protoc-gen-trevrpc-js" \
       --trevrpc-js_out="$TMPDIR/installed" --proto_path=../../interop/proto interop.proto
-    test -s "$TMPDIR/installed/interop_trevrpc.js"
+    test -s "$TMPDIR/installed/interop_pb.js"
     test "$("$out/bin/protoc-gen-trevrpc-js" --version < /dev/null)" = "protoc-gen-trevrpc-js ${final.version}"
     runHook postInstallCheck
   '';
 
   meta = {
     mainProgram = "protoc-gen-trevrpc-js";
-    description = "Generates message codecs for TrevRPC browser clients";
+    description = "Generates protobuf-es messages and services for TrevRPC, with message codecs";
     license = lib.licenses.mit;
     platforms = lib.platforms.all;
     homepage = "https://trev.zip/llc/TrevRPC";

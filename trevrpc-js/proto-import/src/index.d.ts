@@ -64,7 +64,8 @@ export interface ProtoImportPlugin {
 
 /**
  * A plugin for Vite, Rolldown and Rollup that loads `.proto` imports: the messages and services as
- * `protoc-gen-es` generates them, and their codecs as `protoc-gen-trevrpc-js` does.
+ * `protoc-gen-trevrpc-js` generates them: `protoc-gen-es`'s code, with the codecs of the messages,
+ * which the services carry.
  *
  * ```ts
  * import { protoImport } from "@trevrpc/proto-import";

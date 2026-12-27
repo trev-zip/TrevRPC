@@ -1,14 +1,13 @@
-import { TrevRpcError, Code, connect, type TransportKind } from "@trevrpc/trevrpc-js";
+import { TrevRpcError, Code, connect, type TransportKind } from "@trevrpc/client";
 import {
   createServer,
   type Server,
   type ServerContext,
   type ServerInterceptor,
   type ServiceImplementation,
-} from "@trevrpc/trevrpc-js/server";
+} from "@trevrpc/client/internal/server";
 
 import { Echo, type EchoRequest, type EchoResponse } from "../../build/interop/gen/interop_pb.js";
-import { EchoCodecs } from "../../build/interop/gen/interop_trevrpc.js";
 
 const authenticate: ServerInterceptor = async (context) => {
   if (context.metadata["authorization"] === undefined) {
@@ -55,7 +54,7 @@ const server: Server = createServer({
   addressValidation: { aboveRate: 1000 },
   fetch: (request, { protocol }) => new Response(`${request.url} ${protocol}`),
   onError: (error, context) => console.error(context?.method, error),
-}).addService(Echo, implementation, { codecs: EchoCodecs });
+}).addService(Echo, implementation);
 const { port, tcpPort } = await server.listen({ port: 4433 });
 port satisfies number;
 tcpPort satisfies number | undefined;

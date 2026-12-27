@@ -1,7 +1,7 @@
 //! Runs generators, through the protoc plugin protocol: `protoc-gen-<name>` executables,
 //! protoc's built-in generators, and the Rust generators built into this binary.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
@@ -24,6 +24,7 @@ use crate::gleamtool;
 use crate::gotool;
 use crate::install::{Install, Package};
 use crate::jar;
+use crate::languages::Writes;
 use crate::output::{GeneratedFile, relative_path};
 use crate::process;
 use crate::project;
@@ -160,6 +161,8 @@ pub struct Invocation {
     /// The files it doesn't generate whatever its scope, by the start of their names, as a runtime
     /// ships their code.
     pub shipped: &'static [&'static str],
+    /// What it writes for every file it is given (see [`Writes`]).
+    pub writes: Option<Writes>,
     /// The options, which the generator gets joined with commas.
     pub options: Vec<String>,
     /// The file options its language's options give the files that don't declare them, which
@@ -668,7 +671,39 @@ pub fn run(
         maximum_edition: response.maximum_edition.unwrap_or(0),
     };
     file_set.check_support(name, support, &files)?;
-    response_files(name, response.file)
+    let generated = response_files(name, response.file)?;
+    if let Some(writes) = invocation.writes {
+        check_written(name, writes, &files, &generated)?;
+    }
+    Ok(generated)
+}
+
+/// Checks that a generator wrote what it `writes` for each of `files`.
+fn check_written(
+    name: &str,
+    writes: Writes,
+    files: &[String],
+    generated: &[GeneratedFile],
+) -> Result<(), String> {
+    // Without their extensions, of which declarations have two.
+    let written: BTreeSet<PathBuf> = generated
+        .iter()
+        .filter_map(|file| {
+            let file_name = file.path.file_name()?.to_str()?;
+            let (stem, _) = file_name.split_at(file_name.rfind(writes.suffix)?);
+            Some(file.path.with_file_name(stem))
+        })
+        .collect();
+    for file in files {
+        let base = file.strip_suffix(".proto").unwrap_or(file);
+        if !written.contains(Path::new(base)) {
+            return Err(format!(
+                "{name}: protoc-gen-{name} wrote no {base}{} file for {file}: {}",
+                writes.suffix, writes.otherwise
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The files of a response, whose nameless files continue the file before them.

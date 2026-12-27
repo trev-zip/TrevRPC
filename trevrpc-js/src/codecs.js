@@ -1,28 +1,28 @@
-import { invalidArgument } from "./status.js";
+/**
+ * Where withCodecs() keeps a service's codecs: a symbol of the global registry, so that every copy
+ * of this package finds them, such as the one that @trevrpc/server depends on next to an
+ * application's own.
+ */
+const ServiceCodecs = Symbol.for("@trevrpc/client.codecs");
 
 /**
- * The codecs of the `codecs` option of a client or server, by message type. A codec is used only for the very
- * schema it was generated with: the one its `_trevrpc.js` imports from the `_pb.js` the service
- * comes from. Of several codecs of one type, the first is used.
+ * Gives `service` the codecs of its request and response types, and returns it. The services of a
+ * `_pb.js` that protoc-gen-trevrpc-js generates run it, so that their clients and servers use the
+ * codecs; those that protoc-gen-es generates have none, and use protobuf-es.
  */
-export function codecsBySchema(codecs) {
+export function withCodecs(service, codecs) {
+  Object.defineProperty(service, ServiceCodecs, { value: codecs });
+  return service;
+}
+
+/**
+ * The codecs of a service's messages, by message type. A codec applies only to the very schema it
+ * was generated with, the one in the same `_pb.js`, and of several codecs of one type, the first is
+ * used.
+ */
+export function codecsOf(service) {
   const bySchema = new Map();
-  if (codecs == null) {
-    return bySchema;
-  }
-  if (typeof codecs[Symbol.iterator] !== "function" || typeof codecs === "string") {
-    throw invalidArgument("codecs must be an array of message codecs");
-  }
-  for (const codec of codecs) {
-    if (
-      codec?.schema?.kind !== "message" ||
-      typeof codec.encode !== "function" ||
-      typeof codec.decode !== "function"
-    ) {
-      throw invalidArgument(
-        "codecs must hold the message codecs that protoc-gen-trevrpc-js generates",
-      );
-    }
+  for (const codec of service[ServiceCodecs] ?? []) {
     if (!bySchema.has(codec.schema)) {
       bySchema.set(codec.schema, codec);
     }

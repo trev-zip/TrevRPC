@@ -6,8 +6,6 @@ import type {
   MessageShape,
 } from "@bufbuild/protobuf";
 
-import type { MessageCodec } from "./codec.js";
-
 export type { MessageCodec } from "./codec.js";
 
 export const Code: Readonly<{
@@ -285,15 +283,6 @@ export interface ClientOptions extends CallOptions {
    * which rejects that send and leaves the call open. Without one, requests are not checked.
    */
   validator?: RequestValidator;
-  /**
-   * Generated codecs of the client's message types, such as `GreeterCodecs` from the
-   * `greeter_trevrpc.js` that protoc-gen-trevrpc-js generates next to `greeter_pb.js`. They
-   * encode requests and decode responses of their types to and from the same bytes, and fail as
-   * protobuf-es does, in less time; `MessageCodec` says which malformed input they decode
-   * differently. A codec applies only to the schema it was generated with; messages of other types
-   * use protobuf-es.
-   */
-  codecs?: Iterable<MessageCodec>;
 }
 
 export interface TransportStream {
@@ -318,7 +307,7 @@ declare const connectionMetadataBrand: unique symbol;
 declare const streamCompressionBudgetBrand: unique symbol;
 
 /**
- * Compression settings, made by `createCompression()` from `@trevrpc/trevrpc-js/zstd`: the zstd
+ * Compression settings, made by `createCompression()` from `@trevrpc/client/zstd`: the zstd
  * dictionaries a channel holds and the message types each compresses. See `ConnectOptions`.
  */
 export interface Compression {
@@ -792,12 +781,17 @@ export type Client<S extends DescService> = {
 };
 
 /**
- * Creates a client for `service`, a service descriptor that protoc-gen-es generates (such as
- * `GreeterService` from `greeter_pb.js`). The `trevrpc.method` option of each method decides
+ * Creates a client for `service`, a service descriptor of protobuf-es (such as
+ * `Greeter` from `greeter_pb.js`). The `trevrpc.method` option of each method decides
  * how its messages are delivered (`request_delivery`, `response_delivery`) and what its calls
- * compress; one the method's kind cannot use throws InvalidArgument. Calls run the transport's interceptors, then those of `options.interceptors`,
- * `options.validator` checks the request messages they send, and `options.codecs` encode and
- * decode the messages of their types.
+ * compress; one the method's kind cannot use throws InvalidArgument. Calls run the transport's
+ * interceptors, then those of `options.interceptors`, and `options.validator` checks the request
+ * messages they send.
+ *
+ * A service that protoc-gen-trevrpc-js generates carries the codecs of its messages, which
+ * encode requests and decode responses to and from the same bytes as protobuf-es, and fail as it
+ * does, in less time; `MessageCodec` says which malformed input they decode differently. Messages
+ * without a codec, such as those of a service that protoc-gen-es generates, use protobuf-es.
  */
 export function createClient<S extends DescService>(
   service: S,
@@ -932,7 +926,7 @@ export interface ConnectOptions {
   WebTransport?: new (url: string | URL, options?: object) => WebTransportSessionLike;
   /**
    * Compresses messages with the dictionaries these settings hold, from `createCompression()` in
-   * `@trevrpc/trevrpc-js/zstd`. Dictionaries are negotiated with the server per session, so a
+   * `@trevrpc/client/zstd`. Dictionaries are negotiated with the server per session, so a
    * message whose dictionary the server lacks travels uncompressed. Compression settings also
    * enable zstd stream compression on methods that allow it, even without dictionaries. Field
    * compression, which needs no zstd, is on without them; see `fieldCompression`.

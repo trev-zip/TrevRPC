@@ -174,6 +174,7 @@ in
       trevrpc-js-proto-import
       trevrpc-js-protovalidate
       trevrpc-js-qmux
+      trevrpc-js-server
       trevrpc-js-zstd
       ;
   };

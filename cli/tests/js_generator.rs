@@ -76,7 +76,7 @@ const CASES: &[Case] = &[
         &[
             "target=ts",
             "rewrite_imports=./**/*_pb.js:@acme/gen/",
-            "rewrite_imports=@trevrpc/trevrpc-js/codec:@acme/codec",
+            "rewrite_imports=@trevrpc/client/codec:@acme/codec",
             "import_extension=js",
         ],
     ),
@@ -92,6 +92,17 @@ const CASES: &[Case] = &[
     Case::ok("legacy", "legacy", &[]),
     Case::ok("legacy-target-ts", "legacy", &["target=ts"]),
     // Messages of imported files that aren't generated.
+    // protoc-gen-es's own options.
+    Case::ok(
+        "legacy-es-options",
+        "legacy",
+        &[
+            "target=ts",
+            "json_types=true",
+            "valid_types=legacy_required",
+            "erasable_syntax=true",
+        ],
+    ),
     Case::ok("imports", "imports/app", &[]),
     Case::ok(
         "imports-map-imports",
@@ -163,22 +174,22 @@ const CASES: &[Case] = &[
         &["map_imports=x:"],
         "invalid option \"map_imports=x:\": must be in the form of <pattern>:<target>",
     ),
-    // protoc-gen-es's own options, which the plugin doesn't take.
     error(
         "error-json-types",
-        &["json_types=true"],
-        "invalid option \"json_types=true\"",
+        &["json_types=maybe"],
+        "invalid option \"json_types=maybe\"",
     ),
     error(
         "error-unknown-option",
         &["codecs"],
         "invalid option \"codecs\"",
     ),
-    // The first bad option is the one reported.
+    // protoplugin reads its own options, and then protoc-gen-es's parser the others, so a bad one
+    // of the former is reported before an unknown one that comes earlier.
     error(
         "error-first-option",
         &["target=ts", "bogus=1", "target=x"],
-        "invalid option \"bogus=1\"",
+        "invalid option \"target=x\"",
     ),
 ];
 

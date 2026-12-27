@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package shapes.v1;
 
-// A file of enums only, which gets no codecs file.
+// A file of enums only, which has no codecs.
 enum Direction {
   DIRECTION_UNSPECIFIED = 0;
   DIRECTION_UP = 1;

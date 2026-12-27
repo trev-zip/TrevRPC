@@ -25,6 +25,7 @@
   trevrpc-js-proto-import,
   trevrpc-js-protovalidate,
   trevrpc-js-qmux,
+  trevrpc-js-server,
   trevrpc-js-zstd,
 }:
 let
@@ -35,6 +36,7 @@ let
     trevrpc-js-proto-import
     trevrpc-js-protovalidate
     trevrpc-js-qmux
+    trevrpc-js-server
     trevrpc-js-zstd
     trevrpc-js.protocGen
   ];
@@ -43,12 +45,13 @@ let
   directory = package: lib.removePrefix "${package.src.name}/" (package.sourceRoot or ".");
   # The tarball npm names after the package: its name without the scope's @, with - for /.
   tarballs = {
-    trevrpc-js = "trevrpc-trevrpc-js";
+    trevrpc-js = "trevrpc-client";
     trevrpc-js-effect = "trevrpc-effect";
     trevrpc-js-native = "trevrpc-native";
     trevrpc-js-proto-import = "trevrpc-proto-import";
     trevrpc-js-protovalidate = "trevrpc-protovalidate";
     trevrpc-js-qmux = "trevrpc-qmux";
+    trevrpc-js-server = "trevrpc-server";
     trevrpc-js-zstd = "trevrpc-zstd";
     trevrpc-js-protoc-gen = "trevrpc-protoc-gen-trevrpc-js";
   };
@@ -57,7 +60,7 @@ runCommand "trevrpc-js-release-check"
   {
     nativeBuildInputs = [ nodejs_26 ];
     # The peer dependency, which the built trevrpc-js carries.
-    peerModules = "${trevrpc-js}/lib/node_modules/@trevrpc/trevrpc-js/node_modules";
+    peerModules = "${trevrpc-js}/lib/node_modules/@trevrpc/client/node_modules";
   }
   ''
     export HOME="$TMPDIR/home"
@@ -128,11 +131,25 @@ runCommand "trevrpc-js-release-check"
     # The plugin and the adapters ship exactly these files: the adapters generate nothing and
     # carry nothing of trevrpc-js.
     printf '%s\n' package/LICENSE package/README.md package/bin/protoc-gen-trevrpc-js \
-      package/package.json package/src/plugin.js | diff -u - "$out/trevrpc-js-protoc-gen.list"
+      package/package.json package/src/plugin.js package/src/protoc-gen-es.js \
+      | diff -u - "$out/trevrpc-js-protoc-gen.list"
     for adapter in trevrpc-js-effect trevrpc-js-protovalidate; do
       printf '%s\n' package/LICENSE package/README.md package/package.json \
         package/src/index.d.ts package/src/index.js | diff -u - "$out/$adapter.list"
     done
+
+    # @trevrpc/server ships its entry point, which re-exports the server of @trevrpc/client, and
+    # depends on that and the addon at exactly its own version, on whose internals it runs.
+    printf '%s\n' package/LICENSE package/README.md package/index.d.ts package/index.js \
+      package/package.json | diff -u - "$out/trevrpc-js-server.list"
+    node -e '
+      const assert = require("node:assert");
+      const server = require(process.argv[1]);
+      const { version } = require(process.argv[2]);
+      assert.equal(server.version, version);
+      assert.deepEqual(server.dependencies, { "@trevrpc/client": version, "@trevrpc/native": version });
+    ' "$TMPDIR/unpacked-trevrpc-js-server/package/package.json" \
+      "$TMPDIR/unpacked-trevrpc-js/package/package.json"
 
     # @trevrpc/native ships what loads the addon, and names the package of each platform, at its
     # own version, that has it.
@@ -176,11 +193,12 @@ runCommand "trevrpc-js-release-check"
     head -n 1 "$TMPDIR/unpacked-trevrpc-js-protoc-gen/package/bin/protoc-gen-trevrpc-js" \
       | grep -qx '#!/usr/bin/env node'
 
-    # A consumer installing the tarball, with its dependencies @trevrpc/qmux and @trevrpc/zstd,
-    # loads every entry point, the zstd one with the libzstd module.
+    # A consumer installing the tarballs, the client's with its dependencies @trevrpc/qmux and
+    # @trevrpc/zstd, loads every entry point, the zstd one with the libzstd module.
     consumer="$TMPDIR/consumer"
     mkdir -p "$consumer/node_modules/@trevrpc"
-    cp -R "$TMPDIR/unpacked-trevrpc-js/package" "$consumer/node_modules/@trevrpc/trevrpc-js"
+    cp -R "$TMPDIR/unpacked-trevrpc-js/package" "$consumer/node_modules/@trevrpc/client"
+    cp -R "$TMPDIR/unpacked-trevrpc-js-server/package" "$consumer/node_modules/@trevrpc/server"
     cp -R "$TMPDIR/unpacked-trevrpc-js-qmux/package" "$consumer/node_modules/@trevrpc/qmux"
     cp -R "$TMPDIR/unpacked-trevrpc-js-zstd/package" "$consumer/node_modules/@trevrpc/zstd"
     ln -s "$peerModules/@bufbuild" "$consumer/node_modules/@bufbuild"
@@ -188,15 +206,17 @@ runCommand "trevrpc-js-release-check"
       cd "$consumer"
       node --input-type=module -e '
         import assert from "node:assert/strict";
-        await import("@trevrpc/trevrpc-js");
-        await import("@trevrpc/trevrpc-js/server");
+        await import("@trevrpc/client");
+        const { createServer, TrevRpcError } = await import("@trevrpc/server");
+        assert.equal(typeof createServer, "function");
+        assert.equal(TrevRpcError, (await import("@trevrpc/client")).TrevRpcError);
         const qmux = await import("@trevrpc/qmux");
         assert.equal(typeof qmux.QMuxSession, "function");
         // The runtime that generated codecs import.
-        const codec = await import("@trevrpc/trevrpc-js/codec");
+        const codec = await import("@trevrpc/client/codec");
         assert.equal(typeof codec.defineCodec, "function");
         assert.equal(typeof codec.Reader, "function");
-        const zstd = await import("@trevrpc/trevrpc-js/zstd");
+        const zstd = await import("@trevrpc/client/zstd");
         assert.deepEqual(Object.keys(zstd), ["createCompression"]);
         assert.deepEqual((await zstd.createCompression()).query, [{}]);
         const { createZstd } = await import("@trevrpc/zstd");

@@ -1,8 +1,8 @@
 // What the content mapper's requests do, but for initialize, which its server answers itself:
 // content-mapper-server.js loads this file, and the compiler with it, at the first of the others.
 //
-// A .proto file maps to the declarations of protoc-gen-es followed by those of
-// protoc-gen-trevrpc-js. They only type the import; index.js provides the code.
+// A .proto file maps to the declarations that protoc-gen-trevrpc-js generates for it: protoc-gen-es's,
+// and those of the codecs. They only type the import; index.js provides the code.
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { findPackageJSON } from "node:module";
@@ -119,10 +119,10 @@ export const handlers = {
       return { text: "export {};\n", extension: ".ts" };
     }
     try {
-      const { name, proto, code, codecs } = await protos.generate(fileName, content);
-      const codecModule = await packageSpecifier("@trevrpc/trevrpc-js/codec", fileName, base);
+      const { name, proto, code } = await protos.generate(fileName, content);
       const text = await replaceImports(
-        declarations(code, codecs, codecModule),
+        // A .ts file may only hold enums that are declared, with erasableSyntaxOnly.
+        code.replace(/^export enum /gm, "export declare enum "),
         name,
         (specifier, imported) =>
           imported === undefined
@@ -187,21 +187,6 @@ function missingImports(roots, files, texts) {
     }
   }
   return missing;
-}
-
-/** The declarations of a file's messages and services, and of their codecs, as one module. */
-function declarations(code, codecs, codecModule) {
-  // A .ts file may only hold enums that are declared, with erasableSyntaxOnly.
-  const messages = code.replace(/^export enum /gm, "export declare enum ");
-  // The codecs' imports are the messages', and MessageCodec, which could be a message's name too. It
-  // has an alias, such as MessageCodec$1, where a codec has its name: that of a message `Message`.
-  const codecDeclarations = codecs
-    .replace(/^(?:\/\/|\/\* eslint|import ).*\n/gm, "")
-    .replace(
-      /^(export declare const [\w$]+: (?:readonly )?)MessageCodec(?:\$\d+)?(?![\w$])/gm,
-      (_, before) => `${before}import(${JSON.stringify(codecModule)}).MessageCodec`,
-    );
-  return `${messages}\n${codecDeclarations.trimStart()}`;
 }
 
 /** The specifier that imports another proto, relative to the file that imports it. */
@@ -291,8 +276,11 @@ function nameMappings(text, proto, source) {
       case "service":
         scope = from;
         map(start, name, from);
-        for (const suffix of ["Schema", "Codec", "Codecs"]) {
-          map(constants.get(name + suffix), name + suffix, from);
+        map(constants.get(`${name}Schema`), `${name}Schema`, from);
+        if (kind === "message") {
+          // The codec's name ends with a $ where something else has it.
+          const codec = constants.has(`${name}Codec$`) ? `${name}Codec$` : `${name}Codec`;
+          map(constants.get(codec), codec, from);
         }
         break;
       case "field": {

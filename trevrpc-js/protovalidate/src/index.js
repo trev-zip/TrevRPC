@@ -6,7 +6,7 @@ import {
   message as messageRules,
   oneof as oneofRules,
 } from "@bufbuild/protovalidate/gen/buf/validate/validate_pb.js";
-import { Code, TrevRpcError } from "@trevrpc/trevrpc-js";
+import { Code, TrevRpcError } from "@trevrpc/client";
 
 /**
  * Returns a request validator for the `validator` option of `createClient`, which enforces the

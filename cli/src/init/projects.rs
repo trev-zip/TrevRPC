@@ -330,7 +330,7 @@ mod tests {
             ),
             (
                 "web/package.json",
-                "{\"devDependencies\": {\"@trevrpc/trevrpc-js\": \"^1.14.1\"}}",
+                "{\"devDependencies\": {\"@trevrpc/client\": \"^1.14.1\"}}",
             ),
             (
                 "py/pyproject.toml",

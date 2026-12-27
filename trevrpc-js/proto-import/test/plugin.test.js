@@ -23,7 +23,7 @@ const main = `
 import { create, equals, toBinary } from "@bufbuild/protobuf";
 import { EventSchema, Kind } from "../../shared/common/v1/common.proto";
 import {
-  GreetReply_Mood, GreetReplySchema, GreetRequestCodec, GreetRequestSchema, Greeter, GreeterCodecs,
+  GreetReply_Mood, GreetReplySchema, GreetRequestCodec, GreetRequestSchema, Greeter,
   MessageCodecCodec, MessageCodecSchema, ReaderCodec, Writer,
 } from "../../proto/app/v1/greeter.proto";
 
@@ -40,7 +40,8 @@ export const result = {
   methods: Object.keys(Greeter.method),
   // One module, however a proto is reached: the service refers to the imported schema itself.
   sameEvent: Greeter.method.watch.output === EventSchema,
-  codecs: GreeterCodecs.map((codec) => codec.desc?.typeName ?? codec.schema?.typeName),
+  // The codecs that the service carries for its clients and servers.
+  codecs: Greeter[Symbol.for("@trevrpc/client.codecs")].map((codec) => codec.schema.typeName),
 };
 `;
 
@@ -156,6 +157,18 @@ test(
     assert.equal((await kind()).fieldKind, "message");
   },
 );
+
+test("an import from the root of the project is the bundler's to resolve", async (t) => {
+  const project = await createProject(t, {
+    "web/proto/user.proto": 'syntax = "proto3"; message User { string name = 1; }',
+    "web/src/main.js": `export { UserSchema } from "/proto/user.proto";`,
+  });
+  const options = { roots: ["proto"] };
+  assert.match(await viteBuild(project, options), /UserSchema/);
+  const { server } = await devServer(t, project, options);
+  const { UserSchema } = await server.ssrLoadModule("/src/main.js");
+  assert.equal(UserSchema.typeName, "User");
+});
 
 test(
   "the dev server loads a proto again when a broken or missing import is fixed",

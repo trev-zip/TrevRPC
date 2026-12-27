@@ -7,6 +7,7 @@ error `trevrpc` prints.
   only.
 - `options`: a few messages, on which each option runs.
 - `legacy`: proto2 and editions files: groups, closed enums, required fields, defaults, and a
-  message with a wrapper field, which protobuf-es reads and writes.
+  message with a wrapper field, which protobuf-es reads and writes. protoc-gen-es's own options
+  run on it too.
 - `imports/app`: messages of imported files that aren't generated (`imports/vendor`, which its
   `trevrpc.toml` includes).

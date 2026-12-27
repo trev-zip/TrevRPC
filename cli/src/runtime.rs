@@ -574,9 +574,8 @@ mod tests {
 
     #[test]
     fn npm_reads_node_modules_then_package_lock() {
-        let npm = Runtime::Npm("@trevrpc/trevrpc-js");
-        let lock =
-            r#"{"packages":{"":{},"node_modules/@trevrpc/trevrpc-js":{"version":"1.13.0"}}}"#;
+        let npm = Runtime::Npm("@trevrpc/client");
+        let lock = r#"{"packages":{"":{},"node_modules/@trevrpc/client":{"version":"1.13.0"}}}"#;
         assert_eq!(
             found(npm, &[("web/package-lock.json", lock)], "web/src/gen"),
             one("1.13.0", "web/package-lock.json")
@@ -587,8 +586,8 @@ mod tests {
                 &[
                     ("web/package-lock.json", lock),
                     (
-                        "web/node_modules/@trevrpc/trevrpc-js/package.json",
-                        r#"{"name":"@trevrpc/trevrpc-js","version":"1.14.1"}"#
+                        "web/node_modules/@trevrpc/client/package.json",
+                        r#"{"name":"@trevrpc/client","version":"1.14.1"}"#
                     )
                 ],
                 "web/src/gen"

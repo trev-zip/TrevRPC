@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { EchoCodecs } from "../../build/interop/gen/interop_trevrpc.js";
+import { withCodecs } from "../../src/codec.js";
 import { Incoming } from "../../src/node/incoming.js";
 import { Code, TrevRpcError, createClient } from "../../src/node/index.js";
 import { Echo, dial, echoClient, serve, until } from "./support.js";
@@ -21,10 +21,10 @@ const never = () => new Promise(() => {});
 
 for (const transport of ["quic", "qmux"]) {
   test(`every kind of call works over ${transport}`, async (t) => {
-    const served = await serve(t, {}, { service: { codecs: EchoCodecs } });
+    const served = await serve(t);
     const channel = await dial(t, served, { transports: [transport] });
     assert.equal(channel.transport, transport);
-    const echo = createClient(Echo, channel, { codecs: EchoCodecs });
+    const echo = createClient(Echo, channel);
 
     assert.equal((await echo.unary({ message: "hello" })).message, "hello");
 
@@ -526,9 +526,9 @@ test("a request that does not decode fails the call, and the handler of a stream
   const echo = await echoClient(t);
   // Field 1, a string, that is longer than what follows.
   const broken = { schema: Echo.method.unary.input, encode: () => new Uint8Array([10, 5]) };
-  const codecs = [{ ...broken, decode: () => assert.fail() }];
+  const broke = withCodecs({ ...Echo }, [{ ...broken, decode: () => assert.fail() }]);
   const served = await serve(t);
-  const client = createClient(Echo, await dial(t, served), { codecs });
+  const client = createClient(broke, await dial(t, served));
   await assert.rejects(client.unary({}), failsWith(Code.InvalidArgument));
   const call = await client.clientStream();
   await call.send({});

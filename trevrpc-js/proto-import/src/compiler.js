@@ -1,8 +1,8 @@
-// Compiles .proto files to the code of protoc-gen-es and protoc-gen-trevrpc-js in memory, for the
-// Vite plugin (index.js) and TypeScript's content mapper (content-mapper.js).
+// Compiles .proto files to the code of protoc-gen-trevrpc-js in memory, for the Vite plugin
+// (index.js) and TypeScript's content mapper (content-mapper.js).
 //
-// `trevrpc` or `protoc` compiles a file and everything it imports to descriptors, and the two
-// generators, which are JavaScript, run in this process. A compile generates the code of the
+// `trevrpc` or `protoc` compiles a file and everything it imports to descriptors, and the
+// generator, which is JavaScript, runs in this process. A compile generates the code of the
 // imported files too, and later calls for them use it for as long as neither they nor the files
 // they import changed on disk.
 import { execFile } from "node:child_process";
@@ -25,15 +25,12 @@ import { promisify } from "node:util";
 
 import { create, fromBinary } from "@bufbuild/protobuf";
 import { CodeGeneratorRequestSchema, FileDescriptorSetSchema } from "@bufbuild/protobuf/wkt";
-// protoc-gen-es exports only its executable. package.json pins its exact version, as this module
-// may move in any release.
-import { protocGenEs } from "@bufbuild/protoc-gen-es/dist/cjs/src/protoc-gen-es-plugin.js";
 import { protocGenTrevrpcJs } from "@trevrpc/protoc-gen-trevrpc-js";
 
 const run = promisify(execFile);
 
-/** The generators whose code a compile returns, for keys of what is cached outside this process. */
-export const generatorVersions = `${protocGenEs.version} ${protocGenTrevrpcJs.version}`;
+/** The generator whose code a compile returns, for keys of what is cached outside this process. */
+export const generatorVersions = protocGenTrevrpcJs.version;
 
 /**
  * Errors in a file that doesn't compile, `{ message, start, length, line, column }`: offsets into its
@@ -314,12 +311,11 @@ export class ProtoCompiler {
 
   /**
    * The code for `path`, whose text is `text`, or else what is on disk: `{ name, proto, code,
-   * codecs, dependencies }`, with the file's import path and descriptor, the code of protoc-gen-es
-   * and protoc-gen-trevrpc-js ("" for a file without messages and services), and the paths of the
-   * files it imports, directly or not. Throws a ProtoError if it doesn't compile.
+   * dependencies }`, with the file's import path and descriptor, the code of protoc-gen-trevrpc-js,
+   * and the paths of the files it imports, directly or not. Throws a ProtoError if it doesn't
+   * compile.
    *
-   * The code imports other protos as `<import path>_pb` and `<import path>_trevrpc`, which
-   * replaceImports() resolves.
+   * The code imports other protos as `<import path>_pb`, which replaceImports() resolves.
    */
   async generate(path, text) {
     const file = realPath(path);
@@ -502,27 +498,28 @@ export class ProtoCompiler {
     return files;
   }
 
-  /** Runs the generators on every file of `set` that protobuf-es doesn't ship. */
+  /** Runs the generator on every file of `set` that protobuf-es doesn't ship. */
   #generate(set, files) {
     const fileToGenerate = [...files.keys()].filter((name) => !isWellKnown(name));
-    const generate = (plugin) => {
-      const response = plugin.run(
-        create(CodeGeneratorRequestSchema, {
-          parameter: `target=${this.#target},import_extension=none`,
-          fileToGenerate,
-          protoFile: set.file,
-        }),
-      );
-      return new Map(response.file.map((file) => [file.name, file.content]));
-    };
+    const response = protocGenTrevrpcJs.run(
+      create(CodeGeneratorRequestSchema, {
+        parameter: `target=${this.#target},import_extension=none`,
+        fileToGenerate,
+        protoFile: set.file,
+      }),
+    );
+    const code = new Map(response.file.map((file) => [file.name, file.content]));
     const extension = this.#target === "dts" ? "d.ts" : "js";
-    const code = generate(protocGenEs);
-    const codecs = generate(protocGenTrevrpcJs);
     for (const name of fileToGenerate) {
       const entry = files.get(name);
-      const base = name.replace(/\.proto$/, "");
-      entry.code = code.get(`${base}_pb.${extension}`) ?? "";
-      entry.codecs = codecs.get(`${base}_trevrpc.${extension}`) ?? "";
+      entry.code = code.get(`${name.replace(/\.proto$/, "")}_pb.${extension}`);
+      if (entry.code === undefined) {
+        // It writes one for every file, but up to 1.14.1, only the codecs, in files of their own.
+        throw new Error(
+          `@trevrpc/protoc-gen-trevrpc-js ${protocGenTrevrpcJs.version} generates no messages for ` +
+            `${name}; update it to a version after 1.14.1`,
+        );
+      }
       entry.dependencies = entry.imports.flatMap(({ path }) => path ?? []);
     }
   }
@@ -549,16 +546,16 @@ async function isCurrent(entries) {
 
 /**
  * Replaces the imports of `code`, generated for the file with the import path `name`.
- * `replace(specifier, imported, kind)` returns the new specifier: for the code of another proto,
- * `imported` is its import path and `kind` is "pb" or "trevrpc"; for a package, both are undefined.
+ * `replace(specifier, imported)` returns the new specifier: for the code of another proto,
+ * `imported` is its import path, and for a package, it is undefined.
  */
 export async function replaceImports(code, name, replace) {
   const pattern = /^(import .*? from ")([^"]+)(";)$/gm;
   const replaced = await Promise.all(
     Array.from(code.matchAll(pattern), ([, , specifier]) => {
-      const match = /^(\..*)_(pb|trevrpc)$/.exec(specifier);
+      const match = /^(\..*)_pb$/.exec(specifier);
       return match
-        ? replace(specifier, `${posix.join(posix.dirname(name), match[1])}.proto`, match[2])
+        ? replace(specifier, `${posix.join(posix.dirname(name), match[1])}.proto`)
         : replace(specifier);
     }),
   );

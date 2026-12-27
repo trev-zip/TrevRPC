@@ -42,16 +42,16 @@ const roots = ["../proto", "../shared"];
 
 const main = `
 import { create } from "@bufbuild/protobuf";
-import { createClient, type Channel } from "@trevrpc/trevrpc-js";
-import type { MessageCodec as RuntimeCodec } from "@trevrpc/trevrpc-js/codec";
+import { createClient, type Channel } from "@trevrpc/client";
+import type { MessageCodec as RuntimeCodec } from "@trevrpc/client/codec";
 import { Kind, type Event } from "../../shared/common/v1/common.proto";
 import {
-  GreetReply_Mood, GreetRequestCodec, GreetRequestSchema, Greeter, GreeterCodecs, MessageCodec, MessageCodecCodec,
+  GreetReply_Mood, GreetRequestCodec, GreetRequestSchema, Greeter, MessageCodec, MessageCodecCodec,
   type GreetReply, type Reader, type Writer,
 } from "../../proto/app/v1/greeter.proto";
 
 export async function greet(channel: Channel): Promise<string | undefined> {
-  const client = createClient(Greeter, channel, { codecs: GreeterCodecs });
+  const client = createClient(Greeter, channel);
   const reply: GreetReply = await client.greet({ name: "Ada", kind: Kind.LOUD });
   for await (const event of await client.watch({ name: "Ada" })) {
     const typed: Event = event;
@@ -242,7 +242,6 @@ test("maps the names of messages, enums and services to the proto", async (t) =>
   ]);
   for (const expected of [
     ["Greeter", "Greeter"],
-    ["GreeterCodecs", "Greeter"],
     ["GreetRequest", "GreetRequest"],
     ["GreetRequestSchema", "GreetRequest"],
     ["GreetRequestCodec", "GreetRequest"],
@@ -365,18 +364,17 @@ test("maps the names of fields, oneofs, enum values, methods and extensions", as
     "B 23:K_B",
     "M_KSchema 21:K",
     "M_nested_ext 19:nested_ext",
-    "S 31:S",
-    "getIt 33:GetIt",
     "top_ext 29:top_ext",
     "MCodec 5:M",
     "M_ExtraCodec 15:Extra",
-    "SCodecs 31:S",
+    "S 31:S",
+    "getIt 33:GetIt",
   ]);
 });
 
 test("the language server goes from uses in TypeScript to the proto, and back", async (t) => {
   const lines = [
-    'import { createClient, type Channel } from "@trevrpc/trevrpc-js";',
+    'import { createClient, type Channel } from "@trevrpc/client";',
     'import { GreetReply_Mood, Greeter } from "../../proto/app/v1/greeter.proto";',
     "export async function greet(channel: Channel) {",
     "  const client = createClient(Greeter, channel);",

@@ -3,6 +3,10 @@ import { chmod, mkdir, rm, symlink, utimes } from "node:fs/promises";
 import { delimiter } from "node:path";
 import test from "node:test";
 
+import { create } from "@bufbuild/protobuf";
+import { CodeGeneratorResponseSchema } from "@bufbuild/protobuf/wkt";
+import { protocGenTrevrpcJs } from "@trevrpc/protoc-gen-trevrpc-js";
+
 import {
   configFiles,
   findCompiler,
@@ -174,7 +178,8 @@ for (const compiler of compilers) {
     const greeter = await protos.generate(project.path(Greeter));
     assert.equal(greeter.name, "app/v1/greeter.proto");
     assert.match(greeter.code, /export const Greeter = /);
-    assert.match(greeter.codecs, /export const GreeterCodecs = \[/);
+    assert.match(greeter.code, /export const GreetRequestCodec = /);
+    assert.match(greeter.code, /withCodecs\(/);
     assert.deepEqual(greeter.dependencies, [project.path(Common)]);
     const common = await protos.generate(project.path(Common));
     assert.match(common.code, /export const EventSchema = /);
@@ -234,7 +239,7 @@ test("a file is compiled again when it or a file it imports changes", async (t) 
   await settle(Common);
   const after = await protos.generate(path);
   assert.equal(runs(), 2);
-  assert.notEqual(after.codecs, before.codecs);
+  assert.notEqual(after.code, before.code);
 
   await rm(project.path(Common));
   const [error] = await protoErrors(protos.generate(path));
@@ -322,4 +327,21 @@ test("a file outside the roots, or with two import paths, is an error", async (t
   );
   const { code } = await nested.protos.generate(nested.project.path("proto/b.proto"));
   assert.match(code, /BSchema/);
+});
+
+test("a protoc-gen-trevrpc-js that generates only codecs is reported", async (t) => {
+  const { project, protos } = await open(t);
+  // As up to 1.14.1, next to protoc-gen-es's code.
+  t.mock.method(protocGenTrevrpcJs, "run", ({ fileToGenerate }) =>
+    create(CodeGeneratorResponseSchema, {
+      file: fileToGenerate.map((name) => ({
+        name: name.replace(/\.proto$/, "_trevrpc.js"),
+        content: "export {};",
+      })),
+    }),
+  );
+  await assert.rejects(
+    protos.generate(project.path(Greeter)),
+    /protoc-gen-trevrpc-js v\S+ generates no messages for \S+\.proto; update it/,
+  );
 });

@@ -1,19 +1,19 @@
 # @trevrpc/effect
 
-[Effect](https://effect.website) adapter for the TrevRPC browser client, [`@trevrpc/trevrpc-js`](https://www.npmjs.com/package/@trevrpc/trevrpc-js): it makes clients whose calls are effects and streams.
+[Effect](https://effect.website) adapter for the TrevRPC browser client, [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client): it makes clients whose calls are effects and streams.
 
-> **Versioning:** this package has a version of its own. Each release depends on the `@trevrpc/trevrpc-js` release it was built
-> with, and every `@trevrpc/trevrpc-js` release is followed by one of this package. The TrevRPC runtimes share one version, and
+> **Versioning:** this package has a version of its own. Each release depends on the `@trevrpc/client` release it was built
+> with, and every `@trevrpc/client` release is followed by one of this package. The TrevRPC runtimes share one version, and
 > runtimes of the same version are compatible with each other; compatibility across different versions isn't
 > guaranteed yet, a milestone for 2.0.
 
 ```sh
-npm install @trevrpc/effect @trevrpc/trevrpc-js @bufbuild/protobuf effect
+npm install @trevrpc/effect @trevrpc/client @bufbuild/protobuf effect
 ```
 
 ```ts
+import { createChannel } from "@trevrpc/client";
 import { createEffectClient } from "@trevrpc/effect";
-import { createChannel } from "@trevrpc/trevrpc-js";
 import { Stream } from "effect";
 
 import { Greeter } from "./gen/greeter/v1/greeter_pb.js";
@@ -33,7 +33,7 @@ const replies = greeter.chat(
 );
 ```
 
-`createEffectClient(service, transport, options?)` takes what `createClient` of `@trevrpc/trevrpc-js` takes: a service descriptor that [protobuf-es](https://github.com/bufbuild/protobuf-es)'s `protoc-gen-es` generates, a transport such as a channel, and default call options and interceptors. It returns a client with one method per RPC, named by its `localName`:
+`createEffectClient(service, transport, options?)` takes what `createClient` of `@trevrpc/client` takes: a [protobuf-es](https://github.com/bufbuild/protobuf-es) service descriptor, which [`protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) generates with message codecs, a transport such as a channel, and default call options and interceptors. It returns a client with one method per RPC, named by its `localName`:
 
 | RPC kind                | Effect method                                                                           |
 | ----------------------- | --------------------------------------------------------------------------------------- |

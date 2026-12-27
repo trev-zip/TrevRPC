@@ -396,6 +396,7 @@ fn from_buf(language: &Language, plugins: &[&buf::Plugin]) -> Result<LanguageEnt
         }
         kept.push(plugin);
     }
+    merge_replaced(language, &mut kept, &mut why);
     let plugins: Vec<&buf::Plugin> = kept.iter().collect();
     let plugins = plugins.as_slice();
     let (options, single) = route(language, plugins);
@@ -418,6 +419,49 @@ fn from_buf(language: &Language, plugins: &[&buf::Plugin]) -> Result<LanguageEnt
         why,
         generators,
     })
+}
+
+/// The generator of `language`, of those `present` in a setup, that writes the code of
+/// `generator` too, and so runs in its place.
+fn replacement(
+    language: &Language,
+    generator: &str,
+    present: impl Fn(&str) -> bool,
+) -> Option<crate::languages::Plugin> {
+    language
+        .generators
+        .iter()
+        .find(|plugin| plugin.replaces.contains(&generator) && present(plugin.name))
+        .copied()
+}
+
+/// Gives the options of each of `plugins` whose code another of them writes too to that one, which
+/// runs alone.
+fn merge_replaced(language: &Language, plugins: &mut Vec<buf::Plugin>, why: &mut Vec<String>) {
+    let present: BTreeSet<String> = plugins.iter().map(|plugin| plugin.name.clone()).collect();
+    let mut replaced = Vec::new();
+    plugins.retain(|plugin| {
+        let other = replacement(language, &plugin.name, |name| present.contains(name));
+        if let Some(other) = other {
+            replaced.push((other.name, plugin.clone()));
+        }
+        other.is_none()
+    });
+    for (name, old) in replaced {
+        let Some(new) = plugins.iter_mut().find(|plugin| plugin.name == name) else {
+            continue;
+        };
+        for option in old.options {
+            if !new.options.contains(&option) {
+                new.options.push(option);
+            }
+        }
+        why.push(format!(
+            "protoc-gen-{name} writes protoc-gen-{}'s code too: it runs alone, with the options \
+             of both.",
+            old.name
+        ));
+    }
 }
 
 /// The options of `language` that give the protos the file options buf's managed mode gave them
@@ -666,7 +710,11 @@ fn from_tree(
         .iter()
         .find(|found| found.language == language.name);
     for (generator, enabling) in language.enabling {
-        if !found.is_some_and(|found| found.generators.contains(generator)) {
+        let ran = found.is_some_and(|found| {
+            let present = |name: &str| found.generators.contains(name);
+            present(generator) && replacement(language, generator, present).is_none()
+        });
+        if !ran {
             continue;
         }
         for option in *enabling {

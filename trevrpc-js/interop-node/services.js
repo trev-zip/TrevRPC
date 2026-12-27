@@ -6,25 +6,12 @@ import {
   CompressedEcho,
   RefusingEcho as SchemaRefusingEcho,
 } from "../build/interop/gen/compressed_pb.js";
-import {
-  CompressedEchoCodecs,
-  RefusingEchoCodecs,
-} from "../build/interop/gen/compressed_trevrpc.js";
 import { EarlyDataEcho } from "../build/interop/gen/early_data_pb.js";
-import { EarlyDataEchoCodecs } from "../build/interop/gen/early_data_trevrpc.js";
 import { EditionsEcho, EditionsRequestSchema } from "../build/interop/gen/editions_pb.js";
-import { EditionsEchoCodecs } from "../build/interop/gen/editions_trevrpc.js";
 import { Echo } from "../build/interop/gen/interop_pb.js";
-import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
 import { DroppableEcho, UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
-import {
-  DroppableEchoCodecs,
-  UnreliableEchoCodecs,
-} from "../build/interop/gen/unreliable_trevrpc.js";
 import { ValidatedEcho } from "../build/interop/gen/validated_pb.js";
-import { ValidatedEchoCodecs } from "../build/interop/gen/validated_trevrpc.js";
 import { ValidationBench } from "../build/interop/gen/validation_bench_pb.js";
-import { ValidationBenchCodecs } from "../build/interop/gen/validation_bench_trevrpc.js";
 import { createRequestValidator } from "../protovalidate/src/index.js";
 import { Code, TrevRpcError } from "../src/node/index.js";
 
@@ -299,17 +286,13 @@ const RefusingEcho = {
 export function addServices(server) {
   const validator = createRequestValidator();
   server
-    .addService(Echo, echo, { codecs: EchoCodecs })
-    .addService(CompressedEcho, compressedEcho, { codecs: CompressedEchoCodecs })
-    .addService(
-      RefusingEcho,
-      { clientStream: (requests) => concatenate(requests) },
-      { codecs: RefusingEchoCodecs },
-    )
-    .addService(UnreliableEcho, unreliableEcho, { codecs: UnreliableEchoCodecs })
-    .addService(DroppableEcho, droppableEcho, { codecs: DroppableEchoCodecs })
-    .addService(ValidatedEcho, validatedEcho, { codecs: ValidatedEchoCodecs, validator })
-    .addService(ValidationBench, validationBench, { codecs: ValidationBenchCodecs, validator })
-    .addService(EarlyDataEcho, earlyDataEcho, { codecs: EarlyDataEchoCodecs })
-    .addService(EditionsEcho, editionsEcho, { codecs: EditionsEchoCodecs });
+    .addService(Echo, echo)
+    .addService(CompressedEcho, compressedEcho)
+    .addService(RefusingEcho, { clientStream: (requests) => concatenate(requests) })
+    .addService(UnreliableEcho, unreliableEcho)
+    .addService(DroppableEcho, droppableEcho)
+    .addService(ValidatedEcho, validatedEcho, { validator })
+    .addService(ValidationBench, validationBench, { validator })
+    .addService(EarlyDataEcho, earlyDataEcho)
+    .addService(EditionsEcho, editionsEcho);
 }

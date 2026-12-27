@@ -1,27 +1,27 @@
 # @trevrpc/proto-import
 
-Import `.proto` files in TypeScript, without generated files in the project, for the [TrevRPC](https://trev.zip/llc/TrevRPC) browser client, [`@trevrpc/trevrpc-js`](https://www.npmjs.com/package/@trevrpc/trevrpc-js):
+Import `.proto` files in TypeScript, without generated files in the project, for the [TrevRPC](https://trev.zip/llc/TrevRPC) browser client, [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client):
 
 ```ts
-import { connect, createClient } from "@trevrpc/trevrpc-js";
+import { connect, createClient } from "@trevrpc/client";
 
-import { Greeter, GreeterCodecs } from "../proto/greeter.proto";
+import { Greeter } from "../proto/greeter.proto";
 
 const channel = await connect("https://example.com:4433/trevrpc");
-const greeter = createClient(Greeter, channel, { codecs: GreeterCodecs });
+const greeter = createClient(Greeter, channel);
 ```
 
-The package has two parts, which run the same generators in memory:
+The package has two parts, which run the same generator in memory:
 
 - a plugin for Vite, Rolldown and Rollup, which loads a `.proto` import as JavaScript;
 - a [content mapper](https://www.typescriptlang.org/docs/handbook/content-mappers/introduction.html) for TypeScript 7.1 and later, which gives the import its types, in `tsc` and in editors.
 
-An imported file exports what [`protoc-gen-es`](https://github.com/bufbuild/protobuf-es) generates for it (`HelloRequestSchema`, `HelloRequest`, `Greeter`) and the message codecs of [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) (`HelloRequestCodec`, `GreeterCodecs`). Builds leave out the codecs that aren't used.
+An imported file exports what [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) generates for it: what [`protoc-gen-es`](https://github.com/bufbuild/protobuf-es) does (`HelloRequestSchema`, `HelloRequest`, `Greeter`), and the codecs of the messages (`HelloRequestCodec`), which the services carry, so that their clients and servers use them. Builds leave out the codecs that aren't used.
 
 ## Setup
 
 ```sh
-npm install @trevrpc/trevrpc-js @bufbuild/protobuf
+npm install @trevrpc/client @bufbuild/protobuf
 npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js @trevrpc/cli
 ```
 
@@ -78,7 +78,7 @@ In `tsconfig.json` they go in the mapper's `options`:
 
 `trevrpc` reads `trevrpc.toml`, with `trevrpc roots`, and downloads the `deps` that `trevrpc.lock` pins if its cache lacks them. A project without it, which compiles with `protoc`, sets `roots`. Of `trevrpc.toml`, only the roots apply: the options of `[js]` are those of generated files.
 
-The roots may be outside the project, such as `../proto` in a monorepo: generated code uses the project's `@bufbuild/protobuf` and `@trevrpc/trevrpc-js`.
+The roots may be outside the project, such as `../proto` in a monorepo: generated code uses the project's `@bufbuild/protobuf` and `@trevrpc/client`.
 
 ## Behavior
 
@@ -108,4 +108,4 @@ npm run check      # format check, lint, typecheck, tests
 
 The tests run with `protoc`, and also with `trevrpc` if it is on `PATH`, for which `cargo build` in `cli/` makes `cli/target/debug/trevrpc`. `nix build .#trevrpc-js-proto-import` runs them with both. `TS_CONTENT_MAPPER_DEBUG=1` makes `tsc` print what it exchanges with the content mapper.
 
-This package pins the exact version of `@bufbuild/protoc-gen-es`, whose generator it calls through a module that isn't part of that package's API.
+The generated code is that of `@trevrpc/protoc-gen-trevrpc-js`, which runs the generator of the exact `@bufbuild/protoc-gen-es` version it depends on.

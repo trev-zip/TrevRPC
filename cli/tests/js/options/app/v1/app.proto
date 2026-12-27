@@ -5,7 +5,7 @@ package app.v1;
 import "google/protobuf/timestamp.proto";
 import "lib/v1/lib.proto";
 
-// What each option changes: imports of the runtime, of protoc-gen-es's files, of other codecs
+// What each option changes: imports of the runtime, of other files' messages and codecs
 // and of the well-known types, exports, and TypeScript annotations.
 message Request {
   lib.v1.Item item = 1;

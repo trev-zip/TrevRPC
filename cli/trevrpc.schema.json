@@ -217,10 +217,10 @@
     },
     "js": {
       "additionalProperties": false,
-      "description": "JavaScript and TypeScript: messages and service descriptors with protoc-gen-es",
+      "description": "JavaScript and TypeScript: messages, codecs and service descriptors with protoc-gen-trevrpc-js",
       "properties": {
         "codecs": {
-          "description": "Whether to also generate TrevRPC's message codecs with protoc-gen-trevrpc-js",
+          "description": "Whether protoc-gen-trevrpc-js generates the code, with TrevRPC's message codecs, which is the default: false runs protoc-gen-es instead, without them",
           "type": "boolean"
         },
         "erasable_syntax": {

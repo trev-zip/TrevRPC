@@ -1,5 +1,5 @@
 import { createValidator } from "@bufbuild/protovalidate";
-import { createClient, type RequestValidator, type Transport } from "@trevrpc/trevrpc-js";
+import { createClient, type RequestValidator, type Transport } from "@trevrpc/client";
 
 import { Users } from "../../build/test/gen/rules_pb.js";
 import { createRequestValidator } from "../../src/index.js";

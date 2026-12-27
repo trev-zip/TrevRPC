@@ -42,13 +42,13 @@
   "devDependencies": {
     "@bufbuild/protobuf": "^2.17.0",
     "@bufbuild/protoc-gen-es": "^2.17.0",
-    "@trevrpc/trevrpc-js": "file:..",
+    "@trevrpc/client": "file:..",
     "effect": "^4.2.2",
     "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^2.17.0",
-    "@trevrpc/trevrpc-js": "^1.14.1",
+    "@trevrpc/client": "^1.14.1",
     "effect": "^4.1.2"
   },
   "engines": {

@@ -1,6 +1,6 @@
 // Runs protoc-gen-es for the build scripts: generates protobuf-es messages and service descriptors,
-// which createClient() takes, as JavaScript with declarations, and, when asked, the message codecs
-// of protoc-gen-trevrpc-js in this checkout.
+// which createClient() takes, as JavaScript with declarations, or, when asked, protoc-gen-trevrpc-js
+// of this checkout, which generates the same code with the message codecs.
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -17,7 +17,7 @@ const codecPlugin = fileURLToPath(
 
 /**
  * Generates `files`, found in `protoDirs`, into `outDir` with the protoc-gen-es that `from` (a
- * file or directory URL, by default this package) resolves, and with protoc-gen-trevrpc-js too if
+ * file or directory URL, by default this package) resolves, or with protoc-gen-trevrpc-js if
  * `codecs` is set, for `target`: JavaScript with declarations, or TypeScript ("ts").
  */
 export async function generateEs({
@@ -39,18 +39,12 @@ export async function generateEs({
     return path;
   };
   try {
+    const [name, script] = codecs ? ["trevrpc-js", codecPlugin] : ["es", plugin];
     const args = [
-      `--plugin=protoc-gen-es=${await launcher("protoc-gen-es", plugin)}`,
-      `--es_out=${outDir}`,
-      `--es_opt=target=${target},import_extension=js`,
+      `--plugin=protoc-gen-${name}=${await launcher(`protoc-gen-${name}`, script)}`,
+      `--${name}_out=${outDir}`,
+      `--${name}_opt=target=${target},import_extension=js`,
     ];
-    if (codecs) {
-      args.push(
-        `--plugin=protoc-gen-trevrpc-js=${await launcher("protoc-gen-trevrpc-js", codecPlugin)}`,
-        `--trevrpc-js_out=${outDir}`,
-        `--trevrpc-js_opt=target=${target},import_extension=js`,
-      );
-    }
     await mkdir(outDir, { recursive: true });
     await run("protoc", [...args, ...protoDirs.map((dir) => `--proto_path=${dir}`), ...files]);
   } finally {

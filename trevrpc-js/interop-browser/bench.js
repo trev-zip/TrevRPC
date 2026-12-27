@@ -6,13 +6,9 @@ import { createClient as createConnectClient } from "@connectrpc/connect";
 import { createConnectTransport, createGrpcWebTransport } from "@connectrpc/connect-web";
 
 import { CompressedEcho } from "../build/interop/gen/compressed_pb.js";
-import { CompressedEchoCodecs } from "../build/interop/gen/compressed_trevrpc.js";
 import { Echo, EchoRequestSchema } from "../build/interop/gen/interop_pb.js";
-import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
 import { LiveBench } from "../build/interop/gen/live_bench_pb.js";
-import { LiveBenchCodecs } from "../build/interop/gen/live_bench_trevrpc.js";
 import { ValidationBench } from "../build/interop/gen/validation_bench_pb.js";
-import { ValidationBenchCodecs } from "../build/interop/gen/validation_bench_trevrpc.js";
 import { createRequestValidator } from "../protovalidate/src/index.js";
 import { createClient } from "../src/index.js";
 import {
@@ -689,7 +685,6 @@ const ValidationMethods = Object.freeze({
  */
 export function validationClient(transport, clientValidation) {
   return createClient(ValidationBench, transport, {
-    codecs: ValidationBenchCodecs,
     ...(clientValidation === "on" && { validator: createRequestValidator() }),
   });
 }
@@ -738,11 +733,9 @@ async function trevrpcTarget(input, signal) {
     channel.close();
     throw new Error(`connected over ${channel.transport}, want ${input.transport}`);
   }
-  // With the generated codecs, as an app that cares about speed would call.
-  const echo = mode.stream
-    ? createClient(CompressedEcho, channel, { codecs: CompressedEchoCodecs })
-    : createClient(Echo, channel, { codecs: EchoCodecs });
-  const live = createClient(LiveBench, channel, { codecs: LiveBenchCodecs });
+  // With the generated codecs, which the services of protoc-gen-trevrpc-js carry.
+  const echo = mode.stream ? createClient(CompressedEcho, channel) : createClient(Echo, channel);
+  const live = createClient(LiveBench, channel);
   const pad = padValue(input);
   const options = { signal, ...(pad && { metadata: { [PadKey]: pad } }) };
   const operations = {

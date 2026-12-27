@@ -1,9 +1,9 @@
 import type { Validator } from "@bufbuild/protovalidate";
-import type { RequestValidator } from "@trevrpc/trevrpc-js";
+import type { RequestValidator } from "@trevrpc/client";
 
 /**
  * Returns a request validator for the `validator` option of `createClient` in
- * `@trevrpc/trevrpc-js`, which enforces the `buf.validate` rules of request messages with
+ * `@trevrpc/client`, which enforces the `buf.validate` rules of request messages with
  * `validator`, or with one that protovalidate's `createValidator()` makes when it is undefined.
  * Pass a validator made with `createValidator({ registry })` to enforce predefined rules.
  *

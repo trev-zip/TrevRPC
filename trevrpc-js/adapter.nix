@@ -30,7 +30,7 @@ let
   packageLock = lib.importJSON (directory + "/package-lock.json");
   # The packages of this checkout that the adapter links, by name.
   linked = siblings // {
-    "@trevrpc/trevrpc-js" = trevrpc-js;
+    "@trevrpc/client" = trevrpc-js;
   };
   # Whether `range`, a caret range such as ^1.14.0, accepts `version` as npm reads it: no lower,
   # and the same up to and including the leftmost nonzero component of the range, so ^1.14.0 takes
@@ -70,7 +70,7 @@ let
       };
   };
   moduleOf = name: "${linked.${name}}/lib/node_modules/${name}";
-  trevrpcModule = moduleOf "@trevrpc/trevrpc-js";
+  trevrpcModule = moduleOf "@trevrpc/client";
 in
 buildNpmPackage (final: {
   inherit pname;
@@ -134,7 +134,7 @@ buildNpmPackage (final: {
     chmod -R u+w ..
     ln -s ${trevrpcModule}/node_modules ../node_modules
     mkdir -p node_modules/@trevrpc
-    ln -s ../../.. node_modules/@trevrpc/trevrpc-js
+    ln -s ../../.. node_modules/@trevrpc/client
     ${lib.concatMapStrings (name: ''
       ln -s ${moduleOf name} node_modules/${name}
     '') (lib.attrNames siblings)}

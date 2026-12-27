@@ -1,11 +1,13 @@
-// The TrevRPC server for Node.js, the @trevrpc/trevrpc-js/server entry point: trevrpc-rust serves,
-// and the handlers run here.
+// The TrevRPC server for Node.js, which the @trevrpc/server package exports: trevrpc-rust serves,
+// and the handlers run here. It lives in @trevrpc/client, as `@trevrpc/client/internal/server`,
+// because it runs on the same addon and call internals as the client of Node.js, which one copy of
+// them has to serve both.
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { deferred } from "../async.js";
-import { codecsBySchema } from "../codecs.js";
+import { codecsOf } from "../codecs.js";
 import { checkFrameLength, marshalMessage, unmarshalMessage } from "../framing.js";
 import { interceptorList, runFinishes } from "../interceptor.js";
 import { DefaultMaxFrameSize } from "../limits.js";
@@ -29,6 +31,9 @@ import { hold, release } from "./keep-alive.js";
 import { methodOptions } from "./session.js";
 import { Turns } from "./turns.js";
 import { marshalStatus } from "./wire.js";
+
+// What handlers throw and read, so that a server needs no other package.
+export { Code, TrevRpcError, codeName } from "../status.js";
 
 /** The names of the addon's limits and timeouts, which pass through; see `NativeServerOptions`. */
 const LimitOptions = Object.freeze([
@@ -63,7 +68,6 @@ export class Server {
   #development;
   #interceptors;
   #validator;
-  #codecs;
   #onError;
   #fetch;
   #maxFrameSize;
@@ -83,8 +87,7 @@ export class Server {
   closed = this.#closed.promise;
 
   constructor(options) {
-    const { tls, developmentCertificate, interceptors, validator, codecs, onError, fetch } =
-      options;
+    const { tls, developmentCertificate, interceptors, validator, onError, fetch } = options;
     if ((tls === undefined) === (developmentCertificate === undefined)) {
       throw invalidArgument("a server needs either tls or developmentCertificate");
     }
@@ -98,7 +101,6 @@ export class Server {
     this.#options = options;
     this.#interceptors = interceptorList(interceptors, "interceptors");
     this.#validator = validator;
-    this.#codecs = codecs;
     this.#fetch = fetch;
     this.#onError = onError ?? ((error) => console.error(error));
     this.#maxFrameSize = options.maxFrameSize ?? DefaultMaxFrameSize;
@@ -110,9 +112,10 @@ export class Server {
   }
 
   /**
-   * Serves `service`, a service descriptor that protoc-gen-es generates, with the methods of
+   * Serves `service`, a service descriptor of protobuf-es, with the methods of
    * `implementation`, named by their `localName`. A method it lacks is Unimplemented. `options` can
-   * have interceptors, which run after the server's, a validator and codecs of its own.
+   * have interceptors, which run after the server's, and a validator of its own. A service of
+   * protoc-gen-trevrpc-js decodes and encodes its messages with their generated codecs.
    */
   addService(service, implementation, options = {}) {
     if (service?.kind !== "service" || !Array.isArray(service.methods)) {
@@ -126,7 +129,7 @@ export class Server {
       ...interceptorList(options.interceptors, "interceptors"),
     ];
     const validator = options.validator ?? this.#validator;
-    const codecs = codecsBySchema(options.codecs ?? this.#codecs);
+    const codecs = codecsOf(service);
     for (const method of service.methods) {
       const handler = implementation[method.localName];
       if (handler == null) {

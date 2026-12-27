@@ -1,4 +1,4 @@
-// Generates build/test/gen/ with protoc-gen-es and protoc-gen-trevrpc-js from test/proto/:
+// Generates build/test/gen/ with protoc-gen-trevrpc-js from test/proto/:
 // types.proto, a message with every kind of field, methods.proto, whose services set the
 // trevrpc.method option in every way the runtime checks, and codec.proto with the proto2 and
 // editions files (codec_editions.proto, codec_proto2.proto, codec_edition2024.proto and the

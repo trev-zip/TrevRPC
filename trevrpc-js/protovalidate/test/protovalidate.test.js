@@ -4,7 +4,7 @@ import test from "node:test";
 import { create } from "@bufbuild/protobuf";
 import { createValidator } from "@bufbuild/protovalidate";
 import { ViolationsSchema } from "@bufbuild/protovalidate/gen/buf/validate/validate_pb.js";
-import { Code, TrevRpcError, createClient } from "@trevrpc/trevrpc-js";
+import { Code, TrevRpcError, createClient } from "@trevrpc/client";
 
 // The in-memory server of trevrpc-js's own tests, which runs the real client end to end.
 import { fakeTransport } from "../../test/support.js";

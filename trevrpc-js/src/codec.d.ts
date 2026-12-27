@@ -1,8 +1,8 @@
-import type { DescMessage, Message, MessageShape } from "@bufbuild/protobuf";
+import type { DescMessage, DescService, Message, MessageShape } from "@bufbuild/protobuf";
 
 /**
- * The generated codec of one message type, such as `GreetRequestCodec` from `greeter_trevrpc.js`,
- * which protoc-gen-trevrpc-js generates next to protoc-gen-es's `greeter_pb.js`. It encodes and
+ * The generated codec of one message type, such as `GreetRequestCodec` from the `greeter_pb.js`
+ * that protoc-gen-trevrpc-js generates, next to protoc-gen-es's code for the type. It encodes and
  * decodes the same messages, to the same bytes, as `toBinary` and `fromBinary` do with `schema`, in
  * code written for its type, and fails as they do, with their errors.
  *
@@ -14,8 +14,8 @@ import type { DescMessage, Message, MessageShape } from "@bufbuild/protobuf";
  * doesn't know, `fromBinary` loses the number (a bug of protobuf-es), where the codec keeps both
  * in `$unknown`.
  *
- * Pass the codecs of a service, such as `GreeterCodecs`, as the `codecs` option of `createClient`,
- * or call `encode` and `decode` directly.
+ * The services of the same file carry the codecs of their messages, which their clients and servers
+ * use. `encode` and `decode` run a codec directly.
  */
 export interface MessageCodec<Desc extends DescMessage = DescMessage> {
   /** The message type, the schema that protoc-gen-es generates. */
@@ -49,6 +49,7 @@ export function defineCodec<Desc extends DescMessage>(
   write: MessageCodec<Desc>["write"],
 ): MessageCodec<Desc>;
 
+export function withCodecs<S extends DescService>(service: S, codecs: readonly MessageCodec[]): S;
 export const RecursionLimit: 100;
 export const EmptyBytes: Uint8Array<ArrayBuffer>;
 export const Int64Zero: bigint | string;

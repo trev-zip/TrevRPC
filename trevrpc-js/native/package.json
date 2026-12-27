@@ -1,7 +1,7 @@
 {
   "name": "@trevrpc/native",
   "version": "1.14.1",
-  "description": "The addon that runs @trevrpc/trevrpc-js in Node.js, on trevrpc-rust",
+  "description": "The addon that runs @trevrpc/client in Node.js, on trevrpc-rust",
   "homepage": "https://trev.zip/llc/TrevRPC",
   "bugs": {
     "url": "https://trev.zip/llc/TrevRPC/issues"

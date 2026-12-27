@@ -4,28 +4,16 @@ import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.
 // The interop scenarios of interop/README.md. This module only needs the web platform, so it runs
 // unchanged in a browser bundle, in the Node.js client and under Node tests.
 import { CompressedEcho, RefusingEcho } from "../build/interop/gen/compressed_pb.js";
-import {
-  CompressedEchoCodecs,
-  RefusingEchoCodecs,
-} from "../build/interop/gen/compressed_trevrpc.js";
 import { EarlyDataEcho } from "../build/interop/gen/early_data_pb.js";
-import { EarlyDataEchoCodecs } from "../build/interop/gen/early_data_trevrpc.js";
 import {
   ClosedLevel,
   EditionsEcho,
   EditionsResponseSchema,
   OpenLevel,
 } from "../build/interop/gen/editions_pb.js";
-import { EditionsEchoCodecs } from "../build/interop/gen/editions_trevrpc.js";
 import { Echo } from "../build/interop/gen/interop_pb.js";
-import { EchoCodecs } from "../build/interop/gen/interop_trevrpc.js";
 import { DroppableEcho, UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
-import {
-  DroppableEchoCodecs,
-  UnreliableEchoCodecs,
-} from "../build/interop/gen/unreliable_trevrpc.js";
 import { ValidatedEcho } from "../build/interop/gen/validated_pb.js";
-import { ValidatedEchoCodecs } from "../build/interop/gen/validated_trevrpc.js";
 import { Code, TrevRpcError, codeName, createClient } from "../src/index.js";
 import { interopCompression } from "./compression.js";
 import { connectLane } from "./lane.js";
@@ -396,7 +384,7 @@ const Scenarios = {
   async "connection-metadata"(_echo, { open }) {
     const channel = await open({ connectionMetadata: { "interop-suffix": "!" } });
     try {
-      const echo = createClient(Echo, channel, { timeoutMs: DeadlineMs, codecs: EchoCodecs });
+      const echo = createClient(Echo, channel, { timeoutMs: DeadlineMs });
       for (const message of ["a", "b", "c"]) {
         expectEcho(await echo.unary({ message }), `${message}!`, 0);
       }
@@ -567,7 +555,7 @@ const Scenarios = {
     await earlyDataCall(earlyData, "prime", "0");
     const channel = await openEarly({ earlyData: true });
     try {
-      const options = { timeoutMs: DeadlineMs, codecs: EarlyDataEchoCodecs };
+      const options = { timeoutMs: DeadlineMs };
       await earlyDataCall(createClient(EarlyDataEcho, channel, options), "early", "1");
     } finally {
       channel.close();
@@ -775,19 +763,18 @@ export async function runScenarios({
   }
 
   try {
-    // Every client encodes and decodes with the generated codecs, which the interop checks against
-    // the Go and Rust servers.
-    const client = (service, codecs) =>
-      createClient(service, channel, { timeoutMs: DeadlineMs, codecs });
-    const echo = client(Echo, EchoCodecs);
+    // Every client encodes and decodes with the generated codecs, which the services of
+    // protoc-gen-trevrpc-js carry, and which the interop checks against the other servers.
+    const client = (service) => createClient(service, channel, { timeoutMs: DeadlineMs });
+    const echo = client(Echo);
     const context = {
-      unreliable: client(UnreliableEcho, UnreliableEchoCodecs),
-      droppable: client(DroppableEcho, DroppableEchoCodecs),
-      compressed: client(CompressedEcho, CompressedEchoCodecs),
-      refusing: client(RefusingEcho, RefusingEchoCodecs),
-      validated: client(ValidatedEcho, ValidatedEchoCodecs),
-      editions: client(EditionsEcho, EditionsEchoCodecs),
-      earlyData: client(EarlyDataEcho, EarlyDataEchoCodecs),
+      unreliable: client(UnreliableEcho),
+      droppable: client(DroppableEcho),
+      compressed: client(CompressedEcho),
+      refusing: client(RefusingEcho),
+      validated: client(ValidatedEcho),
+      editions: client(EditionsEcho),
+      earlyData: client(EarlyDataEcho),
       open,
       openEarly,
       get transport() {

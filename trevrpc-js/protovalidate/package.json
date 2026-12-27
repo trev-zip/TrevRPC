@@ -42,13 +42,13 @@
     "@bufbuild/protobuf": "^2.17.0",
     "@bufbuild/protoc-gen-es": "^2.17.0",
     "@bufbuild/protovalidate": "^1.3.2",
-    "@trevrpc/trevrpc-js": "file:..",
+    "@trevrpc/client": "file:..",
     "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^2.17.0",
     "@bufbuild/protovalidate": "^1.3.0",
-    "@trevrpc/trevrpc-js": "^1.14.1"
+    "@trevrpc/client": "^1.14.1"
   },
   "engines": {
     "node": ">=24"

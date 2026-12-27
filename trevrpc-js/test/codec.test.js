@@ -18,21 +18,15 @@ import {
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 
 import * as e2024Pb from "../build/test/gen/codec_edition2024_pb.js";
-import * as e2024Gen from "../build/test/gen/codec_edition2024_trevrpc.js";
 import * as editionsPb from "../build/test/gen/codec_editions_pb.js";
-import * as editionsGen from "../build/test/gen/codec_editions_trevrpc.js";
 import * as pb from "../build/test/gen/codec_pb.js";
 import * as proto2Pb from "../build/test/gen/codec_proto2_pb.js";
-import * as proto2Gen from "../build/test/gen/codec_proto2_trevrpc.js";
-import * as gen from "../build/test/gen/codec_trevrpc.js";
 import * as interopEditionsPb from "../build/test/gen/editions_pb.js";
-import * as interopEditionsGen from "../build/test/gen/editions_trevrpc.js";
 import * as interopPb from "../build/test/gen/interop_pb.js";
-import * as interopGen from "../build/test/gen/interop_trevrpc.js";
 import * as methodsPb from "../build/test/gen/methods_pb.js";
-import * as methodsGen from "../build/test/gen/methods_trevrpc.js";
 import { createClient } from "../src/client.js";
-import { Reader, Writer, defineCodec } from "../src/codec.js";
+import { Reader, Writer, defineCodec, withCodecs } from "../src/codec.js";
+import { codecsOf } from "../src/codecs.js";
 import { FrameType, encodeFrame, encodeMessageFrame, marshalMessage } from "../src/framing.js";
 import { FrameHeadroom, HeadroomMin } from "../src/headroom.js";
 import { Code } from "../src/status.js";
@@ -398,25 +392,27 @@ function concat(a, b) {
 }
 
 /** Every codec an editions or proto2 file generated. */
-const LegacyCodecs = [editionsGen, proto2Gen, e2024Gen, interopEditionsGen].flatMap((module) =>
-  Object.values(module).filter((value) => !Array.isArray(value)),
+const LegacyCodecs = [editionsPb, proto2Pb, e2024Pb, interopEditionsPb].flatMap((module) =>
+  Object.entries(module)
+    .filter(([name]) => name.endsWith("Codec"))
+    .map(([, codec]) => codec),
 );
 const Codecs = [
-  gen.ScalarsCodec,
-  gen.ListsCodec,
-  gen.MapsCodec,
-  gen.OneofsCodec,
-  gen.NestedCodec,
-  gen.Nested_InnerCodec,
-  gen.Nested_Inner_DeepestCodec,
-  gen.RecursiveCodec,
-  gen.PackedOnlyCodec,
-  gen.UnpackedOnlyCodec,
-  gen.SubsetCodec,
-  gen.ForeignCodec,
-  gen.WrappedCodec,
-  gen.StructuredCodec,
-  gen.HolderCodec,
+  pb.ScalarsCodec,
+  pb.ListsCodec,
+  pb.MapsCodec,
+  pb.OneofsCodec,
+  pb.NestedCodec,
+  pb.Nested_InnerCodec,
+  pb.Nested_Inner_DeepestCodec,
+  pb.RecursiveCodec,
+  pb.PackedOnlyCodec,
+  pb.UnpackedOnlyCodec,
+  pb.SubsetCodec,
+  pb.ForeignCodec,
+  pb.WrappedCodec,
+  pb.StructuredCodec,
+  pb.HolderCodec,
   ...LegacyCodecs,
 ];
 const Iterations = 300;
@@ -457,7 +453,7 @@ test("codecs decode a message merged into an existing message", () => {
     const into = randomMessage(pb.NestedSchema, 0);
     const bytes = toBinary(pb.NestedSchema, randomMessage(pb.NestedSchema, 0));
     const expected = mergeFromBinary(pb.NestedSchema, structuredClone(into), bytes);
-    const merged = gen.NestedCodec.read(new Reader(bytes), bytes.length, 0, into);
+    const merged = pb.NestedCodec.read(new Reader(bytes), bytes.length, 0, into);
     assert.equal(merged, into);
     assertSame(merged, expected, `#${i}`);
   }
@@ -474,12 +470,12 @@ test("packed and unpacked repeated fields decode each other's encoding", () => {
     const packed = toBinary(pb.PackedOnlySchema, create(pb.PackedOnlySchema, init));
     const unpacked = toBinary(pb.UnpackedOnlySchema, create(pb.UnpackedOnlySchema, init));
     assertSame(
-      decodeBare(gen.PackedOnlyCodec, unpacked),
+      decodeBare(pb.PackedOnlyCodec, unpacked),
       fromBinary(pb.PackedOnlySchema, unpacked),
       `packed from unpacked #${i}`,
     );
     assertSame(
-      decodeBare(gen.UnpackedOnlyCodec, packed),
+      decodeBare(pb.UnpackedOnlyCodec, packed),
       fromBinary(pb.UnpackedOnlySchema, packed),
       `unpacked from packed #${i}`,
     );
@@ -489,14 +485,14 @@ test("packed and unpacked repeated fields decode each other's encoding", () => {
 test("unknown fields are kept and written again", () => {
   for (let i = 0; i < Iterations; i++) {
     const bytes = toBinary(pb.ScalarsSchema, randomMessage(pb.ScalarsSchema, 0));
-    const ours = decodeBare(gen.SubsetCodec, bytes);
+    const ours = decodeBare(pb.SubsetCodec, bytes);
     const theirs = fromBinary(pb.SubsetSchema, bytes);
     assertSame(ours, theirs, `decode #${i}`);
-    assert.deepEqual(encodeBare(gen.SubsetCodec, ours), toBinary(pb.SubsetSchema, theirs));
+    assert.deepEqual(encodeBare(pb.SubsetCodec, ours), toBinary(pb.SubsetSchema, theirs));
   }
   // Unknown groups, which proto2 senders write, are skipped and kept whole.
   const group = Uint8Array.of(0x2b, 0x10, 0x01, 0x33, 0x18, 0x02, 0x34, 0x2c, 0x08, 0x05);
-  assertSame(decodeBare(gen.SubsetCodec, group), fromBinary(pb.SubsetSchema, group), "groups");
+  assertSame(decodeBare(pb.SubsetCodec, group), fromBinary(pb.SubsetSchema, group), "groups");
 });
 
 test("the recursion limit is protobuf-es's", () => {
@@ -506,7 +502,7 @@ test("the recursion limit is protobuf-es's", () => {
       init = { child: init, depth: levels - i };
     }
     const bytes = toBinary(pb.RecursiveSchema, create(pb.RecursiveSchema, init));
-    const ours = attempt(() => decodeBare(gen.RecursiveCodec, bytes));
+    const ours = attempt(() => decodeBare(pb.RecursiveCodec, bytes));
     const theirs = attempt(() => fromBinary(pb.RecursiveSchema, bytes));
     assert.equal(ours.ok, theirs.ok, `${levels} levels`);
   }
@@ -515,7 +511,7 @@ test("the recursion limit is protobuf-es's", () => {
 test("codecs reject the truncated inputs that fromBinary rejects", () => {
   for (const codec of Codecs) {
     const { schema } = codec;
-    if (codec === gen.ScalarsCodec) {
+    if (codec === pb.ScalarsCodec) {
       assertSame(decodeBare(codec, new Uint8Array(0)), create(schema), `${schema.typeName}: empty`);
     }
     for (let i = 0; i < 20; i++) {
@@ -559,19 +555,19 @@ test("invalid UTF-8 in a string is an error, as in protobuf-es", () => {
   for (const data of strings) {
     const bytes = Uint8Array.of(0x4a, data.length, ...data);
     assert.throws(() => fromBinary(pb.ScalarsSchema, bytes));
-    assert.throws(() => decodeBare(gen.ScalarsCodec, bytes), TypeError);
+    assert.throws(() => decodeBare(pb.ScalarsCodec, bytes), TypeError);
   }
   // A leading U+FEFF is text, not a byte order mark.
   const bom = toBinary(pb.ScalarsSchema, create(pb.ScalarsSchema, { s: "\ufeffx" }));
-  assert.equal(decodeBare(gen.ScalarsCodec, bom).s, "\ufeffx");
+  assert.equal(decodeBare(pb.ScalarsCodec, bom).s, "\ufeffx");
 });
 
 test("strings around every threshold encode and decode as in protobuf-es", () => {
   for (const s of Strings) {
     const message = create(pb.ListsSchema, { s: [s, s.slice(1), `${s}${s}`] });
     const expected = toBinary(pb.ListsSchema, message);
-    assert.deepEqual(encodeBare(gen.ListsCodec, message), expected, JSON.stringify(s.slice(0, 20)));
-    assertSame(decodeBare(gen.ListsCodec, expected), fromBinary(pb.ListsSchema, expected), s);
+    assert.deepEqual(encodeBare(pb.ListsCodec, message), expected, JSON.stringify(s.slice(0, 20)));
+    assertSame(decodeBare(pb.ListsCodec, expected), fromBinary(pb.ListsSchema, expected), s);
   }
 });
 
@@ -581,7 +577,7 @@ test("ASCII strings of every length decode", () => {
       String.fromCharCode(32 + ((i * 7 + n) % 95)),
     ).join("");
     const bytes = toBinary(pb.ScalarsSchema, create(pb.ScalarsSchema, { s }));
-    assert.equal(decodeBare(gen.ScalarsCodec, bytes).s, s);
+    assert.equal(decodeBare(pb.ScalarsCodec, bytes).s, s);
   }
 });
 
@@ -600,7 +596,7 @@ test("codecs decode the non-canonical encodings that fromBinary accepts as it do
   for (const input of inputs) {
     const bytes = Uint8Array.from(input);
     assertSame(
-      decodeBare(gen.ScalarsCodec, bytes),
+      decodeBare(pb.ScalarsCodec, bytes),
       fromBinary(pb.ScalarsSchema, bytes),
       input.join(" "),
     );
@@ -613,7 +609,7 @@ test("codecs decode the non-canonical encodings that fromBinary accepts as it do
   ];
   for (const entry of entries) {
     const bytes = Uint8Array.from(entry);
-    assertSame(decodeBare(gen.MapsCodec, bytes), fromBinary(pb.MapsSchema, bytes), entry.join(" "));
+    assertSame(decodeBare(pb.MapsCodec, bytes), fromBinary(pb.MapsSchema, bytes), entry.join(" "));
   }
 });
 
@@ -625,7 +621,7 @@ test("map entries reject the tags that fromBinary rejects", () => {
   ]) {
     const bytes = Uint8Array.from(input);
     assert.throws(() => fromBinary(pb.MapsSchema, bytes), /illegal tag/);
-    assert.throws(() => decodeBare(gen.MapsCodec, bytes), /illegal tag/, input.join(" "));
+    assert.throws(() => decodeBare(pb.MapsCodec, bytes), /illegal tag/, input.join(" "));
   }
 });
 
@@ -637,7 +633,7 @@ test("a known field with another wire type is kept as an unknown field", () => {
     [[0x48, 0x07], { no: 9, wireType: 0, data: [0x07] }],
   ]) {
     const bytes = Uint8Array.from(input);
-    const decoded = gen.ScalarsCodec.decode(bytes);
+    const decoded = pb.ScalarsCodec.decode(bytes);
     assert.equal(decoded.i32, 0);
     assert.equal(decoded.s, "");
     assert.deepEqual(
@@ -645,17 +641,17 @@ test("a known field with another wire type is kept as an unknown field", () => {
       [unknown],
     );
     // Written again as it came.
-    assert.deepEqual(gen.ScalarsCodec.encode(decoded), bytes);
+    assert.deepEqual(pb.ScalarsCodec.encode(decoded), bytes);
   }
 });
 
 test("a nested message that runs past its length decodes as fromBinary decodes it", () => {
   // inner's name ("ab") runs one byte past inner's length of 3, which fromBinary() accepts.
   const bytes = Uint8Array.of(0x0a, 0x03, 0x0a, 0x02, 0x61, 0x62);
-  assert.throws(() => decodeBare(gen.NestedCodec, bytes), RangeError);
+  assert.throws(() => decodeBare(pb.NestedCodec, bytes), RangeError);
   const expected = fromBinary(pb.NestedSchema, bytes);
   assert.equal(expected.inner.name, "ab");
-  assertSame(gen.NestedCodec.decode(bytes), expected, "fallback");
+  assertSame(pb.NestedCodec.decode(bytes), expected, "fallback");
 });
 
 test("packed fields whose length doesn't hold whole elements are errors", () => {
@@ -665,7 +661,7 @@ test("packed fields whose length doesn't hold whole elements are errors", () => 
     [0x0a, 0x02, 0x80, 0x80],
   ]) {
     const bytes = Uint8Array.from(input);
-    assert.throws(() => decodeBare(gen.PackedOnlyCodec, bytes), Error, input.join(" "));
+    assert.throws(() => decodeBare(pb.PackedOnlyCodec, bytes), Error, input.join(" "));
   }
 });
 
@@ -680,7 +676,7 @@ test("unknown groups nest as deeply as protobuf-es lets them", () => {
     const child = [0x12, ...varint(groups.length), ...groups];
     for (const input of [groups, child]) {
       const bytes = Uint8Array.from(input);
-      const ours = attempt(() => decodeBare(gen.Nested_InnerCodec, bytes));
+      const ours = attempt(() => decodeBare(pb.Nested_InnerCodec, bytes));
       const theirs = attempt(() => fromBinary(pb.Nested_InnerSchema, bytes));
       const what = `${levels} levels${input === child ? " in a child" : ""}`;
       assert.equal(ours.ok, theirs.ok, `${what}: ${String(ours.error ?? theirs.error)}`);
@@ -721,7 +717,7 @@ test("codecs reject the values toBinary rejects, and accept the ones it accepts"
   for (const init of cases) {
     const message = { ...create(pb.ScalarsSchema), ...init };
     const theirs = attempt(() => toBinary(pb.ScalarsSchema, message));
-    const ours = attempt(() => encodeBare(gen.ScalarsCodec, message));
+    const ours = attempt(() => encodeBare(pb.ScalarsCodec, message));
     const what = JSON.stringify(init, (_, v) => (typeof v === "bigint" ? `${v}n` : v));
     assert.equal(ours.ok, theirs.ok, `${what}: ${String(ours.error ?? theirs.error)}`);
     if (theirs.ok) {
@@ -732,7 +728,7 @@ test("codecs reject the values toBinary rejects, and accept the ones it accepts"
   for (const init of lists) {
     const message = { ...create(pb.ListsSchema), ...init };
     const theirs = attempt(() => toBinary(pb.ListsSchema, message));
-    const ours = attempt(() => encodeBare(gen.ListsCodec, message));
+    const ours = attempt(() => encodeBare(pb.ListsCodec, message));
     assert.equal(ours.ok, theirs.ok, JSON.stringify(init));
     if (theirs.ok) {
       assert.deepEqual(ours.value, theirs.value, JSON.stringify(init));
@@ -744,24 +740,24 @@ test("codecs fail with protobuf-es's errors", () => {
   const foreign = create(pb.SubsetSchema, { i32: 1 });
   const theirs = attempt(() => toBinary(pb.ScalarsSchema, foreign));
   assert.equal(theirs.ok, false);
-  assert.throws(() => gen.ScalarsCodec.encode(foreign), { message: theirs.error.message });
+  assert.throws(() => pb.ScalarsCodec.encode(foreign), { message: theirs.error.message });
 
   const invalid = { ...create(pb.ScalarsSchema), i32: 1.5 };
   const message = attempt(() => toBinary(pb.ScalarsSchema, invalid)).error.message;
   assert.match(message, /codec\.v1\.Scalars\.i32/);
-  assert.throws(() => gen.ScalarsCodec.encode(invalid), { message });
+  assert.throws(() => pb.ScalarsCodec.encode(invalid), { message });
 
   const truncated = Uint8Array.of(0x4a, 0x05, 0x61);
   const decodeError = attempt(() => fromBinary(pb.ScalarsSchema, truncated)).error;
-  assert.throws(() => gen.ScalarsCodec.decode(truncated), { message: decodeError.message });
+  assert.throws(() => pb.ScalarsCodec.decode(truncated), { message: decodeError.message });
 });
 
 test("encode and decode run the codec, and protobuf-es only on failure", () => {
   for (let i = 0; i < 50; i++) {
     const message = randomMessage(pb.HolderSchema, 0);
-    const bytes = gen.HolderCodec.encode(message);
+    const bytes = pb.HolderCodec.encode(message);
     assert.deepEqual(bytes, toBinary(pb.HolderSchema, message));
-    assertSame(gen.HolderCodec.decode(bytes), fromBinary(pb.HolderSchema, bytes), `#${i}`);
+    assertSame(pb.HolderCodec.decode(bytes), fromBinary(pb.HolderSchema, bytes), `#${i}`);
   }
 });
 
@@ -769,19 +765,19 @@ test("encode keeps working when a value's String() encodes too", () => {
   const inner = create(pb.ScalarsSchema, { s: "inner" });
   const sneaky = {
     toString() {
-      return `x${gen.ScalarsCodec.encode(inner).length}`;
+      return `x${pb.ScalarsCodec.encode(inner).length}`;
     },
   };
   const message = { ...create(pb.ScalarsSchema), s: sneaky, i32: 3 };
-  assert.deepEqual(gen.ScalarsCodec.encode(message), toBinary(pb.ScalarsSchema, message));
+  assert.deepEqual(pb.ScalarsCodec.encode(message), toBinary(pb.ScalarsSchema, message));
 });
 
 test("encode handles messages larger than the writer keeps", () => {
   const large = create(pb.ScalarsSchema, { s: "x".repeat(3 * 1024 * 1024) });
-  assert.deepEqual(gen.ScalarsCodec.encode(large), toBinary(pb.ScalarsSchema, large));
+  assert.deepEqual(pb.ScalarsCodec.encode(large), toBinary(pb.ScalarsSchema, large));
   const small = create(pb.ScalarsSchema, { s: "small", i32: -1 });
-  assert.deepEqual(gen.ScalarsCodec.encode(small), toBinary(pb.ScalarsSchema, small));
-  assert.deepEqual(gen.ScalarsCodec.encode(large), toBinary(pb.ScalarsSchema, large));
+  assert.deepEqual(pb.ScalarsCodec.encode(small), toBinary(pb.ScalarsSchema, small));
+  assert.deepEqual(pb.ScalarsCodec.encode(large), toBinary(pb.ScalarsSchema, large));
 });
 
 // ------------------------------------------------------------- proto2 and editions messages
@@ -802,7 +798,7 @@ test("codecs decode the messages of proto2 and editions files to protobuf-es's p
     assertSame(decoded, create(schema), `${schema.typeName}: empty`);
   }
   // Fields that were never set read their defaults from the prototype chain, and are not set.
-  const defaults = decodeBare(editionsGen.DefaultsCodec, new Uint8Array(0));
+  const defaults = decodeBare(editionsPb.DefaultsCodec, new Uint8Array(0));
   assert.equal(defaults.i32, -7);
   assert.equal(defaults.i64, -9007199254740993n);
   assert.equal(defaults.u64, 18446744073709551615n);
@@ -819,7 +815,7 @@ test("codecs decode the messages of proto2 and editions files to protobuf-es's p
   assert.equal(defaults.s64, -5n);
   assert.equal(defaults.plain, "");
   assert.deepEqual(Object.keys(defaults), ["$typeName"]);
-  const person = decodeBare(proto2Gen.PersonCodec, new Uint8Array(0));
+  const person = decodeBare(proto2Pb.PersonCodec, new Uint8Array(0));
   assert.equal(person.count, 7);
   assert.equal(person.level, proto2Pb.Level.HIGH);
   assert.equal(person.big, -9223372036854775808n);
@@ -832,7 +828,7 @@ test("codecs decode the messages of proto2 and editions files to protobuf-es's p
     editionsPb.DefaultsSchema,
     create(editionsPb.DefaultsSchema, { i32: 0, s: "", b: false, closed: 0 }),
   );
-  const set = decodeBare(editionsGen.DefaultsCodec, bytes);
+  const set = decodeBare(editionsPb.DefaultsCodec, bytes);
   assert.deepEqual(Object.keys(set), ["$typeName", "i32", "b", "s", "closed"]);
   assert.equal(set.i32, 0);
   assert.equal(set.s, "");
@@ -841,7 +837,7 @@ test("codecs decode the messages of proto2 and editions files to protobuf-es's p
 
 test("explicit presence is written when a field is an own property, as protobuf-es writes it", () => {
   const schema = editionsPb.PresenceSchema;
-  const codec = editionsGen.PresenceCodec;
+  const codec = editionsPb.PresenceCodec;
   const inits = [
     {},
     { i32: 0 },
@@ -908,7 +904,7 @@ test("required fields are written, and a message without one is an error as in p
     group: { name: "g", left: { name: "l" } },
   };
   const whole = create(schema, complete);
-  assert.deepEqual(encodeBare(editionsGen.RequiredsCodec, whole), toBinary(schema, whole));
+  assert.deepEqual(encodeBare(editionsPb.RequiredsCodec, whole), toBinary(schema, whole));
   for (const key of Object.keys(complete)) {
     for (const remove of [
       (init) => delete init[key],
@@ -920,9 +916,9 @@ test("required fields are written, and a message without one is an error as in p
       const message = create(schema, init);
       const theirs = attempt(() => toBinary(schema, message));
       assert.equal(theirs.ok, false, key);
-      assert.throws(() => encodeBare(editionsGen.RequiredsCodec, message), Error, key);
+      assert.throws(() => encodeBare(editionsPb.RequiredsCodec, message), Error, key);
       // The error is protobuf-es's, which names the field.
-      assert.throws(() => editionsGen.RequiredsCodec.encode(message), {
+      assert.throws(() => editionsPb.RequiredsCodec.encode(message), {
         message: theirs.error.message,
       });
       assert.match(theirs.error.message, new RegExp(`${key}.*required field not set`));
@@ -930,23 +926,23 @@ test("required fields are written, and a message without one is an error as in p
   }
   // A required field of a nested message too.
   const nested = create(editionsPb.LegacySchema, { required: 1, child: { count: 1 } });
-  assert.throws(() => editionsGen.LegacyCodec.encode(nested), /required field not set/);
+  assert.throws(() => editionsPb.LegacyCodec.encode(nested), /required field not set/);
   // Decoding doesn't check them, as fromBinary() doesn't.
   assertSame(
-    decodeBare(editionsGen.RequiredsCodec, new Uint8Array(0)),
+    decodeBare(editionsPb.RequiredsCodec, new Uint8Array(0)),
     fromBinary(schema, new Uint8Array(0)),
     "empty",
   );
   // The proto2 ones, in a group.
   const row = create(proto2Pb.Person_RowSchema, { cells: ["a"] });
-  assert.throws(() => proto2Gen.Person_RowCodec.encode(row), /required field not set/);
+  assert.throws(() => proto2Pb.Person_RowCodec.encode(row), /required field not set/);
   const person = create(proto2Pb.PersonSchema, { id: "x", row: [{ n: 1 }] });
   assert.deepEqual(
-    encodeBare(proto2Gen.PersonCodec, person),
+    encodeBare(proto2Pb.PersonCodec, person),
     toBinary(proto2Pb.PersonSchema, person),
   );
   assert.throws(() =>
-    proto2Gen.PersonCodec.encode(create(proto2Pb.PersonSchema, { id: "x", row: [{}] })),
+    proto2Pb.PersonCodec.encode(create(proto2Pb.PersonSchema, { id: "x", row: [{}] })),
   );
 });
 
@@ -980,39 +976,39 @@ test("a closed enum keeps the numbers it doesn't know in $unknown", () => {
   ];
   for (const input of inputs) {
     const bytes = Uint8Array.from(input);
-    const ours = decodeBare(editionsGen.ClosedsCodec, bytes);
+    const ours = decodeBare(editionsPb.ClosedsCodec, bytes);
     const theirs = fromBinary(editionsPb.ClosedsSchema, bytes);
     assertSame(ours, theirs, input.join(" "));
     // And written again as protobuf-es writes them.
     assert.deepEqual(
-      encodeBare(editionsGen.ClosedsCodec, ours),
+      encodeBare(editionsPb.ClosedsCodec, ours),
       toBinary(editionsPb.ClosedsSchema, theirs),
       input.join(" "),
     );
   }
-  const decoded = decodeBare(editionsGen.ClosedsCodec, Uint8Array.of(0x08, 0x05));
+  const decoded = decodeBare(editionsPb.ClosedsCodec, Uint8Array.of(0x08, 0x05));
   assert.equal(Object.hasOwn(decoded, "closed"), false);
   assert.equal(decoded.closed, editionsPb.Closed.ZERO);
   assert.deepEqual(unknownOf(decoded), [{ no: 1, wireType: 0, data: [5] }]);
   // Known numbers are set, and a number of the other enum is unknown.
-  const known = decodeBare(editionsGen.ClosedsCodec, Uint8Array.of(0x08, 0x01, 0x10, 0x01));
+  const known = decodeBare(editionsPb.ClosedsCodec, Uint8Array.of(0x08, 0x01, 0x10, 0x01));
   assert.equal(known.closed, 1);
   assert.equal(known.negative, 1);
   assert.equal(known.$unknown, undefined);
   const minus = decodeBare(
-    editionsGen.ClosedsCodec,
+    editionsPb.ClosedsCodec,
     Uint8Array.of(0x10, 0xf9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01),
   );
   assert.equal(minus.negative, -7);
   // A oneof keeps its case when the number is not one of its enum's.
-  const oneof = decodeBare(editionsGen.ClosedsCodec, Uint8Array.of(0x38, 0x07, 0x28, 0x09));
+  const oneof = decodeBare(editionsPb.ClosedsCodec, Uint8Array.of(0x38, 0x07, 0x28, 0x09));
   assert.deepEqual(oneof.which, { case: "other", value: 7 });
   assert.deepEqual(unknownOf(oneof), [{ no: 5, wireType: 0, data: [9] }]);
   // Edition 2024 and proto2 files too.
-  const color = decodeBare(e2024Gen.ConfigCodec, Uint8Array.of(0x18, 0x09, 0x18, 0x01));
+  const color = decodeBare(e2024Pb.ConfigCodec, Uint8Array.of(0x18, 0x09, 0x18, 0x01));
   assert.equal(color.color, e2024Pb.Color.RED);
   assert.deepEqual(unknownOf(color), [{ no: 3, wireType: 0, data: [9] }]);
-  const level = decodeBare(proto2Gen.PersonCodec, Uint8Array.of(0x18, 0x03));
+  const level = decodeBare(proto2Pb.PersonCodec, Uint8Array.of(0x18, 0x03));
   assert.equal(Object.hasOwn(level, "level"), false);
   assert.equal(level.level, proto2Pb.Level.HIGH);
   assert.deepEqual(unknownOf(level), [{ no: 3, wireType: 0, data: [3] }]);
@@ -1036,16 +1032,13 @@ test("a closed enum's unknown number stays with the unknown fields around it", (
     ],
   ]) {
     const bytes = Uint8Array.from(input);
-    const ours = decodeBare(editionsGen.ClosedsCodec, bytes);
+    const ours = decodeBare(editionsPb.ClosedsCodec, bytes);
     assert.deepEqual(
       ours.$unknown.map(({ no }) => no),
       numbers,
     );
-    assert.deepEqual(encodeBare(editionsGen.ClosedsCodec, ours), bytes);
-    assert.deepEqual(
-      editionsGen.ClosedsCodec.encode(editionsGen.ClosedsCodec.decode(bytes)),
-      bytes,
-    );
+    assert.deepEqual(encodeBare(editionsPb.ClosedsCodec, ours), bytes);
+    assert.deepEqual(editionsPb.ClosedsCodec.encode(editionsPb.ClosedsCodec.decode(bytes)), bytes);
     const theirs = fromBinary(editionsPb.ClosedsSchema, bytes);
     assert.ok(theirs.$unknown.length < ours.$unknown.length, "protobuf-es keeps fewer");
   }
@@ -1089,12 +1082,12 @@ test("groups of proto2 and editions files read and write as protobuf-es's do", (
   for (const input of inputs) {
     const bytes = Uint8Array.from(input);
     const theirs = attempt(() => fromBinary(editionsPb.TreeSchema, bytes));
-    const ours = attempt(() => decodeBare(editionsGen.TreeCodec, bytes));
+    const ours = attempt(() => decodeBare(editionsPb.TreeCodec, bytes));
     assert.equal(theirs.ok, true, `${input.join(" ")}: ${String(theirs.error)}`);
     assert.equal(ours.ok, true, `${input.join(" ")}: ${String(ours.error)}`);
     assertSame(ours.value, theirs.value, input.join(" "), false);
     assert.deepEqual(
-      encodeBare(editionsGen.TreeCodec, ours.value),
+      encodeBare(editionsPb.TreeCodec, ours.value),
       toBinary(editionsPb.TreeSchema, theirs.value),
       input.join(" "),
     );
@@ -1127,7 +1120,7 @@ test("groups that don't end properly are errors, as in protobuf-es", () => {
   for (const input of inputs) {
     const bytes = Uint8Array.from(input);
     const theirs = attempt(() => fromBinary(editionsPb.TreeSchema, bytes));
-    const ours = attempt(() => decodeBare(editionsGen.TreeCodec, bytes));
+    const ours = attempt(() => decodeBare(editionsPb.TreeCodec, bytes));
     // What protobuf-es rejects is an error; what it accepts, a codec decodes or rejects.
     if (!theirs.ok) {
       assert.equal(ours.ok, false, `${input.join(" ")}: accepted`);
@@ -1135,7 +1128,7 @@ test("groups that don't end properly are errors, as in protobuf-es", () => {
       assertSame(ours.value, theirs.value, input.join(" "), false);
     }
     // And decode() gives what fromBinary() does, either way.
-    const decoded = attempt(() => editionsGen.TreeCodec.decode(bytes));
+    const decoded = attempt(() => editionsPb.TreeCodec.decode(bytes));
     assert.equal(decoded.ok, theirs.ok, input.join(" "));
     if (theirs.ok) {
       assertSame(decoded.value, theirs.value, input.join(" "), false);
@@ -1149,8 +1142,8 @@ test("a group that runs past the message around it decodes as fromBinary decodes
   const bytes = Uint8Array.from([0x22, 0x04, ...start(2), 0x0a, 0x01, 0x61, ...stop(2)]);
   const expected = fromBinary(editionsPb.TreeSchema, bytes);
   assert.equal(expected.right.left.name, "a");
-  assert.throws(() => decodeBare(editionsGen.TreeCodec, bytes), RangeError);
-  assertSame(editionsGen.TreeCodec.decode(bytes), expected, "fallback");
+  assert.throws(() => decodeBare(editionsPb.TreeCodec, bytes), RangeError);
+  assertSame(editionsPb.TreeCodec.decode(bytes), expected, "fallback");
 });
 
 test("groups nest as deeply as protobuf-es lets them", () => {
@@ -1160,7 +1153,7 @@ test("groups nest as deeply as protobuf-es lets them", () => {
       ...Array.from({ length: levels }, () => start(2)).flat(),
       ...Array.from({ length: levels }, () => stop(2)).flat(),
     ]);
-    const ours = attempt(() => decodeBare(editionsGen.TreeCodec, bytes));
+    const ours = attempt(() => decodeBare(editionsPb.TreeCodec, bytes));
     const theirs = attempt(() => fromBinary(editionsPb.TreeSchema, bytes));
     assert.equal(ours.ok, theirs.ok, `${levels} levels: ${String(ours.error ?? theirs.error)}`);
     // And the groups of a type left to protobuf-es, which the codec reads through it.
@@ -1170,7 +1163,7 @@ test("groups nest as deeply as protobuf-es lets them", () => {
       ...stop(12),
       ...Array.from({ length: levels - 1 }, () => stop(2)).flat(),
     ]);
-    const oursWrapped = attempt(() => decodeBare(editionsGen.TreeCodec, wrapped));
+    const oursWrapped = attempt(() => decodeBare(editionsPb.TreeCodec, wrapped));
     const theirsWrapped = attempt(() => fromBinary(editionsPb.TreeSchema, wrapped));
     assert.equal(oursWrapped.ok, theirsWrapped.ok, `${levels} levels of wrapped`);
   }
@@ -1183,23 +1176,23 @@ test("known groups with another wire type are kept as unknown fields", () => {
     [[0x10, 0x07], { no: 2, wireType: 0, data: [0x07] }],
   ]) {
     const bytes = Uint8Array.from(input);
-    const decoded = editionsGen.TreeCodec.decode(bytes);
+    const decoded = editionsPb.TreeCodec.decode(bytes);
     assert.equal(decoded.left, undefined);
     assert.deepEqual(
       decoded.$unknown.map(({ no, wireType, data }) => ({ no, wireType, data: [...data] })),
       [unknown],
     );
-    assert.deepEqual(editionsGen.TreeCodec.encode(decoded), bytes);
+    assert.deepEqual(editionsPb.TreeCodec.encode(decoded), bytes);
   }
 });
 
 test("messages of proto2 and editions files merge into existing messages as protobuf-es merges them", () => {
   for (const [codec, pbSchema] of [
-    [editionsGen.TreeCodec, editionsPb.TreeSchema],
-    [proto2Gen.PersonCodec, proto2Pb.PersonSchema],
-    [e2024Gen.ConfigCodec, e2024Pb.ConfigSchema],
-    [editionsGen.PresenceCodec, editionsPb.PresenceSchema],
-    [editionsGen.ClosedsCodec, editionsPb.ClosedsSchema],
+    [editionsPb.TreeCodec, editionsPb.TreeSchema],
+    [proto2Pb.PersonCodec, proto2Pb.PersonSchema],
+    [e2024Pb.ConfigCodec, e2024Pb.ConfigSchema],
+    [editionsPb.PresenceCodec, editionsPb.PresenceSchema],
+    [editionsPb.ClosedsCodec, editionsPb.ClosedsSchema],
   ]) {
     for (let i = 0; i < Iterations / 6; i++) {
       // The message to merge into is one that was decoded, so that its strings are valid.
@@ -1229,12 +1222,12 @@ test("packed and expanded fields of editions and proto2 files decode each other'
       create(editionsPb.ExpandedOnlySchema, init),
     );
     assertSame(
-      decodeBare(editionsGen.PackedOnlyCodec, expanded),
+      decodeBare(editionsPb.PackedOnlyCodec, expanded),
       fromBinary(editionsPb.PackedOnlySchema, expanded),
       `packed from expanded #${i}`,
     );
     assertSame(
-      decodeBare(editionsGen.ExpandedOnlyCodec, packed),
+      decodeBare(editionsPb.ExpandedOnlyCodec, packed),
       fromBinary(editionsPb.ExpandedOnlySchema, packed),
       `expanded from packed #${i}`,
     );
@@ -1248,7 +1241,7 @@ test("packed and expanded fields of editions and proto2 files decode each other'
     s64s: [-1n, 5n],
   });
   const bytes = toBinary(proto2Pb.PersonSchema, person);
-  assert.deepEqual(encodeBare(proto2Gen.PersonCodec, person), bytes);
+  assert.deepEqual(encodeBare(proto2Pb.PersonCodec, person), bytes);
   // packed (field 4) expanded, expanded (field 5) packed, and ds (field 29) expanded.
   const swapped = Uint8Array.from(
     [
@@ -1261,7 +1254,7 @@ test("packed and expanded fields of editions and proto2 files decode each other'
     ].flat(),
   );
   assertSame(
-    decodeBare(proto2Gen.PersonCodec, swapped),
+    decodeBare(proto2Pb.PersonCodec, swapped),
     fromBinary(proto2Pb.PersonSchema, swapped),
     "swapped",
   );
@@ -1295,7 +1288,7 @@ test("strings of fields that don't validate UTF-8 take U+FFFD, and those that do
   ];
   for (const parts of lenient) {
     const bytes = Uint8Array.from(parts);
-    const ours = decodeBare(editionsGen.Utf8Codec, bytes);
+    const ours = decodeBare(editionsPb.Utf8Codec, bytes);
     assertSame(ours, fromBinary(editionsPb.Utf8Schema, bytes), parts.join(" "));
     assert.match(JSON.stringify(ours), /\\ufffd|�/);
   }
@@ -1308,19 +1301,19 @@ test("strings of fields that don't validate UTF-8 take U+FFFD, and those that do
   ]) {
     const bytes = Uint8Array.from(parts);
     assert.throws(() => fromBinary(editionsPb.Utf8Schema, bytes));
-    assert.throws(() => decodeBare(editionsGen.Utf8Codec, bytes), TypeError, parts.join(" "));
+    assert.throws(() => decodeBare(editionsPb.Utf8Codec, bytes), TypeError, parts.join(" "));
   }
   // proto2 never validates, and edition 2024's file-level feature turns it off, except for the
   // field that turns it on.
   for (const [codec, schema, parts] of [
-    [proto2Gen.PersonCodec, proto2Pb.PersonSchema, field(12, invalid)],
-    [proto2Gen.PersonCodec, proto2Pb.PersonSchema, field(1, invalid)],
-    [proto2Gen.PersonCodec, proto2Pb.PersonSchema, field(25, invalid)],
-    [proto2Gen.PersonCodec, proto2Pb.PersonSchema, entry(8, invalid, [])],
-    [proto2Gen.PersonCodec, proto2Pb.PersonSchema, field(9, invalid)],
-    [e2024Gen.ConfigCodec, e2024Pb.ConfigSchema, field(1, invalid)],
-    [e2024Gen.ConfigCodec, e2024Pb.ConfigSchema, field(15, invalid)],
-    [e2024Gen.ConfigCodec, e2024Pb.ConfigSchema, field(11, invalid)],
+    [proto2Pb.PersonCodec, proto2Pb.PersonSchema, field(12, invalid)],
+    [proto2Pb.PersonCodec, proto2Pb.PersonSchema, field(1, invalid)],
+    [proto2Pb.PersonCodec, proto2Pb.PersonSchema, field(25, invalid)],
+    [proto2Pb.PersonCodec, proto2Pb.PersonSchema, entry(8, invalid, [])],
+    [proto2Pb.PersonCodec, proto2Pb.PersonSchema, field(9, invalid)],
+    [e2024Pb.ConfigCodec, e2024Pb.ConfigSchema, field(1, invalid)],
+    [e2024Pb.ConfigCodec, e2024Pb.ConfigSchema, field(15, invalid)],
+    [e2024Pb.ConfigCodec, e2024Pb.ConfigSchema, field(11, invalid)],
   ]) {
     const bytes = Uint8Array.from(parts);
     const decoded = decodeBare(codec, bytes);
@@ -1328,7 +1321,7 @@ test("strings of fields that don't validate UTF-8 take U+FFFD, and those that do
   }
   const verified = Uint8Array.from(field(14, invalid));
   assert.throws(() => fromBinary(e2024Pb.ConfigSchema, verified));
-  assert.throws(() => decodeBare(e2024Gen.ConfigCodec, verified), TypeError);
+  assert.throws(() => decodeBare(e2024Pb.ConfigCodec, verified), TypeError);
 });
 
 test("extensions of proto2 messages are unknown fields that a codec keeps and writes", () => {
@@ -1343,11 +1336,11 @@ test("extensions of proto2 messages are unknown fields that a codec keeps and wr
       withKnownEnums(() => randomMessage(proto2Pb.PersonSchema, 2)),
     );
     const bytes = toBinary(proto2Pb.PersonSchema, person);
-    assert.deepEqual(proto2Gen.PersonCodec.encode(person), bytes, `#${i}`);
-    assert.deepEqual(encodeBare(proto2Gen.PersonCodec, person), bytes, `#${i}`);
-    const decoded = decodeBare(proto2Gen.PersonCodec, bytes);
+    assert.deepEqual(proto2Pb.PersonCodec.encode(person), bytes, `#${i}`);
+    assert.deepEqual(encodeBare(proto2Pb.PersonCodec, person), bytes, `#${i}`);
+    const decoded = decodeBare(proto2Pb.PersonCodec, bytes);
     assertSame(decoded, fromBinary(proto2Pb.PersonSchema, bytes), `#${i}`, false);
-    assert.deepEqual(encodeBare(proto2Gen.PersonCodec, decoded), bytes, `#${i}`);
+    assert.deepEqual(encodeBare(proto2Pb.PersonCodec, decoded), bytes, `#${i}`);
     for (const extension of [proto2Pb.tag, proto2Pb.weight, proto2Pb.scores]) {
       assert.deepEqual(
         getExtension(decoded, extension),
@@ -1364,10 +1357,10 @@ test("extensions of proto2 messages are unknown fields that a codec keeps and wr
 
 test("unknown fields of proto2 and editions messages are kept and written again", () => {
   for (const [codec, schema] of [
-    [proto2Gen.PersonCodec, proto2Pb.PersonSchema],
-    [editionsGen.PresenceCodec, editionsPb.PresenceSchema],
-    [editionsGen.TreeCodec, editionsPb.TreeSchema],
-    [e2024Gen.ConfigCodec, e2024Pb.ConfigSchema],
+    [proto2Pb.PersonCodec, proto2Pb.PersonSchema],
+    [editionsPb.PresenceCodec, editionsPb.PresenceSchema],
+    [editionsPb.TreeCodec, editionsPb.TreeSchema],
+    [e2024Pb.ConfigCodec, e2024Pb.ConfigSchema],
   ]) {
     for (let i = 0; i < 20; i++) {
       // An unknown field and an unknown group between the fields of two messages, which merge.
@@ -1413,15 +1406,15 @@ test("the messages of the editions interop scenario are the bytes protobuf-es wr
       { x: 3, y: 4 },
     ],
   });
-  const bytes = interopEditionsGen.EditionsRequestCodec.encode(request);
+  const bytes = interopEditionsPb.EditionsRequestCodec.encode(request);
   assert.deepEqual(bytes, toBinary(EditionsRequestSchema, request));
   // text is present and empty; point is a group; packed is one field, expanded one per value.
   assert.deepEqual([...bytes.subarray(0, 8)], [0x0a, 0x00, 0x10, 0x29, 0x1b, 0x08, 0xff, 0xff]);
-  const decoded = interopEditionsGen.EditionsRequestCodec.decode(bytes);
+  const decoded = interopEditionsPb.EditionsRequestCodec.decode(bytes);
   assertSame(decoded, fromBinary(EditionsRequestSchema, bytes), "request");
   assert.equal(Object.hasOwn(decoded, "text"), true);
   assert.equal(decoded.text, "");
-  const empty = interopEditionsGen.EditionsRequestCodec.decode(new Uint8Array(0));
+  const empty = interopEditionsPb.EditionsRequestCodec.decode(new Uint8Array(0));
   assert.equal(Object.hasOwn(empty, "text"), false);
   assert.equal(Object.hasOwn(empty, "openLevel"), false);
   assert.equal(Object.hasOwn(empty, "closedLevel"), false);
@@ -1441,29 +1434,27 @@ test("the messages of the editions interop scenario are the bytes protobuf-es wr
       { x: 1, y: 2 },
     ],
   });
-  const responseBytes = interopEditionsGen.EditionsResponseCodec.encode(response);
+  const responseBytes = interopEditionsPb.EditionsResponseCodec.encode(response);
   assert.deepEqual(responseBytes, toBinary(EditionsResponseSchema, response));
   assertSame(
-    interopEditionsGen.EditionsResponseCodec.decode(responseBytes),
+    interopEditionsPb.EditionsResponseCodec.decode(responseBytes),
     fromBinary(EditionsResponseSchema, responseBytes),
     "response",
   );
-  // The service lists the codecs of both.
-  assert.deepEqual(interopEditionsGen.EditionsEchoCodecs, [
-    interopEditionsGen.EditionsRequestCodec,
-    interopEditionsGen.EditionsResponseCodec,
-  ]);
+  // The service carries the codecs of both.
+  assert.deepEqual(
+    [...codecsOf(interopEditionsPb.EditionsEcho).values()],
+    [interopEditionsPb.EditionsRequestCodec, interopEditionsPb.EditionsResponseCodec],
+  );
 });
 
-test("services have the codecs of their generated request and response types", () => {
-  assert.deepEqual(gen.CodecsCodecs, [
-    gen.ScalarsCodec,
-    gen.WrappedCodec,
-    gen.HolderCodec,
-    interopGen.EchoResponseCodec,
-  ]);
-  assert.equal(interopGen.EchoResponseCodec.schema, interopPb.EchoResponseSchema);
-  assert.equal(gen.ForeignCodec.schema, pb.ForeignSchema);
+test("services carry the codecs of their generated request and response types", () => {
+  assert.deepEqual(
+    [...codecsOf(pb.Codecs).values()],
+    [pb.ScalarsCodec, pb.WrappedCodec, pb.HolderCodec, interopPb.EchoResponseCodec],
+  );
+  assert.equal(interopPb.EchoResponseCodec.schema, interopPb.EchoResponseSchema);
+  assert.equal(pb.ForeignCodec.schema, pb.ForeignSchema);
   assert.ok(editionsPb.LegacySchema);
 });
 
@@ -1480,9 +1471,9 @@ function counting(codec, schema = codec.schema) {
   };
 }
 
-test("clients encode and decode with the codecs they are given", async () => {
-  const request = counting(gen.ScalarsCodec);
-  const response = counting(interopGen.EchoResponseCodec);
+test("clients encode and decode with the codecs of their service", async () => {
+  const request = counting(pb.ScalarsCodec);
+  const response = counting(interopPb.EchoResponseCodec);
   const transport = fakeTransport(async (stream) => {
     await stream.readRequest();
     const scalars = await stream.readMessage(pb.ScalarsSchema);
@@ -1490,7 +1481,8 @@ test("clients encode and decode with the codecs they are given", async () => {
     await stream.writeStatus();
     await stream.finish();
   });
-  const client = createClient(pb.Codecs, transport, { codecs: [request.codec, response.codec] });
+  const service = withCodecs({ ...pb.Codecs }, [request.codec, response.codec]);
+  const client = createClient(service, transport);
   const reply = await client.shared({ s: "héllo", i64: -3n });
   assert.equal(reply.message, "héllo");
   assert.equal(reply.index, 7);
@@ -1508,8 +1500,8 @@ test("clients use protobuf-es for types without a codec and for codecs of other 
   });
   // A codec of a copy of the schema, as a second copy of the generated code would have, is
   // left alone.
-  const copy = counting(gen.HolderCodec, { ...pb.HolderSchema });
-  const client = createClient(pb.Codecs, transport, { codecs: [copy.codec] });
+  const copy = counting(pb.HolderCodec, { ...pb.HolderSchema });
+  const client = createClient(withCodecs({ ...pb.Codecs }, [copy.codec]), transport);
   const reply = await client.fallback({ name: "n", count: 5n });
   assert.equal(reply.wrapped.name, "n");
   assert.equal(reply.wrapped.count, 5n);
@@ -1526,7 +1518,7 @@ test("clients fail requests that their codecs cannot encode, and responses they 
     await stream.writeStatus();
     await stream.finish();
   });
-  const client = createClient(pb.Codecs, transport, { codecs: gen.CodecsCodecs });
+  const client = createClient(pb.Codecs, transport);
   await assert.rejects(
     client.echo({ i32: 1.5 }),
     (error) =>
@@ -1535,34 +1527,14 @@ test("clients fail requests that their codecs cannot encode, and responses they 
   await assert.rejects(client.echo({ i32: 1 }), (error) => error.code === Code.InvalidArgument);
 });
 
-test("createClient rejects codecs that aren't message codecs", () => {
-  const transport = fakeTransport(async () => {});
-  const cases = {
-    "a codec": gen.ScalarsCodec,
-    "a string": "codecs",
-    "a number": 5,
-    "an object": [{}],
-    "a schema": [pb.ScalarsSchema],
-    "a bare read and write": [{ schema: pb.ScalarsSchema, read() {}, write() {} }],
-    null: [null],
-  };
-  for (const [what, codecs] of Object.entries(cases)) {
-    assert.throws(
-      () => createClient(pb.Codecs, transport, { codecs }),
-      (error) => error.code === Code.InvalidArgument,
-      what,
-    );
-  }
-});
-
 test("frames of large codec-encoded messages are written in place, with the bytes of a copy", () => {
   // Around the size from which a body gets headroom (its encoding adds 5 bytes to the string).
   for (const length of [HeadroomMin - 6, HeadroomMin - 5, 2000, 70_000]) {
     const message = create(pb.ScalarsSchema, { s: "x".repeat(length), i32: 7 });
-    const body = marshalMessage(pb.ScalarsSchema, message, undefined, gen.ScalarsCodec, true);
+    const body = marshalMessage(pb.ScalarsSchema, message, undefined, pb.ScalarsCodec, true);
     // A body framed with others, as a unary call's request is, gets no headroom.
     assert.equal(
-      marshalMessage(pb.ScalarsSchema, message, undefined, gen.ScalarsCodec).byteOffset,
+      marshalMessage(pb.ScalarsSchema, message, undefined, pb.ScalarsCodec).byteOffset,
       0,
     );
     if (body.length < HeadroomMin) {
@@ -1583,7 +1555,7 @@ test("frames of large codec-encoded messages are written in place, with the byte
 
 test("other payloads are copied into a new frame, and nothing outside it is written", () => {
   const message = create(pb.ScalarsSchema, { s: "x".repeat(HeadroomMin) });
-  const body = marshalMessage(pb.ScalarsSchema, message, undefined, gen.ScalarsCodec, true);
+  const body = marshalMessage(pb.ScalarsSchema, message, undefined, pb.ScalarsCodec, true);
   assert.equal(body.byteOffset, FrameHeadroom);
   const expected = encodeMessageFrame(body.slice());
   // Room in front that the codec runtime didn't make, a part of a body, and a protobuf-es body.
@@ -1620,7 +1592,7 @@ test("client-streaming calls send codec-encoded messages in place", async () => 
     await stream.writeStatus();
     await stream.finish();
   });
-  const echo = createClient(interopPb.Echo, transport, { codecs: interopGen.EchoCodecs });
+  const echo = createClient(interopPb.Echo, transport);
   const call = await echo.clientStream();
   for (const message of ["a", "é".repeat(100), "x".repeat(5000)]) {
     await call.send({ message });
@@ -1656,8 +1628,8 @@ test("only streamed request messages that go out in frames of their own get head
     await stream.finish();
   });
   const large = "x".repeat(2 * HeadroomMin);
-  const echo = countingEncodes(interopGen.EchoRequestCodec);
-  const echoClient = createClient(interopPb.Echo, transport, { codecs: [echo.codec] });
+  const echo = countingEncodes(interopPb.EchoRequestCodec);
+  const echoClient = createClient(withCodecs({ ...interopPb.Echo }, [echo.codec]), transport);
   // A unary request goes out in one buffer with the REQUEST frame, which copies it anyway.
   await echoClient.unary({ message: large });
   assert.deepEqual(echo.counts, { encode: 1, encodeBody: 0 });
@@ -1666,8 +1638,11 @@ test("only streamed request messages that go out in frames of their own get head
   await upload.closeAndRecv();
   assert.deepEqual(echo.counts, { encode: 1, encodeBody: 1 });
   // Requests that may travel as datagrams are copied into them.
-  const plain = countingEncodes(methodsGen.PlainCodec);
-  const unreliable = createClient(methodsPb.Unreliable, transport, { codecs: [plain.codec] });
+  const plain = countingEncodes(methodsPb.PlainCodec);
+  const unreliable = createClient(
+    withCodecs({ ...methodsPb.Unreliable }, [plain.codec]),
+    transport,
+  );
   const datagrams = await unreliable.client();
   await datagrams.send({});
   await datagrams.closeAndRecv().catch(() => {});

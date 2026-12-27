@@ -1,12 +1,15 @@
-// protoc-gen-trevrpc-js: generates a codec for each message, `<file>_trevrpc.js`, next to the
-// `<file>_pb.js` that protoc-gen-es generates. A codec encodes and decodes the same protobuf-es
-// messages as toBinary() and fromBinary(), to the same bytes, with code written for its type; see
-// src/codec.js of @trevrpc/trevrpc-js, which runs it.
+// protoc-gen-trevrpc-js: generates `<file>_pb.js` as protoc-gen-es does, with a codec for each
+// message, and services that carry the codecs of their messages, which their clients and servers
+// then use. A codec encodes and decodes the same protobuf-es messages as toBinary() and
+// fromBinary(), to the same bytes, with code written for its type; see src/codec.js of
+// @trevrpc/client, which runs it.
 //
-// Each file gets:
+// The messages, enums and extensions of each file are protoc-gen-es's code (see protoc-gen-es.js),
+// to which this plugin adds:
 //
 //   export const GreetRequestCodec = defineCodec(GreetRequestSchema, read, write);  (per message)
-//   export const GreeterCodecs = [GreetRequestCodec, GreetResponseCodec];          (per service)
+//   export const Greeter = withCodecs(serviceDesc(file_greeter, 0),                  (per service)
+//     [GreetRequestCodec, GreetResponseCodec]);
 //
 // The generated code covers the messages of proto2, proto3 and every edition: explicit and implicit
 // presence, required fields, closed enums, delimited (group) encoding, and the defaults that
@@ -18,13 +21,15 @@
 // The trevrpc-cli-test check runs this plugin through the trevrpc code generator on the protos of
 // cli/tests/js, against cli/tests/js/expected: a change to its output needs those files too.
 import { ScalarType } from "@bufbuild/protobuf";
+import { pathInFileDesc } from "@bufbuild/protobuf/codegenv2";
 import { isWrapperDesc } from "@bufbuild/protobuf/wkt";
 import { createEcmaScriptPlugin } from "@bufbuild/protoplugin";
 
 import packageJson from "../package.json" with { type: "json" };
+import { protocGenEs } from "./protoc-gen-es.js";
 
 /** Where generated code imports the codec runtime from. */
-const Runtime = "@trevrpc/trevrpc-js/codec";
+const Runtime = "@trevrpc/client/codec";
 const EditionProto3 = 999;
 /** FeatureSet.FieldPresence.IMPLICIT, the presence of proto3 fields without `optional`. */
 const Implicit = 2;
@@ -84,25 +89,38 @@ function float(v) {
   return `!Object.is(${v}, 0)`;
 }
 
+/** The plugin. It takes protoc-gen-es's options, whose code it generates too. */
 export const protocGenTrevrpcJs = createEcmaScriptPlugin({
   name: "protoc-gen-trevrpc-js",
   version: `v${packageJson.version}`,
+  parseOptions: protocGenEs.parseOptions,
   generateTs: (schema) => generate(schema, "ts"),
   generateJs: (schema) => generate(schema, "js"),
   generateDts: (schema) => generate(schema, "dts"),
 });
 
+const EsGenerators = { ts: "generateTs", js: "generateJs", dts: "generateDts" };
+
+/**
+ * Generates the files of a target. protoc-gen-es prints each file's descriptor, messages, enums
+ * and extensions, and then this plugin the codecs and the services, into the same file.
+ */
 function generate(schema, target) {
+  const files = new Map();
+  const shared = Object.create(schema, {
+    generateFile: {
+      value: (name) => files.get(name) ?? files.set(name, schema.generateFile(name)).get(name),
+    },
+    typesInFile: {
+      value: (file) => [...schema.typesInFile(file)].filter((desc) => desc.kind !== "service"),
+    },
+  });
+  protocGenEs[EsGenerators[target]](shared, target);
   const generated = new Set(schema.files);
+  const extension = target === "dts" ? "d.ts" : target;
   for (const file of schema.files) {
-    const messages = fileMessages(file);
-    if (messages.length === 0 && file.services.length === 0) {
-      continue;
-    }
-    const extension = target === "dts" ? "d.ts" : target;
-    const f = schema.generateFile(`${file.name}_trevrpc.${extension}`);
-    f.preamble(file);
-    new FileGenerator(f, file, target, generated).generate(messages);
+    const f = shared.generateFile(`${file.name}_pb.${extension}`);
+    new FileGenerator(f, file, target, generated).generate(fileMessages(file));
   }
 }
 
@@ -146,6 +164,9 @@ function writeTag(fieldNo, wireType) {
   return tag < 0x80 ? `w.byte(${tag});` : `w.varint(${tag});`;
 }
 
+/** What FileGenerator.valueNames() returns, by file. */
+const valueNames = new WeakMap();
+
 class FileGenerator {
   constructor(f, file, target, generated) {
     this.f = f;
@@ -185,7 +206,7 @@ class FileGenerator {
       }
     }
     for (const service of this.file.services) {
-      this.generateServiceCodecs(service);
+      this.generateService(service);
     }
   }
 
@@ -194,8 +215,38 @@ class FileGenerator {
     return this.f.importShape(message).name;
   }
 
+  /**
+   * The name of a message's codec, such as `VideoCodec` for `Video`, or `VideoCodec$` where the
+   * message's file has an enum, service or extension of that name. It depends on that file alone,
+   * so that the files that import the codec find it.
+   */
   codecName(message) {
-    return `${this.name(message)}Codec`;
+    const name = `${this.name(message)}Codec`;
+    return this.valueNames(message.file).has(name) ? `${name}$` : name;
+  }
+
+  /** The names of the values, but for schemas, that protoc-gen-es's code of `file` declares. */
+  valueNames(file) {
+    let names = valueNames.get(file);
+    if (names === undefined) {
+      const messages = fileMessages(file);
+      names = new Set([
+        ...[file, ...messages].flatMap(({ enums, nestedEnums }) =>
+          (enums ?? nestedEnums).map((desc) => this.f.importShape(desc).name),
+        ),
+        ...[file, ...messages].flatMap(({ extensions, nestedExtensions }) =>
+          (extensions ?? nestedExtensions).map((desc) => this.f.importSchema(desc).name),
+        ),
+        ...file.services.map((desc) => this.f.importSchema(desc).name),
+      ]);
+      valueNames.set(file, names);
+    }
+    return names;
+  }
+
+  /** The codec of a message of another generated file, imported from that file. */
+  foreignCodec(message) {
+    return this.f.import(this.codecName(message), this.f.importSchema(message).from);
   }
 
   /**
@@ -208,8 +259,7 @@ class FileGenerator {
       return [`$${kind}${this.name(type)}(`, ...args, ")"];
     }
     if (this.generated.has(type.file)) {
-      const codec = this.f.import(this.codecName(type), `./${type.file.name}_trevrpc.js`);
-      return [codec, `.${kind}(`, ...args, ")"];
+      return [this.foreignCodec(type), `.${kind}(`, ...args, ")"];
     }
     const fallback = kind === "read" ? this.rt.readMessage : this.rt.writeMessage;
     return [fallback, "(", this.f.importSchema(type), ", ", ...args, ")"];
@@ -788,46 +838,62 @@ class FileGenerator {
   }
 
   /**
-   * The codecs of the request and response types of a service, which createClient() takes as its
-   * `codecs` option. Types without a generated codec, such as the well-known types, are left out,
-   * and protobuf-es encodes and decodes them.
+   * A service, as protoc-gen-es generates it, which carries the codecs of its request and response
+   * types for its clients and servers. Types without a generated codec, such as the well-known
+   * types, are left out, and protobuf-es encodes and decodes them.
    */
-  generateServiceCodecs(service) {
+  generateService(service) {
     const { f } = this;
-    const types = [];
-    for (const method of service.methods) {
-      for (const type of [method.input, method.output]) {
-        if (this.generated.has(type.file) && !types.includes(type)) {
-          types.push(type);
-        }
-      }
-    }
-    const name = `${f.importSchema(service).name}Codecs`;
-    f.print(f.jsDoc(`The codecs of the requests and responses of ${service.typeName}.`));
-    const codecType = f.import("MessageCodec", Runtime, true);
+    const { GenService, serviceDesc } = f.runtime.codegen;
+    const name = f.importSchema(service).name;
+    const shape = [GenService, "<", ...this.serviceShape(service), ">"];
+    f.print(f.jsDoc(service));
     if (this.target === "dts") {
-      f.print(f.export("declare const", name), ": readonly ", codecType, "[];");
+      f.print(f.export("declare const", name), ": ", ...shape, ";");
       f.print();
       return;
     }
     const codecs = [];
-    for (const type of types) {
-      if (codecs.length > 0) {
-        codecs.push(", ");
+    for (const method of service.methods) {
+      for (const type of [method.input, method.output]) {
+        if (this.generated.has(type.file) && !codecs.includes(type)) {
+          codecs.push(type);
+        }
       }
-      codecs.push(
-        type.file === this.file
-          ? this.codecName(type)
-          : f.import(this.codecName(type), `./${type.file.name}_trevrpc.js`),
-      );
     }
+    const desc = [serviceDesc, "(", f.importSchema(this.file)];
+    for (const index of pathInFileDesc(service)) {
+      desc.push(", ", String(index));
+    }
+    f.print(f.export("const", name), this.type(": ", ...shape), " = /*@__PURE__*/");
     f.print(
-      f.export("const", name),
-      this.type(": readonly ", codecType, "[]"),
-      " = [",
-      ...codecs,
-      "];",
+      "  ",
+      this.rt.withCodecs,
+      "(/*@__PURE__*/ ",
+      ...desc,
+      "), [",
+      ...codecs.flatMap((type, i) => [
+        i > 0 ? ", " : "",
+        type.file === this.file ? this.codecName(type) : this.foreignCodec(type),
+      ]),
+      "]);",
     );
     f.print();
+  }
+
+  /** The type parameter of a service's GenService, as protoc-gen-es writes it. */
+  serviceShape(service) {
+    const { f } = this;
+    const p = ["{\n"];
+    for (const method of service.methods) {
+      p.push(f.jsDoc(method, "  "), "\n");
+      p.push("  ", method.localName, ": {\n");
+      p.push("    methodKind: ", f.string(method.methodKind), ";\n");
+      p.push("    input: typeof ", f.importSchema(method.input, true), ";\n");
+      p.push("    output: typeof ", f.importSchema(method.output, true), ";\n");
+      p.push("  },\n");
+    }
+    p.push("}");
+    return p;
   }
 }

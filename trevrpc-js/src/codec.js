@@ -22,6 +22,7 @@ import { checkTag, overflowsUint32 } from "./protobuf-wire.js";
 
 /** Sets a map entry with a string key, which may be "__proto__", as an own property. */
 export { setMapEntry } from "./protobuf-wire.js";
+export { withCodecs } from "./codecs.js";
 
 /**
  * Strings up to this many bytes are decoded in JS when they are ASCII, instead of calling

@@ -37,21 +37,18 @@
     "test": "node --test test/*.test.js",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm test"
   },
-  "dependencies": {
-    "@bufbuild/protoc-gen-es": "2.17.0"
-  },
   "devDependencies": {
     "@bufbuild/protobuf": "^2.17.0",
+    "@trevrpc/client": "file:..",
     "@trevrpc/protoc-gen-trevrpc-js": "file:../protoc-gen-trevrpc-js",
-    "@trevrpc/trevrpc-js": "file:..",
     "rolldown": "^1.6.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^2.17.0",
+    "@trevrpc/client": "^1.14.1",
     "@trevrpc/protoc-gen-trevrpc-js": "^1.14.1",
-    "@trevrpc/trevrpc-js": "^1.14.1",
     "typescript": "^7.1.0"
   },
   "peerDependenciesMeta": {

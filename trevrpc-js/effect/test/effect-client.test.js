@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { Code, TrevRpcError } from "@trevrpc/trevrpc-js";
+import { Code, TrevRpcError } from "@trevrpc/client";
 import { Cause, Effect, Exit, Stream } from "effect";
 
 // The in-memory server of trevrpc-js's own tests, which runs the real client end to end.

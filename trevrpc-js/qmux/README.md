@@ -65,4 +65,4 @@ npm run lint
 npm run typecheck
 ```
 
-`nix build .#trevrpc-js-qmux` runs the tests, and the `trevrpc-js-qmux-lint` check runs oxfmt, oxlint and tsc. `@trevrpc/trevrpc-js` depends on this package through the npm workspace in `trevrpc-js/package.json`; flake-release publishes this package to npm first.
+`nix build .#trevrpc-js-qmux` runs the tests, and the `trevrpc-js-qmux-lint` check runs oxfmt, oxlint and tsc. `@trevrpc/client` depends on this package through the npm workspace in `trevrpc-js/package.json`; flake-release publishes this package to npm first.

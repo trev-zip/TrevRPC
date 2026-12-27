@@ -169,6 +169,29 @@ fn link_tools(bin: &Path, tools: &[&str]) {
 #[cfg(unix)]
 const NOTHING_GENERATOR: &str = "#!/bin/sh\ncat > /dev/null\nprintf '\\020\\001'\n";
 
+/// The response of a generator that writes an empty file for each proto of `files`, whose name is
+/// the proto's with `ending` in place of `.proto`, and supports proto3 optional fields.
+#[cfg(unix)]
+fn empty_files_response(files: &[impl AsRef<str>], ending: &str) -> Vec<u8> {
+    use prost_types::compiler::{CodeGeneratorResponse, code_generator_response::File};
+
+    CodeGeneratorResponse {
+        supported_features: Some(1),
+        file: files
+            .iter()
+            .map(|file| File {
+                name: Some(format!(
+                    "{}{ending}",
+                    file.as_ref().strip_suffix(".proto").unwrap()
+                )),
+                ..File::default()
+            })
+            .collect(),
+        ..CodeGeneratorResponse::default()
+    }
+    .encode_to_vec()
+}
+
 /// The binary under the name of a protoc plugin, which makes it that built-in plugin.
 fn as_plugin(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(format!("protoc-gen-{name}"));
@@ -897,7 +920,7 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
         ),
         (
             "js",
-            &["--js-opt", "codecs"],
+            &[],
             "run again with --install to install it, or install it with `npm install \
              --save-dev @trevrpc/protoc-gen-trevrpc-js`",
         ),
@@ -1007,14 +1030,34 @@ impl Installs {
         // The generator that the package managers install copies of.
         let generator = temp.path().join("generator");
         write_executable(&generator, NOTHING_GENERATOR);
-        let log = temp.path().join("installs");
-        let (generator, log) = (generator.display(), log.display());
-        // Writes the generator NAME, at VERSION, to PATH: it answers `--version` as TrevRPC's
-        // generators do, and anything else as the generator does.
-        let install = format!(
-            "install() {{ printf '#!/bin/sh\\n[ \"$1\" = --version ] && echo \"%s %s\" && exit 0\\n\
-             exec \"{generator}\"\\n' \"$1\" \"$2\" > \"$3\"; chmod +x \"$3\"; }}\n"
+        // npm's, which writes a file for every proto, as protoc-gen-trevrpc-js has to.
+        let mut files: Vec<String> = proto_names_under(&interop_protos())
+            .into_iter()
+            .map(|name| name.into_string().unwrap())
+            .collect();
+        files.push("trevrpc/options.proto".to_owned());
+        let response = temp.path().join("response");
+        fs::write(&response, empty_files_response(&files, "_pb.ts")).unwrap();
+        let js_generator = temp.path().join("js-generator");
+        write_executable(
+            &js_generator,
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\ncat \"{}\"\n",
+                response.display()
+            ),
         );
+        let log = temp.path().join("installs");
+        let log = log.display();
+        // Writes the generator NAME, at VERSION, to PATH: it answers `--version` as TrevRPC's
+        // generators do, and anything else as `generator` does.
+        let install = |generator: &Path| {
+            format!(
+                "install() {{ printf '#!/bin/sh\\n[ \"$1\" = --version ] && echo \"%s %s\" && \
+                 exit 0\\nexec \"{}\"\\n' \"$1\" \"$2\" > \"$3\"; chmod +x \"$3\"; }}\n",
+                generator.display()
+            )
+        };
+        let (install, js_install) = (install(&generator), install(&js_generator));
         // Each records how it was run, then installs: `go get -tool PACKAGE@VERSION` pins it, and
         // `go tool PACKAGE` runs it; npm takes `PACKAGE[@VERSION]`, uv `PACKAGE[==VERSION]`.
         let tools = [
@@ -1031,7 +1074,7 @@ impl Installs {
             (
                 "npm",
                 format!(
-                    "#!/bin/sh\n{install}echo \"$PWD npm $*\" >> \"{log}\"\nmkdir -p node_modules/.bin\n\
+                    "#!/bin/sh\n{js_install}echo \"$PWD npm $*\" >> \"{log}\"\nmkdir -p node_modules/.bin\n\
                      spec=${{3##*/}}; name=${{spec%@*}}; version=\n\
                      case $spec in *@*) version=${{spec##*@}} ;; esac\n\
                      install \"$name\" \"$version\" \"node_modules/.bin/$name\"\n"
@@ -1059,14 +1102,12 @@ impl Installs {
         }
     }
 
-    /// `trevrpc generate` of Go, JavaScript with its codecs and Python, with `args`.
+    /// `trevrpc generate` of Go, JavaScript and Python, with `args`.
     fn generate(&self, args: &[&str]) -> Output {
         trevrpc()
             .current_dir(&self.repo)
             .env("PATH", &self.bin)
-            .args([
-                "generate", "--go", "gen/go", "--js", "gen/js", "--js-opt", "codecs",
-            ])
+            .args(["generate", "--go", "gen/go", "--js", "gen/js"])
             .args(["--python", "gen/py"])
             .args(args)
             .arg("proto")
@@ -1093,7 +1134,6 @@ fn install_installs_the_missing_generators_into_the_project() {
         format!(
             "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
              {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1\n\
-             {repo} npm install --save-dev @bufbuild/protoc-gen-es\n\
              {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js\n\
              {repo} uv add --dev protoc-gen-py\n\
              {repo} uv add --dev protoc-gen-trevrpc-py\n"
@@ -1101,8 +1141,8 @@ fn install_installs_the_missing_generators_into_the_project() {
     );
     assert!(
         stderr.contains(&format!(
-            "trevrpc: installing protoc-gen-es with `npm install --save-dev \
-             @bufbuild/protoc-gen-es` in {repo}\n"
+            "trevrpc: installing protoc-gen-trevrpc-js with `npm install --save-dev \
+             @trevrpc/protoc-gen-trevrpc-js` in {repo}\n"
         )),
         "{stderr}"
     );
@@ -1113,7 +1153,7 @@ fn install_installs_the_missing_generators_into_the_project() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(installs.log().lines().count(), 6);
+    assert_eq!(installs.log().lines().count(), 5);
 }
 
 /// On a terminal, trevrpc asks before it installs each generator, and installs those the user
@@ -1137,9 +1177,7 @@ fn on_a_terminal_each_install_is_asked_first() {
     let mut child = trevrpc()
         .current_dir(&installs.repo)
         .env("PATH", &installs.bin)
-        .args([
-            "generate", "--go", "gen/go", "--js", "gen/js", "--js-opt", "codecs",
-        ])
+        .args(["generate", "--go", "gen/go", "--js", "gen/js"])
         .args(["--python", "gen/py", "proto"])
         .stdin(terminal.try_clone().unwrap())
         .stderr(terminal)
@@ -1147,9 +1185,9 @@ fn on_a_terminal_each_install_is_asked_first() {
         .spawn()
         .unwrap();
     let mut master = fs::File::from(master);
-    // The answers for protoc-gen-go, -trevrpc-go, -es, -trevrpc-js, -py and -trevrpc-py, then the
-    // end of the input (^D), so that a question too many is a no rather than a hang.
-    master.write_all(b"\ny\nn\nY\nyes\nno\n\x04").unwrap();
+    // The answers for protoc-gen-go, -trevrpc-go, -trevrpc-js, -py and -trevrpc-py, then the end
+    // of the input (^D), so that a question too many is a no rather than a hang.
+    master.write_all(b"\ny\nn\nyes\nno\n\x04").unwrap();
     // Everything the terminal shows, until trevrpc exits and it closes, when reading fails.
     let mut shown = Vec::new();
     let mut buffer = [0; 4096];
@@ -1162,8 +1200,8 @@ fn on_a_terminal_each_install_is_asked_first() {
     let repo = installs.repo.display();
     assert!(
         shown.contains(&format!(
-            "trevrpc: protoc-gen-es was not found. Install it with `npm install --save-dev \
-             @bufbuild/protoc-gen-es` in {repo}? [Y/n] "
+            "trevrpc: protoc-gen-trevrpc-js was not found. Install it with `npm install \
+             --save-dev @trevrpc/protoc-gen-trevrpc-js` in {repo}? [Y/n] "
         )),
         "{shown}"
     );
@@ -1172,13 +1210,12 @@ fn on_a_terminal_each_install_is_asked_first() {
         format!(
             "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
              {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.14.1\n\
-             {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js\n\
              {repo} uv add --dev protoc-gen-py\n"
         )
     );
     // Those it didn't install fail as they would have.
     assert!(
-        shown.contains("trevrpc: protoc-gen-es was not found; run again with --install"),
+        shown.contains("trevrpc: protoc-gen-trevrpc-js was not found; run again with --install"),
         "{shown}"
     );
     assert!(
@@ -1197,8 +1234,8 @@ fn without_install_or_a_terminal_nothing_is_installed() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(
-            "trevrpc: protoc-gen-es was not found; run again with --install to install it, or \
-             install it with `npm install --save-dev @bufbuild/protoc-gen-es`"
+            "trevrpc: protoc-gen-trevrpc-js was not found; run again with --install to install \
+             it, or install it with `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`"
         ),
         "{stderr}"
     );
@@ -1218,8 +1255,8 @@ fn a_failed_install_stops_the_run() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.ends_with(&format!(
-            "npm is broken\ntrevrpc: installing protoc-gen-es: `npm install --save-dev \
-             @bufbuild/protoc-gen-es` in {} failed (exit status: 3)\n",
+            "npm is broken\ntrevrpc: installing protoc-gen-trevrpc-js: `npm install --save-dev \
+             @trevrpc/protoc-gen-trevrpc-js` in {} failed (exit status: 3)\n",
             installs.repo.display()
         )),
         "{stderr}"
@@ -1268,7 +1305,6 @@ fn a_pinned_version_installs_trevrpcs_generators_at_it() {
         format!(
             "{repo} go get -tool google.golang.org/protobuf/cmd/protoc-gen-go@latest\n\
              {repo} go get -tool trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@v1.15.0\n\
-             {repo} npm install --save-dev @bufbuild/protoc-gen-es\n\
              {repo} npm install --save-dev @trevrpc/protoc-gen-trevrpc-js@1.15.0\n\
              {repo} uv add --dev protoc-gen-py\n\
              {repo} uv add --dev protoc-gen-trevrpc-py==1.15.0\n"
@@ -1295,7 +1331,7 @@ fn a_pinned_version_installs_trevrpcs_generators_at_it() {
         "{stderr}"
     );
     let log = installs.log();
-    let reinstalled: Vec<&str> = log.lines().skip(6).collect();
+    let reinstalled: Vec<&str> = log.lines().skip(5).collect();
     assert_eq!(
         reinstalled,
         [
@@ -1311,7 +1347,7 @@ fn a_pinned_version_installs_trevrpcs_generators_at_it() {
     let output = installs.generate(&["--trevrpc-version", "1.17.0"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(installs.log().lines().count(), 9);
+    assert_eq!(installs.log().lines().count(), 8);
     assert!(
         stderr.contains(&format!(
             "trevrpc: warning: protoc-gen-trevrpc-py ({repo}/.venv/bin/protoc-gen-trevrpc-py) is \
@@ -1346,6 +1382,7 @@ fn other_generators_are_not_asked_their_version() {
             .current_dir(&repo)
             .env("PATH", &bin)
             .args(["generate", "--install", "--js", "gen"])
+            .args(["--js-opt", "codecs=false"])
             .args(args)
             .arg("proto")
             .output()
@@ -1366,9 +1403,7 @@ fn validate(installs: &Installs, args: &[&str]) -> Output {
     trevrpc()
         .current_dir(&installs.repo)
         .env("PATH", &installs.bin)
-        .args([
-            "validate", "--go", "gen/go", "--js", "gen/js", "--js-opt", "codecs",
-        ])
+        .args(["validate", "--go", "gen/go", "--js", "gen/js"])
         .args(["--python", "gen/py"])
         .args(args)
         .output()
@@ -1402,7 +1437,7 @@ fn validate_checks_generators_and_runtimes_against_one_version() {
              go      protoc-gen-trevrpc-go            1.14.1    ok  go tool in {repo}\n  \
              go      trev.zip/llc/trevrpc/trevrpc-go  1.14.1    ok  {repo}/go.mod\n  \
              js      protoc-gen-trevrpc-js            1.14.1    ok  {repo}/node_modules/.bin/protoc-gen-trevrpc-js\n  \
-             js      @trevrpc/trevrpc-js              -         not found\n  \
+             js      @trevrpc/client                  -         not found\n  \
              python  protoc-gen-trevrpc-py            1.14.1    ok  {repo}/.venv/bin/protoc-gen-trevrpc-py\n  \
              python  trevrpc                          -         not found\n"
         )
@@ -1411,7 +1446,7 @@ fn validate_checks_generators_and_runtimes_against_one_version() {
     // A runtime locked at another version fails it.
     fs::write(
         installs.repo.join("package-lock.json"),
-        r#"{"packages":{"node_modules/@trevrpc/trevrpc-js":{"version":"1.13.0"}}}"#,
+        r#"{"packages":{"node_modules/@trevrpc/client":{"version":"1.13.0"}}}"#,
     )
     .unwrap();
     let output = validate(&installs, &["--trevrpc-version", "1.14.1"]);
@@ -1423,7 +1458,7 @@ fn validate_checks_generators_and_runtimes_against_one_version() {
     );
     assert!(
         stdout.contains(&format!(
-            "@trevrpc/trevrpc-js              1.13.0    expected 1.14.1  {repo}/package-lock.json\n"
+            "@trevrpc/client                  1.13.0    expected 1.14.1  {repo}/package-lock.json\n"
         )),
         "{stdout}"
     );
@@ -2389,9 +2424,10 @@ fn an_install_that_trevrpc_cant_find_afterwards_is_an_error() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.ends_with(&format!(
-            "trevrpc: protoc-gen-es was installed with `npm install --save-dev \
-             @bufbuild/protoc-gen-es` in {}, but it is in neither the project nor PATH: add the \
-             directory it went into to PATH, or name it with --plugin-path es=PATH\n",
+            "trevrpc: protoc-gen-trevrpc-js was installed with `npm install --save-dev \
+             @trevrpc/protoc-gen-trevrpc-js` in {}, but it is in neither the project nor PATH: \
+             add the directory it went into to PATH, or name it with --plugin-path \
+             trevrpc-js=PATH\n",
             installs.repo.display()
         )),
         "{stderr}"
@@ -2881,6 +2917,15 @@ fn rust_messages_match_their_generators_run_in_a_build_script() {
     assert!(messages.contains("pub struct EchoRequestView"));
 }
 
+/// The proto of [`app_schema`] and every file it imports but the well-known types, sorted.
+#[cfg(unix)]
+const APP_IMPORTS: [&str; 4] = [
+    "app.proto",
+    "lib/shared.proto",
+    "lib/unused.proto",
+    "trevrpc/options.proto",
+];
+
 /// A schema whose `app.proto` uses a message of `lib/shared.proto`, imports `lib/unused.proto`
 /// without using it, and imports `trevrpc/options.proto` only for an option.
 fn app_schema(dir: &Path) -> (PathBuf, PathBuf) {
@@ -2986,18 +3031,28 @@ fn extern_path_maps_a_message_alone_for_prost_only() {
 
 /// Writes stub `protoc-gen-<plugin>` executables into `dir/bin`, each of which writes the request it
 /// gets to `requests/protoc-gen-<plugin>` (from `$TREVRPC_TEST_REQUESTS`), and returns `PATH` with
-/// them first.
+/// them first. They generate nothing, but for `protoc-gen-trevrpc-js`, which has to write a file for
+/// every proto, those of [`app_schema`].
 #[cfg(unix)]
 fn stub_plugins(dir: &Path, requests: &Path, plugins: &[&str]) -> std::ffi::OsString {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(requests).unwrap();
     for plugin in plugins {
-        // A response that generates nothing and supports proto3 optional fields, which
-        // trevrpc/options.proto has: supported_features (2) = 1.
+        let files: &[&str] = if *plugin == "trevrpc-js" {
+            &APP_IMPORTS
+        } else {
+            &[]
+        };
+        let path = bin.join(format!("protoc-gen-{plugin}"));
+        fs::write(
+            path.with_extension("response"),
+            empty_files_response(files, "_pb.ts"),
+        )
+        .unwrap();
         write_executable(
-            &bin.join(format!("protoc-gen-{plugin}")),
-            "#!/bin/sh\ncat > \"$TREVRPC_TEST_REQUESTS/${0##*/}\"\nprintf '\\020\\001'\n",
+            &path,
+            "#!/bin/sh\ncat > \"$TREVRPC_TEST_REQUESTS/${0##*/}\"\ncat \"$0.response\"\n",
         );
     }
     std::env::join_paths(
@@ -3022,7 +3077,6 @@ fn each_language_generates_the_files_its_runtime_needs() {
         &[
             "go",
             "trevrpc-go",
-            "es",
             "trevrpc-js",
             "py",
             "trevrpc-py",
@@ -3040,7 +3094,7 @@ fn each_language_generates_the_files_its_runtime_needs() {
         .env("PATH", path)
         .env("TREVRPC_TEST_REQUESTS", &requests)
         .arg("generate")
-        .args(["--js-opt", "target=ts,codecs"]);
+        .args(["--js-opt", "target=ts"]);
     for language in ["go", "js", "python", "swift", "erlang", "gleam", "elixir"] {
         command.arg(format!("--{language}")).arg(out.join(language));
     }
@@ -3061,12 +3115,7 @@ fn each_language_generates_the_files_its_runtime_needs() {
     };
     let own = ["app.proto"];
     let used = ["app.proto", "lib/shared.proto"];
-    let imports = [
-        "app.proto",
-        "lib/shared.proto",
-        "lib/unused.proto",
-        "trevrpc/options.proto",
-    ];
+    let imports = APP_IMPORTS;
     for plugin in [
         "go",
         "trevrpc-go",
@@ -3080,10 +3129,11 @@ fn each_language_generates_the_files_its_runtime_needs() {
     for plugin in ["py", "swift"] {
         assert_eq!(files(plugin), used, "{plugin}");
     }
-    for plugin in ["es", "trevrpc-js"] {
-        assert_eq!(files(plugin), imports, "{plugin}");
-        assert_eq!(request(plugin).parameter.as_deref(), Some("target=ts"));
-    }
+    assert_eq!(files("trevrpc-js"), imports);
+    assert_eq!(
+        request("trevrpc-js").parameter.as_deref(),
+        Some("target=ts")
+    );
     let gleam = files("trevrpc-gleam");
     for name in imports.iter().chain(&[
         "google/protobuf/timestamp.proto",
@@ -3111,6 +3161,92 @@ fn each_language_generates_the_files_its_runtime_needs() {
         .collect();
     assert_eq!(sent.last().map(String::as_str), Some("app.proto"));
     assert!(sent.iter().any(|name| name == "trevrpc/options.proto"));
+}
+
+/// JavaScript runs protoc-gen-trevrpc-js alone, or without the codecs, protoc-gen-es alone, each
+/// with every file it imports and every option.
+#[cfg(unix)]
+#[test]
+fn javascript_runs_one_generator() {
+    use prost_types::compiler::CodeGeneratorRequest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vendor) = app_schema(temp.path());
+    for (codecs, runs, not) in [
+        ("codecs=true", "trevrpc-js", "es"),
+        ("codecs=false", "es", "trevrpc-js"),
+    ] {
+        let requests = temp.path().join(codecs);
+        let path = stub_plugins(temp.path(), &requests, &["es", "trevrpc-js"]);
+        run(trevrpc()
+            .current_dir(temp.path())
+            .env("PATH", path)
+            .env("TREVRPC_TEST_REQUESTS", &requests)
+            .args(["generate", "--js", "gen", "--js-opt"])
+            .arg(format!("{codecs},target=ts,json_types=true"))
+            .arg("-I")
+            .arg(&vendor)
+            .arg(&app));
+        assert!(!requests.join(format!("protoc-gen-{not}")).exists());
+        let request = fs::read(requests.join(format!("protoc-gen-{runs}"))).unwrap();
+        let request = CodeGeneratorRequest::decode(request.as_slice()).unwrap();
+        assert_eq!(
+            request.parameter.as_deref(),
+            Some("target=ts,json_types=true")
+        );
+        let mut files = request.file_to_generate;
+        files.sort();
+        assert_eq!(files, APP_IMPORTS);
+    }
+}
+
+/// `protoc-gen-trevrpc-js` up to 1.14.1 writes only the codecs, and nothing for a proto without
+/// messages and services. Without the messages, that is an error, and nothing is written.
+#[cfg(unix)]
+#[test]
+fn a_javascript_generator_that_writes_no_messages_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vendor) = app_schema(temp.path());
+    let plugin = temp.path().join("protoc-gen-trevrpc-js");
+    let response = temp.path().join("response");
+    write_executable(
+        &plugin,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo protoc-gen-trevrpc-js 1.14.1 && exit\n\
+             cat > /dev/null\ncat \"{}\"\n",
+            response.display()
+        ),
+    );
+    for (files, ending, missing) in [
+        // The first of the files, each of which comes after those it imports.
+        (&APP_IMPORTS[..], "_trevrpc.ts", "lib/shared"),
+        (&[], "_trevrpc.ts", "lib/shared"),
+        // All but one.
+        (&APP_IMPORTS[..3], "_pb.d.ts", "trevrpc/options"),
+    ] {
+        fs::write(&response, empty_files_response(files, ending)).unwrap();
+        let output = trevrpc()
+            .current_dir(temp.path())
+            .args(["generate", "--js", "gen", "--plugin-path"])
+            .arg(format!("trevrpc-js={}", plugin.display()))
+            .arg("-I")
+            .arg(&vendor)
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for part in [
+            "protoc-gen-trevrpc-js wrote no ",
+            &format!("{missing}_pb file for {missing}.proto"),
+            "Update @trevrpc/protoc-gen-trevrpc-js",
+            "codecs = false",
+            "nothing was written",
+        ] {
+            assert!(stderr.contains(part), "{part} in {stderr}");
+        }
+        assert!(!temp.path().join("gen").exists());
+    }
 }
 
 /// protoc's Java generator, which Kotlin's messages come from, gets every import but the

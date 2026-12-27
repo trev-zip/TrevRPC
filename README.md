@@ -16,7 +16,7 @@
 
 [![hex.pm](https://shields.trev.zip/hexpm/v/trevrpc?logo=erlang&logoColor=%23bac2de&labelColor=%23313244&color=%23A90533)](https://hex.pm/packages/trevrpc)
 [![pkg.go.dev](https://shields.trev.zip/badge/dynamic/json?url=https%3A%2F%2Fpkg.go.dev%2Fv1beta%2Fpackage%2Ftrev.zip%2Fllc%2Ftrevrpc%2Ftrevrpc-go&query=%24.version&logo=go&logoColor=%23bac2de&label=pkg.go.dev&labelColor=%23313244&color=%2300ADD8)](https://pkg.go.dev/trev.zip/llc/trevrpc/trevrpc-go)
-[![npm](https://shields.trev.zip/npm/v/%40trevrpc%2Ftrevrpc-js?logo=npm&logoColor=%23bac2de&labelColor=%23313244&color=%23F7DF1E)](https://www.npmjs.com/package/@trevrpc/trevrpc-js)
+[![npm](https://shields.trev.zip/npm/v/%40trevrpc%2Fclient?logo=npm&logoColor=%23bac2de&labelColor=%23313244&color=%23F7DF1E)](https://www.npmjs.com/package/@trevrpc/client)
 [![maven-central](https://shields.trev.zip/maven-central/v/zip.trev.trevrpc/core?strategy=highestVersion&logo=apachemaven&logoColor=%23bac2de&labelColor=%23313244&color=%237F52FF)](https://central.sonatype.com/search?namespace=zip.trev.trevrpc)
 [![pypi](https://shields.trev.zip/pypi/v/trevrpc?logo=pypi&logoColor=%23bac2de&labelColor=%23313244&color=%233776AB)](https://pypi.org/project/trevrpc/)
 [![crates.io](https://shields.trev.zip/crates/v/trevrpc?labelColor=%23313244&color=%23D34516)](https://crates.io/crates/trevrpc)
@@ -308,7 +308,7 @@ let reply = client
 <summary>JavaScript (browser)</summary>
 
 ```ts
-import { connect, createClient } from "@trevrpc/trevrpc-js";
+import { connect, createClient } from "@trevrpc/client";
 import { Greeter } from "./gen/greeter_pb.js";
 
 // WebTransport, falling back to QMux over WebSocket.
@@ -394,19 +394,18 @@ covers code generation, and the runtime guides cover streaming calls and the res
 
 ## using
 
-Each runtime has a library and a `protoc` plugin that generates code from your services. JavaScript uses the
-service descriptors that protobuf-es generates instead, and an optional plugin that generates faster message
-codecs.
+Each runtime has a library and a `protoc` plugin that generates code from your services. JavaScript's generates
+the messages and service descriptors of protobuf-es, with faster message codecs.
 
-| runtime                                          | library                                                         | code generation                                                                      |
-| ------------------------------------------------ | --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| [Go](trevrpc-go#packages)                        | `go get trev.zip/llc/trevrpc/trevrpc-go`                        | `protoc-gen-trevrpc-go`                                                              |
-| [Rust](trevrpc-rust#packages)                    | `cargo add trevrpc`                                             | `trevrpc-build` in a build script, or `protoc-gen-trevrpc-rust`                      |
-| [JavaScript](trevrpc-js#packages)                | `npm install @trevrpc/trevrpc-js @bufbuild/protobuf`            | protobuf-es's `protoc-gen-es`, and optionally `@trevrpc/protoc-gen-trevrpc-js`       |
-| [Kotlin](trevrpc-kotlin#packages)                | `zip.trev.trevrpc:core` and `zip.trev.trevrpc:transport-cronet` | `protoc-gen-trevrpc-kotlin`                                                          |
-| [Erlang, Gleam, Elixir](trevrpc-erlang#packages) | `trevrpc` on Hex                                                | `protoc-gen-trevrpc-erlang`, `protoc-gen-trevrpc-gleam`, `protoc-gen-trevrpc-elixir` |
-| [Python](trevrpc-py#installing)                  | `pip install trevrpc`                                           | protobuf-py's `protoc-gen-py`, and `protoc-gen-trevrpc-py`                           |
-| [Swift](trevrpc-swift#installing)                | `trevrpc-swift` from `github.com/trev-zip/trevrpc-swift`        | the `TrevRPCGenerator` build plugin, or `protoc-gen-trevrpc-swift`                   |
+| runtime                                          | library                                                         | code generation                                                                                             |
+| ------------------------------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [Go](trevrpc-go#packages)                        | `go get trev.zip/llc/trevrpc/trevrpc-go`                        | `protoc-gen-trevrpc-go`                                                                                     |
+| [Rust](trevrpc-rust#packages)                    | `cargo add trevrpc`                                             | `trevrpc-build` in a build script, or `protoc-gen-trevrpc-rust`                                             |
+| [JavaScript](trevrpc-js#packages)                | `npm install @trevrpc/client @bufbuild/protobuf`                | `@trevrpc/protoc-gen-trevrpc-js` (protobuf-es's code with message codecs), or protobuf-es's `protoc-gen-es` |
+| [Kotlin](trevrpc-kotlin#packages)                | `zip.trev.trevrpc:core` and `zip.trev.trevrpc:transport-cronet` | `protoc-gen-trevrpc-kotlin`                                                                                 |
+| [Erlang, Gleam, Elixir](trevrpc-erlang#packages) | `trevrpc` on Hex                                                | `protoc-gen-trevrpc-erlang`, `protoc-gen-trevrpc-gleam`, `protoc-gen-trevrpc-elixir`                        |
+| [Python](trevrpc-py#installing)                  | `pip install trevrpc`                                           | protobuf-py's `protoc-gen-py`, and `protoc-gen-trevrpc-py`                                                  |
+| [Swift](trevrpc-swift#installing)                | `trevrpc-swift` from `github.com/trev-zip/trevrpc-swift`        | the `TrevRPCGenerator` build plugin, or `protoc-gen-trevrpc-swift`                                          |
 
 Each runtime's README lists every package it publishes, with how to install it, including the add-ons for
 OpenTelemetry, request validation, and Effect.

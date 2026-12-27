@@ -1,10 +1,5 @@
 // The Vite plugin, which also works in Rolldown and Rollup: loads an imported .proto file as the
-// JavaScript that protoc-gen-es and protoc-gen-trevrpc-js generate for it.
-//
-// An import of `greeter.proto` is a module that exports everything of two others: the code of
-// protoc-gen-es (`greeter.proto?trevrpc-pb`) and of protoc-gen-trevrpc-js
-// (`greeter.proto?trevrpc-codecs`). They stay apart because each generator picks names that are
-// unique only within its own file: a message named Reader would clash with the codecs' import.
+// JavaScript that protoc-gen-trevrpc-js generates for it, protoc-gen-es's code with the codecs.
 import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -19,7 +14,7 @@ import {
 } from "./compiler.js";
 import { MissingFiles } from "./missing-files.js";
 
-const Id = /^([^?]+\.proto)(?:\?trevrpc-(pb|codecs))?$/;
+const Id = /^([^?]+\.proto)$/;
 /** Before the import path of a file that is only in the compiler, such as trevrpc/options.proto. */
 const Carried = "trevrpc-proto:";
 
@@ -92,19 +87,36 @@ export function protoImport({ roots, compiler: command } = {}) {
       }
     },
 
-    hotUpdate({ file, modules }) {
+    hotUpdate({ file, modules, timestamp }) {
+      const { hot, moduleGraph } = this.environment;
+      // The code of a proto depends on the protos it imports, such as on whether a type is a
+      // message or an enum, but the dev server keeps the code of a module that imports a changed
+      // one, and only has it import the new one. Have it load the protos that import it again.
+      const importers = new Set();
+      const addImporters = (module) => {
+        for (const importer of module.importers) {
+          if (isOwn(importer.id ?? "") && !importers.has(importer)) {
+            importers.add(importer);
+            addImporters(importer);
+          }
+        }
+      };
+      modules.forEach(addImporters);
+      importers.forEach((module) =>
+        moduleGraph.invalidateModule(module, new Set(), timestamp, true),
+      );
       // The dev server doesn't know what a proto that failed to load imports, and doesn't update a
       // module that never loaded, nor those that import it. Have it load the proto again, and the
       // browser the page, which shows the error until then.
-      const { hot, moduleGraph } = this.environment;
       const failed = Array.from(broken).flatMap(([path, files]) =>
         files.has(file) ? [...(moduleGraph.getModulesByFile(path) ?? [])] : [],
       );
-      if (failed.length === 0) {
+      if (failed.length > 0) {
+        hot.send({ type: "full-reload" });
+      } else if (importers.size === 0) {
         return undefined;
       }
-      hot.send({ type: "full-reload" });
-      return [...new Set([...modules, ...failed])];
+      return [...new Set([...modules, ...importers, ...failed])];
     },
 
     resolveId: {
@@ -112,10 +124,12 @@ export function protoImport({ roots, compiler: command } = {}) {
         if (source.startsWith(Carried)) {
           return `\0${source}`;
         }
-        if (Id.exec(source)?.[2] !== undefined && isAbsolute(source)) {
+        // What moduleCode() imports. An application's own import may be absolute too, from the root
+        // of its project, which the bundler resolves.
+        if (importer !== undefined && isOwn(importer) && isOwn(source)) {
           return source;
         }
-        // The generated code imports @bufbuild/protobuf and @trevrpc/trevrpc-js from wherever the
+        // The generated code imports @bufbuild/protobuf and @trevrpc/client from wherever the
         // protos are, which may be outside the project. Use the project's copies, the same as its
         // own code does.
         if (importer !== undefined && isOwn(importer) && !/^[./\0]/.test(source)) {
@@ -126,9 +140,9 @@ export function protoImport({ roots, compiler: command } = {}) {
     },
 
     load: {
-      filter: { id: /\.proto(?:\?trevrpc-(?:pb|codecs))?$/ },
+      filter: { id: /\.proto$/ },
       async handler(id) {
-        const [, file, part] = Id.exec(id) ?? [];
+        const [, file] = Id.exec(id) ?? [];
         if (file === undefined || !isOwn(id)) {
           return undefined;
         }
@@ -175,7 +189,7 @@ export function protoImport({ roots, compiler: command } = {}) {
         // message or an enum.
         entry.dependencies.forEach((dependency) => this.addWatchFile(dependency));
         return {
-          code: await moduleCode(protos, entry, file, part),
+          code: await moduleCode(protos, entry),
           map: { mappings: "" },
           moduleSideEffects: false,
         };
@@ -190,20 +204,13 @@ function isOwn(id) {
   return file !== undefined && (isAbsolute(file) || file.startsWith(`\0${Carried}`));
 }
 
-async function moduleCode(protos, entry, file, part) {
-  if (part === undefined) {
-    const parts = entry.codecs === "" ? ["pb"] : ["pb", "codecs"];
-    return parts
-      .map((name) => `export * from ${JSON.stringify(`${file}?trevrpc-${name}`)};\n`)
-      .join("");
-  }
-  const code = part === "pb" ? entry.code : entry.codecs;
-  return await replaceImports(code, entry.name, async (specifier, imported, kind) => {
+/** A proto's module: its code, which imports other protos by their paths. */
+async function moduleCode(protos, entry) {
+  return await replaceImports(entry.code, entry.name, async (specifier, imported) => {
     if (imported === undefined) {
       return specifier;
     }
     const path = (await protos.locate(imported)) ?? `${Carried}${imported}`;
-    const target = `${path}?trevrpc-${kind === "pb" ? "pb" : "codecs"}`;
-    return JSON.stringify(target).slice(1, -1);
+    return JSON.stringify(path).slice(1, -1);
   });
 }

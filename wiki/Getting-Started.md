@@ -34,20 +34,19 @@ message HelloReply {
 
 ## 2. Generate Bindings
 
-Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python and Swift have a TrevRPC `protoc` plugin; JavaScript uses the service descriptors protobuf-es generates, and TrevRPC's optional JavaScript plugin adds faster message codecs. With Vite, TypeScript can also [import `.proto` files](JavaScript-Guide.md#import-proto-files) without generating any. Servers need the Go, Rust, Erlang, Gleam or Elixir plugin, or, in [Node.js](JavaScript-Guide.md#server), protobuf-es; clients can use any of them.
+Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python, Swift and JavaScript have a TrevRPC `protoc` plugin. JavaScript's generates the messages and service descriptors of protobuf-es, with faster message codecs; those that protobuf-es's own plugin generates work too. With Vite, TypeScript can also [import `.proto` files](JavaScript-Guide.md#import-proto-files) without generating any. Servers need the Go, Rust, Erlang, Gleam, Elixir or, in [Node.js](JavaScript-Guide.md#server), JavaScript plugin; clients can use any of them.
 
-| Plugin                             | Generates                                                                      | Message types come from                                  |
-| ---------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| `protoc-gen-trevrpc-go`            | Server interface, `Register...Server`, typed client                            | `protoc-gen-go`                                          |
-| `protoc-gen-trevrpc-rust`          | Service trait, `register_*`, typed client                                      | `prost`, or `buffa` with `codec=buffa`                   |
-| `protoc-gen-es` (protobuf-es)      | Messages and service descriptors for `createClient()` and `createServer()`     | `protoc-gen-es`                                          |
-| `protoc-gen-trevrpc-js` (optional) | Message codecs for `createClient()`'s `codecs` option, faster than protobuf-es | `protoc-gen-es`                                          |
-| `protoc-gen-trevrpc-kotlin`        | Typed client with `suspend` and `Flow` (no server code)                        | `protoc --java_out` (protobuf-javalite or protobuf-java) |
-| `protoc-gen-trevrpc-py`            | Method descriptors and a typed asyncio client per service (no server code)     | `protoc-gen-py` (protobuf-py)                            |
-| `protoc-gen-trevrpc-swift`         | Method descriptors and a typed client per service (no server code)             | `protoc-gen-swift` (swift-protobuf)                      |
-| `protoc-gen-trevrpc-erlang`        | Message modules, a behaviour, `routes/1`, client functions                     | The same plugin, through gpb                             |
-| `protoc-gen-trevrpc-gleam`         | Gleam message types, `Handlers`, `routes`, client functions                    | The same plugin, through gpb                             |
-| `protoc-gen-trevrpc-elixir`        | gpb message modules, an Elixir behaviour, `routes/1`, client functions         | The same plugin, through gpb                             |
+| Plugin                      | Generates                                                                                                                             | Message types come from                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `protoc-gen-trevrpc-go`     | Server interface, `Register...Server`, typed client                                                                                   | `protoc-gen-go`                                          |
+| `protoc-gen-trevrpc-rust`   | Service trait, `register_*`, typed client                                                                                             | `prost`, or `buffa` with `codec=buffa`                   |
+| `protoc-gen-trevrpc-js`     | protobuf-es's messages and service descriptors for `createClient()` and `createServer()`, with message codecs that the services carry | nothing (it runs `protoc-gen-es`'s generator)            |
+| `protoc-gen-trevrpc-kotlin` | Typed client with `suspend` and `Flow` (no server code)                                                                               | `protoc --java_out` (protobuf-javalite or protobuf-java) |
+| `protoc-gen-trevrpc-py`     | Method descriptors and a typed asyncio client per service (no server code)                                                            | `protoc-gen-py` (protobuf-py)                            |
+| `protoc-gen-trevrpc-swift`  | Method descriptors and a typed client per service (no server code)                                                                    | `protoc-gen-swift` (swift-protobuf)                      |
+| `protoc-gen-trevrpc-erlang` | Message modules, a behaviour, `routes/1`, client functions                                                                            | The same plugin, through gpb                             |
+| `protoc-gen-trevrpc-gleam`  | Gleam message types, `Handlers`, `routes`, client functions                                                                           | The same plugin, through gpb                             |
+| `protoc-gen-trevrpc-elixir` | gpb message modules, an Elixir behaviour, `routes/1`, client functions                                                                | The same plugin, through gpb                             |
 
 Runtimes are published to each language's registry. Each runtime guide's Packages section lists every package it publishes, including add-ons such as OpenTelemetry and request validation:
 
@@ -55,7 +54,7 @@ Runtimes are published to each language's registry. Each runtime guide's Package
 | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
 | [Go](Go-Guide.md#packages)                                                     | Module `trev.zip/llc/trevrpc/trevrpc-go`                                      |
 | [Rust](Rust-Guide.md#packages)                                                 | Crate `trevrpc`                                                               |
-| [JavaScript](JavaScript-Guide.md#packages)                                     | npm package `@trevrpc/trevrpc-js`                                             |
+| [JavaScript](JavaScript-Guide.md#packages)                                     | npm package `@trevrpc/client`                                                 |
 | [Kotlin](Kotlin-Guide.md#packages)                                             | Maven Central `zip.trev.trevrpc:core` and `zip.trev.trevrpc:transport-cronet` |
 | [Python](Python-Guide.md#packages)                                             | PyPI package `trevrpc`                                                        |
 | [Erlang, Gleam, Elixir](Erlang-Guide.md#packages)                              | Hex package `trevrpc`                                                         |
@@ -65,8 +64,7 @@ Plugins:
 
 ```sh
 go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest
-npm install @trevrpc/trevrpc-js @bufbuild/protobuf && npm install --save-dev @bufbuild/protoc-gen-es
-npm install --save-dev @trevrpc/protoc-gen-trevrpc-js   # optional
+npm install @trevrpc/client @bufbuild/protobuf && npm install --save-dev @trevrpc/protoc-gen-trevrpc-js
 cargo install protoc-gen-trevrpc-rust   # or cargo add --build trevrpc-build, see Rust build scripts
 (cd trevrpc-kotlin && ./gradlew :protoc-gen-trevrpc-kotlin:installDist)   # from a checkout
 pip install trevrpc && pip install protoc-gen-py protoc-gen-trevrpc-py   # or uv add / uv tool install
@@ -104,7 +102,7 @@ Pass options as `--trevrpc-<lang>_opt=key=value` or, with Buf, `opt:`.
 | Erlang | `msg_format`                                   | `maps`                            | gpb messages as `maps` or `records`                                    |
 | Erlang | `module_prefix`, `pb_suffix`, `service_suffix` | empty, `_pb`, empty               | Generated module names                                                 |
 
-The Go plugin also honors the standard `paths=`, `module=`, and `M...=` options. The Kotlin plugin writes each file under its Kotlin package's directory (from `java_package`, or else the protobuf package), as protoc's Java plugin does, so `cursor/v1/service.proto` with `java_package = "com.example.cursor.v1"` becomes `com/example/cursor/v1/service.trevrpc.kt`; `paths=source_relative` writes it to `cursor/v1/service.trevrpc.kt` instead. Two files of one package with the same name in different directories need `paths=source_relative` or a rename. The Python plugin takes the options of protobuf-py's plugin framework, which `protoc-gen-py` takes too: give both plugins the same ones, so that the client imports the messages from the modules they are in. The Go, Rust, Kotlin, Python and Swift plugins emit output only for requested proto files that contain services (but for Swift's `EmptyFiles`), and the Erlang, Gleam and Elixir ones a message module for every requested file and a service module per service; the JavaScript one emits a codec file for every requested file with messages or services. For JavaScript, see protoc-gen-es's [options](https://github.com/bufbuild/protobuf-es/blob/main/MANUAL.md#generate-with-protoc), such as `target=ts`, which `protoc-gen-trevrpc-js` takes too: give both plugins the same `target` and `import_extension`.
+The Go plugin also honors the standard `paths=`, `module=`, and `M...=` options. The Kotlin plugin writes each file under its Kotlin package's directory (from `java_package`, or else the protobuf package), as protoc's Java plugin does, so `cursor/v1/service.proto` with `java_package = "com.example.cursor.v1"` becomes `com/example/cursor/v1/service.trevrpc.kt`; `paths=source_relative` writes it to `cursor/v1/service.trevrpc.kt` instead. Two files of one package with the same name in different directories need `paths=source_relative` or a rename. The Python plugin takes the options of protobuf-py's plugin framework, which `protoc-gen-py` takes too: give both plugins the same ones, so that the client imports the messages from the modules they are in. The Go, Rust, Kotlin, Python and Swift plugins emit output only for requested proto files that contain services (but for Swift's `EmptyFiles`), and the Erlang, Gleam and Elixir ones a message module for every requested file and a service module per service; the JavaScript one writes a `_pb` file for every requested file, in place of protobuf-es's `protoc-gen-es`, which writes the same files: run only one of the two. It takes the [options of `protoc-gen-es`](https://github.com/bufbuild/protobuf-es/blob/main/MANUAL.md#generate-with-protoc), such as `target=ts`.
 
 ### Example invocations
 
@@ -113,11 +111,9 @@ The Go plugin also honors the standard `paths=`, `module=`, and `M...=` options.
 protoc --go_out=. --go_opt=paths=source_relative \
        --trevrpc-go_out=. --trevrpc-go_opt=paths=source_relative greeter.proto
 
-# JavaScript: writes greeter_pb.ts, with the Greeter service descriptor createClient() takes, and
-# greeter_trevrpc.ts, with the GreeterCodecs its codecs option takes
-protoc --plugin=protoc-gen-es=node_modules/.bin/protoc-gen-es \
-       --es_out=src/gen --es_opt=target=ts \
-       --plugin=protoc-gen-trevrpc-js=node_modules/.bin/protoc-gen-trevrpc-js \
+# JavaScript: writes greeter_pb.ts, protoc-gen-es's code with the message codecs, and the Greeter
+# service descriptor createClient() takes, which carries them
+protoc --plugin=protoc-gen-trevrpc-js=node_modules/.bin/protoc-gen-trevrpc-js \
        --trevrpc-js_out=src/gen --trevrpc-js_opt=target=ts greeter.proto
 
 # Kotlin: lite: generates the messages for protobuf-javalite; drop it for protobuf-java
@@ -203,7 +199,7 @@ inputs:
 
 [`trevrpc generate`](https://trev.zip/llc/TrevRPC/src/branch/main/cli#file-options) takes `go_package_prefix`, `java_package_prefix` and `java_multiple_files` as Go and Kotlin options, which it gives only the protos that don't declare them, so the TrevRPC module, which declares its own, needs no exclusion there.
 
-Kotlin and JavaScript also need the code for imported files: set `include_imports: true` on the `java` plugin alongside `protoc-gen-trevrpc-kotlin` (with `opt: lite`, only the files whose messages your schema uses are needed, since protobuf-javalite code does not refer to files imported only for their options), and on the `es` plugin, whose files import `trevrpc/options_pb` when your schema uses TrevRPC's options. Set it on `protoc-gen-trevrpc-js` as well, or messages of imported files are encoded by protobuf-es instead of a codec. Python's `py` plugin needs the files whose messages your schema uses: protobuf-py code imports the modules of the messages it refers to, not those of files imported only for their options. The Rust plugin needs only your own files. The Erlang and Elixir plugins' message modules already include the messages they use from imported files; the Gleam plugin needs every imported file generated too.
+Kotlin and JavaScript also need the code for imported files: set `include_imports: true` on the `java` plugin alongside `protoc-gen-trevrpc-kotlin` (with `opt: lite`, only the files whose messages your schema uses are needed, since protobuf-javalite code does not refer to files imported only for their options), and on `protoc-gen-trevrpc-js` (or the `es` plugin), whose files import `trevrpc/options_pb` when your schema uses TrevRPC's options. Python's `py` plugin needs the files whose messages your schema uses: protobuf-py code imports the modules of the messages it refers to, not those of files imported only for their options. The Rust plugin needs only your own files. The Erlang and Elixir plugins' message modules already include the messages they use from imported files; the Gleam plugin needs every imported file generated too.
 
 ## 3. Serve
 

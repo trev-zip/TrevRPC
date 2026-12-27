@@ -1,6 +1,6 @@
 # @trevrpc/native
 
-The addon that runs [`@trevrpc/trevrpc-js`](https://www.npmjs.com/package/@trevrpc/trevrpc-js) in Node.js: [TrevRPC](https://trev.zip/llc/TrevRPC)'s Rust client and server, [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust), behind [Node-API](https://nodejs.org/api/n-api.html). It is an optional dependency of `@trevrpc/trevrpc-js`, which npm installs with it, and has no API of its own: use `@trevrpc/trevrpc-js`, whose [guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide) covers clients and servers in Node.js.
+The addon that runs [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client) in Node.js: [TrevRPC](https://trev.zip/llc/TrevRPC)'s Rust client and server, [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust), behind [Node-API](https://nodejs.org/api/n-api.html). It is an optional dependency of `@trevrpc/client`, which npm installs with it, and a dependency of [`@trevrpc/server`](https://www.npmjs.com/package/@trevrpc/server), and has no API of its own: use those, whose [guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide) covers clients and servers in Node.js.
 
 The addon itself is in a package for each platform, of which npm installs the one that fits:
 

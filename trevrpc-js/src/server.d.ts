@@ -1,4 +1,5 @@
-// The server for Node.js, the `@trevrpc/trevrpc-js/server` entry point. No browser can import it.
+// The server for Node.js, `@trevrpc/client/internal/server`, which the `@trevrpc/server` package
+// exports. No browser can import it.
 import type {
   DescMessage,
   DescMethod,
@@ -7,7 +8,6 @@ import type {
   MessageShape,
 } from "@bufbuild/protobuf";
 
-import type { MessageCodec } from "./codec.js";
 import type {
   CallFinish,
   CallKind,
@@ -21,6 +21,9 @@ import type {
   SupersedeFilter,
   WebTransportCertificateHash,
 } from "./index.js";
+
+// What handlers throw and read, so that a server needs no other package.
+export { Code, TrevRpcError, codeName } from "./index.js";
 
 /** The transports a server's calls arrive over. */
 export type ServerTransportKind =
@@ -199,8 +202,6 @@ export interface ServiceOptions {
    * `@trevrpc/protovalidate`. A request it throws for fails the call as a client's would.
    */
   validator?: RequestValidator;
-  /** Generated codecs of the service's messages, as in the client's `codecs`. */
-  codecs?: Iterable<MessageCodec>;
 }
 
 /** A certificate chain, in PEM, and its private key, in PEM or DER and not encrypted. */
@@ -315,7 +316,7 @@ export class Server {
   private constructor();
 
   /**
-   * Serves `service`, a service descriptor that protoc-gen-es generates, with `implementation`. The
+   * Serves `service`, a service descriptor of protobuf-es, with `implementation`. The
    * server must not listen yet. Returns the server.
    */
   addService<S extends DescService>(

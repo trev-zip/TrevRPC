@@ -1,4 +1,4 @@
-import { Code, TrevRpcError, createClient } from "@trevrpc/trevrpc-js";
+import { Code, TrevRpcError, createClient } from "@trevrpc/client";
 import { Cause, Effect, Stream } from "effect";
 
 /** Returns a `TrevRpcError` as is, and wraps anything else in one with `Code.Unknown`. */
@@ -11,7 +11,7 @@ export function toTrevRpcError(error) {
 }
 
 /**
- * Creates a client for `service`, a service descriptor that protoc-gen-es generates, whose calls
+ * Creates a client for `service`, a service descriptor of protobuf-es, whose calls
  * are Effect values: unary calls return an `Effect`, server-streaming calls a `Stream`, and
  * client-streaming and bidirectional calls take their requests as a `Stream`. Interrupting the
  * effect or stream cancels the call. `transport` and `options` are those of `createClient`.

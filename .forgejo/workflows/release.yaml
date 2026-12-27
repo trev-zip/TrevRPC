@@ -127,7 +127,7 @@ jobs:
           DELETE_OLD_RELEASE_ARTIFACTS: 2
           # What a package depends on goes first: the addon of each platform, all cross-compiled
           # here, and then @trevrpc/native, @trevrpc/qmux and @trevrpc/zstd, on which
-          # @trevrpc/trevrpc-js depends.
+          # @trevrpc/client depends, and @trevrpc/client, on which @trevrpc/server depends.
           PACKAGES: |
             packages.x86_64-linux.trevrpc-js-native.platforms.linux-x64-gnu
             packages.x86_64-linux.trevrpc-js-native.platforms.linux-x64-musl
@@ -139,6 +139,7 @@ jobs:
             packages.x86_64-linux.trevrpc-js-qmux
             packages.x86_64-linux.trevrpc-js-zstd
             packages.x86_64-linux.trevrpc-js
+            packages.x86_64-linux.trevrpc-js-server
             packages.x86_64-linux.trevrpc-js-effect
             packages.x86_64-linux.trevrpc-js-protovalidate
             packages.x86_64-linux.trevrpc-js.protocGen

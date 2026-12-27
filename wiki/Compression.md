@@ -66,8 +66,8 @@ Generated clients and `register_*` functions pass each method's message types to
 ## JavaScript
 
 ```js
-import { connect } from "@trevrpc/trevrpc-js";
-import { createCompression } from "@trevrpc/trevrpc-js/zstd";
+import { connect } from "@trevrpc/client";
+import { createCompression } from "@trevrpc/client/zstd";
 
 const compression = await createCompression({
   dictionaries: [
@@ -82,7 +82,7 @@ const channel = await connect("https://rpc.example.com/trevrpc", { compression }
 
 `compression` also takes the promise `createCompression()` returns, so `createChannel()` can create a channel at module scope without a top-level await. The WebAssembly compiles while the first session is established, and the channel becomes ready, compressing every call, once both are done. If the promise rejects, the channel goes on uncompressed and reports the error as `compressionError` in its next state change to `"ready"`, or to `"closed"` if it closes first.
 
-The codec is the reference libzstd compiled to WebAssembly, [`@trevrpc/zstd`](JavaScript-Guide.md#packages) (about 130 KB gzipped), which only the `@trevrpc/trevrpc-js/zstd` entry point loads, so applications without compression never load it. It keeps only the strategies of levels 1 to 4; higher levels fall back to them. Generated clients carry each method's message types, which pick the dictionaries. `createCompression` rejects an invalid dictionary, a dictionary ID used twice, and a message type in two dictionaries with a `TypeError`, and a level outside libzstd's range, -131072 to 22, with a `RangeError`. In the browser it needs a secure context, which WebTransport needs anyway.
+The codec is the reference libzstd compiled to WebAssembly, [`@trevrpc/zstd`](JavaScript-Guide.md#packages) (about 130 KB gzipped), which only the `@trevrpc/client/zstd` entry point loads, so applications without compression never load it. It keeps only the strategies of levels 1 to 4; higher levels fall back to them. Generated clients carry each method's message types, which pick the dictionaries. `createCompression` rejects an invalid dictionary, a dictionary ID used twice, and a message type in two dictionaries with a `TypeError`, and a level outside libzstd's range, -131072 to 22, with a `RangeError`. In the browser it needs a secure context, which WebTransport needs anyway.
 
 In Node.js, clients and servers take the same settings, for their dictionaries and level, and compress with the libzstd of [`@trevrpc/native`](JavaScript-Guide.md#nodejs) instead. Without settings they compress too, where a method allows it, but without dictionaries.
 
