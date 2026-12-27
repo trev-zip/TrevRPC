@@ -60,6 +60,9 @@ let
     # `cargo bench`. A separate run, because --all-targets would leave out the doctests.
     cargo test --workspace --all-features --offline --bench '*'
     ${eachOtherProvider "test" ""}
+    # On its own, so that DevelopmentCertificate, which its tests use, runs on rcgen's ring backend,
+    # as it does by default: rustls-acme, which trevrpc's own tests need, turns on the aws-lc-rs one.
+    cargo test -p trevrpc-ffi --offline
   '';
 in
 trev.libs.mkRustPackage (final: {

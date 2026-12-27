@@ -1,7 +1,7 @@
 # ring 0.17's name on rind-ring, which offers ring's API backed by rind. The workspace patches ring
 # with it, so that the crates that call ring themselves (quinn-proto for its reset and retry token
-# keys, rustls, rustls-webpki, rcgen and rustls-acme in the tests) run on rind as the TLS provider
-# does. Only this workspace's builds take the patch; see src/crypto.rs for applications.
+# keys, rustls, rustls-webpki and rcgen) run on rind as the TLS provider does. Only this workspace's
+# builds take the patch; see src/crypto.rs for applications.
 [package]
 name = "ring"
 # Above every ring 0.17 release, so every ^0.17 requirement takes the patch.
