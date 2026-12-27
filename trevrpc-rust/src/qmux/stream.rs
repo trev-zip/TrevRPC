@@ -214,6 +214,8 @@ fn register(slot: &mut Option<Waker>, cx: &Context<'_>) {
 pub struct SendStream {
     handle: Arc<Handle>,
     id: u64,
+    /// Whether [`SendStream::write_final_chunks`] queued the FIN.
+    finished: bool,
 }
 
 /// The receiving half of a stream. Dropping it before the end of the stream stops it with code 0.
@@ -227,6 +229,7 @@ pub(super) fn halves(handle: &Arc<Handle>, id: u64) -> (SendStream, RecvStream) 
         SendStream {
             handle: Arc::clone(handle),
             id,
+            finished: false,
         },
         RecvStream {
             handle: Arc::clone(handle),
@@ -249,6 +252,25 @@ impl SendStream {
     ///
     /// Fails once the stream was finished, reset or stopped, or the session has ended.
     pub async fn write_chunks(&mut self, chunks: &mut [Bytes]) -> Result<(), Error> {
+        self.write(chunks, false).await
+    }
+
+    /// Queues `chunks` as [`SendStream::write_chunks`] does, and the FIN together with the last of
+    /// them, after which [`SendStream::finish`] has nothing left to do. Finishing after the write
+    /// instead takes the session's lock and wakes its writer a second time, and a writer that has
+    /// already sent the data sends the FIN in a STREAM frame of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`SendStream::write_chunks`].
+    pub async fn write_final_chunks(&mut self, chunks: &mut [Bytes]) -> Result<(), Error> {
+        self.write(chunks, true).await?;
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Queues `chunks`, and with `fin` the FIN once all of them are queued.
+    async fn write(&mut self, chunks: &mut [Bytes], fin: bool) -> Result<(), Error> {
         let shared = &self.handle.shared;
         let id = self.id;
         let mut next = 0;
@@ -298,7 +320,8 @@ impl SendStream {
                 if !done {
                     register(&mut stream.send_waker, cx);
                 }
-                if queued {
+                stream.fin_requested = done && fin;
+                if queued || stream.fin_requested {
                     state.mark_ready(id);
                 }
                 if done {
@@ -324,8 +347,11 @@ impl SendStream {
     ///
     /// # Errors
     ///
-    /// Fails once the stream was reset or stopped.
+    /// Fails once the stream was reset or stopped, unless the FIN was queued already.
     pub fn finish(&mut self) -> Result<(), Error> {
+        if self.finished {
+            return Ok(());
+        }
         let id = self.id;
         self.handle.shared.with_state(|state| {
             let Some(stream) = state.streams.get_mut(&id) else {

@@ -611,6 +611,65 @@ async fn higher_priorities_send_first() {
     assert_eq!(order, [4, 0]);
 }
 
+/// The STREAM frames of stream 0, up to its FIN.
+async fn stream_frames(peer: &mut RawPeer) -> Vec<(Bytes, bool)> {
+    let mut streamed = Vec::new();
+    while !streamed.last().is_some_and(|(_, fin)| *fin) {
+        for frame in peer.frames().await.expect("open") {
+            if let Frame::Stream { data, fin, .. } = frame {
+                streamed.push((data, fin));
+            }
+        }
+    }
+    streamed
+}
+
+#[tokio::test]
+async fn the_final_write_carries_the_fin() {
+    let (session, mut peer) = raw_client(raw_parameters()).await;
+    peer.send(&stream_frame(0, 0, b"", true)).await;
+    let (mut send, _recv) = within(session.accept_stream()).await.expect("accept");
+    send.write_final_chunks(&mut [Bytes::from_static(b"a"), Bytes::from_static(b"b")])
+        .await
+        .expect("write");
+    // Read before the stream is finished, which then sends nothing more.
+    assert_eq!(
+        stream_frames(&mut peer).await,
+        [(Bytes::from_static(b"ab"), true)]
+    );
+    send.finish().expect("already finished");
+    assert!(matches!(
+        send.write_chunks(&mut [Bytes::from_static(b"c")]).await,
+        Err(Error::WriteAfterFinish)
+    ));
+    drop(send);
+    // The next frames are the credit for the stream, not another FIN or a reset.
+    assert_eq!(
+        peer.frames().await.expect("open"),
+        [Frame::MaxStreams { bidi: true, max: 5 }]
+    );
+}
+
+#[tokio::test]
+async fn a_final_write_past_the_send_buffer_ends_with_the_fin() {
+    let (session, mut peer) = raw_client(raw_parameters()).await;
+    peer.send(&stream_frame(0, 0, b"", true)).await;
+    let (mut send, _recv) = within(session.accept_stream()).await.expect("accept");
+    let data = payload(200_000, 1);
+    let mut chunks = [data.clone()];
+    let (written, streamed) = tokio::join!(
+        send.write_final_chunks(&mut chunks),
+        stream_frames(&mut peer)
+    );
+    written.expect("write");
+    let received: Vec<u8> = streamed
+        .iter()
+        .flat_map(|(data, _)| data.to_vec())
+        .collect();
+    assert_eq!(received, data);
+    assert_eq!(streamed.iter().filter(|(_, fin)| *fin).count(), 1);
+}
+
 #[tokio::test]
 async fn a_peer_close_ends_the_session() {
     let (session, mut peer) = raw_client(raw_parameters()).await;
