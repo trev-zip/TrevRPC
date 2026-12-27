@@ -9,7 +9,7 @@ digits, `.`, `_` and `-`, and do not start with the reserved prefix
 and keys and values total at most 64 KiB.
 """.
 
--export([validate/1, validate_key/1, normalize_key/1, merge/2]).
+-export([validate/1, validate_key/1, normalize_key/1]).
 
 -export_type([metadata/0]).
 
@@ -123,10 +123,3 @@ normalize_key(Key) ->
 
 lower(C) when C >= $A, C =< $Z -> C + 32;
 lower(C) -> C.
-
--doc """
-Merges a base map, such as a connection metadata set, under a call's
-own entries: the call's entry wins for a key both have.
-""".
--spec merge(metadata(), metadata()) -> metadata().
-merge(Base, Own) -> maps:merge(Base, Own).

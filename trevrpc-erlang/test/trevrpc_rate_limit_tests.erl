@@ -33,7 +33,7 @@ call(Interceptor, Method, Address) ->
     call(Interceptor, Method, Address, #{}).
 
 call(Interceptor, Method, Address, Extra) ->
-    {Service, Name} = trevrpc_wire:method_names(Method),
+    {Service, Name} = trevrpc_method:names(Method),
     Peer =
         case Address of
             undefined -> undefined;

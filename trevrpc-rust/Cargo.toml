@@ -20,6 +20,7 @@ members = [
   "crates/trevrpc-ffi",
   "crates/trevrpc-interop",
   "crates/trevrpc-napi",
+  "crates/trevrpc-nif",
   "crates/trevrpc-opentelemetry",
   "crates/trevrpc-protovalidate",
   "crates/trevrpc-pyo3",

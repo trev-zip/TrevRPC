@@ -943,6 +943,14 @@ impl<T, C> RequestSender<T, C> {
         }
     }
 
+    /// The status the server ended the call with, once it is known, which can be before the
+    /// response stream returns it. It tells a send that failed with `Cancelled` because the server
+    /// completed the call, whose status is then `OK`, from one that failed for another reason.
+    #[must_use]
+    pub fn terminal_status(&self) -> Option<Status> {
+        self.state.call_end.status()
+    }
+
     /// Changes the call's priority while it runs; see [`ResponseStream::set_priority`]. The
     /// changes end with the request side: after [`Self::finish`] they do nothing.
     pub fn set_priority(&self, priority: Priority) {

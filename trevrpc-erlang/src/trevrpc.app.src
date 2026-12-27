@@ -3,7 +3,7 @@
     {vsn, "1.14.1"},
     {registered, []},
     {applications, [
-        kernel, stdlib, crypto, public_key, ssl, quic, h2, h1, ws, webtransport, qmux, telemetry
+        kernel, stdlib, crypto, public_key, telemetry
     ]},
     {env, []},
     {modules, []},

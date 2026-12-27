@@ -1111,6 +1111,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.3.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "788ca6fc4011e5807409aa60950a718845b4e834e6d6aa65163a23a576bc6a41"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2197,6 +2206,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustler"
+version = "0.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5256cd1465ad8c5450ee3392263375108cb70382be09dac76ae7da521446bdde"
+dependencies = [
+ "inventory",
+ "libc",
+ "libloading",
+ "rustler_codegen",
+]
+
+[[package]]
+name = "rustler_codegen"
+version = "0.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "976aaa45a28908eb2433b1afc70bf8c39eabd0ee45e8de24b2ae53dfb8876b84"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "rustls"
 version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2967,6 +3000,23 @@ dependencies = [
  "tower-service",
  "trevrpc",
  "webpki-roots",
+]
+
+[[package]]
+name = "trevrpc-nif"
+version = "1.14.1"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "quinn",
+ "rustler",
+ "tokio",
+ "tower-service",
+ "tracing",
+ "trevrpc",
 ]
 
 [[package]]

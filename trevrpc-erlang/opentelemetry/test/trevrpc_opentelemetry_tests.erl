@@ -52,7 +52,7 @@ setup() ->
                 }
             ]),
             {ok, _} = application:ensure_all_started([
-                opentelemetry, opentelemetry_experimental, telemetry, quic
+                opentelemetry, opentelemetry_experimental, telemetry, trevrpc
             ]),
             persistent_term:put(?MODULE, true),
             nil
@@ -243,7 +243,7 @@ info(Method, Peer, Metadata) ->
 
 %% The same over Transport.
 info(Method, Peer, Metadata, Transport) ->
-    {Service, Name} = trevrpc_wire:method_names(Method),
+    {Service, Name} = trevrpc_method:names(Method),
     #{
         method => Method,
         service => Service,
@@ -257,7 +257,7 @@ info(Method, Peer, Metadata, Transport) ->
     }.
 
 finished(Method, Status) ->
-    {Service, Name} = trevrpc_wire:method_names(Method),
+    {Service, Name} = trevrpc_method:names(Method),
     #{
         method => Method,
         service => Service,
@@ -567,7 +567,7 @@ meta(Method, Registered, Code) ->
     meta(Method, Registered, Code, quic).
 
 meta(Method, Registered, Code, Transport) ->
-    {Service, Name} = trevrpc_wire:method_names(Method),
+    {Service, Name} = trevrpc_method:names(Method),
     #{
         method => Method,
         service => Service,
@@ -750,23 +750,27 @@ stopped(_Event, _Measurements, #{method := Method}, Test) ->
 recorded(Method) ->
     receive
         {stopped, Method, Emitter} ->
-            try sys:get_state(Emitter) of
-                _ -> ok
-            catch
-                %% Gone, so done with it.
-                exit:_ -> ok
-            end
+            idle(Emitter)
     after 5000 -> error({no_stop, Method})
+    end.
+
+%% Waits until the process waits for its next event, or is gone.
+idle(Pid) ->
+    case process_info(Pid, status) of
+        {status, Status} when Status =/= waiting ->
+            timer:sleep(1),
+            idle(Pid);
+        _ ->
+            ok
     end.
 
 %% Runs Test with a channel to a server that traces its calls, over
 %% `Transport`: `quic`, or `tcp`, QMux over TLS.
 with_server(Transport, Options, Test) ->
-    Credentials = credentials(),
+    #{certificate := Certificate, cacerts := CaCerts} = credentials(),
     {ok, Server} = trevrpc_server:start(#{
         ip => {127, 0, 0, 1},
-        cert => maps:get(cert, Credentials),
-        key => maps:get(key, Credentials),
+        development_certificate => Certificate,
         tcp => Transport =:= tcp,
         routes => routes(),
         telemetry => true,
@@ -784,23 +788,27 @@ with_server(Transport, Options, Test) ->
         tcp_port => TcpPort,
         transport => Transport,
         server_name => "localhost",
-        cacerts => maps:get(cacerts, Credentials)
+        cacerts => CaCerts
     }),
     try
         ok = trevrpc_channel:wait_until_ready(Channel, 30000),
         Test(Channel)
     after
         trevrpc_channel:close(Channel),
-        trevrpc_server:stop(Server)
+        trevrpc_server:stop(Server),
+        trevrpc_dev_certificate:stop(Certificate)
     end.
 
-%% A self-signed certificate for localhost.
+%% A development certificate, and what clients trust it by.
 credentials() ->
-    San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
-    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert("localhost", [
-        {key, {namedCurve, secp256r1}}, {digest, sha256}, {extensions, [San]}
-    ]),
-    #{cert => Cert, key => Key, cacerts => [Cert]}.
+    {ok, Certificate} = trevrpc_dev_certificate:start(),
+    CaCerts = [
+        Der
+     || {'Certificate', Der, not_encrypted} <- public_key:pem_decode(
+            trevrpc_dev_certificate:pem(Certificate)
+        )
+    ],
+    #{certificate => Certificate, cacerts => CaCerts}.
 
 server_and_client_test_() ->
     [

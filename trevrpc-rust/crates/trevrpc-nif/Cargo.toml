@@ -1,0 +1,36 @@
+# The runtime of trevrpc-erlang: the Rust client and server as an Erlang NIF, which the modules of
+# trevrpc-erlang/src put the Erlang API on.
+[package]
+name = "trevrpc-nif"
+version = "1.14.1"
+edition = "2024"
+rust-version = "1.95.0"
+description = "Erlang NIF for the TrevRPC client and server"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+# Nothing but the VM has the functions a test executable would need.
+test = false
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+# The HTTP fallback, whose requests go to Erlang.
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+# Quinn's types only; trevrpc enables its rustls integration.
+quinn = { version = "0.11.8", default-features = false, features = ["runtime-tokio"] }
+rustler = "0.39"
+tokio = { version = "1.48.0", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tower-service = "0.3"
+# The runtime's events, which go to Erlang's logger.
+tracing = "0.1.44"
+# By path alone, as in trevrpc-ffi.
+trevrpc = { path = "../..", features = ["dev-certificate"] }

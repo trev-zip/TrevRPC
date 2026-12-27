@@ -14,7 +14,7 @@ use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStr
 use crate::priority::{PriorityOrder, StreamPriority};
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
 use crate::serve::{drain_streams, log_task_error, unless_shutting_down};
-use crate::server::Server;
+use crate::server::{Origin, Server};
 use crate::server_transport::{
     self, IncomingRequest, Permit, ResponseWriter, open_flow, reject_unreadable,
     resolve_connection_metadata, try_acquire_permit,
@@ -290,7 +290,11 @@ async fn read_request<C: MuxConnection>(
                 server,
                 stream_permit,
                 NativeResponseWriter::new(send, max_frame_size, Arc::clone(order)),
-                Some(transport),
+                Origin {
+                    remote_addr,
+                    transport: Some(transport),
+                    early_data,
+                },
                 error,
             ))
             .await;

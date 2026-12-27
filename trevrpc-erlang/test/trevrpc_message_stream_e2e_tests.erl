@@ -1,42 +1,19 @@
 %% Message streams between an Erlang client and server on loopback: over
 %% native QUIC, where the messages of droppable directions travel on
 %% unidirectional streams of their own, and over QMux on TLS, where they stay
-%% on the call's stream. A raw QUIC connection plays the peer that sends what
-%% the client never does, and erlang-webtransport's client stands in for a
-%% browser to read the server's message streams over WebTransport.
+%% on the call's stream.
 -module(trevrpc_message_stream_e2e_tests).
 
 -include_lib("eunit/include/eunit.hrl").
-
--import(trevrpc_test_message_streams, [
-    tracing_credit/1, await_streams_held/1, await_bytes_held/1
-]).
 
 -define(BIDI, <<"/test.MessageStreams/Bidi">>).
 -define(GATED, <<"/test.MessageStreams/Gated">>).
 -define(SINK, <<"/test.MessageStreams/Sink">>).
 -define(FLOOD, <<"/test.MessageStreams/Flood">>).
--define(UNRELIABLE_FLOOD, <<"/test.MessageStreams/UnreliableFlood">>).
+-define(STALLED, <<"/test.MessageStreams/Stalled">>).
 -define(URGENCIES, <<"/test.MessageStreams/Urgencies">>).
 -define(MIXED, <<"/test.MessageStreams/Mixed">>).
--define(UNARY, <<"/test.MessageStreams/Unary">>).
--define(STALLED, <<"/test.MessageStreams/Stalled">>).
 -define(GATE, trevrpc_message_stream_gate).
-%% The most unidirectional streams a client may have open on a connection of
-%% the test server, which has the default options: 4 times
-%% `max_streams_per_connection` plus 8 (see trevrpc_quic:transport_opts/3); and
-%% those a server may have open on a channel's.
--define(SERVER_STREAMS, (4 * 64 + 8)).
--define(CLIENT_STREAMS, (64 + 8)).
-%% The window of the test server's connections, whose streams' windows would
-%% together take more (see trevrpc_quic:connection_window/2).
--define(SERVER_WINDOW, (16 * 1024 * 1024)).
-%% How many more may wait for a call that reads nothing than the peer may
-%% have open: erlang_quic grants credit for the streams it delivered and the
-%% connection's owner has not counted yet, but no longer once 1,000 messages
-%% wait for the owner (`max_owner_queue`). It is a handful unless the owner is
-%% kept from running.
--define(UNCOUNTED, 1400).
 -define(DROPPABLE, #{requests => droppable, responses => droppable}).
 -define(UNRELIABLE, #{requests => unreliable, responses => droppable}).
 
@@ -60,30 +37,6 @@ routes() ->
             handler => fun(Call) -> sink(Call, 0) end,
             delivery => #{requests => droppable}
         },
-        %% "<count>:<size>": sends `count` responses of `size` bytes.
-        ?FLOOD => #{
-            kind => server_streaming, handler => fun flood/2, delivery => #{responses => droppable}
-        },
-        %% Three responses: one that takes the call's priority, and two that
-        %% have an urgency of their own.
-        ?URGENCIES => #{
-            kind => server_streaming,
-            handler => fun urgencies/2,
-            delivery => #{responses => droppable}
-        },
-        %% The same, with unreliable responses: those that do not fit a
-        %% datagram go on message streams.
-        ?UNRELIABLE_FLOOD => #{
-            kind => server_streaming,
-            handler => fun flood/2,
-            delivery => #{responses => unreliable}
-        },
-        %% Echoes as ?BIDI does, with unreliable requests.
-        ?MIXED => #{
-            kind => bidirectional_streaming,
-            handler => fun bidi/1,
-            delivery => #{requests => unreliable, responses => droppable}
-        },
         %% The same as ?SINK, but reads nothing until the test, which
         %% registers as the gate, tells it to go.
         ?STALLED => #{
@@ -96,7 +49,23 @@ routes() ->
             end,
             delivery => #{requests => droppable}
         },
-        ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
+        %% "<count>:<size>": sends `count` responses of `size` bytes.
+        ?FLOOD => #{
+            kind => server_streaming, handler => fun flood/2, delivery => #{responses => droppable}
+        },
+        %% Three responses: one that takes the call's priority, and two that
+        %% have an urgency of their own.
+        ?URGENCIES => #{
+            kind => server_streaming,
+            handler => fun urgencies/2,
+            delivery => #{responses => droppable}
+        },
+        %% Echoes as ?BIDI does, with unreliable requests.
+        ?MIXED => #{
+            kind => bidirectional_streaming,
+            handler => fun bidi/1,
+            delivery => #{requests => unreliable, responses => droppable}
+        }
     }.
 
 bidi(Call) ->
@@ -134,7 +103,9 @@ flood(Request, Call) ->
     lists:foreach(
         fun(N) ->
             Message = <<N:32, (binary:copy(<<"f">>, Size))/binary>>,
-            ok = trevrpc_call:send(Call, Message)
+            ok = trevrpc_call:send(Call, Message),
+            persistent_term:get(?MODULE) =:= none orelse
+                counters:add(persistent_term:get(?MODULE), 1, 1)
         end,
         lists:seq(1, Count)
     ).
@@ -166,8 +137,9 @@ connect(Credentials, Server) ->
     trevrpc_test_support:connect(Credentials, Server).
 
 setup(Transport) ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
+    persistent_term:put(?MODULE, none),
     Credentials = (trevrpc_test_tls:credentials())#{transport => Transport},
     Server = start_server(Credentials, #{}),
     #{
@@ -180,6 +152,7 @@ setup(Transport) ->
 cleanup(#{server := Server, channel := Channel}) ->
     trevrpc_channel:close(Channel),
     trevrpc_server:stop(Server),
+    persistent_term:erase(?MODULE),
     logger:set_primary_config(level, notice).
 
 message_stream_test_() ->
@@ -190,20 +163,15 @@ tests(Transport) ->
         [
             {Name, {timeout, 60, fun() -> Test(Env) end}}
          || {Name, Test} <- [
-                {"droppable responses on message streams", fun server_droppable_test/1},
                 {"droppable requests, after the ANSWER", fun client_droppable_test/1},
                 {"large responses wait for the peer's acknowledgements",
                     fun large_responses_test/1},
-                {"a supersede drops what waits for acknowledgements", fun client_supersede_test/1},
-                {"an acknowledged stream lets the client's next message go",
-                    fun client_acked_test/1},
-                {"a connection that sent everything lets the client's next message go",
-                    fun client_drained_test/1},
-                {"a stream the server stopped lets the client's next message go",
-                    fun client_stopped_test/1},
-                {"the server's connection process hears of acknowledged and stopped streams",
-                    fun server_events_test/1},
                 {"messages with an urgency of their own", fun urgency_test/1},
+                {"a client stream's requests", fun client_stream_test/1},
+                {"responses with an urgency of their own", fun server_urgency_test/1},
+                {"a superseded group's messages are dropped", fun supersede_test/1},
+                {"requests sent before the ANSWER arrive", fun before_answer_test/1},
+                {"large unreliable messages on message streams", fun unreliable_large_test/1},
                 {"a server call that reads nothing holds its client back",
                     fun stalled_server_test/1},
                 {"large requests are held back by their bytes", fun stalled_server_bytes_test/1},
@@ -211,38 +179,12 @@ tests(Transport) ->
                 {"a client call that reads nothing holds its server back",
                     fun stalled_client_test/1},
                 {"a client call that ends unread holds back no other",
-                    fun stalled_client_ends_test/1},
-                {"requests before the ANSWER stay on the stream", fun before_answer_test/1},
-                {"large unreliable messages on message streams", fun unreliable_large_test/1}
+                    fun stalled_client_ends_test/1}
             ]
         ]
     end}.
 
 %%% Tests
-
-%% The responses of a droppable direction each go on a message stream, and
-%% every one of them arrives.
-server_droppable_test(#{transport := Transport} = Env) ->
-    Counting = count_sends(),
-    try
-        {ok, Call} = trevrpc_client:server_stream(
-            env_channel(Env), ?FLOOD, <<"20:100">>, #{delivery => ?DROPPABLE}
-        ),
-        {Responses, _Trailers} = drain(Call, []),
-        ?assertEqual(20, length(lists:usort(Responses))),
-        ?assertEqual(
-            [N || N <- lists:seq(1, 20)], lists:sort([N || <<N:32, _/binary>> <- Responses])
-        ),
-        ?assertEqual(
-            case Transport of
-                quic -> 20;
-                tcp -> 0
-            end,
-            sends(Counting)
-        )
-    after
-        stop_counting(Counting)
-    end.
 
 %% A sender writes the next message once the peer acknowledged enough of the
 %% streams before it, which the connection tells the router of: 30 responses
@@ -255,174 +197,6 @@ large_responses_test(Env) ->
     {Responses, _Trailers} = drain(Call, []),
     ?assertEqual(
         lists:seq(1, 30), lists:sort([N || <<N:32, _/binary>> <- Responses])
-    ).
-
-%% While the server's connection is stopped, the peer acknowledges nothing, so
-%% the client's messages after the first wait for the budget, with no stream,
-%% and a supersede drops them. Without the budget erlang_quic would have taken
-%% them all, with their FINs, and they would all arrive. The call has a
-%% connection of its own, whose congestion window is its first, which the
-%% 400,000-byte messages exceed whatever it grows to meanwhile. The message sent
-%% after the supersede goes once the connection runs, and acknowledges it.
-client_supersede_test(#{transport := tcp}) ->
-    %% The messages stay on the call's stream.
-    ok;
-client_supersede_test(#{credentials := Credentials, server := Server}) ->
-    Before = server_connections(),
-    Channel = connect(Credentials, Server),
-    try
-        {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{delivery => ?DROPPABLE}),
-        %% The first response is behind the ANSWER, which the call took by then.
-        ok = trevrpc_client:send(Call, <<"first">>),
-        ?assertEqual({ok, <<"first">>}, trevrpc_client:recv(Call)),
-        [Conn] = server_connections() -- Before,
-        true = erlang:suspend_process(Conn),
-        try
-            Stale = binary:copy(<<"s">>, 400000),
-            _ = [ok = trevrpc_client:send(Call, Stale) || _ <- lists:seq(1, 10)],
-            ok = trevrpc_client:supersede(Call)
-        after
-            true = erlang:resume_process(Conn)
-        end,
-        ok = trevrpc_client:send(Call, <<"last">>),
-        ok = trevrpc_client:close_send(Call),
-        {Responses, Trailers} = drain(Call, []),
-        ?assert(lists:member(<<"last">>, Responses)),
-        %% "first" and "last", and the one stale message that went at once.
-        Received = binary_to_integer(maps:get(<<"x-received">>, Trailers)),
-        ?assert(Received =< 3)
-    after
-        trevrpc_channel:close(Channel)
-    end.
-
-%% The events of erlang_quic about a message stream of the client's call, which
-%% the channel gets, release the stream's share of the budget: the next message
-%% goes. The server's connection is stopped, so that nothing is acknowledged for
-%% real and the second 400,000-byte message waits for the first, and the test
-%% gives the channel the event as erlang_quic sends it, for the stream the
-%% sender opened, which the calls the sender makes to erlang_quic show.
-client_acked_test(Env) ->
-    client_released(Env, fun(Id) -> {stream_acked, Id} end).
-
-%% The server stops the stream (STOP_SENDING), which erlang_quic then resets
-%% and never reports as acknowledged.
-client_stopped_test(Env) ->
-    client_released(Env, fun(Id) -> {stop_sending, Id, 1} end).
-
-client_released(#{transport := tcp}, _Event) ->
-    %% The messages stay on the call's stream.
-    ok;
-client_released(Env, Event) ->
-    with_stopped_server(Env, fun(Channel, Call) ->
-        Stale = binary:copy(<<"s">>, 400000),
-        ok = trevrpc_client:send(Call, Stale),
-        ok = trevrpc_client:send(Call, Stale),
-        {Sender, ClientConn, First} = next_notification(),
-        ok = sync_sender(Sender),
-        %% The second waits for the first, which nothing acknowledged.
-        ?assertEqual(none, next_notification(0)),
-        Channel ! {quic, ClientConn, Event(First)},
-        {Sender, ClientConn, Second} = next_notification(),
-        ?assertNotEqual(First, Second)
-    end).
-
-%% A message far beyond the budget goes although the stream before it is not
-%% acknowledged, once erlang_quic has sent all of that stream, as it reports
-%% itself. The client supersedes and sends again until then, as a live sender
-%% does; without the rule it would only ever drop the message.
-client_drained_test(#{transport := tcp}) ->
-    %% The messages stay on the call's stream.
-    ok;
-client_drained_test(Env) ->
-    with_stopped_server(Env, fun(_Channel, Call) ->
-        ok = trevrpc_client:send(Call, binary:copy(<<"s">>, 3000)),
-        {Sender, ClientConn, First} = next_notification(),
-        {Sender, ClientConn, Second} = supersede_until_sent(Call, Sender, 500),
-        ?assertNotEqual(First, Second)
-    end).
-
-supersede_until_sent(_Call, _Sender, 0) ->
-    erlang:error(never_sent);
-supersede_until_sent(Call, Sender, Tries) ->
-    ok = trevrpc_client:supersede(Call),
-    ok = trevrpc_client:send(Call, binary:copy(<<"n">>, 400000)),
-    ok = sync_sender(Sender),
-    case next_notification(0) of
-        none ->
-            timer:sleep(10),
-            supersede_until_sent(Call, Sender, Tries - 1);
-        Sent ->
-            Sent
-    end.
-
-%% Runs `Test` with a droppable call, on a connection of its own, whose server
-%% is stopped and so acknowledges nothing, and which acknowledged what went
-%% before. The message streams that the call's sender opens show in
-%% `next_notification/0`.
-with_stopped_server(#{credentials := Credentials, server := Server}, Test) ->
-    Before = server_connections(),
-    Channel = connect(Credentials, Server),
-    ok = trace_notifications(),
-    try
-        {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{delivery => ?DROPPABLE}),
-        %% Echoes are behind the ANSWER, which the call took by then, and the
-        %% server acknowledged what went before them.
-        [
-            begin
-                ok = trevrpc_client:send(Call, Message),
-                ?assertEqual({ok, Message}, trevrpc_client:recv(Call))
-            end
-         || Message <- [<<"first">>, <<"second">>]
-        ],
-        ok = flush_notifications(),
-        [Conn] = server_connections() -- Before,
-        true = erlang:suspend_process(Conn),
-        try
-            Test(Channel, Call)
-        after
-            true = erlang:resume_process(Conn)
-        end,
-        ok = trevrpc_client:supersede(Call),
-        ok = trevrpc_client:close_send(Call),
-        {_Responses, _Trailers} = drain(Call, [])
-    after
-        ok = stop_tracing_notifications(),
-        trevrpc_channel:close(Channel)
-    end.
-
-%% The connection's process on the server, which routes the server's senders'
-%% events, hears the same events about the streams the server sent: a writer
-%% that registered a stream is told it no longer counts when the stream was
-%% acknowledged, or the client stopped it. A real sender shows the process,
-%% from the registration it sends, and the connection erlang_quic names in its
-%% events; the writer here is the test, with a stream of its own.
-server_events_test(#{transport := tcp}) ->
-    ok;
-server_events_test(Env) ->
-    ok = trace_notifications(),
-    {Router, ServerConn} =
-        try
-            {ok, Call} = trevrpc_client:server_stream(
-                env_channel(Env), ?FLOOD, <<"1:100">>, #{delivery => ?DROPPABLE}
-            ),
-            {_, _} = drain(Call, []),
-            registration()
-        after
-            ok = stop_tracing_notifications()
-        end,
-    Ref = make_ref(),
-    %% Server streams are 3, 7, 11, and so on.
-    Id = 400003,
-    lists:foreach(
-        fun(Event) ->
-            Router ! {trevrpc_await_acked, self(), Ref, Id},
-            Router ! {quic, ServerConn, Event},
-            receive
-                {trevrpc_stream, Ref, {released, Id}} -> ok
-            after 5000 -> erlang:error({not_released, Event})
-            end
-        end,
-        [{stream_acked, Id}, {stop_sending, Id, 1}]
     ).
 
 %% Once the ANSWER accepted message streams, each request of a droppable
@@ -469,9 +243,47 @@ urgency_test(Env) ->
     ),
     ?assertEqual(<<"5">>, maps:get(<<"x-received">>, Trailers)).
 
+%% The first request goes before the server's ANSWER, on the call's stream,
+%% unless it was still queued then.
+client_stream_test(#{transport := Transport} = Env) ->
+    {ok, Call} = trevrpc_client:client_stream(env_channel(Env), ?SINK, #{
+        delivery => #{requests => droppable}
+    }),
+    _ = [ok = trevrpc_client:send(Call, integer_to_binary(N)) || N <- lists:seq(1, 20)],
+    {ok, Counts} = trevrpc_client:close_and_recv(Call),
+    [<<"20">>, Streams] = binary:split(Counts, <<":">>),
+    Transport =:= tcp andalso ?assertEqual(<<"0">>, Streams).
+
+server_urgency_test(Env) ->
+    {ok, Call} = trevrpc_client:server_stream(env_channel(Env), ?URGENCIES, <<>>, #{
+        delivery => #{responses => droppable}
+    }),
+    {Responses, _Trailers} = drain(Call, []),
+    ?assertEqual([<<1:32>>, <<2:32>>, <<3:32>>], lists:sort(Responses)).
+
+%% Superseding what came before a group drops the messages of older groups
+%% sent later too, on message streams, which only native QUIC has.
+supersede_test(#{transport := Transport} = Env) ->
+    {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{delivery => ?DROPPABLE}),
+    ok = trevrpc_client:send(Call, <<"first">>, #{group => 1}),
+    %% The echo is behind the ANSWER, which the call took by then.
+    ?assertEqual({ok, <<"first">>}, trevrpc_client:recv(Call)),
+    ok = trevrpc_client:supersede(Call, [{before_group, 2}]),
+    ok = trevrpc_client:send(Call, <<"old">>, #{group => 1}),
+    ok = trevrpc_client:send(Call, <<"new">>, #{group => 2}),
+    ok = trevrpc_client:close_send(Call),
+    {Responses, _Trailers} = drain(Call, []),
+    ?assertEqual(
+        case Transport of
+            quic -> [<<"new">>];
+            tcp -> [<<"new">>, <<"old">>]
+        end,
+        lists:sort(Responses)
+    ).
+
 %% The server's ANSWER, which waits for its interceptor here, comes after the
-%% requests the client sent meanwhile, which therefore travel on the call's
-%% stream.
+%% requests the client sent meanwhile, which travel on the call's stream
+%% unless they were still queued then.
 before_answer_test(Env) ->
     true = register(?GATE, self()),
     try
@@ -499,13 +311,12 @@ gated(#{transport := Transport} = Env) ->
     {Responses, Trailers} = drain(Call, []),
     ?assertEqual(lists:sort((Early -- [Echo]) ++ Late), lists:sort(Responses)),
     ?assertEqual(<<"10">>, maps:get(<<"x-received">>, Trailers)),
-    ?assertEqual(
-        case Transport of
-            quic -> <<"5">>;
-            tcp -> <<"0">>
-        end,
-        maps:get(<<"x-message-streams">>, Trailers)
-    ).
+    Streams = binary_to_integer(maps:get(<<"x-message-streams">>, Trailers)),
+    case Transport of
+        %% Early ones that the connection had yet to write follow the ANSWER.
+        quic -> ?assert(Streams >= 5 andalso Streams =< 10, Streams);
+        tcp -> ?assertEqual(0, Streams)
+    end.
 
 %% A message that does not fit a datagram goes on a message stream, where the
 %% call has them, and else on the stream.
@@ -529,107 +340,109 @@ unreliable_large_test(#{transport := Transport} = Env) ->
 
 %%% Backpressure
 
-%% A server's call that reads none of its requests takes no more of them than
-%% the client may have streams open: each request is a stream that ends with
-%% it, which flow control must go on counting until the call reads it (#1337).
-%% The client then waits, and the call gets every request once it reads.
-stalled_server_test(#{transport := tcp}) ->
-    %% The messages stay on the call's stream.
-    ok;
+%% A server's call that reads none of its requests takes only what flow
+%% control and the runtime's batches allow: a stream that ended counts until
+%% the call read it (#1337). The client then waits, and the call gets every
+%% request once it reads.
 stalled_server_test(Env) ->
-    with_stalled(Env, 5000, 100, fun(Client, Handler) ->
-        ok = await_streams_held(fun() -> round_trip(Env) end),
-        ?assert(waiting_streams(Handler) =< ?SERVER_STREAMS + ?UNCOUNTED),
+    with_stalled(Env, 5000, 100, fun(Client, Handler, Sent) ->
+        held(Env, Sent),
         Handler ! go,
         ?assertMatch({ok, <<"5000:", _/binary>>}, answer(Client))
     end).
 
-%% The bytes of the requests hold the client back too: these are 50 MB, and the
-%% connection's window is 16 MiB. They are fewer than the streams the client may
-%% open on a new connection, so that nothing but their bytes can.
-stalled_server_bytes_test(#{transport := tcp}) ->
-    ok;
-stalled_server_bytes_test(#{credentials := Credentials, server := Server} = Env) ->
-    Count = 200,
-    ?assert(Count < ?SERVER_STREAMS),
-    tracing_credit(fun() ->
-        Channel = connect(Credentials, Server),
-        try
-            stalled(Env#{channel := Channel}, Count, 250000, fun(Client, Handler) ->
-                ok = await_bytes_held(?SERVER_WINDOW),
-                ?assert(waiting_streams(Handler) < Count),
-                Handler ! go,
-                ?assertMatch({ok, <<"200:", _/binary>>}, answer(Client))
-            end)
-        after
-            trevrpc_channel:close(Channel)
-        end
+%% 200 requests of 250,000 bytes are fewer than the streams that a client may
+%% open, so nothing but their bytes holds it back.
+stalled_server_bytes_test(Env) ->
+    with_stalled(Env, 200, 250000, fun(Client, Handler, Sent) ->
+        ?assert(settled(Sent) < 150),
+        Handler ! go,
+        ?assertMatch({ok, <<"200:", _/binary>>}, answer(Client))
     end).
 
 %% What a call that was killed had not read holds back the rest of its
-%% connection no longer, as over a WebTransport session.
-stalled_server_ends_test(#{transport := tcp}) ->
-    ok;
+%% connection no longer.
 stalled_server_ends_test(Env) ->
-    with_stalled(Env, 5000, 100, fun(Client, Handler) ->
-        ok = await_streams_held(fun() -> round_trip(Env) end),
+    with_stalled(Env, 5000, 100, fun(Client, Handler, Sent) ->
+        held(Env, Sent),
         exit(Handler, kill),
         ?assertMatch({error, _}, answer(Client))
     end),
-    with_stalled(Env, 5000, 100, fun(Client, Handler) ->
+    with_stalled(Env, 5000, 100, fun(Client, Handler, _Sent) ->
         Handler ! go,
         ?assertMatch({ok, <<"5000:", _/binary>>}, answer(Client))
     end).
 
-%% Runs `Fun(Client, Handler)`: `Client` sends `Count` requests of `Size`
-%% bytes on a call to ?STALLED, and then sends the test its answer, and
-%% `Handler` is the process of the call on the server.
-with_stalled(Env, Count, Size, Fun) ->
-    tracing_credit(fun() -> stalled(Env, Count, Size, Fun) end).
+%% A client's call that reads none of its responses holds the server back
+%% likewise, and gets them all once it reads.
+stalled_client_test(Env) ->
+    Sent = counters:new(1, []),
+    persistent_term:put(?MODULE, Sent),
+    try
+        {ok, Call} = trevrpc_client:server_stream(
+            env_channel(Env), ?FLOOD, <<"5000:100">>, #{delivery => ?DROPPABLE}
+        ),
+        held(Env, Sent),
+        {Responses, _Trailers} = drain(Call, []),
+        ?assertEqual(lists:seq(1, 5000), lists:sort([N || <<N:32, _/binary>> <- Responses]))
+    after
+        persistent_term:put(?MODULE, none)
+    end.
 
-stalled(Env, Count, Size, Fun) ->
+%% More calls end unread than the connection has streams for.
+stalled_client_ends_test(Env) ->
+    lists:foreach(
+        fun(_) ->
+            Sent = counters:new(1, []),
+            persistent_term:put(?MODULE, Sent),
+            {ok, Call} = trevrpc_client:server_stream(
+                env_channel(Env), ?FLOOD, <<"5000:100">>, #{delivery => ?DROPPABLE}
+            ),
+            held(Env, Sent),
+            ok = trevrpc_client:cancel(Call)
+        end,
+        lists:seq(1, 4)
+    ),
+    persistent_term:put(?MODULE, none),
+    {ok, Last} = trevrpc_client:server_stream(
+        env_channel(Env), ?FLOOD, <<"200:100">>, #{delivery => ?DROPPABLE}
+    ),
+    {Responses, _Trailers} = drain(Last, []),
+    ?assertEqual(200, length(Responses)).
+
+%% Runs `Fun(Client, Handler, Sent)`: `Client` sends `Count` requests of `Size`
+%% bytes on a call to ?STALLED, counts them in `Sent`, and then sends the test
+%% its answer, and `Handler` is the process of the call on the server.
+with_stalled(Env, Count, Size, Fun) ->
     true = register(?GATE, self()),
     Test = self(),
-    Channel = env_channel(Env),
+    Sent = counters:new(1, []),
     try
         Client = spawn_link(fun() ->
-            {ok, Call} = trevrpc_client:client_stream(Channel, ?STALLED, #{
+            {ok, Call} = trevrpc_client:client_stream(env_channel(Env), ?STALLED, #{
                 delivery => #{requests => droppable}
             }),
-            receive
-                send -> ok
-            end,
-            Test ! {answer, self(), send_requests(Call, Count, binary:copy(<<"r">>, Size))}
+            Request = binary:copy(<<"r">>, Size),
+            Test ! {answer, self(), send_requests(Call, Count, Request, Sent)}
         end),
         receive
-            {stalled, Handler} ->
-                %% The ANSWER, before which requests stay on the call's stream,
-                %% came before the handler was called, and so reached the client
-                %% by the end of a round trip.
-                ok = round_trip(Env),
-                Client ! send,
-                Fun(Client, Handler)
+            {stalled, Handler} -> Fun(Client, Handler, Sent)
         after 10000 -> erlang:error(not_called)
         end
     after
-        true = unregister(?GATE)
+        unregister(?GATE)
     end.
 
-send_requests(Call, 0, _Request) ->
+send_requests(Call, 0, _Request, _Sent) ->
     trevrpc_client:close_and_recv(Call);
-send_requests(Call, Left, Request) ->
+send_requests(Call, Left, Request, Sent) ->
     case trevrpc_client:send(Call, Request) of
-        ok -> send_requests(Call, Left - 1, Request);
-        {error, _} = Error -> Error
+        ok ->
+            counters:add(Sent, 1, 1),
+            send_requests(Call, Left - 1, Request, Sent);
+        {error, _} = Error ->
+            Error
     end.
-
-%% A call that needs no message stream, on the connection of the calls that
-%% have them: it has a flow, too.
-round_trip(Env) ->
-    {ok, Call} = trevrpc_client:client_stream(env_channel(Env), ?SINK, #{
-        delivery => #{requests => droppable}
-    }),
-    ?assertMatch({ok, <<"0:0">>}, trevrpc_client:close_and_recv(Call)).
 
 answer(Client) ->
     receive
@@ -637,750 +450,28 @@ answer(Client) ->
     after 30000 -> erlang:error(no_answer)
     end.
 
-%% How many message streams ended in the mailbox of `Pid`.
-waiting_streams(Pid) ->
-    {messages, Messages} = process_info(Pid, messages),
-    length([Id || {trevrpc_uni, _Ref, {data, Id, _, {fin, _}}} <- Messages]).
+%% The sender of small messages waits. Over QMux they stay on the call's stream,
+%% whose window has room for them all.
+held(#{transport := quic}, Sent) -> ?assert(settled(Sent) < 2500);
+held(#{transport := tcp}, _Sent) -> ok.
 
-%% A client's call that reads none of its responses holds the server back
-%% likewise, and gets them all once it reads.
-stalled_client_test(#{transport := tcp}) ->
-    ok;
-stalled_client_test(Env) ->
-    Call = tracing_credit(fun() ->
-        {ok, Flood} = trevrpc_client:server_stream(
-            env_channel(Env), ?FLOOD, <<"5000:100">>, #{delivery => ?DROPPABLE}
-        ),
-        ok = await_streams_held(fun() -> round_trip(Env) end),
-        Flood
-    end),
-    ?assert(waiting_streams(self()) =< ?CLIENT_STREAMS + ?UNCOUNTED),
-    {Responses, _Trailers} = drain(Call, []),
-    ?assertEqual(lists:seq(1, 5000), lists:sort([N || <<N:32, _/binary>> <- Responses])).
+%% How many messages were sent once no more go: the count after it stayed the
+%% same for half a second.
+settled(Sent) ->
+    settled(Sent, counters:get(Sent, 1), 10).
 
-%% A client's call that ends without reading its responses holds back the
-%% next call of the connection no longer, however many ended so: more than
-%% the connection has streams for.
-stalled_client_ends_test(#{transport := tcp}) ->
-    ok;
-stalled_client_ends_test(Env) ->
-    _ = [
-        begin
-            {ok, Call} = trevrpc_client:server_stream(
-                env_channel(Env), ?FLOOD, <<"1000:100">>, #{delivery => ?DROPPABLE}
-            ),
-            ok = await_streams(?CLIENT_STREAMS div 2),
-            ok = trevrpc_client:cancel(Call)
-        end
-     || _ <- lists:seq(1, 4)
-    ],
-    {ok, Last} = trevrpc_client:server_stream(
-        env_channel(Env), ?FLOOD, <<"200:100">>, #{delivery => ?DROPPABLE}
-    ),
-    {Responses, _Trailers} = drain(Last, []),
-    ?assertEqual(200, length(Responses)).
-
-%% Waits until `Count` message streams wait in the test's mailbox.
-await_streams(Count) ->
-    await_streams(Count, 1000).
-
-await_streams(Count, Tries) when Tries > 0 ->
-    case waiting_streams(self()) >= Count of
-        true ->
-            ok;
-        false ->
-            timer:sleep(10),
-            await_streams(Count, Tries - 1)
-    end.
-
-%%% WebTransport
-
-%% The server's message streams over WebTransport, read by erlang-webtransport's
-%% client in the two drafts a browser speaks: the responses of a call arrive
-%% on unidirectional streams of the session, each a whole message, and the
-%% call's STREAM_COUNT counts them.
-webtransport_test_() ->
-    Both = [latest, legacy_browser_compat],
-    {setup, fun setup_webtransport/0, fun cleanup_webtransport/1, fun(Env) ->
-        [
-            {
-                lists:flatten(io_lib:format("~s, ~s", [Name, Mode])),
-                {timeout, 60, fun() -> Test(Env, Mode) end}
-            }
-         || {Name, Test, Modes} <- [
-                {"droppable responses on message streams", fun wt_droppable_test/2, Both},
-                {"large unreliable responses on message streams", fun wt_unreliable_large_test/2,
-                    Both},
-                {"calls on one session send message streams at once", fun wt_concurrent_test/2,
-                    Both},
-                {"message streams take the call's priority or the message's urgency",
-                    fun wt_priority_test/2, Both},
-                {"the client's acknowledgements release the message streams", fun wt_acked_test/2,
-                    Both},
-                %% Draft-02 has no WebTransport limit of its own to grant.
-                {"a call that reads nothing holds its client back", fun wt_stalled_test/2, Both},
-                {"a call that ends unread holds back no other", fun wt_stalled_ends_test/2, Both},
-                {"a session whose process ends unread holds back nothing",
-                    fun wt_stalled_dies_test/2, Both},
-                {"message streams wait for the client's stream credit", fun wt_credit_test/2, [
-                    latest
-                ]}
-            ],
-            Mode <- Modes
-        ]
-    end}.
-
-setup_webtransport() ->
-    {ok, _} = application:ensure_all_started(webtransport),
-    logger:set_primary_config(level, none),
-    Credentials = trevrpc_test_tls:credentials(),
-    Server = start_server(Credentials, #{
-        webtransport => true, webtransport_admission => fun(_) -> true end, tcp => false
-    }),
-    {ok, Port} = trevrpc_server:port(Server),
-    #{server => Server, port => Port}.
-
-cleanup_webtransport(#{server := Server}) ->
-    trevrpc_server:stop(Server),
-    logger:set_primary_config(level, notice).
-
-wt_droppable_test(#{port := Port}, Mode) ->
-    {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"20:100">>),
-    %% Nothing travels on the call's stream but its ANSWER and its STATUS.
-    ?assertEqual([], [Message || {message, Message} <- Frames]),
-    ?assertEqual(
-        lists:seq(1, 20), lists:sort([N || <<N:32, _/binary>> <- Messages])
-    ),
-    ?assertEqual(20, stream_count(Frames)).
-
-%% A response that does not fit a datagram goes on a message stream.
-wt_unreliable_large_test(#{port := Port}, Mode) ->
-    {Frames, Messages} = wt_call(Port, Mode, ?UNRELIABLE_FLOOD, <<"3:4096">>),
-    ?assertEqual([], [Message || {message, Message} <- Frames]),
-    ?assertEqual([1, 2, 3], lists:sort([N || <<N:32, _/binary>> <- Messages])),
-    ?assertEqual(3, stream_count(Frames)).
-
-%% A client that lets the server have two unidirectional streams open at
-%% once: the rest of the messages wait until it grants more.
-%%
-%% The client takes its stream credit back by hand and holds the streams'
-%% bytes until the server's session has refused it a stream, so the server
-%% always runs out of streams, however fast the client would have retired
-%% them: a finished stream counts against the limit until its bytes are
-%% consumed.
-wt_credit_test(#{port := Port}, Mode) ->
-    %% The session tells the server's connection process when the client
-    %% granted more, after it refused a stream for the lack of credit.
-    {module, _} = code:ensure_loaded(trevrpc_webtransport),
-    Credit = {trevrpc_webtransport, handle_stream_credit, 2},
-    Refused = {trevrpc_webtransport, handle_action_failed, 3},
-    1 = erlang:trace_pattern(Credit, true, [local, call_count]),
-    1 = erlang:trace_pattern(Refused, true, [local]),
-    _ = erlang:trace(new_processes, true, [call, {tracer, self()}]),
-    try
-        {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"20:100">>, #{
-            max_streams_uni => 2, flow_control => manual
-        }),
-        ?assertEqual([], [Message || {message, Message} <- Frames]),
-        ?assertEqual(lists:seq(1, 20), lists:sort([N || <<N:32, _/binary>> <- Messages])),
-        ?assertEqual(20, stream_count(Frames)),
-        {call_count, Told} = erlang:trace_info(Credit, call_count),
-        ?assert(Told >= 1)
-    after
-        _ = erlang:trace(new_processes, false, [call]),
-        _ = erlang:trace_pattern(Refused, false, [local]),
-        _ = erlang:trace_pattern(Credit, false, [local, call_count]),
-        flush_traces()
-    end.
-
-%% A call that reads none of its requests holds its client back over
-%% WebTransport as it does over native QUIC. Draft-02 has no limit of the
-%% session's own: the QUIC connection's are the only ones. The client opens
-%% a stream for each request until it is refused one, and the rest once the
-%% call reads.
-wt_stalled_test(Env, Mode) ->
-    with_wt_stalled(Env, Mode, fun(Session, Call) ->
-        {Stream, Handler} = Call(1),
-        Taken = wt_send_until_held(Session, 1, 5000),
-        ?assert(Taken > 0),
-        ?assert(Taken =< ?SERVER_STREAMS + ?UNCOUNTED),
-        Handler ! go,
-        ok = wt_send(Session, 1, 5000 - Taken),
-        ?assertEqual([<<"5000:5000">>], wt_answer(Session, Stream, 5000))
-    end).
-
-%% What a call that was killed had not read holds back the session's next call
-%% no longer.
-wt_stalled_ends_test(Env, Mode) ->
-    with_wt_stalled(Env, Mode, fun(Session, Call) ->
-        {_, Killed} = Call(1),
-        ?assert(wt_send_until_held(Session, 1, 5000) < 5000),
-        exit(Killed, kill),
-        {Stream, Handler} = Call(2),
-        Handler ! go,
-        ok = wt_send(Session, 2, 1000),
-        ?assertEqual([<<"1000:1000">>], wt_answer(Session, Stream, 1000))
-    end).
-
-%% The QUIC connection outlives a session whose process ends with a call in
-%% flight that has unread streams: the process that routes them, which ends with
-%% it, has the connection hold back nothing for them any longer.
-wt_stalled_dies_test(Env, Mode) ->
-    Hold = {trevrpc_transport, hold_credit, 2},
-    Release = {trevrpc_transport, release_credit, 2},
-    {module, _} = code:ensure_loaded(trevrpc_transport),
-    1 = erlang:trace_pattern(Hold, true, [local]),
-    1 = erlang:trace_pattern(Release, true, [local]),
-    _ = erlang:trace(new_processes, true, [call, {tracer, self()}]),
-    try
-        with_wt_stalled(Env, Mode, fun(Client, Call) ->
-            _ = Call(1),
-            ok = wt_send(Client, 1, 10),
-            {Session, Unread} = traced_credit(hold_credit),
-            exit(Session, kill),
-            ?assertEqual({Session, Unread}, traced_credit(release_credit))
-        end)
-    after
-        _ = erlang:trace(new_processes, false, [call]),
-        _ = erlang:trace_pattern(Release, false, [local]),
-        _ = erlang:trace_pattern(Hold, false, [local]),
-        flush_traces()
-    end.
-
-%% The session whose credit the router's `Function` was called for, and the
-%% counters of the call's unread streams.
-traced_credit(Function) ->
-    receive
-        {trace, _, call, {trevrpc_transport, Function, [{wt, Session, _, _}, Unread]}} ->
-            {Session, Unread}
-    after 10000 -> erlang:error({not_called, Function})
-    end.
-
-%% Runs `Fun(Session, Call)` with a session in `Mode`: `Call(Flow)` starts a
-%% call to ?STALLED, and returns its stream and its process on the server.
-with_wt_stalled(#{port := Port}, Mode, Fun) ->
-    true = register(?GATE, self()),
-    {ok, Session} = webtransport:connect(
-        "127.0.0.1",
-        Port,
-        <<"/trevrpc">>,
-        #{transport => h3, verify => verify_none, timeout => 5000, compat_mode => Mode}
-    ),
-    try
-        Fun(Session, fun(Flow) ->
-            {ok, Stream} = webtransport:open_stream(Session, bidi),
-            Request = trevrpc_wire:encode_request(#{
-                method => ?STALLED,
-                kind => client_streaming,
-                datagram_flow => Flow,
-                message_streams => true
-            }),
-            ok = webtransport:send(Session, Stream, trevrpc_frame:encode(request, Request), nofin),
-            receive
-                {stalled, Handler} -> {Stream, Handler}
-            after 10000 -> erlang:error(not_called)
-            end
-        end)
-    after
-        webtransport:close_session(Session),
-        true = unregister(?GATE)
-    end.
-
-%% Ends the requests of a call that sent `Count` on message streams, and
-%% returns the messages of its answer.
-wt_answer(Session, Stream, Count) ->
-    ok = webtransport:send(Session, Stream, trevrpc_frame:encode_stream_count(Count), fin),
-    {Frames, _} = wt_read(Session, Stream, trevrpc_frame:reader(65536), [], #{}, auto),
-    [Message || {message, Message} <- Frames].
-
-%% Sends `Count` requests on message streams of `Flow`, waiting for stream
-%% credit as long as some comes.
-wt_send(Session, Flow, Count) ->
-    wt_send(Session, wt_request(Flow), Count, 2000).
-
-wt_send(_Session, _Bytes, 0, _Tries) ->
-    ok;
-wt_send(Session, Bytes, Left, Tries) when Tries > 0 ->
-    case wt_send_one(Session, Bytes) of
-        ok ->
-            wt_send(Session, Bytes, Left - 1, 2000);
-        refused ->
-            timer:sleep(5),
-            wt_send(Session, Bytes, Left, Tries - 1)
-    end.
-
-%% Sends up to `Count` requests on message streams of `Flow`, until the server
-%% holds back the client's stream credit, and returns how many went. A refusal
-%% alone does not say so, but one after a round trip does: what the server
-%% granted for the streams it received came before the answer.
-wt_send_until_held(Session, Flow, Count) ->
-    wt_send_until_held(Session, wt_request(Flow), Count, 0).
-
-wt_send_until_held(_Session, _Bytes, Count, Count) ->
+settled(_Sent, Count, 0) when Count > 0 ->
     Count;
-wt_send_until_held(Session, Bytes, Count, Sent) ->
-    Refused = wt_send_one(Session, Bytes) =:= refused,
-    case Refused andalso wt_send_after_round_trip(Session, Bytes) of
-        refused -> Sent;
-        _ -> wt_send_until_held(Session, Bytes, Count, Sent + 1)
+settled(Sent, Count, Left) ->
+    timer:sleep(50),
+    case counters:get(Sent, 1) of
+        Count -> settled(Sent, Count, max(Left - 1, 0));
+        More -> settled(Sent, More, 10)
     end.
-
-wt_send_after_round_trip(Session, Bytes) ->
-    {ok, Stream} = webtransport:open_stream(Session, bidi),
-    Request = trevrpc_wire:encode_request(#{method => ?SINK, kind => client_streaming}),
-    ok = webtransport:send(Session, Stream, trevrpc_frame:encode(request, Request), fin),
-    {Frames, _} = wt_read(Session, Stream, trevrpc_frame:reader(65536), [], #{}, auto),
-    ?assertEqual([<<"0:0">>], [Message || {message, Message} <- Frames]),
-    wt_send_one(Session, Bytes).
-
-wt_request(Flow) ->
-    trevrpc_message_stream:encode(Flow, trevrpc_frame:encode(message, <<"request">>)).
-
-wt_send_one(Session, Bytes) ->
-    case webtransport:open_stream(Session, uni) of
-        {ok, Id} -> webtransport:send(Session, Id, Bytes, fin);
-        {error, _} -> refused
-    end.
-
-%% Drops the call traces left in the mailbox.
-flush_traces() ->
-    receive
-        {trace, _, call, _} -> flush_traces()
-    after 0 -> ok
-    end.
-
-%% A message stream waits for the client to acknowledge the streams before it,
-%% as over native QUIC: 30 responses of 40,000 bytes are more than the
-%% congestion window of a new connection takes, so the second goes only once the
-%% first was acknowledged, which the client's QUIC connection tells the session,
-%% the session the handler (`handle_stream_acked/2`), and the handler the
-%% connection process, whose router releases the stream. Every response
-%% arrives, the handler heard of acknowledgements of the server's streams, and
-%% the router released streams it heard of, which it never did before they
-%% were watched.
-wt_acked_test(#{port := Port}, Mode) ->
-    Release = {trevrpc_message_streams, released, 2},
-    Acked = {trevrpc_webtransport, handle_stream_acked, 2},
-    {module, _} = code:ensure_loaded(trevrpc_message_streams),
-    {module, _} = code:ensure_loaded(trevrpc_webtransport),
-    1 = erlang:trace_pattern(Release, true, [local]),
-    1 = erlang:trace_pattern(Acked, true, [local]),
-    _ = erlang:trace(new_processes, true, [call, {tracer, self()}]),
-    try
-        {Frames, Messages} = wt_call(Port, Mode, ?FLOOD, <<"30:40000">>),
-        ?assertEqual([], [Message || {message, Message} <- Frames]),
-        ?assertEqual(lists:seq(1, 30), lists:sort([N || <<N:32, _/binary>> <- Messages])),
-        ?assertEqual(30, stream_count(Frames)),
-        %% Every trace message generated so far is in the mailbox once this
-        %% answers; acknowledgements after the call's end may come later.
-        Delivered = erlang:trace_delivered(all),
-        receive
-            {trace_delivered, all, Delivered} -> ok
-        end,
-        {AckedIds, Released} = traced_streams([], []),
-        ?assertNotEqual([], AckedIds),
-        %% The server's unidirectional streams.
-        ?assertEqual([], [Id || Id <- AckedIds, Id band 3 =/= 3]),
-        ?assertNotEqual([], Released),
-        %% A release follows the acknowledgement the handler heard first.
-        ?assertEqual([], Released -- AckedIds)
-    after
-        _ = erlang:trace(new_processes, false, [call]),
-        _ = erlang:trace_pattern(Acked, false, [local]),
-        _ = erlang:trace_pattern(Release, false, [local]),
-        flush_traces()
-    end.
-
-%% The streams whose acknowledgement the WebTransport handler heard of, and
-%% the streams the router released, from the traces in the mailbox.
-traced_streams(Acked, Released) ->
-    receive
-        {trace, _Pid, call, {trevrpc_webtransport, handle_stream_acked, [Id, _State]}} ->
-            traced_streams([Id | Acked], Released);
-        {trace, _Pid, call, {trevrpc_message_streams, released, [Id, _Router]}} ->
-            traced_streams(Acked, [Id | Released]);
-        {trace, _, _, _} ->
-            traced_streams(Acked, Released)
-    after 0 -> {Acked, Released}
-    end.
-
-%% Each message stream has the priority of the call, or the urgency of its
-%% message with the call's incremental flag. The streams are gone from the
-%% server's QUIC connection by the time they are read, so the priorities are
-%% what the session set on it, which erlang-webtransport does before it queues
-%% the stream's data.
-wt_priority_test(#{port := Port}, Mode) ->
-    Tracer = spawn_link(fun() -> priorities(#{}) end),
-    Pattern = {quic, set_stream_priority, 4},
-    1 = erlang:trace_pattern(Pattern, true, [global]),
-    _ = erlang:trace(all, true, [call, {tracer, Tracer}]),
-    Result =
-        try
-            wt_call_full(
-                Port,
-                Mode,
-                ?URGENCIES,
-                <<>>,
-                #{},
-                #{priority => #{urgency => 5, incremental => false}}
-            )
-        after
-            _ = erlang:trace(all, false, [call]),
-            _ = erlang:trace_pattern(Pattern, false, [global])
-        end,
-    Tracer ! {done, self()},
-    Priorities =
-        receive
-            {priorities, Set} -> Set
-        end,
-    #{frames := Frames, streams := Streams} = Result,
-    ?assertEqual([], [Message || {message, Message} <- Frames]),
-    %% Each stream has one message, the number of which says which it is.
-    Of = fun(N) -> [Id || {Id, [<<M:32>>]} <- maps:to_list(Streams), M =:= N] end,
-    [Plain] = Of(1),
-    [Urgent] = Of(2),
-    [Low] = Of(3),
-    ?assertEqual(
-        [{5, false}, {0, false}, {6, false}],
-        [maps:get(Id, Priorities, none) || Id <- [Plain, Urgent, Low]]
-    ).
-
-%% The priority each stream was given, by ID.
-priorities(Set) ->
-    receive
-        {trace, _Pid, call, {quic, set_stream_priority, [_Conn, Id, Urgency, Incremental]}} ->
-            priorities(Set#{Id => {Urgency, Incremental}});
-        {done, Test} ->
-            Test ! {priorities, Set}
-    end.
-
-%% Several calls of one session, each on a flow of its own, send their
-%% responses at once: the session writes the streams of all of them, and each
-%% call gets its own, whole.
-wt_concurrent_test(#{port := Port}, Mode) ->
-    Flows = [1, 2, 3, 4],
-    {ok, Session} = webtransport:connect(
-        "127.0.0.1",
-        Port,
-        <<"/trevrpc">>,
-        #{transport => h3, verify => verify_none, timeout => 5000, compat_mode => Mode}
-    ),
-    try
-        Calls = [
-            begin
-                {ok, Stream} = webtransport:open_stream(Session, bidi),
-                Request = [
-                    trevrpc_frame:encode(
-                        request,
-                        trevrpc_wire:encode_request(#{
-                            method => ?FLOOD,
-                            kind => server_streaming,
-                            datagram_flow => Flow,
-                            message_streams => true
-                        })
-                    ),
-                    trevrpc_frame:encode(message, <<"20:100">>)
-                ],
-                ok = webtransport:send(Session, Stream, Request, fin),
-                {Flow, Stream}
-            end
-         || Flow <- Flows
-        ],
-        {Read, Uni} = wt_read_calls(Session, [Stream || {_, Stream} <- Calls], #{}, #{}),
-        Frames = maps:map(fun(_Id, {Received, _Reader}) -> Received end, Read),
-        Counts = [stream_count(maps:get(Stream, Frames)) || {_, Stream} <- Calls],
-        ?assertEqual([20 || _ <- Flows], Counts),
-        Ended = wt_ended(Session, lists:sum(Counts), Uni),
-        %% Nothing travels on the calls' streams but their ANSWERS and STATUSES.
-        ?assertEqual(
-            [],
-            [M || {_, Stream} <- Calls, {message, M} <- maps:get(Stream, Frames)]
-        ),
-        [
-            ?assertEqual(
-                lists:seq(1, 20),
-                lists:sort([
-                    N
-                 || Bin <- maps:values(Ended),
-                    {F, Message} <- [uni_flow_message(Bin)],
-                    F =:= Flow,
-                    <<N:32, _/binary>> <- [Message]
-                ])
-            )
-         || Flow <- Flows
-        ]
-    after
-        webtransport:close_session(Session)
-    end.
-
-%% The frames of each call's stream, and the unidirectional streams, until
-%% every call's stream ended.
-wt_read_calls(_Session, [], Frames, Uni) ->
-    {Frames, Uni};
-wt_read_calls(Session, Open, Frames, Uni) ->
-    receive
-        {webtransport, Session, {stream, Id, bidi, Data}} ->
-            wt_read_calls(Session, Open, wt_frames(Id, Data, Frames), Uni);
-        {webtransport, Session, {stream_fin, Id, bidi, Data}} ->
-            wt_read_calls(Session, Open -- [Id], wt_frames(Id, Data, Frames), Uni);
-        {webtransport, Session, {stream, Id, uni, Data}} ->
-            wt_read_calls(Session, Open, Frames, append(Id, Data, false, Uni));
-        {webtransport, Session, {stream_fin, Id, uni, Data}} ->
-            wt_read_calls(Session, Open, Frames, append(Id, Data, true, Uni));
-        {webtransport, Session, {stream_closed, Id, Reason}} ->
-            error({stream_closed, Id, Reason})
-    after 30000 -> error(no_response)
-    end.
-
-%% Each call's stream has a reader of its own, kept with its frames.
-wt_frames(Id, Data, Frames) ->
-    {Before, Reader} = maps:get(Id, Frames, {[], trevrpc_frame:reader(65536)}),
-    {ok, More, Next} = trevrpc_frame:feed(Data, Reader),
-    Frames#{Id => {Before ++ More, Next}}.
-
-%% The unidirectional streams, once `Count` of them ended.
-wt_ended(Session, Count, Uni) ->
-    Ended = maps:from_list([{Id, Bin} || {Id, {Bin, true}} <- maps:to_list(Uni)]),
-    case map_size(Ended) >= Count of
-        true ->
-            Ended;
-        false ->
-            receive
-                {webtransport, Session, {stream, Id, uni, Data}} ->
-                    wt_ended(Session, Count, append(Id, Data, false, Uni));
-                {webtransport, Session, {stream_fin, Id, uni, Data}} ->
-                    wt_ended(Session, Count, append(Id, Data, true, Uni))
-            after 10000 -> error({streams, map_size(Ended), Count})
-            end
-    end.
-
-%% The flow and the message of a message stream.
-uni_flow_message(<<0, Flow, Rest/binary>>) ->
-    {ok, [{message, Message}], _} = trevrpc_frame:feed(Rest, trevrpc_frame:reader(65536)),
-    {Flow, Message}.
-
-wt_call(Port, Mode, Method, Request) ->
-    wt_call(Port, Mode, Method, Request, #{}).
-
-%% Calls `Method` with one request on a session in `Mode`, and returns the
-%% frames of the call's stream and the messages of the unidirectional streams
-%% the server opened, once as many as the STREAM_COUNT says arrived.
-wt_call(Port, Mode, Method, Request, Opts) ->
-    #{frames := Frames, streams := Streams} =
-        wt_call_full(Port, Mode, Method, Request, Opts, #{}),
-    {Frames, [Message || Messages <- maps:values(Streams), Message <- Messages]}.
-
-%% The same, with `Fields` in the call's REQUEST, and each stream's messages.
-wt_call_full(Port, Mode, Method, Request, Opts, Fields) ->
-    {ok, Session} = webtransport:connect(
-        "127.0.0.1",
-        Port,
-        <<"/trevrpc">>,
-        Opts#{transport => h3, verify => verify_none, timeout => 5000, compat_mode => Mode}
-    ),
-    try
-        {ok, Stream} = webtransport:open_stream(Session, bidi),
-        Frames = [
-            trevrpc_frame:encode(
-                request,
-                trevrpc_wire:encode_request(Fields#{
-                    method => Method,
-                    kind => server_streaming,
-                    datagram_flow => 1,
-                    message_streams => true
-                })
-            ),
-            trevrpc_frame:encode(message, Request)
-        ],
-        ok = webtransport:send(Session, Stream, Frames, fin),
-        Credit =
-            case Opts of
-                #{flow_control := manual} -> {held, []};
-                #{} -> auto
-            end,
-        Read = wt_read(Session, Stream, trevrpc_frame:reader(65536), [], #{}, Credit),
-        {Call, Uni} = wt_streams(Session, Read),
-        #{frames => Call, streams => maps:map(fun(_Id, Bin) -> uni_messages(Bin) end, Uni)}
-    after
-        webtransport:close_session(Session)
-    end.
-
-%% Reads until the call's stream ended, keeping what the unidirectional
-%% streams carried. On a session with manual credit (`Credit` not `auto`),
-%% the unidirectional streams' bytes are held, `{held, Pending}`, until a
-%% call trace shows the server refused a stream for the lack of credit, and
-%% consumed as they come after that.
-wt_read(Session, Stream, Reader, Acc, Uni, Credit) ->
-    receive
-        {webtransport, Session, {stream, Stream, bidi, Data}} ->
-            ok = consume(Session, Stream, Data, Credit),
-            {ok, Frames, Next} = trevrpc_frame:feed(Data, Reader),
-            wt_read(Session, Stream, Next, Acc ++ Frames, Uni, Credit);
-        {webtransport, Session, {stream_fin, Stream, bidi, Data}} ->
-            ok = consume(Session, Stream, Data, Credit),
-            {ok, Frames, _} = trevrpc_frame:feed(Data, Reader),
-            {Acc ++ Frames, Uni};
-        {webtransport, Session, {stream, Id, uni, Data}} ->
-            wt_read(
-                Session,
-                Stream,
-                Reader,
-                Acc,
-                append(Id, Data, false, Uni),
-                hold(Session, Id, Data, Credit)
-            );
-        {webtransport, Session, {stream_fin, Id, uni, Data}} ->
-            wt_read(
-                Session,
-                Stream,
-                Reader,
-                Acc,
-                append(Id, Data, true, Uni),
-                hold(Session, Id, Data, Credit)
-            );
-        {trace, _, call,
-            {trevrpc_webtransport, handle_action_failed, [{open_stream, uni, _, _, _}, _, _]}} when
-            element(1, Credit) =:= held
-        ->
-            {held, Pending} = Credit,
-            _ = [ok = webtransport:consume(Session, Id, Bytes) || {Id, Bytes} <- Pending],
-            wt_read(Session, Stream, Reader, Acc, Uni, released);
-        {webtransport, Session, {stream_closed, Stream, Reason}} ->
-            error({stream_closed, Reason})
-    after 30000 -> error(no_response)
-    end.
-
-%% Gives back the credit of bytes read on the call's stream, on a session
-%% with manual credit.
-consume(_Session, _Id, _Data, auto) ->
-    ok;
-consume(Session, Id, Data, _Credit) ->
-    webtransport:consume(Session, Id, byte_size(Data)).
-
-%% Holds the credit of bytes read on a unidirectional stream until the server
-%% was refused a stream, and gives it back once it was.
-hold(_Session, _Id, _Data, auto) ->
-    auto;
-hold(_Session, Id, Data, {held, Pending}) ->
-    {held, [{Id, byte_size(Data)} | Pending]};
-hold(Session, Id, Data, released) ->
-    ok = webtransport:consume(Session, Id, byte_size(Data)),
-    released.
-
-%% The bytes of a unidirectional stream so far, and whether it ended.
-append(Id, Data, Fin, Uni) ->
-    {Before, _} = maps:get(Id, Uni, {<<>>, false}),
-    Uni#{Id => {<<Before/binary, Data/binary>>, Fin}}.
-
-%% The unidirectional streams of the call, once as many ended as it counted.
-wt_streams(Session, {Frames, Uni}) ->
-    Count = stream_count(Frames),
-    case length([Id || {Id, {_, true}} <- maps:to_list(Uni)]) of
-        Count ->
-            {Frames, maps:from_list([{Id, Bin} || {Id, {Bin, true}} <- maps:to_list(Uni)])};
-        Ended when Ended < Count ->
-            receive
-                {webtransport, Session, {stream, Id, uni, Data}} ->
-                    wt_streams(Session, {Frames, append(Id, Data, false, Uni)});
-                {webtransport, Session, {stream_fin, Id, uni, Data}} ->
-                    wt_streams(Session, {Frames, append(Id, Data, true, Uni)})
-            after 10000 -> error({streams, Ended, Count})
-            end;
-        Ended ->
-            error({streams, Ended, Count})
-    end.
-
-stream_count(Frames) ->
-    case [Payload || {stream_count, Payload} <- Frames] of
-        [Payload] -> element(2, trevrpc_frame:decode_stream_count(Payload));
-        [] -> 0
-    end.
-
-%% The messages of a message stream: its type and flow, then a frame.
-uni_messages(Bin) ->
-    Prefix = iolist_to_binary(trevrpc_message_stream:encode(1, [])),
-    Size = byte_size(Prefix),
-    <<Prefix:Size/binary, Rest/binary>> = Bin,
-    {ok, Frames, _} = trevrpc_frame:feed(Rest, trevrpc_frame:reader(65536)),
-    [Message || {message, Message} <- Frames].
 
 %%% Helpers
 
 env_channel(#{channel := Channel}) -> Channel.
-
-%% Tells the test of the calls to erlang_quic that ask to hear of the
-%% acknowledgement of a stream, and of the messages the processes that make
-%% them send, from the processes started from now on: the senders of message
-%% streams are started by the calls.
-trace_notifications() ->
-    ok = flush_notifications(),
-    {module, _} = code:ensure_loaded(trevrpc_transport),
-    1 = erlang:trace_pattern({trevrpc_transport, notify_stream_acked, 2}, true, [local]),
-    _ = erlang:trace(new_processes, true, [call, send, {tracer, self()}]),
-    ok.
-
-stop_tracing_notifications() ->
-    _ = erlang:trace(new_processes, false, [call, send]),
-    _ = erlang:trace_pattern({trevrpc_transport, notify_stream_acked, 2}, false, [local]),
-    ok.
-
-%% Drops the traces that came so far.
-flush_notifications() ->
-    receive
-        {trace, _, _, _} -> flush_notifications();
-        {trace, _, _, _, _} -> flush_notifications()
-    after 0 -> ok
-    end.
-
-%% The sender, the connection and the stream of the next request to be told of
-%% an acknowledgement, or `none` after `Timeout` ms.
-next_notification() ->
-    next_notification(5000).
-
-next_notification(Timeout) ->
-    receive
-        {trace, Sender, call, {trevrpc_transport, notify_stream_acked, [{quic, Conn}, Id]}} ->
-            {Sender, Conn, Id};
-        {trace, _, _, _} ->
-            next_notification(Timeout);
-        {trace, _, _, _, _} ->
-            next_notification(Timeout)
-    after Timeout -> none
-    end.
-
-%% The process a sender registered a stream with, and the connection of the
-%% stream, as the traces show them.
-registration() ->
-    receive
-        {trace, Sender, send, {trevrpc_await_acked, Sender, _Ref, _Id}, Router} ->
-            {Router, receive_connection(Sender)}
-    after 5000 -> erlang:error(no_registration)
-    end.
-
-receive_connection(Sender) ->
-    receive
-        {trace, Sender, call, {trevrpc_transport, notify_stream_acked, [{quic, Conn}, _]}} ->
-            Conn
-    after 5000 -> erlang:error(no_notification)
-    end.
-
-%% Waits until the sender handled what was sent to it before.
-sync_sender(Sender) ->
-    Tag = make_ref(),
-    Sender ! {trevrpc_message_stream_sender, sync, self(), Tag},
-    receive
-        {Tag, synced} -> ok
-    after 5000 -> erlang:error(no_sync)
-    end.
-
-%% The processes of the QUIC connections the servers of this node have.
-server_connections() ->
-    [
-        Conn
-     || Name <- quic:which_servers(),
-        {ok, Conns} <- [quic:get_server_connections(Name)],
-        Conn <- Conns
-    ].
 
 %% Reads a call's responses up to its end.
 drain(Call, Acc) ->
@@ -1388,19 +479,3 @@ drain(Call, Acc) ->
         {ok, Message} -> drain(Call, [Message | Acc]);
         {eof, Trailers} -> {lists:reverse(Acc), Trailers}
     end.
-
-%% Counts the messages the senders of message streams are given, in any
-%% process: send/4, which send/3 and the calls' tagged and untagged sends take.
-count_sends() ->
-    {module, _} = code:ensure_loaded(trevrpc_message_stream_sender),
-    Send = {trevrpc_message_stream_sender, send, 4},
-    1 = erlang:trace_pattern(Send, true, [local, call_count]),
-    Send.
-
-sends(Send) ->
-    {call_count, Count} = erlang:trace_info(Send, call_count),
-    Count.
-
-stop_counting(Send) ->
-    _ = erlang:trace_pattern(Send, false, [local, call_count]),
-    ok.

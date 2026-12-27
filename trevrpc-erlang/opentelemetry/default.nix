@@ -1,11 +1,13 @@
 # The trevrpc_opentelemetry Hex package: OpenTelemetry for the Erlang runtime and its Gleam binding,
-# built and tested by Gleam, as gleam publish builds it, with trevrpc and qmux, its path
-# dependencies, from the source beside it. Its tests read spans and metrics back from the SDKs.
+# built and tested by Gleam, as gleam publish builds it, with trevrpc, its path dependency,
+# from the source beside it. Its tests read spans and metrics back from the SDKs.
 {
   lib,
   callPackage,
   beamMinimal29Packages,
   mkGleamPackage,
+  # trevrpc's runtime, which Gleam takes from its priv.
+  trevrpc-erlang-native,
 }:
 let
   elpLint = callPackage ../elp-lint.nix { };
@@ -17,11 +19,9 @@ mkGleamPackage (finalAttrs: {
   src = lib.fileset.toSource {
     root = ../../.;
     fileset = lib.fileset.unions [
-      # trevrpc and qmux as Gleam builds them: their gleam.toml and sources.
+      # trevrpc as Gleam builds it: its gleam.toml and sources.
       ../gleam.toml
       ../src
-      ../qmux/gleam.toml
-      ../qmux/src
       (lib.fileset.difference ./. (
         lib.fileset.unions [
           ./default.nix
@@ -37,6 +37,11 @@ mkGleamPackage (finalAttrs: {
   # The runtime needs Erlang/OTP 29.
   beamPackages = beamMinimal29Packages;
 
+  preBuild = ''
+    chmod u+w ..
+    install -Dm755 -t ../priv ${trevrpc-erlang-native}/lib/trevrpc_nif.so
+  '';
+
   # Gleam compiles the Erlang modules without checking their calls, so dialyzer checks them, not
   # the tests that share their ebin, against the code of the dependencies they call, which gleam
   # test built. Exit status 2 is warnings, which building the PLT has for the dependencies' own
@@ -44,7 +49,7 @@ mkGleamPackage (finalAttrs: {
   postCheck = ''
     erlang=build/dev/erlang
     dialyzer --build_plt --output_plt "$TMPDIR/plt" --apps erts kernel stdlib crypto public_key ssl \
-      -r $erlang/{opentelemetry_api,opentelemetry_api_experimental,telemetry,trevrpc,qmux,quic}/ebin \
+      -r $erlang/{opentelemetry_api,opentelemetry_api_experimental,telemetry,trevrpc}/ebin \
       || [ $? -eq 2 ]
     dialyzer --plt "$TMPDIR/plt" -Werror_handling -Wmissing_return -Wunmatched_returns \
       $erlang/trevrpc_opentelemetry/ebin/trevrpc_opentelemetry{,_gleam_ffi}.beam

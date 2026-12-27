@@ -35,7 +35,7 @@ labels pull requests the same way. `dep` is reserved for Renovate. If you can't 
 the issue and a maintainer will add them.
 
 Also add `upstream` when the fix belongs in a dependency (e.g. quic-go, quinn,
-h3, qmux, erlang_quic) rather than in TrevRPC, and link the upstream issue or
+h3, rustler) rather than in TrevRPC, and link the upstream issue or
 PR. Keep the implementation labels for the code that is affected.
 -->
 

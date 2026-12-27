@@ -157,7 +157,7 @@ bidi(Call) ->
 %%% Fixture
 
 setup() ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
     #{cert := Cert, key := Key, cacerts := CaCerts} = trevrpc_test_tls:credentials(),
     {ok, Server} = trevrpc_server:start(#{

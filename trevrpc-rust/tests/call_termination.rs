@@ -688,10 +688,16 @@ async fn send_reports_an_ok_status_as_cancelled() -> TestResult {
         )
         .await?;
 
-    let error = send_until_failure(|| call.send(large_message())).await?;
+    let (sender, _response) = call.split();
+    ensure!(sender.terminal_status().is_none());
+
+    let error = send_until_failure(|| sender.send(large_message())).await?;
     let status = error.into_status();
     ensure_eq!(status.code(), Code::Cancelled);
     ensure!(status.message().contains("completed the call"));
+    // The sender knows the server's own status.
+    let terminal = sender.terminal_status().ok_or("no terminal status")?;
+    ensure!(terminal.is_ok());
     Ok(())
 }
 

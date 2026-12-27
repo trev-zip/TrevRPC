@@ -132,13 +132,8 @@ pub fn early_data(call: Call(request, response)) -> Bool
 
 /// Reads a snapshot of the stats of the connection the call runs on: its
 /// round-trip time, congestion window, and what the server sent and lost
-/// (see `connection_stats.ConnectionStats`).
-///
-/// Over TCP a read is one getsockopt. Over QUIC it is two synchronous calls
-/// to the connection's process, which also handles every packet of the
-/// connection and every call on it, without a timeout, so a read waits while
-/// that process is busy. Read the stats of a QUIC call on a timer, such as
-/// every 100 ms or every second, rather than for every message.
+/// (see `connection_stats.ConnectionStats`). A read is cheap enough for every
+/// message.
 @external(erlang, "trevrpc_gleam_ffi", "connection_stats")
 pub fn connection_stats(
   call: Call(request, response),

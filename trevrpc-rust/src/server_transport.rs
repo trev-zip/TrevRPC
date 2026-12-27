@@ -23,7 +23,8 @@ use crate::request_pump::{
 };
 use crate::serve::unless_shutting_down;
 use crate::server::{
-    Admitted, CallInfo, CancellationSource, CancellationToken, RequestBudget, Server, wire_status,
+    Admitted, CallInfo, CancellationSource, CancellationToken, Origin, RequestBudget, Server,
+    wire_status,
 };
 use crate::{
     Code, Error, Metadata, Priority, ResponseEnvelope, ResponseFrame, Result, RpcAnswer, RpcKind,
@@ -330,6 +331,11 @@ where
         stats,
         early_data,
     } = incoming;
+    let origin = Origin {
+        remote_addr,
+        transport,
+        early_data,
+    };
     async move {
         let cancellation = CancellationToken::new();
         // A streaming call is validated and authorized first, so callers the authorizer rejects can
@@ -338,14 +344,11 @@ where
         let admitted = if request.rpc_kind() == RpcKind::Unary {
             None
         } else {
-            match server
-                .admit(&request, remote_addr, transport, &cancellation)
-                .await
-            {
+            match server.admit(&request, origin, &cancellation).await {
                 Ok(admitted) => Some(admitted),
                 Err(status) => {
                     drop(stream_permit);
-                    server.record_rejected_request(&request, body.len(), transport, &status);
+                    server.record_rejected_request(&request, body.len(), origin, &status);
                     reject_with_status(&server, &mut send, &mut recv, &request, budget, status)
                         .await;
                     return;
@@ -360,7 +363,7 @@ where
         );
         if server.refuses_optimistic(&request, &stream) {
             drop(stream_permit);
-            refuse(&server, &mut send, &request, body.len(), transport).await;
+            refuse(&server, &mut send, &request, body.len(), origin).await;
             tokio::spawn(crate::request_pump::discard_request(recv));
             return;
         }
@@ -391,7 +394,7 @@ where
         let mut slots = StreamSlots::new(stream_permit);
         if !slots.acquire_request(request_limit.as_ref()) {
             let status = Status::unavailable("too many concurrent RPCs");
-            server.record_rejected_request(&request, request_body_len, transport, &status);
+            server.record_rejected_request(&request, request_body_len, origin, &status);
             slots.release();
             reject_with_status(&server, &mut send, &mut recv, &request, budget, status).await;
             return;
@@ -427,10 +430,11 @@ where
         }
 
         let completion =
-            server.start_call(&request, request_body_len, &cancellation, false, transport);
+            server.start_call(&request, request_body_len, &cancellation, false, origin);
         let priority = response_priority(&server, &request, &send);
         let info = CallInfo {
             plain_compressed: budget.accept.plain_count(),
+            dictionary_compressed: budget.accept.dictionary_count(),
             remote_addr,
             transport,
             stats,
@@ -510,13 +514,18 @@ pub async fn reject_stream<W, R>(
         stream: _,
         admitted: _,
         connection_metadata: _,
-        remote_addr: _,
+        remote_addr,
         transport,
         stats: _,
-        early_data: _,
+        early_data,
     } = incoming;
+    let origin = Origin {
+        remote_addr,
+        transport,
+        early_data,
+    };
     let status = Status::unavailable("too many concurrent streams on connection");
-    server.record_rejected_request(&request, body.len(), transport, &status);
+    server.record_rejected_request(&request, body.len(), origin, &status);
     reject_with_status(&server, &mut send, &mut recv, &request, budget, status).await;
 }
 
@@ -524,17 +533,12 @@ pub async fn reject_stream<W, R>(
 /// lone STATUS, after authorizing it but before anything else runs for it: the client replays it
 /// without stream compression. The caller then discards the request stream rather than stopping
 /// it, since Firefox fails the unread response, STATUS included, when the request side is stopped.
-async fn refuse<W>(
-    server: &Server,
-    send: &mut W,
-    request: &RpcRequest,
-    len: usize,
-    transport: Option<TransportKind>,
-) where
+async fn refuse<W>(server: &Server, send: &mut W, request: &RpcRequest, len: usize, origin: Origin)
+where
     W: ResponseWriter,
 {
     let status = Status::refused_stream_compression();
-    server.record_rejected_request(request, len, transport, &status);
+    server.record_rejected_request(request, len, origin, &status);
     if send
         .write_frames(&mut vec![ResponseFrame::Status(status)])
         .await
@@ -912,7 +916,12 @@ async fn handle_streaming_rpc<W, R>(
         stats,
         early_data,
     } = incoming;
-    let completion = server.start_call(&request, body.len(), &cancellation, true, transport);
+    let origin = Origin {
+        remote_addr,
+        transport,
+        early_data,
+    };
+    let completion = server.start_call(&request, body.len(), &cancellation, true, origin);
     let priority = response_priority(&server, &request, &send);
     let client_priority = take_priority_updates(&request, priority.as_ref(), &mut budget);
     let mut call = Call::new(send, slots, completion, cancellation.clone(), shutdown);
@@ -928,6 +937,7 @@ async fn handle_streaming_rpc<W, R>(
     }
     let max_frame_size = server.max_frame_size();
     let plain_compressed = budget.accept.plain_count();
+    let dictionary_compressed = budget.accept.dictionary_count();
     if let Some(flow) = &flow {
         // The request pump records the DATAGRAM_COUNT and STREAM_COUNT its stream ends with.
         budget.datagrams = flow.expected.announced();
@@ -1000,6 +1010,7 @@ async fn handle_streaming_rpc<W, R>(
                 stream_compressed: stream.count,
                 field_compressed: stream.field_count,
                 plain_compressed,
+                dictionary_compressed,
                 remote_addr,
                 transport,
                 stats,
@@ -1343,19 +1354,19 @@ impl StreamSlots {
 }
 
 /// Answers a request that could not be read with its failure status, after giving back the
-/// stream slot. The stream knows the `transport` it arrived over even though its request is bad,
-/// and the call is reported with it.
+/// stream slot. The stream knows the `origin` it came from even though its request is bad, and the
+/// call is reported with it.
 pub async fn reject_unreadable<W>(
     server: &Server,
     stream_permit: &mut Permit,
     send: W,
-    transport: Option<TransportKind>,
+    origin: Origin,
     error: Error,
 ) where
     W: ResponseWriter,
 {
     let status = error.into_status();
-    server.record_pre_handler_failure(transport, &status);
+    server.record_pre_handler_failure(origin, &status);
     stream_permit.release();
     write_status(send, status).await;
 }

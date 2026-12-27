@@ -4,11 +4,19 @@
 -export([to_int/1, from_int/1, codes/0, new/2, ok/0, code/1, message/1, find_details/2]).
 -export([with_retry_delay/2, with_retry_delay/3, retry_delay/1, retry_delay/2]).
 
--export_type([code/0, status/0]).
+-export_type([code/0, status/0, detail/0]).
 
 %% A status: a code, and optionally a message, trailing metadata and
 %% details, as an `RpcStatus` carries them.
--type status() :: trevrpc_wire:status().
+-type status() :: #{
+    code => code(),
+    message => binary(),
+    metadata => trevrpc_metadata:metadata(),
+    details => [detail()]
+}.
+
+%% A detail: the full name of a protobuf message type, and an encoded message.
+-type detail() :: #{type => binary(), value => binary()}.
 
 -define(RETRY_INFO, <<"google.rpc.RetryInfo">>).
 -define(NANOS_PER_SECOND, 1000000000).

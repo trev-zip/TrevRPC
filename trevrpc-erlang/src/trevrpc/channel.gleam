@@ -39,7 +39,7 @@ pub type Config {
     /// calls over, by default one; QMux over TLS always uses one.
     min_quic_connections: Option(Int),
     /// How many QUIC connections the channel's pool grows to under load, by
-    /// default the schedulers online, from one to four.
+    /// default half the CPUs, from one to four.
     max_quic_connections: Option(Int),
     /// Request metadata every call carries, such as a bearer token, sent
     /// once per connection instead of in every call; none when empty. See
@@ -93,13 +93,6 @@ pub fn transport(channel: Channel) -> Option(transport.Transport)
 /// Reads a snapshot of the stats of the channel's current connection: its
 /// round-trip time, congestion window, and what the client sent and lost
 /// (see `ConnectionStats`); `None` while it connects.
-///
-/// Over QMux over TLS a read is one getsockopt. Over QUIC it reads the
-/// channel's own connection with two synchronous calls to that connection's
-/// process, which also handles every packet of the connection, without a
-/// timeout; read them on a timer, such as every 100 ms or every second,
-/// rather than for every message. The calling process makes the reads, so
-/// the channel and its calls never wait on them.
 @external(erlang, "trevrpc_gleam_ffi", "channel_connection_stats")
 pub fn connection_stats(channel: Channel) -> Option(ConnectionStats)
 

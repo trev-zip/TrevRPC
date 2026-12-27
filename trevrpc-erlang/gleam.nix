@@ -10,6 +10,8 @@
   trevrpcProto,
   # protoc-gen-trevrpc-gleam, which generates the tests' service.
   protocGen,
+  # The runtime, which Gleam takes from priv.
+  trevrpc-erlang-native,
   version,
 }:
 
@@ -34,10 +36,8 @@ mkGleamPackage (finalAttrs: {
           (lib.fileset.maybeMissing ./_build)
           (lib.fileset.maybeMissing ./build)
           (lib.fileset.maybeMissing ./test/greet)
-          # Links for rebar3; Gleam takes qmux from its path.
-          ./_checkouts
-          ./qmux/default.nix
-          (lib.fileset.maybeMissing ./qmux/_build)
+          # The runtime of local builds.
+          (lib.fileset.maybeMissing ./priv)
           # Packages of their own.
           ./interop
           ./protoc-gen-trevrpc-erlang
@@ -46,6 +46,7 @@ mkGleamPackage (finalAttrs: {
           ./opentelemetry
           ./protovalidate
           ./autocert
+          ./native
         ]
       ))
     ];
@@ -61,6 +62,7 @@ mkGleamPackage (finalAttrs: {
 
   # gleam build compiles the tests too, with the test service's code.
   preBuild = ''
+    install -Dm755 -t priv ${trevrpc-erlang-native}/lib/trevrpc_nif.so
     PROTOC_GEN_TREVRPC_GLEAM=${lib.getExe protocGen} bash gleam-generate.sh
   '';
 

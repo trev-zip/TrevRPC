@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -16,6 +17,11 @@ use http_body_util::{BodyExt as _, Empty};
 use crate::http3::H3RecvStream;
 use crate::rpc_body::BodySink;
 use crate::{Error, Result};
+
+/// The client's address, which every request that a fallback service gets has in its extensions; see
+/// [`RequestContext::remote_addr`](crate::server::RequestContext::remote_addr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteAddr(pub SocketAddr);
 
 /// The error a fallback service or its response body fails with.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -83,13 +89,15 @@ impl HttpFallback {
         Self(Arc::new(service))
     }
 
-    /// Serves `request`, answering 500 when the service fails. HTTP/3 is advertised through
+    /// Serves `request` from the client at `remote_addr`, answering 500 when the service fails. HTTP/3 is advertised through
     /// `alt_svc`, when given, unless the service set `Alt-Svc` itself.
     pub(crate) async fn call(
         &self,
-        request: Request<FallbackBody>,
+        mut request: Request<FallbackBody>,
+        remote_addr: SocketAddr,
         alt_svc: Option<HeaderValue>,
     ) -> Response<ResponseBody> {
+        request.extensions_mut().insert(RemoteAddr(remote_addr));
         let mut response = match self.0.serve(request).await {
             Ok(response) => response,
             Err(error) => {

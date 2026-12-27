@@ -28,8 +28,7 @@ A request takes a stream slot of its connection like a call, so a
 connection at `max_streams_per_connection` answers it with `503` without
 running the handler, as does a server that is shutting down. It does not
 count toward `max_concurrent_requests`, and the admissions do not apply
-to it. On shutdown, a request in flight gets the graceful shutdown
-timeout to finish before its process is killed and its stream reset.
+to it.
 
 The handler answers with `reply/4`, or with `stream_reply/3`
 and then `stream_body/3`. A handler that returns without answering
@@ -61,8 +60,8 @@ functions fail with `badarg` in any other.
     stream_body/3
 ]).
 
-%% Called by trevrpc_server_conn.
--export([start/1]).
+%% Called by trevrpc_server.
+-export([run/4]).
 
 -export_type([req/0, handler/0, headers/0, read_opts/0]).
 
@@ -75,8 +74,8 @@ functions fail with `badarg` in any other.
     protocol := binary(),
     peer := {inet:ip_address(), inet:port_number()} | undefined,
     %% What the functions use, and the process they may be used in.
-    stream := trevrpc_stream:stream(),
-    alt_svc := binary() | undefined,
+    resource := trevrpc_nif:resource(),
+    id := pos_integer(),
     owner := pid()
 }.
 
@@ -91,11 +90,12 @@ functions fail with `badarg` in any other.
 
 %% The response so far, in the process dictionary of the request's process.
 -define(RESPONSE, {?MODULE, response}).
-%% Whether the client finished the request body.
+%% How the request body ended, `eof` or an error, and whether a part of it is on
+%% its way to this process.
 -define(FIN, {?MODULE, fin}).
+-define(READING, {?MODULE, reading}).
 -define(READ_LENGTH, 8000000).
 -define(READ_TIMEOUT, 15000).
--define(CANCELLED, 1).
 %% Headers that only HTTP/1.1 uses, which HTTP/2 and HTTP/3 forbid (RFC
 %% 9113 Section 8.2.2, RFC 9114 Section 4.2).
 -define(CONNECTION_HEADERS, [
@@ -168,50 +168,73 @@ read_body(Req) ->
 -doc """
 Reads the request body: `{ok, Data, Req}` with the rest of it,
 `{more, Data, Req}` with at least `length` bytes (8 MB by default) of
-it, or with what arrived within `timeout` (15 s by default), and
-`{error, timeout}` if nothing did. The client may send a window past
-what the handler read, so a handler that reads slowly holds it back.
+it, or with what arrived within `timeout` (15 s by default), and `{error,
+timeout}` if nothing did. Once the client is gone or has the whole response,
+it returns what had arrived, and then another error. The
+client may send a window past what the handler read, so a handler that reads
+slowly holds it back.
 """.
 -spec read_body(req(), read_opts()) ->
     {ok, binary(), req()} | {more, binary(), req()} | {error, term()}.
 read_body(Req, Opts) ->
-    Stream = get(stream, Req),
+    Resource = get(resource, Req),
     case get(?FIN) of
-        true ->
+        eof ->
             {ok, <<>>, Req};
-        _ ->
+        {error, Reason} ->
+            {error, Reason};
+        undefined ->
             Length = maps:get(length, Opts, ?READ_LENGTH),
             Deadline = deadline(maps:get(timeout, Opts, ?READ_TIMEOUT)),
-            collect(Req, Stream, Length, Deadline, [], 0)
+            collect(Req, Resource, Length, Deadline, [], 0)
     end.
 
 deadline(infinity) -> infinity;
 deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
 
-collect(Req, Stream, Length, Deadline, Acc, Size) ->
-    Ref = trevrpc_stream:ref(Stream),
+collect(Req, Resource, Length, Deadline, Acc, Size) ->
+    case get(?READING) =:= true orelse trevrpc_nif:http_read(Resource) of
+        %% The client is gone, or has the whole response.
+        closed ->
+            failed(Req, closed, Acc, Size);
+        _ ->
+            put(?READING, true),
+            await_part(Req, Resource, Length, Deadline, Acc, Size)
+    end.
+
+await_part(#{id := Id} = Req, Resource, Length, Deadline, Acc, Size) ->
+    Timeout =
+        case Deadline of
+            infinity -> infinity;
+            _ -> max(0, Deadline - erlang:monotonic_time(millisecond))
+        end,
     receive
-        {trevrpc_stream, Ref, {data, Bin, Fin}} ->
-            %% The bytes are the handler's now; the client may send more.
-            _ = trevrpc_transport:consume(
-                trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), byte_size(Bin)
-            ),
-            Data = [Acc, Bin],
-            Total = Size + byte_size(Bin),
-            if
-                Fin ->
-                    put(?FIN, true),
-                    {ok, iolist_to_binary(Data), Req};
-                Total >= Length ->
-                    {more, iolist_to_binary(Data), Req};
-                true ->
-                    collect(Req, Stream, Length, Deadline, Data, Total)
+        {trevrpc, Id, body, eof} ->
+            put(?FIN, eof),
+            {ok, iolist_to_binary(Acc), Req};
+        {trevrpc, Id, body, {error, Reason}} ->
+            failed(Req, Reason, Acc, Size);
+        {trevrpc, Id, body, Data} ->
+            put(?READING, false),
+            Total = Size + byte_size(Data),
+            case Total >= Length of
+                true -> {more, iolist_to_binary([Acc, Data]), Req};
+                false -> collect(Req, Resource, Length, Deadline, [Acc, Data], Total)
             end
-    after trevrpc_stream:timeout(Deadline) ->
+    after Timeout ->
         case Size of
             0 -> {error, timeout};
             _ -> {more, iolist_to_binary(Acc), Req}
         end
+    end.
+
+%% No more of the body comes. What came goes to the handler first, and the next
+%% read fails.
+failed(Req, Reason, Acc, Size) ->
+    put(?FIN, {error, Reason}),
+    case Size of
+        0 -> {error, Reason};
+        _ -> {more, iolist_to_binary(Acc), Req}
     end.
 
 %%% Responses
@@ -223,28 +246,35 @@ leaves `Body` out, and keeps the headers that describe it, such as
 """.
 -spec reply(req(), 100..599, headers(), iodata()) -> ok | {error, term()}.
 reply(Req, Status, Headers, Body) ->
-    Stream = get(stream, Req),
-    Transport = trevrpc_stream:transport(Stream),
-    Id = trevrpc_stream:id(Stream),
+    Resource = get(resource, Req),
     case get(?RESPONSE) of
         none ->
-            put(?RESPONSE, done),
-            Sent = response_headers(Headers, Req),
-            case get(method, Req) of
-                <<"HEAD">> -> head(Transport, Id, Status, Sent);
-                _ -> trevrpc_transport:respond(Transport, Id, Status, Sent, Body)
+            case respond(Resource, Status, response_headers(Headers, Body, Req)) of
+                ok ->
+                    put(?RESPONSE, done),
+                    Sent =
+                        case get(method, Req) of
+                            <<"HEAD">> -> <<>>;
+                            _ -> Body
+                        end,
+                    sent(trevrpc_nif:http_send(Resource, Sent, true));
+                Error ->
+                    Error
             end;
         _ ->
             error(response_already_sent, [Req, Status, Headers, Body])
     end.
 
-%% A response head, then the end of the stream, where a whole response
-%% would say that it has no body.
-head(Transport, Id, Status, Headers) ->
-    maybe
-        ok ?= trevrpc_transport:send_response(Transport, Id, Status, Headers),
-        trevrpc_transport:send_data(Transport, Id, <<>>, true, infinity)
+respond(Resource, Status, Headers) ->
+    case trevrpc_nif:http_respond(Resource, Status, Headers) of
+        ok -> ok;
+        closed -> {error, closed}
     end.
+
+%% The runtime took a part of a body. One that finds no room for the next part
+%% waits for it at the next part.
+sent(closed) -> {error, closed};
+sent(_Taken) -> ok.
 
 -doc """
 Answers with the response head, whose body follows with
@@ -253,16 +283,16 @@ Answers with the response head, whose body follows with
 """.
 -spec stream_reply(req(), 100..599, headers()) -> ok | {error, term()}.
 stream_reply(Req, Status, Headers) ->
-    Stream = get(stream, Req),
+    Resource = get(resource, Req),
     case get(?RESPONSE) of
         none ->
-            put(?RESPONSE, streaming),
-            trevrpc_transport:send_response(
-                trevrpc_stream:transport(Stream),
-                trevrpc_stream:id(Stream),
-                Status,
-                response_headers(Headers, Req)
-            );
+            case respond(Resource, Status, response_headers(Headers, undefined, Req)) of
+                ok ->
+                    put(?RESPONSE, streaming),
+                    ok;
+                Error ->
+                    Error
+            end;
         _ ->
             error(response_already_sent, [Req, Status, Headers])
     end.
@@ -273,37 +303,34 @@ waits for a client that reads slowly, and returns an error once the
 client is gone.
 """.
 -spec stream_body(req(), iodata(), fin | nofin) -> ok | {error, term()}.
-stream_body(Req, Data, IsFin) ->
-    Stream = get(stream, Req),
+stream_body(#{id := Id} = Req, Data, IsFin) ->
+    Resource = get(resource, Req),
     case get(?RESPONSE) of
         streaming ->
-            Fin = IsFin =:= fin,
-            _ =
-                case Fin of
-                    true -> put(?RESPONSE, done);
-                    false -> ok
-                end,
+            _ = IsFin =:= fin andalso put(?RESPONSE, done),
             Sent =
                 case get(method, Req) of
                     <<"HEAD">> -> <<>>;
                     _ -> Data
                 end,
-            case iolist_size(Sent) of
-                0 when not Fin ->
+            case trevrpc_nif:http_send(Resource, Sent, IsFin =:= fin) of
+                ok ->
                     ok;
-                _ ->
-                    case trevrpc_stream:send(Stream, Sent, Fin, infinity) of
-                        {ok, _} -> ok;
-                        {error, Reason, _} -> {error, Reason}
-                    end
+                %% The process is stopped should the client go meanwhile.
+                wait ->
+                    receive
+                        {trevrpc, Id, room} -> ok
+                    end;
+                closed ->
+                    {error, closed}
             end;
         _ ->
             error(badarg, [Req, Data, IsFin])
     end.
 
-%% Over HTTP/1.1 and HTTP/2, `Alt-Svc` advertises HTTP/3 unless the handler
-%% set it; HTTP/2 and HTTP/3 drop the headers they forbid.
-response_headers(Headers, #{protocol := Protocol, alt_svc := AltSvc}) ->
+%% HTTP/2 and HTTP/3 drop the headers they forbid. A whole response says how
+%% long it is, unless its handler did, as HTTP/1.1 would chunk it otherwise.
+response_headers(Headers, Body, #{protocol := Protocol}) ->
     Lower = [{string:lowercase(iolist_to_binary(Name)), Value} || {Name, Value} <- Headers],
     Allowed =
         case Protocol of
@@ -312,102 +339,68 @@ response_headers(Headers, #{protocol := Protocol, alt_svc := AltSvc}) ->
             _ ->
                 [Header || {Name, _} = Header <- Lower, not lists:member(Name, ?CONNECTION_HEADERS)]
         end,
-    case
-        Protocol =/= <<"HTTP/3.0">> andalso AltSvc =/= undefined andalso
-            not lists:keymember(<<"alt-svc">>, 1, Allowed)
-    of
-        true -> Allowed ++ [{<<"alt-svc">>, AltSvc}];
-        false -> Allowed
+    Known =
+        Body =:= undefined orelse
+            lists:keymember(<<"content-length">>, 1, Allowed) orelse
+            lists:keymember(<<"transfer-encoding">>, 1, Allowed),
+    case Known of
+        true -> Allowed;
+        false -> Allowed ++ [{<<"content-length">>, integer_to_binary(iolist_size(Body))}]
     end.
 
 %%% The request's process
 
--doc """
-Starts the process of a request, linked to the caller, the
-connection's process, which routes the stream's events to it tagged with
-`ref` and is `router`. `request` has what the accessors return.
-""".
--spec start(#{
-    transport := trevrpc_transport:t(),
-    id := non_neg_integer(),
-    ref := reference(),
-    router := pid(),
-    handler := handler(),
-    alt_svc := binary() | undefined,
-    request := #{
-        method := binary(),
-        target := binary(),
-        headers := [{binary(), iodata()}],
-        protocol := binary(),
-        peer := {inet:ip_address(), inet:port_number()} | undefined
-    }
-}) -> {pid(), reference()}.
-start(Spec) ->
-    {Pid, Monitor} = spawn_opt(fun() -> run(Spec) end, [link, monitor]),
-    {Pid, Monitor}.
-
-run(#{transport := Transport, id := Id, ref := Ref, router := Router} = Spec) ->
-    #{method := Method, target := Target, headers := RawHeaders} =
-        Request = maps:get(
-            request, Spec
-        ),
-    {Path, Qs} =
-        case binary:split(Target, <<"?">>) of
-            [P, Q] -> {P, Q};
-            [P] -> {P, <<>>}
-        end,
-    Headers = [
-        {iolist_to_binary(Name), iolist_to_binary(Value)}
-     || {Name, Value} <- RawHeaders, not pseudo(Name)
-    ],
-    Authority = trevrpc_http:authority(RawHeaders),
-    %% Only writes go through the stream; its frame reader is unused.
-    Stream = trevrpc_stream:new(Transport, Id, Ref, Router, trevrpc_frame:reader(1, #{})),
-    Req = #{
-        method => Method,
-        path => Path,
-        qs => Qs,
-        headers => Headers,
-        authority => Authority,
-        protocol => maps:get(protocol, Request),
-        peer => maps:get(peer, Request),
-        stream => Stream,
-        alt_svc => maps:get(alt_svc, Spec),
-        owner => self()
-    },
-    put(?RESPONSE, none),
-    Outcome =
-        try (maps:get(handler, Spec))(Req) of
-            _ -> ok
-        catch
-            Class:Reason:Stacktrace -> {failed, Class, Reason, Stacktrace}
-        end,
-    finish(Outcome, Req, Stream),
-    %% The body the handler left unread no longer holds the client back.
-    trevrpc_stream:release(Stream).
-
-pseudo(<<$:, _/binary>>) -> true;
-pseudo(_) -> false.
-
-finish(Outcome, Req, Stream) ->
-    case {get(?RESPONSE), Outcome} of
-        {done, ok} ->
+%% Runs `Handler` on a request in the calling process, and ends its response.
+-doc false.
+-spec run(handler(), trevrpc_nif:resource(), pos_integer(), tuple()) -> ok.
+run(Handler, Resource, Id, {Method, Path, Qs, Headers, Authority, Protocol, Peer}) ->
+    case trevrpc_nif:http_start(Resource) of
+        cancelled ->
             ok;
-        {done, {failed, Class, Reason, Stacktrace}} ->
-            log_failure(Req, Class, Reason, Stacktrace);
+        ok ->
+            Req = #{
+                method => Method,
+                path => Path,
+                qs => Qs,
+                headers => Headers,
+                authority => Authority,
+                protocol => Protocol,
+                peer => Peer,
+                resource => Resource,
+                id => Id,
+                owner => self()
+            },
+            put(?RESPONSE, none),
+            Outcome =
+                try Handler(Req) of
+                    _ -> ok
+                catch
+                    Class:Reason:Stacktrace -> {failed, Class, Reason, Stacktrace}
+                end,
+            finish(Outcome, Req)
+    end.
+
+finish(Outcome, Req) ->
+    _ =
+        case Outcome of
+            ok -> ok;
+            {failed, Class, Reason, Stacktrace} -> log_failure(Req, Class, Reason, Stacktrace)
+        end,
+    case {get(?RESPONSE), Outcome} of
+        {done, _} ->
+            ok;
         {none, ok} ->
             _ = reply(Req, 204, [], <<>>),
             ok;
-        {none, {failed, Class, Reason, Stacktrace}} ->
-            log_failure(Req, Class, Reason, Stacktrace),
+        {none, _} ->
             _ = reply(Req, 500, [], <<>>),
             ok;
         {streaming, ok} ->
             _ = stream_body(Req, <<>>, fin),
             ok;
-        {streaming, {failed, Class, Reason, Stacktrace}} ->
-            log_failure(Req, Class, Reason, Stacktrace),
-            trevrpc_stream:abort(Stream, ?CANCELLED)
+        {streaming, _} ->
+            %% The runtime resets a response that its process leaves open.
+            ok
     end.
 
 log_failure(Req, Class, Reason, Stacktrace) ->

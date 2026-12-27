@@ -298,7 +298,7 @@ start_channel(Credentials, Port, Options) ->
 %% A server that checks requests, a channel to it that does not, and a
 %% channel that checks them to a server that does not.
 setup() ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
     Credentials = credentials(),
     Validator = validator(),
@@ -376,10 +376,12 @@ client_invalid_stream(Channel) ->
     ok = trevrpc_client:send(Call, message(<<"b">>)),
     ?assertEqual({ok, <<"2">>}, trevrpc_client:close_and_recv(Call)).
 
-%% A server certificate for localhost, and the CA that trusts it.
+%% A server certificate for localhost, and the CA that trusts it, with Ed25519
+%% keys: public_key encodes the algorithms of other test certificates as the
+%% runtime takes them from nobody.
 credentials() ->
     San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
-    Key = [{key, {namedCurve, secp256r1}}, {digest, sha256}],
+    Key = [{key, {namedCurve, ed25519}}, {digest, sha256}],
     #{server_config := Server, client_config := Client} = public_key:pkix_test_data(#{
         server_chain => #{root => Key, intermediates => [], peer => [{extensions, [San]} | Key]},
         client_chain => #{root => Key, intermediates => [], peer => Key}

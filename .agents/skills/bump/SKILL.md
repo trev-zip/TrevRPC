@@ -45,7 +45,7 @@ To drop a bump that hasn't been pushed, such as when the check fails or the push
 Releases take a while to build, so check every few minutes rather than continuously until every run has finished.
 
 1. The `release` run for the `v*` tag succeeded, every job of it.
-2. hex.pm holds each package published with an API key as a staged release until an owner approves it on the dashboard. The `erlang` job waits up to 30 minutes for each approval before it publishes the packages that depend on it, printing the approval link in its log. When the job is waiting, give the user the link straight away.
+2. hex.pm holds each package published with an API key as a staged release until an owner approves it on the dashboard. The `erlang` job waits up to 30 minutes for each approval before it publishes the packages that depend on it, printing the approval link in its log. `trevrpc` depends on the six `trevrpc_native` packages, so it waits for all of those first. When the job is waiting, give the user the link straight away.
 3. The `check` run for the bump commit on `main` succeeded.
 4. For each new package tag, the release exists, isn't a draft or prerelease, and its changelog lists the commits since the previous tag of its package.
 5. The job logs have no warnings about skipped packages. flake-release skips a package with no version, or no tag for its version, with only a warning, and the run still succeeds when anything else released.

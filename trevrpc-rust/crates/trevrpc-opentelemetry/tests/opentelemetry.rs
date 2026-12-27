@@ -15,6 +15,7 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::SubscriberExt as _;
+use trevrpc::RpcKind;
 use trevrpc::client::CallOptions;
 use trevrpc::server::{Interceptor as _, Metrics as _, RequestContext, RpcFinished, Server};
 use trevrpc::{Code, Metadata, RpcRequest, Status, TransportKind};
@@ -408,8 +409,11 @@ const TRANSPORTS: [(TransportKind, &str); 6] = [
 /// A finished call of `SayHello` that succeeded over `transport`.
 fn finished(transport: Option<TransportKind>) -> RpcFinished {
     RpcFinished {
+        call: 1,
         service: "example.Greeter".to_owned(),
         method: "SayHello".to_owned(),
+        kind: Some(RpcKind::Unary),
+        remote_addr: None,
         request_body_len: 2,
         response_body_len: 5,
         code: Code::Ok,

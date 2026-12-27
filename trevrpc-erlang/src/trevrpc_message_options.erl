@@ -2,21 +2,19 @@
 %% filters a supersede selects them by.
 %%
 %% A message's group and layer, its tag, stay with the sender and are never
-%% sent: the message stream sender (see `m:trevrpc_message_stream_sender`)
-%% keeps them with each message that has a slot, so that a supersede can
-%% abandon some of the unfinished messages instead of all of them. So does the
-%% message's urgency of its own, if it has one, which its stream takes
-%% instead of the call's. The public form is a map with the keys `group`,
-%% `layer` and `urgency`, and a list of `{before_group, Group}` and
-%% `{from_layer, Layer}` filters; both are checked, and made into the compact
-%% forms the sender keeps, in the process of the caller, so that a bad one
-%% raises `badarg` there and not in the sender.
+%% sent: the runtime keeps them with each message that has yet to be written,
+%% so that a supersede can abandon some of the unfinished messages instead of
+%% all of them. So does the message's urgency of its own, if it has one, which
+%% its stream takes instead of the call's. The public form is a map with the
+%% keys `group`, `layer` and `urgency`, and a list of `{before_group, Group}`
+%% and `{from_layer, Layer}` filters; both are checked in the process of the
+%% caller, so that a bad one raises `badarg` there.
 -module(trevrpc_message_options).
 -moduledoc false.
 
--export([default/0, normalize/1, filters/1, matches/2, group_floor/1]).
+-export([normalize/1, filters/1]).
 
--export_type([options/0, filter/0, tag/0, selector/0]).
+-export_type([options/0, filter/0, tag/0]).
 
 -type options() :: #{
     group => non_neg_integer(),
@@ -31,19 +29,8 @@
 -type tag() ::
     {Group :: non_neg_integer(), Layer :: 0..255, Urgency :: 0..7 | undefined}.
 
-%% The filters of a supersede, which select every message when there is none.
--type selector() :: [filter()].
-
 -define(MAX_GROUP, 16#FFFFFFFFFFFFFFFF).
 -define(MAX_URGENCY, 7).
-
--doc """
-The options of a message sent without any: group 0, layer 0, and the call's
-priority.
-""".
--spec default() -> tag().
-default() ->
-    {0, 0, undefined}.
 
 -doc """
 Checks `Options`, a map with the `group` (an unsigned 64-bit integer, 0 if
@@ -71,7 +58,7 @@ normalize(_Options) ->
 Checks `Filters`, a list of `{before_group, Group}` and `{from_layer, Layer}`,
 and returns them. Raises `badarg` for anything else.
 """.
--spec filters([filter()]) -> selector().
+-spec filters([filter()]) -> [filter()].
 filters(Filters) when is_list(Filters) ->
     [filter(Filter) || Filter <- Filters];
 filters(_Filters) ->
@@ -90,30 +77,3 @@ layer(_Layer) -> erlang:error(badarg).
 urgency(undefined) -> undefined;
 urgency(Urgency) when is_integer(Urgency), Urgency >= 0 -> min(Urgency, ?MAX_URGENCY);
 urgency(_Urgency) -> erlang:error(badarg).
-
--doc """
-Whether a supersede with `Filters` abandons a message of tag `Tag`: any filter
-that selects it does, and no filter selects every message.
-""".
--spec matches(selector(), tag()) -> boolean().
-matches([], _Tag) ->
-    true;
-matches(Filters, {Group, Layer, _Urgency}) ->
-    lists:any(
-        fun
-            ({before_group, Before}) -> Group < Before;
-            ({from_layer, From}) -> Layer >= From
-        end,
-        Filters
-    ).
-
--doc """
-The group floor `Filters` set: the highest group of their `before_group`
-filters, or 0 without one. The sender drops every message of a lower group
-that it takes from then on, besides the unfinished ones the filters select
-(see `m:trevrpc_message_stream_sender`); `from_layer` filters, and a supersede
-without filters, set none.
-""".
--spec group_floor(selector()) -> non_neg_integer().
-group_floor(Filters) ->
-    lists:max([0 | [Group || {before_group, Group} <- Filters]]).

@@ -127,6 +127,7 @@ pub struct ChannelConfig {
     policy: TransportPolicy,
     tcp_tls: Option<quinn::rustls::ClientConfig>,
     tcp_addr: Option<SocketAddr>,
+    tcp_host: Option<(String, u16)>,
     fallback_delay: Duration,
     reprobe_interval: Duration,
     connect_timeout: Option<Duration>,
@@ -155,6 +156,7 @@ impl ChannelConfig {
             policy: TransportPolicy::Auto,
             tcp_tls: None,
             tcp_addr: None,
+            tcp_host: None,
             fallback_delay: DEFAULT_FALLBACK_DELAY,
             reprobe_interval: DEFAULT_REPROBE_INTERVAL,
             connect_timeout: None,
@@ -372,6 +374,15 @@ impl ChannelConfig {
     #[must_use]
     pub const fn with_tcp_addr(mut self, addr: SocketAddr) -> Self {
         self.tcp_addr = Some(addr);
+        self
+    }
+
+    /// Sets the host and port of the server's TCP listener when they differ from the remote
+    /// address. The name is resolved before every dial, and its addresses are tried in turn, as
+    /// those of [`Channel::builder`]'s URL are. This wins over [`Self::with_tcp_addr`].
+    #[must_use]
+    pub fn with_tcp_host(mut self, host: impl Into<String>, port: u16) -> Self {
+        self.tcp_host = Some((host.into(), port));
         self
     }
 
@@ -642,6 +653,7 @@ impl Channel {
             policy: config.policy,
             tcp: config.tcp_tls.clone().map(|tls| TcpDialer {
                 addr: config.tcp_addr,
+                host: config.tcp_host.clone(),
                 tls,
                 user_timeout: config.tcp_user_timeout,
                 idle_timeout: config.idle_timeout,

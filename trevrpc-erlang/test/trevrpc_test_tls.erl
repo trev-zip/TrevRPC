@@ -2,25 +2,33 @@
 %% trusts it.
 -module(trevrpc_test_tls).
 
--export([credentials/0, self_signed/0, self_signed/1]).
+%% The certificate records, whose fields public_key leaves untyped, which
+%% warn_untyped_record would fail the build over.
+% elp:ignore W0054 (no_nowarn_suppressions)
+-compile(nowarn_untyped_record).
+-include_lib("public_key/include/public_key.hrl").
+
+-export([credentials/0, self_signed/0, self_signed/1, self_signed/2]).
+
+%% TLS 1.3 takes neither DSA keys nor SHA-1 signatures, pkix_test_data's
+%% defaults.
+-define(KEY, [{key, {namedCurve, secp256r1}}, {digest, sha256}]).
 
 %% Server credentials in the form trevrpc_server takes them, with the
 %% client's `cacerts`. Each call makes a new CA.
 credentials() ->
-    %% #'Extension'{extnID = ?'id-ce-subjectAltName', critical = false, extnValue = ...}
-    San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
-    %% TLS 1.3 takes neither DSA keys nor SHA-1 signatures, pkix_test_data's
-    %% defaults.
-    Key = [{key, {namedCurve, secp256r1}}, {digest, sha256}],
-    #{server_config := Server, client_config := Client} = public_key:pkix_test_data(#{
-        server_chain => #{root => Key, intermediates => [], peer => [{extensions, [San]} | Key]},
-        client_chain => #{root => Key, intermediates => [], peer => Key}
+    #{cert := CaCert, key := CaKey} = Ca = public_key:pkix_test_root_cert("trevrpc test CA", ?KEY),
+    #{server_config := Server} = public_key:pkix_test_data(#{
+        server_chain => #{
+            root => Ca, intermediates => [], peer => [{extensions, [san("localhost")]} | ?KEY]
+        },
+        client_chain => #{root => ?KEY, intermediates => [], peer => ?KEY}
     }),
     {KeyType, KeyDer} = proplists:get_value(key, Server),
     #{
-        cert => proplists:get_value(cert, Server),
+        cert => sign(proplists:get_value(cert, Server), CaKey),
         key => public_key:der_decode(KeyType, KeyDer),
-        cacerts => proplists:get_value(cacerts, Client)
+        cacerts => [sign(CaCert, CaKey)]
     }.
 
 %% A self-signed certificate for localhost that clients trust by itself, as
@@ -30,8 +38,33 @@ self_signed() ->
 
 %% The same with more pkix_test_root_cert options, such as `validity`.
 self_signed(Opts) ->
-    San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
-    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert("localhost", [
-        {key, {namedCurve, secp256r1}}, {digest, sha256}, {extensions, [San]} | Opts
-    ]),
-    #{cert => Cert, key => Key, cacerts => [Cert]}.
+    self_signed("localhost", Opts).
+
+%% The same for the DNS name `Name`.
+self_signed(Name, Opts) ->
+    %% Clients take no CA for a server.
+    Leaf = #'Extension'{
+        extnID = ?'id-ce-basicConstraints',
+        critical = false,
+        extnValue = #'BasicConstraints'{cA = false}
+    },
+    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert(
+        Name, [{extensions, [san(Name), Leaf]} | Opts] ++ ?KEY
+    ),
+    Signed = sign(Cert, Key),
+    #{cert => Signed, key => Key, cacerts => [Signed]}.
+
+san(Name) ->
+    #'Extension'{
+        extnID = ?'id-ce-subjectAltName', critical = false, extnValue = [{dNSName, Name}]
+    }.
+
+%% The certificate signed again, with the algorithm written as RFC 5758
+%% Section 3.2 has it, without parameters: public_key's test certificates have
+%% NULL ones, which the runtime refuses.
+sign(Der, Key) ->
+    #'OTPCertificate'{tbsCertificate = Tbs} = public_key:pkix_decode_cert(Der, otp),
+    Algorithm = #'SignatureAlgorithm'{
+        algorithm = ?'ecdsa-with-SHA256', parameters = asn1_NOVALUE
+    },
+    public_key:pkix_sign(Tbs#'OTPTBSCertificate'{signature = Algorithm}, Key).

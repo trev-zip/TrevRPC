@@ -32,8 +32,7 @@ tests() ->
         {"acme-tls/1 asks for the challenge certificate, then closes", fun acme_case/0},
         {"a client that offers a served protocol too is no challenge", fun acme_with_served_case/0},
         {"acme-tls/1 is refused without acme_tls_alpn", fun acme_off_case/0},
-        {"QUIC never offers acme-tls/1", fun acme_quic_case/0},
-        {"a resolver that stalls is stopped at the handshake timeout", fun slow_resolver_case/0},
+        {"a resolver that stalls is stopped", fun slow_resolver_case/0},
         {"a malformed key or chain fails the handshake", fun malformed_case/0},
         {"a client without SNI gets a hello without a server name", fun no_sni_case/0},
         {"certificates from PEM", fun pem_case/0},
@@ -72,12 +71,7 @@ start_server(Answer, Opts) ->
     {Server, Port, TcpPort}.
 
 credentials(Name) ->
-    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert(Name, [
-        {key, {namedCurve, secp256r1}},
-        {digest, sha256},
-        {extensions, [{'Extension', {2, 5, 29, 17}, false, [{dNSName, Name}]}]}
-    ]),
-    #{cert => Cert, key => Key}.
+    maps:with([cert, key], trevrpc_test_tls:self_signed(Name, [])).
 
 hello() ->
     receive
@@ -91,23 +85,26 @@ no_hello() ->
     after 0 -> ok
     end.
 
-%% The certificate a QUIC or TCP handshake presents for `ServerName`.
-quic_cert(Port, ServerName) ->
-    {ok, Conn} = quic:connect(
-        "127.0.0.1",
-        Port,
-        #{verify => false, alpn => [trevrpc:alpn()], server_name => ServerName},
-        self()
-    ),
-    receive
-        {quic, Conn, {connected, _}} -> ok;
-        {quic, Conn, {closed, Reason}} -> error({closed, Reason})
-    after 10000 -> error(not_connected)
-    end,
-    {ok, Der} = quic:peercert(Conn),
-    quic:close(Conn),
-    Der.
+%% Whether a QUIC handshake for `ServerName` presents `Cert`: a channel that
+%% trusts only it becomes ready.
+quic_presents(Port, ServerName, Cert) ->
+    quic_connect(Port, #{server_name => ServerName, cacerts => [Cert]}, 10000).
 
+%% Whether no QUIC handshake for `ServerName` succeeds.
+quic_refuses(Port, ServerName, Cert) ->
+    not quic_connect(Port, #{server_name => ServerName, cacerts => [Cert]}, 500).
+
+quic_connect(Port, Opts, Timeout) ->
+    {ok, Channel} = trevrpc_channel:start(Opts#{
+        host => {127, 0, 0, 1}, port => Port, transport => quic
+    }),
+    try
+        trevrpc_channel:wait_until_ready(Channel, Timeout) =:= ok
+    after
+        trevrpc_channel:close(Channel)
+    end.
+
+%% The certificate a TCP handshake presents for `ServerName`.
 tcp_cert(Port, ServerName) ->
     {ok, Socket} = tcp_connect(Port, ServerName, [trevrpc:qmux_alpn()]),
     {ok, Der} = ssl:peercert(Socket),
@@ -137,7 +134,7 @@ server_name_case() ->
         lists:foreach(
             fun(Name) ->
                 #{cert := Cert} = maps:get(Name, Certs),
-                ?assertEqual(Cert, quic_cert(Port, binary_to_list(Name))),
+                ?assert(quic_presents(Port, binary_to_list(Name), Cert)),
                 ?assertEqual(
                     #{server_name => Name, transport => quic, acme_challenge => false}, hello()
                 ),
@@ -164,11 +161,11 @@ renewal_case() ->
     }),
     try
         #{cert := Old} = persistent_term:get(?MODULE),
-        ?assertEqual(Old, quic_cert(Port, "old.test")),
+        ?assert(quic_presents(Port, "old.test", Old)),
         ?assertEqual(Old, tcp_cert(TcpPort, "old.test")),
         New = credentials("new.test"),
         persistent_term:put(?MODULE, New),
-        ?assertEqual(maps:get(cert, New), quic_cert(Port, "new.test")),
+        ?assert(quic_presents(Port, "new.test", maps:get(cert, New))),
         ?assertEqual(maps:get(cert, New), tcp_cert(TcpPort, "new.test"))
     after
         trevrpc_server:stop(Server),
@@ -208,7 +205,7 @@ call_case() ->
     end.
 
 failure_case() ->
-    Good = credentials("ok.test"),
+    #{cert := Cert} = Good = credentials("ok.test"),
     {Server, Port, TcpPort} = start_server(
         fun
             (#{server_name := <<"error.test">>}) -> {error, no_certificate};
@@ -224,23 +221,13 @@ failure_case() ->
             fun(Name) ->
                 ?assertMatch({error, _}, tcp_connect(TcpPort, Name, [trevrpc:qmux_alpn()])),
                 ?assertMatch(#{server_name := _}, hello()),
-                {ok, Conn} = quic:connect(
-                    "127.0.0.1",
-                    Port,
-                    #{verify => false, alpn => [trevrpc:alpn()], server_name => Name},
-                    self()
-                ),
-                receive
-                    {quic, Conn, {connected, _}} -> error({connected, Name});
-                    {quic, Conn, {closed, _}} -> ok
-                after 10000 -> error(not_closed)
-                end,
+                ?assert(quic_refuses(Port, Name, Cert)),
                 ?assertMatch(#{server_name := _}, hello())
             end,
             ["error.test", "crash.test", "exit.test", "other.test"]
         ),
-        ?assertEqual(maps:get(cert, Good), tcp_cert(TcpPort, "ok.test")),
-        ?assertEqual(maps:get(cert, Good), quic_cert(Port, "ok.test"))
+        ?assertEqual(Cert, tcp_cert(TcpPort, "ok.test")),
+        ?assert(quic_presents(Port, "ok.test", Cert))
     after
         trevrpc_server:stop(Server)
     end.
@@ -294,25 +281,6 @@ acme_off_case() ->
         trevrpc_server:stop(Server)
     end.
 
-acme_quic_case() ->
-    Normal = credentials("trevrpc.test"),
-    {Server, Port, _TcpPort} = start_server(fun(_) -> {ok, Normal} end, #{acme_tls_alpn => true}),
-    try
-        {ok, Conn} = quic:connect(
-            "127.0.0.1",
-            Port,
-            #{verify => false, alpn => [?ACME_ALPN], server_name => "trevrpc.test"},
-            self()
-        ),
-        receive
-            {quic, Conn, {connected, _}} -> error(connected);
-            {quic, Conn, {closed, _}} -> ok
-        after 10000 -> error(not_closed)
-        end
-    after
-        trevrpc_server:stop(Server)
-    end.
-
 flush_hellos() ->
     receive
         {hello, _} -> flush_hellos()
@@ -347,7 +315,7 @@ invalid_options_case() ->
     no_hello().
 
 slow_resolver_case() ->
-    Good = credentials("ok.test"),
+    #{cert := Cert} = Good = credentials("ok.test"),
     {Server, Port, TcpPort} = start_server(
         fun
             (#{server_name := <<"slow.test">>}) ->
@@ -357,26 +325,16 @@ slow_resolver_case() ->
             (_) ->
                 {ok, Good}
         end,
-        #{tls_handshake_timeout => 500}
+        #{}
     ),
     try
         Started = erlang:monotonic_time(millisecond),
         ?assertMatch({error, _}, tcp_connect(TcpPort, "slow.test", [trevrpc:qmux_alpn()])),
-        {ok, Conn} = quic:connect(
-            "127.0.0.1",
-            Port,
-            #{verify => false, alpn => [trevrpc:alpn()], server_name => "slow.test"},
-            self()
-        ),
-        receive
-            {quic, Conn, {connected, _}} -> error(connected);
-            {quic, Conn, {closed, _}} -> ok
-        after 10000 -> error(not_closed)
-        end,
-        %% Each was stopped after the handshake timeout, not left to wait.
+        %% It was stopped, not left to wait.
         ?assert(erlang:monotonic_time(millisecond) - Started < 5000),
-        ?assertEqual(maps:get(cert, Good), tcp_cert(TcpPort, "ok.test")),
-        ?assertEqual(maps:get(cert, Good), quic_cert(Port, "ok.test"))
+        ?assert(quic_refuses(Port, "slow.test", Cert)),
+        ?assertEqual(Cert, tcp_cert(TcpPort, "ok.test")),
+        ?assert(quic_presents(Port, "ok.test", Cert))
     after
         trevrpc_server:stop(Server)
     end.
@@ -404,17 +362,7 @@ malformed_case() ->
         ),
         lists:foreach(
             fun(Name) ->
-                {ok, Conn} = quic:connect(
-                    "127.0.0.1",
-                    Port,
-                    #{verify => false, alpn => [trevrpc:alpn()], server_name => Name},
-                    self()
-                ),
-                receive
-                    {quic, Conn, {connected, _}} -> error({connected, Name});
-                    {quic, Conn, {closed, _}} -> ok
-                after 10000 -> error(not_closed)
-                end
+                ?assert(quic_refuses(Port, Name, Cert))
             end,
             maps:keys(Answers)
         ),
@@ -424,19 +372,16 @@ malformed_case() ->
     end.
 
 no_sni_case() ->
-    Good = credentials("ok.test"),
+    #{cert := Cert} = Good = credentials("ok.test"),
     {Server, Port, TcpPort} = start_server(fun(_) -> {ok, Good} end, #{}),
     try
-        {ok, Conn} = quic:connect(
-            "127.0.0.1", Port, #{verify => false, alpn => [trevrpc:alpn()]}, self()
-        ),
-        receive
-            {quic, Conn, {connected, _}} -> quic:close(Conn)
-        after 10000 -> error(not_connected)
-        end,
+        %% The certificate is not for the address, which the client checks.
+        ?assertNot(quic_connect(Port, #{cacerts => [Cert]}, 500)),
         ?assertEqual(
             #{server_name => undefined, transport => quic, acme_challenge => false}, hello()
         ),
+        %% The channel may have tried again.
+        flush_hellos(),
         {ok, Socket} = ssl:connect(
             {127, 0, 0, 1},
             TcpPort,
@@ -463,22 +408,25 @@ pem_case() ->
     OtherKeyPem = public_key:pem_encode([public_key:pem_entry_encode('ECPrivateKey', OtherKey)]),
     ?assertEqual(
         {ok, #{cert => Cert, key => Key, cert_chain => []}},
-        trevrpc_quic:pem_certificate(CertPem, KeyPem)
+        trevrpc_certificate:pem_certificate(CertPem, KeyPem)
     ),
-    ?assertEqual({error, key_mismatch}, trevrpc_quic:pem_certificate(CertPem, OtherKeyPem)),
-    ?assertEqual({error, {no_certificate, pem}}, trevrpc_quic:pem_certificate(<<>>, KeyPem)),
-    ?assertEqual({error, {no_private_key, pem}}, trevrpc_quic:pem_certificate(CertPem, CertPem)),
+    ?assertEqual({error, key_mismatch}, trevrpc_certificate:pem_certificate(CertPem, OtherKeyPem)),
+    ?assertEqual({error, {no_certificate, pem}}, trevrpc_certificate:pem_certificate(<<>>, KeyPem)),
+    ?assertEqual(
+        {error, {no_private_key, pem}}, trevrpc_certificate:pem_certificate(CertPem, CertPem)
+    ),
     Encrypted = public_key:pem_encode([
         public_key:pem_entry_encode(
             'ECPrivateKey', Key, {{"AES-128-CBC", crypto:strong_rand_bytes(16)}, "secret"}
         )
     ]),
     ?assertEqual(
-        {error, {encrypted_private_key, pem}}, trevrpc_quic:pem_certificate(CertPem, Encrypted)
+        {error, {encrypted_private_key, pem}},
+        trevrpc_certificate:pem_certificate(CertPem, Encrypted)
     ),
     Corrupt = public_key:pem_encode([{'ECPrivateKey', <<"not DER">>, not_encrypted}]),
     ?assertEqual(
-        {error, {invalid_private_key, pem}}, trevrpc_quic:pem_certificate(CertPem, Corrupt)
+        {error, {invalid_private_key, pem}}, trevrpc_certificate:pem_certificate(CertPem, Corrupt)
     ),
     %% RSA keys are matched too.
     #{cert := RsaCert, key := RsaKey} = public_key:pkix_test_root_cert("rsa.test", [
@@ -486,12 +434,11 @@ pem_case() ->
     ]),
     RsaCertPem = public_key:pem_encode([{'Certificate', RsaCert, not_encrypted}]),
     RsaKeyPem = public_key:pem_encode([public_key:pem_entry_encode('RSAPrivateKey', RsaKey)]),
-    ?assertMatch({ok, _}, trevrpc_quic:pem_certificate(RsaCertPem, RsaKeyPem)),
-    ?assertEqual({error, key_mismatch}, trevrpc_quic:pem_certificate(RsaCertPem, KeyPem)).
+    ?assertMatch({ok, _}, trevrpc_certificate:pem_certificate(RsaCertPem, RsaKeyPem)),
+    ?assertEqual({error, key_mismatch}, trevrpc_certificate:pem_certificate(RsaCertPem, KeyPem)).
 
-%% resolve/3 from a caller that traps exits, as a QUIC connection process
-%% may: the resolver's process is gone once it returns, and so are its
-%% messages, whether the resolver answered or ran out of time, and it dies
+%% resolve/2 from a caller that traps exits: the resolver's process is gone
+%% once it returns, and so are its messages, whether the resolver answered or ran out of time, and it dies
 %% with a caller that dies first. A resolver that exits, or is killed,
 %% fails the handshake without taking a caller that does not trap exits
 %% down.
@@ -499,10 +446,10 @@ helper_case() ->
     Good = credentials("ok.test"),
     Test = self(),
     Hello = #{server_name => undefined, transport => quic, acme_challenge => false},
-    Resolve = fun(Resolver, Timeout) ->
+    Resolve = fun(Resolver) ->
         {Caller, Ref} = spawn_monitor(fun() ->
             process_flag(trap_exit, true),
-            Result = trevrpc_quic:resolve(Resolver, Hello, Timeout),
+            Result = trevrpc_certificate:resolve(Resolver, Hello),
             {messages, Messages} = process_info(self(), messages),
             Test ! {self(), Result, Messages}
         end),
@@ -519,7 +466,7 @@ helper_case() ->
         Test ! {resolver, self()},
         {ok, Good}
     end,
-    ?assertMatch({{ok, #{cert := _}}, []}, Resolve(Answer, 5000)),
+    ?assertMatch({{ok, #{cert := _}}, []}, Resolve(Answer)),
     gone(resolver()),
     Stall = fun(_) ->
         Test ! {resolver, self()},
@@ -527,19 +474,19 @@ helper_case() ->
         after infinity -> ok
         end
     end,
-    ?assertEqual({{error, certificate_timeout}, []}, Resolve(Stall, 200)),
+    ?assertEqual({{error, certificate_timeout}, []}, Resolve(Stall)),
     gone(resolver()),
     %% A resolver that traps exits is killed all the same.
     Trap = fun(Hello1) ->
         process_flag(trap_exit, true),
         Stall(Hello1)
     end,
-    ?assertEqual({{error, certificate_timeout}, []}, Resolve(Trap, 200)),
+    ?assertEqual({{error, certificate_timeout}, []}, Resolve(Trap)),
     gone(resolver()),
     lists:foreach(
         fun(Reason) ->
             Exit = fun(_) -> exit(self(), Reason) end,
-            ?assertEqual({error, certificate_panic}, trevrpc_quic:resolve(Exit, Hello, 5000))
+            ?assertEqual({error, certificate_panic}, trevrpc_certificate:resolve(Exit, Hello))
         end,
         [boom, kill]
     ),
@@ -547,7 +494,7 @@ helper_case() ->
     %% that traps exits.
     lists:foreach(
         fun(Resolver) ->
-            Caller = spawn(fun() -> trevrpc_quic:resolve(Resolver, Hello, infinity) end),
+            Caller = spawn(fun() -> trevrpc_certificate:resolve(Resolver, Hello) end),
             Worker = resolver(),
             exit(Caller, kill),
             gone(Worker)

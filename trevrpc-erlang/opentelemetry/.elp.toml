@@ -1,10 +1,10 @@
 # ELP's view of this package, which Gleam builds without a rebar.config: its
-# Erlang modules and their tests, with the runtime and qmux, its path
-# dependencies, beside it, and its Hex dependencies where Gleam downloads them.
+# Erlang modules and their tests, with the runtime, its path dependency, beside
+# it, and its Hex dependencies where Gleam downloads them.
 # It also makes this the project root, rather than the runtime's rebar.config
 # above.
 [build_info]
-deps = ["build/packages/*", { name = "trevrpc", dir = ".." }, { name = "qmux", dir = "../qmux" }]
+deps = ["build/packages/*", { name = "trevrpc", dir = ".." }]
 
 [[build_info.apps]]
 name = "trevrpc_opentelemetry"

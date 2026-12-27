@@ -148,6 +148,9 @@ where
                     if rejected_early(&error)
                         && early.settled().await == EarlyOutcome::Rejected =>
                 {
+                    // quinn gives the call sent again the ID of a discarded stream, whose end, if
+                    // it is dropped later, takes the new stream's wakers with it (#1348).
+                    drop(frames);
                     match resend.await {
                         Ok(frames) => frames,
                         Err(error) => Box::pin(futures_util::stream::iter([Err(error)])),

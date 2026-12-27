@@ -134,6 +134,6 @@ relay(#{front := Front, back := Back, server_port := ServerPort} = State) ->
 
 %% A QUIC version 1 packet's type by its first byte (RFC 9000 §17), for
 %% the long header packets the relay keeps.
-packet_type(First) when First band 16#F0 =:= 16#F0 -> retry;
-packet_type(First) when First band 16#F0 =:= 16#C0 -> initial;
+packet_type(First) when First band 16#B0 =:= 16#B0 -> retry;
+packet_type(First) when First band 16#B0 =:= 16#80 -> initial;
 packet_type(_First) -> other.

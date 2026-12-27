@@ -269,6 +269,8 @@ pub(crate) struct CallInfo {
     pub(crate) field_compressed: MessageCount,
     /// The request messages that arrived compressed without a dictionary.
     pub(crate) plain_compressed: MessageCount,
+    /// The request messages that arrived compressed with a dictionary.
+    pub(crate) dictionary_compressed: MessageCount,
     /// The client's address, `None` for a call that did not arrive over a connection.
     pub(crate) remote_addr: Option<SocketAddr>,
     /// The transport the call arrived over, `None` for a call that did not arrive over one.
@@ -285,6 +287,27 @@ pub(crate) struct CallInfo {
     pub(crate) client_priority: Option<SharedPriority>,
     /// Abandons the call's response message streams, `None` for a call that sends none.
     pub(crate) supersede: Option<Supersede>,
+}
+
+/// Where a call came from, as the metrics, the authorizer and the handler learn it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Origin {
+    /// The client's address, `None` for a call that did not arrive over a connection.
+    pub(crate) remote_addr: Option<SocketAddr>,
+    /// The transport the call arrived over, `None` for a call that did not arrive over one.
+    pub(crate) transport: Option<TransportKind>,
+    /// Whether the call runs from 0-RTT early data; see [`RequestContext::early_data`].
+    pub(crate) early_data: bool,
+}
+
+impl CallInfo {
+    const fn origin(&self) -> Origin {
+        Origin {
+            remote_addr: self.remote_addr,
+            transport: self.transport,
+            early_data: self.early_data,
+        }
+    }
 }
 
 /// Returns `addr` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as plain IPv4, so that a
@@ -406,6 +429,8 @@ pub struct RequestContext {
     field_compressed: MessageCount,
     /// Counts the request messages that arrived compressed without a dictionary.
     plain_compressed: MessageCount,
+    /// Counts the request messages that arrived compressed with a dictionary.
+    dictionary_compressed: MessageCount,
     remote_addr: Option<SocketAddr>,
     transport: Option<TransportKind>,
     /// Where the stats of the call's connection come from.
@@ -474,6 +499,7 @@ impl RequestContext {
             stream_compressed: info.stream_compressed,
             field_compressed: info.field_compressed,
             plain_compressed: info.plain_compressed,
+            dictionary_compressed: info.dictionary_compressed,
             remote_addr: info.remote_addr,
             transport: info.transport,
             stats: info.stats,
@@ -890,6 +916,13 @@ impl RequestContext {
     #[must_use]
     pub fn plain_compressed_requests_received(&self) -> u64 {
         self.plain_compressed.get()
+    }
+
+    /// Returns how many of the call's request messages have arrived compressed with a dictionary
+    /// (`ZSTD_MESSAGE` frames with a `Dictionary_ID`) so far; see [`Compression`].
+    #[must_use]
+    pub fn dictionary_compressed_requests_received(&self) -> u64 {
+        self.dictionary_compressed.get()
     }
 
     /// Returns the call's cloneable cancellation token.
@@ -1740,6 +1773,9 @@ pub struct AuthorizationRequest<'a> {
     pub remote_addr: Option<SocketAddr>,
     /// The transport the call arrived over; see [`RequestContext::transport`].
     pub transport: Option<TransportKind>,
+    /// Whether the call runs from 0-RTT early data, so that it may be a replay from any source
+    /// address; see [`RequestContext::early_data`].
+    pub early_data: bool,
     /// The encoded `google.protobuf.MethodOptions` of the method the call names; see
     /// [`RequestContext::method_options`]. `None` for a method the server does not have, and for
     /// a route registered by hand without options, so an authorizer that requires a session
@@ -1958,8 +1994,14 @@ impl Metrics for NoopMetrics {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcStarted {
+    /// A number that the call's [`RpcFinished`] has too, and no other call of the process.
+    pub call: u64,
     pub service: String,
     pub method: String,
+    /// The kind of the call, `None` for one whose request could not be read.
+    pub kind: Option<RpcKind>,
+    /// The client's address, as for [`RequestContext::remote_addr`].
+    pub remote_addr: Option<SocketAddr>,
     pub request_body_len: usize,
     /// Whether `service` and `method` name a method registered on the server. Otherwise they are
     /// whatever the client sent, unchecked, so metrics should not label measurements with them:
@@ -1972,8 +2014,14 @@ pub struct RpcStarted {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcFinished {
+    /// The number of the call's [`RpcStarted`].
+    pub call: u64,
     pub service: String,
     pub method: String,
+    /// The kind of the call, `None` for one whose request could not be read.
+    pub kind: Option<RpcKind>,
+    /// The client's address, as for [`RequestContext::remote_addr`].
+    pub remote_addr: Option<SocketAddr>,
     pub request_body_len: usize,
     pub response_body_len: usize,
     pub code: Code,
@@ -2372,7 +2420,13 @@ impl Server {
         body: Bytes,
     ) -> std::result::Result<ResponseEnvelope<Vec<u8>>, Status> {
         let cancellation = CancellationToken::new();
-        let mut completion = self.start_call(&request, body.len(), &cancellation, false, None);
+        let mut completion = self.start_call(
+            &request,
+            body.len(),
+            &cancellation,
+            false,
+            Origin::default(),
+        );
         self.handle_request_with_cancellation(
             request,
             body,
@@ -2391,14 +2445,14 @@ impl Server {
         request_body_len: usize,
         cancellation: &CancellationToken,
         streaming: bool,
-        transport: Option<TransportKind>,
+        origin: Origin,
     ) -> CallCompletion {
         let completion = self.begin_call(
             request,
             request_body_len,
             Some(cancellation),
             streaming,
-            transport,
+            origin,
         );
         let (service, method) = split_or_empty(&request.method);
         if streaming {
@@ -2428,13 +2482,14 @@ impl Server {
         request_body_len: usize,
         cancellation: Option<&CancellationToken>,
         streaming: bool,
-        transport: Option<TransportKind>,
+        origin: Origin,
     ) -> CallCompletion {
         CallCompletion::start(
             Arc::clone(&self.inner.metrics),
             Arc::from(request.method.as_str()),
             self.inner.routes.contains_key(request.method.as_str()),
-            transport,
+            Some(request.rpc_kind()),
+            origin,
             streaming,
             request_body_len,
             cancellation.cloned(),
@@ -2453,9 +2508,7 @@ impl Server {
         info: CallInfo,
         completion: &mut CallCompletion,
     ) -> std::result::Result<ResponseEnvelope<Vec<u8>>, Status> {
-        let (deadline, extensions) = match self
-            .admit(&request, info.remote_addr, info.transport, &cancellation)
-            .await
+        let (deadline, extensions) = match self.admit(&request, info.origin(), &cancellation).await
         {
             Ok(Admitted {
                 deadline,
@@ -2542,7 +2595,8 @@ impl Server {
         request_body: BoxStream<Bytes>,
     ) -> BoxStream<ResponseFrame> {
         let cancellation = CancellationToken::new();
-        let mut completion = self.start_call(&request, body.len(), &cancellation, true, None);
+        let mut completion =
+            self.start_call(&request, body.len(), &cancellation, true, Origin::default());
         let frames = self
             .handle_streaming_request_with_cancellation(
                 request,
@@ -2580,10 +2634,7 @@ impl Server {
     ) -> BoxStream<ResponseFrame> {
         let admission = match admitted {
             Some(admitted) => Ok(admitted),
-            None => {
-                self.admit(&request, info.remote_addr, info.transport, &cancellation)
-                    .await
-            }
+            None => self.admit(&request, info.origin(), &cancellation).await,
         };
         let (deadline, extensions) = match admission {
             Ok(Admitted {
@@ -2709,13 +2760,11 @@ impl Server {
         Ok(())
     }
 
-    /// Validates `request` from the client at `remote_addr`, which arrived over `transport`, and
-    /// runs the authorizer.
+    /// Validates `request`, which came from `origin`, and runs the authorizer.
     pub(crate) async fn admit(
         &self,
         request: &RpcRequest,
-        remote_addr: Option<SocketAddr>,
-        transport: Option<TransportKind>,
+        origin: Origin,
         cancellation: &CancellationToken,
     ) -> std::result::Result<Admitted, Status> {
         validate_metadata(&request.metadata)?;
@@ -2726,8 +2775,9 @@ impl Server {
         if let Some(authorizer) = &self.inner.authorizer {
             let authorization = AuthorizationRequest {
                 request,
-                remote_addr,
-                transport,
+                remote_addr: origin.remote_addr,
+                transport: origin.transport,
+                early_data: origin.early_data,
                 method_options: self.route_method_options(&request.method),
             };
             let authorized = authorizer.authorize_with_extensions(&authorization, &mut extensions);
@@ -2748,31 +2798,28 @@ impl Server {
         })
     }
 
-    /// Reports a call that arrived over `transport` and is refused before it is dispatched, which
+    /// Reports a call that came from `origin` and is refused before it is dispatched, which
     /// no handler or interceptor sees: it starts and ends with `status`.
     pub(crate) fn record_rejected_request(
         &self,
         request: &RpcRequest,
         request_body_len: usize,
-        transport: Option<TransportKind>,
+        origin: Origin,
         status: &Status,
     ) {
-        self.begin_call(request, request_body_len, None, true, transport)
+        self.begin_call(request, request_body_len, None, true, origin)
             .finish(Some(status));
     }
 
-    /// Reports a stream that arrived over `transport` and whose request cannot be read, which has
+    /// Reports a stream that came from `origin` and whose request cannot be read, which has
     /// no method.
-    pub(crate) fn record_pre_handler_failure(
-        &self,
-        transport: Option<TransportKind>,
-        status: &Status,
-    ) {
+    pub(crate) fn record_pre_handler_failure(&self, origin: Origin, status: &Status) {
         CallCompletion::start(
             Arc::clone(&self.inner.metrics),
             Arc::from(""),
             false,
-            transport,
+            None,
+            origin,
             true,
             0,
             None,
@@ -3345,13 +3392,15 @@ pub(crate) fn split_or_empty(path: &str) -> (&str, &str) {
     split_method_path(path).unwrap_or_default()
 }
 
-/// What the metrics label a call with: its method path, whether the server registers it, and the
-/// transport it arrived over.
+/// What the metrics know a call by: its number, its method path, whether the server registers it,
+/// its kind and where it came from.
 #[derive(Clone, Copy)]
 pub(crate) struct MetricsCall<'a> {
+    pub(crate) id: u64,
     pub(crate) path: &'a str,
     pub(crate) registered: bool,
-    pub(crate) transport: Option<TransportKind>,
+    pub(crate) kind: Option<RpcKind>,
+    pub(crate) origin: Origin,
 }
 
 pub(crate) fn record_rpc_started(
@@ -3365,11 +3414,14 @@ pub(crate) fn record_rpc_started(
 
     let (service, method) = split_or_empty(call.path);
     let event = RpcStarted {
+        call: call.id,
         service: service.to_owned(),
         method: method.to_owned(),
+        kind: call.kind,
+        remote_addr: call.origin.remote_addr,
         request_body_len,
         registered: call.registered,
-        transport: call.transport,
+        transport: call.origin.transport,
     };
     let _ = catch_unwind(AssertUnwindSafe(|| metrics.rpc_started(&event)));
 }
@@ -5454,6 +5506,7 @@ mod tests {
             request: &request,
             remote_addr: None,
             transport: None,
+            early_data: false,
             method_options: None,
         };
 

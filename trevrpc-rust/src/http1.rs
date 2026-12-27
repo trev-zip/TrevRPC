@@ -115,7 +115,7 @@ async fn handle_request(
         return match options.http_fallback() {
             Some(fallback) => {
                 fallback
-                    .call(request.map(FallbackBody::http1), alt_svc)
+                    .call(request.map(FallbackBody::http1), remote_addr, alt_svc)
                     .await
             }
             None => empty_response(StatusCode::NOT_FOUND),

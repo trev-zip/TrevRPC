@@ -157,7 +157,7 @@ async fn handle_request(
     {
         // The stream permit is held until the response ends.
         let response = fallback
-            .call(request.map(FallbackBody::http2), alt_svc)
+            .call(request.map(FallbackBody::http2), remote_addr, alt_svc)
             .await;
         send_response(response, respond).await;
         return;

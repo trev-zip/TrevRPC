@@ -15,22 +15,29 @@
 //! did not go out.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::server::{
-    CancellationSource, CancellationToken, Finish, Metrics, MetricsCall, RpcFinished,
+    CancellationSource, CancellationToken, Finish, Metrics, MetricsCall, Origin, RpcFinished,
     record_rpc_started, split_or_empty, wire_status,
 };
-use crate::{Code, ResponseEnvelope, ResponseFrame, Result, Status, TransportKind};
+use crate::{Code, ResponseEnvelope, ResponseFrame, Result, RpcKind, Status};
+
+/// The number of the next call that metrics hear of.
+static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
 /// Reports the end of one call, once.
 pub(crate) struct CallCompletion {
     metrics: Arc<dyn Metrics>,
+    /// The call's number in the events of its metrics, 0 without metrics.
+    id: u64,
     path: Arc<str>,
     /// Whether the server registers `path`.
     registered: bool,
-    /// The transport the call arrived over, `None` for a call that did not arrive over one.
-    transport: Option<TransportKind>,
+    /// The kind of the call, `None` for one whose request could not be read.
+    kind: Option<RpcKind>,
+    origin: Origin,
     /// Whether the call is a streaming one, which only changes its log line.
     streaming: bool,
     request_body_len: usize,
@@ -62,29 +69,40 @@ enum State {
 
 impl CallCompletion {
     /// Starts reporting a call of `path`, which tells the metrics that it started.
+    #[expect(clippy::too_many_arguments, reason = "each is a part of the report")]
     pub(crate) fn start(
         metrics: Arc<dyn Metrics>,
         path: Arc<str>,
         registered: bool,
-        transport: Option<TransportKind>,
+        kind: Option<RpcKind>,
+        origin: Origin,
         streaming: bool,
         request_body_len: usize,
         cancellation: Option<CancellationToken>,
     ) -> Self {
+        let id = if metrics.enabled() {
+            NEXT_CALL.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
         record_rpc_started(
             metrics.as_ref(),
             MetricsCall {
+                id,
                 path: &path,
                 registered,
-                transport,
+                kind,
+                origin,
             },
             request_body_len,
         );
         Self {
             metrics,
+            id,
             path,
             registered,
-            transport,
+            kind,
+            origin,
             streaming,
             request_body_len,
             started_at: Instant::now(),
@@ -143,9 +161,11 @@ impl CallCompletion {
             record_rpc_finished(
                 self.metrics.as_ref(),
                 MetricsCall {
+                    id: self.id,
                     path: &self.path,
                     registered: self.registered,
-                    transport: self.transport,
+                    kind: self.kind,
+                    origin: self.origin,
                 },
                 self.request_body_len,
                 self.response_body_len,
@@ -268,15 +288,18 @@ pub(crate) fn record_rpc_finished(
 
     let (service, method) = split_or_empty(call.path);
     let event = RpcFinished {
+        call: call.id,
         service: service.to_owned(),
         method: method.to_owned(),
+        kind: call.kind,
+        remote_addr: call.origin.remote_addr,
         request_body_len,
         response_body_len,
         code: error.map_or(Code::Ok, Status::code),
         elapsed,
         error: error.cloned(),
         registered: call.registered,
-        transport: call.transport,
+        transport: call.origin.transport,
     };
     for finish in finishes.into_iter().rev() {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish(&event))).is_err() {

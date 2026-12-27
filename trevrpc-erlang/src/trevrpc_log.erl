@@ -28,13 +28,22 @@ headers, which may carry credentials: an exception is reported by its
 class, its reason's tag and the stack's functions without their
 arguments (`exception/3`), and a value a callback returned by its
 shape (`shape/1`).
+
+The Rust runtime underneath has diagnostics of its own, such as connections
+that open and close and handshakes that fail. They are reports of the phase
+`runtime`, in the domain `[trevrpc, runtime]`, with the event's `message` and
+its fields as text. The application's environment says which: its `log_level`
+is `none`, `error`, `warning` (the default), `info` or `debug`, read when the
+runtime loads and whenever `level/1` sets another.
 """.
 
--export([log/4, format/1, exception/3, shape/1]).
+-export([log/4, format/1, exception/3, shape/1, level/1]).
+%% Used by trevrpc_nif.
+-export([start/0]).
 
 -export_type([side/0, exception/0]).
 
--type side() :: server | client | codec | validator.
+-type side() :: server | client | codec | validator | runtime.
 
 %% What an exception was, without what it was raised on.
 -type exception() :: #{
@@ -56,6 +65,48 @@ log(Level, Side, Phase, Fields) ->
     logger:log(Level, Fields#{phase => Phase}, #{
         domain => [trevrpc, Side], report_cb => fun ?MODULE:format/1
     }).
+
+-doc "Sets which of the runtime's diagnostics are logged, and the `log_level` that says so.".
+-spec level(none | error | warning | info | debug) -> ok.
+level(Level) when
+    Level =:= none; Level =:= error; Level =:= warning; Level =:= info; Level =:= debug
+->
+    ok = application:set_env(trevrpc, log_level, Level),
+    trevrpc_nif:log_events(verbosity(Level)).
+
+%% Starts the process that logs the runtime's diagnostics, once for as long as
+%% the library is loaded.
+-doc false.
+-spec start() -> ok.
+start() ->
+    _ = spawn(fun() ->
+        ok = trevrpc_nif:log_events(verbosity(application:get_env(trevrpc, log_level, warning))),
+        forward()
+    end),
+    ok.
+
+verbosity(none) -> 0;
+verbosity(error) -> 1;
+verbosity(warning) -> 2;
+verbosity(info) -> 3;
+verbosity(debug) -> 4;
+verbosity(_Invalid) -> 2.
+
+forward() ->
+    receive
+        {trevrpc_nif, log, Verbosity, Target, Message, Fields} ->
+            Level =
+                case Verbosity of
+                    1 -> error;
+                    2 -> warning;
+                    3 -> info;
+                    4 -> debug
+                end,
+            log(Level, runtime, runtime, #{
+                target => Target, message => Message, fields => maps:from_list(Fields)
+            })
+    end,
+    forward().
 
 %% The report callback: `trevrpc <phase>: key=value ...`. Some
 %% values are the client's, such as an HTTP authority, so text is printed

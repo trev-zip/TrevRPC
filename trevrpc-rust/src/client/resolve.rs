@@ -75,24 +75,7 @@ impl Target {
     pub async fn resolve(&self) -> Result<Vec<SocketAddr>> {
         match self {
             Self::Addr { addr, .. } => Ok(vec![*addr]),
-            Self::Host(host) => {
-                let addrs = tokio::net::lookup_host((host.host.as_str(), host.port))
-                    .await
-                    .map_err(|error| {
-                        Error::from(Status::unavailable(format!(
-                            "cannot resolve {}: {error}",
-                            host.host
-                        )))
-                    })?;
-                let addrs = interleave(addrs);
-                if addrs.is_empty() {
-                    return Err(Error::from(Status::unavailable(format!(
-                        "{} has no addresses",
-                        host.host
-                    ))));
-                }
-                Ok(addrs)
-            }
+            Self::Host(host) => resolve_host(&host.host, host.port).await,
         }
     }
 
@@ -126,6 +109,24 @@ impl Target {
 pub struct Route {
     pub(crate) addr: SocketAddr,
     pub(crate) endpoint: Option<quinn::Endpoint>,
+}
+
+/// The addresses of a host name, in the order to try them.
+pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| {
+            Error::from(Status::unavailable(format!(
+                "cannot resolve {host}: {error}"
+            )))
+        })?;
+    let addrs = interleave(addrs);
+    if addrs.is_empty() {
+        return Err(Error::from(Status::unavailable(format!(
+            "{host} has no addresses"
+        ))));
+    }
+    Ok(addrs)
 }
 
 /// Orders resolved addresses for Happy Eyeballs: without duplicates, alternating between address

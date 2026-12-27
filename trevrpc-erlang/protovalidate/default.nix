@@ -1,5 +1,5 @@
-# The trevrpc_protovalidate package, built and tested with rebar3, with the runtime and qmux, its
-# path dependencies, from the source beside it. Its tests check the request types of test/proto,
+# The trevrpc_protovalidate package, built and tested with rebar3, with trevrpc, its path
+# dependency, from the source beside it. Its tests check the request types of test/proto,
 # whose descriptor sets protoc writes, with a server and a channel on loopback. gleam is the same
 # package built and tested by Gleam, as gleam publish builds it for Hex.
 {
@@ -7,16 +7,16 @@
   callPackage,
   beamMinimal29Packages,
   protobuf,
-  # The runtime and qmux, which rebar3 takes from _checkouts.
+  # trevrpc, which rebar3 takes from _checkouts, and its runtime.
   trevrpc-erlang,
-  qmux,
+  trevrpc-erlang-native,
 }:
 let
   inherit (beamMinimal29Packages) buildRebar3;
   # The package's Hex dependencies and the runtime's, which its lock holds one level deeper.
   lock = callPackage ../deps.nix { } ./rebar.lock;
   # The test check's script, which rebar3 runs with every dependency in _checkouts: the locked Hex
-  # packages, the runtime and qmux.
+  # packages and trevrpc.
   checks = callPackage ../rebar3-checks.nix { } {
     name = "trevrpc_protovalidate";
     root = ../..;
@@ -27,11 +27,7 @@ let
         name = "trevrpc";
         src = "${trevrpc-erlang.src}/trevrpc-erlang";
         directory = ../.;
-      }
-      {
-        name = "qmux";
-        src = "${qmux.src}/trevrpc-erlang/qmux";
-        directory = ../qmux;
+        nif = trevrpc-erlang-native;
       }
     ];
   };
@@ -82,7 +78,10 @@ in
         # itself, as a check built from a package that doesn't run its tests doesn't get the
         # package's nativeCheckInputs.
         testInputs = [ protobuf ];
-        gleam = callPackage ./gleam.nix { inherit (previous) version; };
+        gleam = callPackage ./gleam.nix {
+          inherit (previous) version;
+          inherit trevrpc-erlang-native;
+        };
       };
     }
   )

@@ -513,14 +513,14 @@ pub(crate) enum Accept {
     One(Arc<Dict>),
     /// Every dictionary a server holds, compression without one included, counting the messages
     /// that arrive without a dictionary.
-    All(Arc<CompressionConfig>, MessageCount),
+    All(Arc<CompressionConfig>, ReceivedCounts),
 }
 
 impl Accept {
     /// What a server accepts: every dictionary it holds, and compression without one.
     pub(crate) fn server(config: Option<&Arc<CompressionConfig>>) -> Self {
         let config = config.map_or_else(CompressionConfig::plain_only, Arc::clone);
-        Self::All(config, MessageCount::new())
+        Self::All(config, ReceivedCounts::new())
     }
 
     fn lookup(&self, id: u32) -> Option<&Arc<Dict>> {
@@ -534,8 +534,32 @@ impl Accept {
     /// Counts the messages a server receives compressed without a dictionary.
     pub(crate) fn plain_count(&self) -> MessageCount {
         match self {
-            Self::All(_, count) => count.clone(),
+            Self::All(_, counts) => counts.plain.clone(),
             Self::None | Self::One(_) => MessageCount::default(),
+        }
+    }
+
+    /// Counts the messages a server receives compressed with a dictionary.
+    pub(crate) fn dictionary_count(&self) -> MessageCount {
+        match self {
+            Self::All(_, counts) => counts.dictionary.clone(),
+            Self::None | Self::One(_) => MessageCount::default(),
+        }
+    }
+}
+
+/// How many messages a server received compressed one by one.
+#[derive(Clone, Debug)]
+pub(crate) struct ReceivedCounts {
+    plain: MessageCount,
+    dictionary: MessageCount,
+}
+
+impl ReceivedCounts {
+    fn new() -> Self {
+        Self {
+            plain: MessageCount::new(),
+            dictionary: MessageCount::new(),
         }
     }
 }
@@ -658,6 +682,8 @@ impl Deflated<'_> {
             .map_err(Rejected::Invalid)?;
         if self.dict.is_plain() {
             self.accept.plain_count().add();
+        } else {
+            self.accept.dictionary_count().add();
         }
         Ok(message)
     }
@@ -970,8 +996,9 @@ mod tests {
             }
         }
         assert!(inflate(&Accept::None, &vectors["ok.small.payload"], max).is_err());
-        // Servers count what arrives without a dictionary.
+        // Servers count what arrives, without a dictionary and with one.
         assert_eq!(accept.plain_count().get(), 1);
+        assert!(accept.dictionary_count().get() > 0);
     }
 
     #[test]

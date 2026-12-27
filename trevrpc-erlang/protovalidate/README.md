@@ -47,7 +47,7 @@ See [Request Validation](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#request-
 
 ## Development
 
-rebar3 and Gleam both build and test the package, as they do `trevrpc`, with `trevrpc` and `qmux` from `_checkouts` links and from its path dependency. The tests need `protoc`, which writes the descriptor sets of `test/proto`, whose protos import `buf/validate/validate.proto` from the repository's `interop/proto`.
+rebar3 and Gleam both build and test the package, as they do `trevrpc`, with `trevrpc` from a `_checkouts` link and from its path dependency. The tests need `protoc`, which writes the descriptor sets of `test/proto`, whose protos import `buf/validate/validate.proto` from the repository's `interop/proto`.
 
 ```sh
 rebar3 eunit      # the checks the validator binds to request types, and a server and channel on loopback

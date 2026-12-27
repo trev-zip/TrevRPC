@@ -3,8 +3,8 @@
 The protobuf wire format primitives of the messages the runtime
 encodes and decodes by hand.
 
-Only what `m:trevrpc_wire` (the control messages), `m:trevrpc_violations` (`buf.validate.Violations` status details) and
-`m:trevrpc_status` (`google.rpc.RetryInfo` details) use:
+Only what `m:trevrpc_violations` (`buf.validate.Violations` status
+details) and `m:trevrpc_status` (`google.rpc.RetryInfo` details) use:
 base-128 varints, tags, and length-delimited fields, plus reading any
 field so unknown ones can be skipped. Application messages never pass
 through here; they are opaque bytes to the runtime.

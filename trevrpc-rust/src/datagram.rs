@@ -3554,7 +3554,7 @@ mod tests {
         let fake = Fake::new(&[], 1200);
         let demux = server(&fake);
         let config = CompressionConfig::new(&Compression::new()).unwrap();
-        let accept = Accept::All(Arc::clone(&config), MessageCount::new());
+        let accept = Accept::server(Some(&config));
         let flow = demux.open_server_flow(1, BIDI, &accept).unwrap();
         let (mut requests, _flow) = requests_of(flow);
         let slot = Arc::clone(&demux.shared.state.lock_unpoisoned().flows[&1]);

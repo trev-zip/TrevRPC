@@ -13,7 +13,7 @@ use crate::connection_stats::StatsSource;
 use crate::datagram::Demux;
 use crate::framed::{self, FrameRead, FrameWrite, ResponseCodec};
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
-use crate::server::Server;
+use crate::server::{Origin, Server};
 use crate::server_transport::{
     self, IncomingRequest, Permit, ResponseWriter, open_flow, reject_unreadable,
     resolve_connection_metadata,
@@ -219,7 +219,11 @@ where
                 server,
                 stream_permit,
                 writer,
-                Some(transport),
+                Origin {
+                    remote_addr: Some(remote_addr),
+                    transport: Some(transport),
+                    early_data: false,
+                },
                 error,
             ))
             .await;

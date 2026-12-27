@@ -34,15 +34,16 @@ jobs:
           fetch_depth: 0
           shell: release
 
-      # Both sources have rebar.config and gleam.toml. trevrpc's Gleam modules make flake-release
-      # publish it with gleam publish, which ships the Gleam binding alongside the runtime; qmux,
-      # without any, is published with rebar3. trevrpc's path dependency on qmux becomes a Hex
-      # requirement on the version this run publishes, with qmux going out first, or, when qmux
-      # didn't change, on the version it is already released at. trevrpc_opentelemetry, which only
-      # has gleam.toml, and trevrpc_protovalidate, whose Gleam module makes flake-release choose
-      # gleam publish over rebar3 too, go out after trevrpc, which their path dependencies become
-      # Hex requirements on. autocert, which only has gleam.toml and depends on none of them, goes
-      # out with gleam publish too.
+      # The trevrpc_native packages, with trevrpc's library for each platform, go first, with rebar3, to
+      # the trevrpc-nif crate's tag: trevrpc depends on them at its own version (see
+      # trevrpc-erlang/native). All are cross-compiled here.
+      #
+      # trevrpc's source has rebar.config and gleam.toml, and its Gleam modules make flake-release
+      # publish it with gleam publish, which ships the Gleam binding alongside the runtime.
+      # trevrpc_opentelemetry, which only has gleam.toml, and trevrpc_protovalidate, whose Gleam
+      # module makes flake-release choose gleam publish over rebar3 too, go out after trevrpc, which
+      # their path dependencies become Hex requirements on. autocert, which only has gleam.toml and
+      # depends on none of them, goes out with gleam publish too.
       #
       # The protoc plugins go out after them: protoc_gen_trevrpc_erlang and
       # protoc_gen_trevrpc_elixir with rebar3, each with a mix.exs that `mix escript.install hex`
@@ -66,7 +67,12 @@ jobs:
           HEXPM_STAGED_TIMEOUT: 30m
           DELETE_OLD_RELEASE_ARTIFACTS: 2
           PACKAGES: |
-            packages.x86_64-linux.trevrpc-erlang-qmux
+            packages.x86_64-linux.trevrpc-erlang-platforms.linux_x86_64
+            packages.x86_64-linux.trevrpc-erlang-platforms.linux_aarch64
+            packages.x86_64-linux.trevrpc-erlang-platforms.linux_musl_x86_64
+            packages.x86_64-linux.trevrpc-erlang-platforms.linux_musl_aarch64
+            packages.x86_64-linux.trevrpc-erlang-platforms.macos_aarch64
+            packages.x86_64-linux.trevrpc-erlang-platforms.windows_x86_64
             packages.x86_64-linux.trevrpc-erlang
             packages.x86_64-linux.trevrpc-erlang-otel
             packages.x86_64-linux.trevrpc-erlang-protovalidate

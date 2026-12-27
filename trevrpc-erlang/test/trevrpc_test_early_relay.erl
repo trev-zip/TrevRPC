@@ -3,15 +3,12 @@
 %% back every datagram of the server, so the client's handshake cannot
 %% complete and its connection stays in 0-RTT, and the client's datagrams
 %% that carry Handshake or 1-RTT packets, which would complete the server's,
-%% until release/1 sends them on in order. hold_client/1 holds the client's
-%% alone, and passes the server's, so that the client's handshake completes
-%% and the server's does not. The client's Initial packets and 0-RTT
-%% packets always pass. retarget/2 sends what comes next to another
+%% until release/1 sends them on in order. The client's Initial packets and
+%% 0-RTT packets always pass. retarget/2 sends what comes next to another
 %% server, as a load balancer may.
 -module(trevrpc_test_early_relay).
 
--export([start/1, port/1, hold/1, hold_client/1, release/1, retarget/2, blackhole/1, stop/1]).
--export([advances_handshake/1]).
+-export([start/1, port/1, hold/1, release/1, retarget/2, stop/1]).
 
 -export_type([relay/0]).
 
@@ -35,9 +32,7 @@ start(ServerPort) ->
             server_port => ServerPort,
             client => undefined,
             held => none,
-            held_back => [],
-            pass_server => false,
-            blackhole => undefined
+            held_back => []
         })
     end),
     receive
@@ -55,25 +50,10 @@ port({_Pid, Port}) ->
 hold(Relay) ->
     request(Relay, hold).
 
-%% Keeps back the client's datagrams that complete the server's handshake,
-%% and passes the server's datagrams, which complete the client's: those
-%% hold/1 kept back first, then the rest.
--spec hold_client(relay()) -> ok.
-hold_client(Relay) ->
-    request(Relay, hold_client).
-
 %% Sends the datagrams kept back, in order, and passes everything again.
 -spec release(relay()) -> ok.
 release(Relay) ->
     request(Relay, release).
-
-%% Drops what it holds, and every datagram of the current client and of the
-%% server, until a datagram comes from another client address, which it
-%% relays as usual: the current client's connection never completes its
-%% handshake, and a new one connects.
--spec blackhole(relay()) -> ok.
-blackhole(Relay) ->
-    request(Relay, blackhole).
 
 %% Sends the client's datagrams to the server on `ServerPort` from now on.
 -spec retarget(relay(), inet:port_number()) -> ok.
@@ -99,23 +79,6 @@ request({Pid, _Port}, Request) ->
 socket_opts() ->
     [binary, {ip, ?LOOPBACK}, {active, true}, {recbuf, 1 bsl 20}, {buffer, 65536}].
 
-relay(#{front := Front, back := Back, held := Held, blackhole := Blackhole} = State) when
-    Blackhole =/= undefined
-->
-    receive
-        {udp, Front, IP, Port, _Data} when {IP, Port} =:= Blackhole ->
-            relay(State);
-        {udp, Front, _IP, _Port, _Data} = New ->
-            self() ! New,
-            relay(State#{blackhole := undefined});
-        {udp, Back, _IP, _Port, _Data} ->
-            relay(State);
-        {Request, From, Ref} when is_reference(Ref) ->
-            self() ! {Request, From, Ref},
-            relay(State#{blackhole := undefined, held := Held});
-        stop ->
-            ok
-    end;
 relay(#{front := Front, back := Back, server_port := ServerPort, held := Held} = State) ->
     receive
         {udp, Front, IP, Port, Data} ->
@@ -127,8 +90,8 @@ relay(#{front := Front, back := Back, server_port := ServerPort, held := Held} =
                     relay(State#{client := {IP, Port}})
             end;
         {udp, Back, _IP, _Port, Data} ->
-            case {Held, maps:get(pass_server, State)} of
-                {_, Pass} when Held =:= none; Pass ->
+            case Held of
+                none ->
                     to_client(Data, State),
                     relay(State);
                 _ ->
@@ -136,17 +99,7 @@ relay(#{front := Front, back := Back, server_port := ServerPort, held := Held} =
             end;
         {hold, From, Ref} ->
             From ! {Ref, ok},
-            relay(State#{held := [], held_back := [], pass_server := false});
-        {hold_client, From, Ref} ->
-            %% The server's datagrams kept back so far go on first.
-            _ = [to_client(D, State) || D <- lists:reverse(maps:get(held_back, State))],
-            From ! {Ref, ok},
-            Kept =
-                case Held of
-                    none -> [];
-                    _ -> Held
-                end,
-            relay(State#{held := Kept, held_back := [], pass_server := true});
+            relay(State#{held := [], held_back := []});
         {release, From, Ref} ->
             _ =
                 case Held of
@@ -155,15 +108,7 @@ relay(#{front := Front, back := Back, server_port := ServerPort, held := Held} =
                 end,
             _ = [to_client(D, State) || D <- lists:reverse(maps:get(held_back, State))],
             From ! {Ref, ok},
-            relay(State#{held := none, held_back := [], pass_server := false});
-        {blackhole, From, Ref} ->
-            From ! {Ref, ok},
-            relay(State#{
-                held := none,
-                held_back := [],
-                pass_server := false,
-                blackhole := maps:get(client, State)
-            });
+            relay(State#{held := none, held_back := []});
         {{retarget, NewPort}, From, Ref} ->
             From ! {Ref, ok},
             relay(State#{server_port := NewPort});

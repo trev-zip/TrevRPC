@@ -486,30 +486,34 @@
             };
 
             # erlang
+            # The runtime of trevrpc-erlang, on trevrpc-rust. The Hex packages have its cross builds, such
+            # as trevrpc-erlang-native.x86_64-w64-mingw32.
+            trevrpc-erlang-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-nif {
+              inherit licenseFile;
+            };
+            # The Hex packages with the runtime for each platform, which the release publishes, such as
+            # trevrpc-erlang-platforms.linux_x86_64.
+            trevrpc-erlang-platforms = pkgs.callPackage ./trevrpc-erlang/native {
+              inherit licenseFile;
+              inherit (self.packages.${system}) trevrpc-erlang-native;
+            };
             trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {
-              inherit
-                wireGolden
-                zstdGolden
-                fieldsGolden
-                trevrpcProto
-                ;
-              qmux = self.packages.${system}.trevrpc-erlang-qmux;
+              inherit zstdGolden trevrpcProto;
+              inherit (self.packages.${system}) trevrpc-erlang-native;
             };
-            trevrpc-erlang-qmux = erlang.callPackage ./trevrpc-erlang/qmux {
-              inherit qmuxGolden;
+            trevrpc-erlang-otel = erlang.callPackage ./trevrpc-erlang/opentelemetry {
+              inherit (self.packages.${system}) trevrpc-erlang-native;
             };
-            trevrpc-erlang-otel = erlang.callPackage ./trevrpc-erlang/opentelemetry { };
             trevrpc-erlang-autocert = erlang.callPackage ./trevrpc-erlang/autocert { };
             trevrpc-erlang-protovalidate = erlang.callPackage ./trevrpc-erlang/protovalidate {
-              inherit (self.packages.${system}) trevrpc-erlang;
-              qmux = self.packages.${system}.trevrpc-erlang-qmux;
+              inherit (self.packages.${system}) trevrpc-erlang trevrpc-erlang-native;
             };
             trevrpc-erlang-interop = erlang.callPackage ./trevrpc-erlang/interop {
               inherit (self.packages.${system})
                 trevrpc-erlang
+                trevrpc-erlang-native
                 trevrpc-erlang-protovalidate
                 ;
-              qmux = self.packages.${system}.trevrpc-erlang-qmux;
             };
             # The sources of the protoc plugins' Hex packages, which the release publishes: the
             # Erlang and Elixir plugins with rebar3, which `mix escript.install hex` installs, and

@@ -873,6 +873,22 @@ async fn channel_builder_tries_every_address_of_a_host() -> TestResult {
     ensure_eq!(channel.transport(), Some(TransportKind::Quic));
     ensure_eq!(channel.remote_addr(), server.udp);
     channel.close();
+
+    // A host of the TCP listener's own too.
+    let channel = within!(
+        TEST_TIMEOUT,
+        Channel::builder(&format!("localhost:{}", server.udp.port()))?
+            .add_root_certificates([server.cert.clone()])
+            .config(
+                ChannelConfig::new()
+                    .with_transport_policy(TransportPolicy::TcpOnly)
+                    .with_tcp_host("localhost", server.tcp.port()),
+            )
+            .connect(),
+    )??;
+    ensure_eq!(channel.transport(), Some(TransportKind::Qmux));
+    ensure_eq!(channel.remote_addr(), server.tcp);
+    channel.close();
     server.stop(TEST_TIMEOUT).await
 }
 

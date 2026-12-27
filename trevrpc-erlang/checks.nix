@@ -4,6 +4,7 @@
   callPackage,
   erlangBuildEnv,
   erlfmt,
+  lib,
   pkgs,
   protobuf,
   python3,
@@ -25,7 +26,6 @@ let
 in
 {
   test = test packages.trevrpc-erlang;
-  qmux-test = test packages.trevrpc-erlang-qmux;
   protovalidate-test = test packages.trevrpc-erlang-protovalidate;
   # The interop executable's application.
   interop-test = {
@@ -35,14 +35,6 @@ in
 
   lint = {
     src = packages.trevrpc-erlang;
-    packages = [ erlfmt ];
-    script = ''
-      erlfmt --check rebar.config src/*.erl src/*.app.src test/*.erl
-    '';
-  };
-
-  qmux-lint = {
-    src = packages.trevrpc-erlang-qmux;
     packages = [ erlfmt ];
     script = ''
       erlfmt --check rebar.config src/*.erl src/*.app.src test/*.erl
@@ -139,6 +131,47 @@ in
   protoc-gen-gleam = callPackage ./protoc-gen-trevrpc-gleam/test/gleam {
     inherit trevrpcProto;
     protocGen = packages.trevrpc-erlang.protocGenGleam;
+  };
+
+  # trevrpc as a project that takes it from Hex has it: without a library of its own, which it loads
+  # from the package for its platform. trevrpc_nif names the package of every platform as the release
+  # does.
+  platforms = {
+    root = ./.;
+    files = [ ./native/targets.nix ];
+    packages = [
+      beamMinimal29Packages.erlang
+      beamMinimal29Packages.rebar3
+    ];
+    env = erlangBuildEnv;
+    script =
+      let
+        inherit (packages) trevrpc-erlang trevrpc-erlang-platforms;
+      in
+      ''
+        export HOME=$(mktemp -d)
+        for application in ${trevrpc-erlang-platforms}/*; do
+          name=$(basename "$application")
+          cp -RL "$application" "$TMPDIR/$name"
+          chmod -R u+w "$TMPDIR/$name"
+          (cd "$TMPDIR/$name" && rebar3 compile)
+          mkdir -p "$TMPDIR/lib/$name"
+          cp -RL "$TMPDIR/$name/_build/default/lib/$name/ebin" "$TMPDIR/$name/priv" "$TMPDIR/lib/$name"
+        done
+        cp -R ${trevrpc-erlang}/lib/erlang/lib/trevrpc-* "$TMPDIR/lib/trevrpc"
+        chmod -R u+w "$TMPDIR/lib/trevrpc"
+        rm -r "$TMPDIR/lib/trevrpc/priv"
+        # The library of the VM's own GCC, which others have in /lib.
+        LD_LIBRARY_PATH=${lib.getLib stdenv.cc.cc}/lib \
+          ERL_LIBS="$TMPDIR/lib:${lib.makeSearchPath "lib/erlang/lib" trevrpc-erlang.beamDeps}" \
+          escript ${./native/load.escript} ${
+            lib.escapeShellArgs (
+              map (
+                target: "{${target.name}, ${target.os}, \"${target.architecture}\"}"
+              ) trevrpc-erlang-platforms.targets
+            )
+          }
+      '';
   };
 
   # The Elixir code protoc-gen-trevrpc-elixir generates compiles, and an Elixir server and client

@@ -314,7 +314,7 @@ server_opts(Credentials) ->
     }.
 
 setup() ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
     Credentials = trevrpc_test_tls:credentials(),
     {ok, Server} = trevrpc_server:start(server_opts(Credentials)),
@@ -448,7 +448,7 @@ collect_bound(Acc) ->
 start_test_() ->
     {setup,
         fun() ->
-            {ok, _} = application:ensure_all_started(quic),
+            {ok, _} = application:ensure_all_started(trevrpc),
             trevrpc_test_tls:credentials()
         end,
         fun(Credentials) ->
@@ -474,7 +474,7 @@ start_test_() ->
 %% The server checks nothing, so what fails was refused by the client: a
 %% request the server sees comes back echoed.
 client_setup() ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
     Credentials = trevrpc_test_tls:credentials(),
     {ok, Server} = trevrpc_server:start(maps:remove(validator, server_opts(Credentials))),
@@ -609,7 +609,7 @@ client_close_while_binding_test_() ->
     {timeout, 60, fun client_close_while_binding/0}.
 
 client_close_while_binding() ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
     Credentials = trevrpc_test_tls:credentials(),
     {ok, Server} = trevrpc_server:start(maps:remove(validator, server_opts(Credentials))),
@@ -654,7 +654,7 @@ client_close_while_binding() ->
     end.
 
 client_bind() ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     logger:set_primary_config(level, none),
     Credentials = trevrpc_test_tls:credentials(),
     {ok, Server} = trevrpc_server:start(maps:remove(validator, server_opts(Credentials))),
@@ -716,7 +716,7 @@ client_bind() ->
 %% The validator is installed while the channel runs, and gone once it
 %% closes; an invalid one fails the start.
 client_lifecycle_test() ->
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     %% The test CA, as the build sandbox has no system trust store.
     Opts = #{
         host => {127, 0, 0, 1},

@@ -1,6 +1,6 @@
 # The trevrpc_protovalidate package as Gleam builds it, which is how gleam publish builds it for
-# Hex: its Erlang module and Gleam binding, with trevrpc and qmux, its path dependencies, from the
-# source beside it, and the Gleam tests, which check the request types of test/proto, whose
+# Hex: its Erlang module and Gleam binding, with trevrpc, its path dependency, from the source
+# beside it, and the Gleam tests, which check the request types of test/proto, whose
 # descriptor sets protoc writes. default.nix builds and tests the package with rebar3; this is its
 # passthru.gleam.
 {
@@ -8,6 +8,8 @@
   beamMinimal29Packages,
   mkGleamPackage,
   protobuf,
+  # trevrpc's runtime, which Gleam takes from its priv.
+  trevrpc-erlang-native,
   version,
 }:
 
@@ -20,11 +22,9 @@ mkGleamPackage (finalAttrs: {
     fileset = lib.fileset.unions [
       # buf/validate/validate.proto, which the tests' protos import.
       ../../interop/proto/buf
-      # trevrpc and qmux as Gleam builds them: their gleam.toml and sources.
+      # trevrpc as Gleam builds it: its gleam.toml and sources.
       ../gleam.toml
       ../src
-      ../qmux/gleam.toml
-      ../qmux/src
       (lib.fileset.difference ./. (
         lib.fileset.unions [
           ./default.nix
@@ -42,6 +42,11 @@ mkGleamPackage (finalAttrs: {
   # The runtime needs Erlang/OTP 29.
   beamPackages = beamMinimal29Packages;
   nativeCheckInputs = [ protobuf ];
+
+  preBuild = ''
+    chmod u+w ..
+    install -Dm755 -t ../priv ${trevrpc-erlang-native}/lib/trevrpc_nif.so
+  '';
 
   meta = {
     description = "protovalidate request validation for TrevRPC, built by Gleam";

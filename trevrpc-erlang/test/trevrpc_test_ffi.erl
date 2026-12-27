@@ -8,7 +8,7 @@
 -export([write_temporary/1, read_text/1, certificate_map/0]).
 -export([quietly/1, has_tcp_info/0, monotonic_microseconds/0]).
 -export([inbox/0, send/2, receive_within/1]).
--export([http_exchange/6, http_status_for/4, http_unfinished/3, http_upload_in_two/5]).
+-export([http_exchange/5, http_status_for/3, http_unfinished/2, http_upload_in_two/4]).
 
 %% Runs the tests in trevrpc_test, with eunit's timeouts scaled as gleeunit
 %% scales them, and halts with their result.
@@ -44,10 +44,7 @@ temporary_directory() ->
 
 %% The certificate's and key's files, and the directory that holds them.
 credentials() ->
-    San = {'Extension', {2, 5, 29, 17}, false, [{dNSName, "localhost"}]},
-    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert("localhost", [
-        {key, {namedCurve, secp256r1}}, {digest, sha256}, {extensions, [San]}
-    ]),
+    #{cert := Cert, key := Key} = trevrpc_test_tls:self_signed(),
     Dir = temporary_directory(),
     CertFile = filename:join(Dir, "cert.pem"),
     KeyFile = filename:join(Dir, "key.pem"),
@@ -99,55 +96,41 @@ receive_within(Timeout) ->
     after Timeout -> {error, nil}
     end.
 
-%% Sends a request over `Version` (`h3`, `h2` or `h1`) to the server on
-%% `Port` of 127.0.0.1, on a connection of its own, and returns the response.
-http_exchange(Version, Port, Method, Path, Headers, Body) ->
-    Client = trevrpc_test_http:connect(Version, Port),
-    {Status, ResponseHeaders, ResponseBody} = trevrpc_test_http:exchange(
-        Client, trevrpc_test_http:request(Method, Path, Headers), Body
-    ),
+%% Sends a request over HTTP/1.1 to the server on `Port` of 127.0.0.1, on a
+%% connection of its own, and returns the response.
+http_exchange(Port, Method, Path, Headers, Body) ->
+    Client = trevrpc_test_http:connect(Port),
+    Response = trevrpc_test_http:request(Client, Method, Path, Headers, Body),
     trevrpc_test_http:close(Client),
-    {Status, [{iolist_to_binary(N), iolist_to_binary(V)} || {N, V} <- ResponseHeaders],
-        ResponseBody}.
+    Response.
 
-%% Sends a GET for `Authority` over `Version` on a connection of its own
-%% that sends the TLS server name `ServerName`, and returns the response's
-%% status.
-http_status_for(Version, Port, ServerName, Authority) ->
-    Client = trevrpc_test_http:connect(Version, Port, binary_to_list(ServerName)),
-    Request = lists:keystore(
-        <<":authority">>,
-        1,
-        trevrpc_test_http:request(<<"GET">>, <<"/">>, []),
-        {<<":authority">>, Authority}
+%% Sends a GET for `Authority` on a connection of its own that sends the TLS
+%% server name `ServerName`, and returns the response's status.
+http_status_for(Port, ServerName, Authority) ->
+    Client = trevrpc_test_http:connect(Port, binary_to_list(ServerName)),
+    {Status, _, _} = trevrpc_test_http:request(
+        Client, <<"GET">>, <<"/">>, [{<<"host">>, Authority}], <<>>
     ),
-    {Status, _, _} = trevrpc_test_http:exchange(Client, Request, <<>>),
     trevrpc_test_http:close(Client),
     Status.
 
-%% Opens a request over HTTP/3 or HTTP/2 whose body never comes, and
-%% returns the response's status.
-http_unfinished(Version, Port, Path) ->
-    Client = trevrpc_test_http:connect(Version, Port),
-    {ok, Id} = trevrpc_test_http:open(
-        Client, trevrpc_test_http:request(<<"POST">>, Path, []), false
-    ),
-    {Status, _, _} = trevrpc_test_http:response(Client, Id),
+%% Opens a request whose body never comes, and returns the response's status.
+http_unfinished(Port, Path) ->
+    Client = trevrpc_test_http:connect(Port),
+    ok = trevrpc_test_http:send(Client, <<"POST">>, Path, [{<<"content-length">>, <<"1">>}], <<>>),
+    {Status, _, _} = trevrpc_test_http:response(Client, <<"POST">>),
     trevrpc_test_http:close(Client),
     Status.
 
-%% Sends a request body over HTTP/3 or HTTP/2 in two parts, the second only
-%% once the response head arrived, and returns the response's status and
-%% body.
-http_upload_in_two(Version, Port, Path, First, Rest) ->
-    Client = trevrpc_test_http:connect(Version, Port),
-    {ok, Id} = trevrpc_test_http:open(
-        Client, trevrpc_test_http:request(<<"POST">>, Path, []), false
-    ),
-    ok = trevrpc_test_http:send_data(Client, Id, First, false),
-    {Status, _, <<>>, false} = trevrpc_test_http:response_head(Client, Id),
-    ok = trevrpc_test_http:send_data(Client, Id, Rest, true),
-    {Body, true} = trevrpc_test_http:body(Client, Id, <<>>),
+%% Sends a request body in two parts, the second only once the response head
+%% arrived, and returns the response's status and body.
+http_upload_in_two(Port, Path, First, Rest) ->
+    Client = trevrpc_test_http:connect(Port),
+    Length = integer_to_binary(byte_size(First) + byte_size(Rest)),
+    ok = trevrpc_test_http:send(Client, <<"POST">>, Path, [{<<"content-length">>, Length}], First),
+    {Status, Headers} = trevrpc_test_http:response_head(Client),
+    ok = ssl:send(Client, Rest),
+    Body = trevrpc_test_http:response_body(Client, Headers),
     trevrpc_test_http:close(Client),
     {Status, Body}.
 

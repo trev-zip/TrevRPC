@@ -151,6 +151,14 @@ impl EndWatch {
         self.end.borrow().error()
     }
 
+    /// The terminal STATUS, once the server sent it.
+    pub(super) fn status(&self) -> Option<Status> {
+        match &*self.end.borrow() {
+            End::Status(status) => Some(status.clone()),
+            _ => None,
+        }
+    }
+
     /// Resolves with the error that sends fail with once the call has ended: the server's
     /// STATUS when it is not `OK`, otherwise a `Cancelled` status saying why. The response side
     /// resolves it with a STATUS, the end of the response, or the buffer bound; without a

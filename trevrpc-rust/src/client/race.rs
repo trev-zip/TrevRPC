@@ -9,7 +9,7 @@ use futures_util::FutureExt as _;
 use tokio::time::Instant;
 
 use super::pool::QuicPool;
-use super::resolve::{Route, Target, happy_eyeballs};
+use super::resolve::{Route, Target, happy_eyeballs, resolve_host};
 use super::{CallInfo, QmuxTransport, QuicTransport, RpcTransport, StreamingRpcTransport};
 use crate::compression::{CompressionConfig, StreamBudget};
 use crate::connection_metadata::ConnectionMetadataSource;
@@ -155,11 +155,24 @@ impl StreamingRpcTransport for GenerationTransport {
 #[derive(Clone)]
 pub struct TcpDialer {
     pub(crate) addr: Option<SocketAddr>,
+    /// The listener's host name and port, resolved before every dial, which win over `addr`.
+    pub(crate) host: Option<(String, u16)>,
     pub(crate) tls: quinn::rustls::ClientConfig,
     /// The connection's `TCP_USER_TIMEOUT`.
     pub(crate) user_timeout: Option<Duration>,
     /// The client's idle timeout.
     pub(crate) idle_timeout: Option<Duration>,
+}
+
+impl TcpDialer {
+    /// The addresses of the TCP listener, or `None` for the channel's own.
+    async fn resolve(&self) -> Result<Option<Vec<SocketAddr>>> {
+        match (&self.host, self.addr) {
+            (Some((host, port)), _) => resolve_host(host, *port).await.map(Some),
+            (None, Some(addr)) => Ok(Some(vec![addr])),
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 /// Dials every connection generation of a channel.
@@ -221,11 +234,11 @@ impl Dialer {
                 self.dial_quic(&self.target.resolve().await?).await
             }
             (TransportPolicy::TcpOnly, Some(tcp)) => {
-                let addrs = match tcp.addr {
-                    Some(addr) => vec![addr],
+                let addrs = match tcp.resolve().await? {
+                    Some(addrs) => addrs,
                     None => self.target.resolve().await?,
                 };
-                self.dial_tcp(tcp, &addrs).await
+                self.dial_tcp_to(tcp, &addrs).await
             }
             (TransportPolicy::TcpOnly, None) => Err(Error::from(Status::invalid_argument(
                 "TransportPolicy::TcpOnly requires ChannelConfig::with_tcp_fallback",
@@ -362,17 +375,20 @@ impl Dialer {
             .with_connection_metadata(Arc::clone(&self.connection_metadata)))
     }
 
-    /// Connects `QMux` over TLS to the TCP listener's address, or else to the first of `addrs` to
-    /// answer.
+    /// Connects `QMux` over TLS to the TCP listener, at its own addresses or else at `addrs`.
     async fn dial_tcp(&self, tcp: &TcpDialer, addrs: &[SocketAddr]) -> Result<GenerationTransport> {
-        let fixed;
-        let addrs = match tcp.addr {
-            Some(addr) => {
-                fixed = [addr];
-                &fixed[..]
-            }
-            None => addrs,
-        };
+        match tcp.resolve().await? {
+            Some(own) => self.dial_tcp_to(tcp, &own).await,
+            None => self.dial_tcp_to(tcp, addrs).await,
+        }
+    }
+
+    /// Connects `QMux` over TLS to the first of `addrs` to answer.
+    async fn dial_tcp_to(
+        &self,
+        tcp: &TcpDialer,
+        addrs: &[SocketAddr],
+    ) -> Result<GenerationTransport> {
         let (addr, transport) = happy_eyeballs(addrs, |addr| {
             QmuxTransport::connect_with_options(
                 addr,

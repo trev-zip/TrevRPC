@@ -839,9 +839,8 @@ for the whole run.
 - `--max-quic-connections` (Erlang and Swift clients) sets the Erlang
   channel's `max_quic_connections`, or the Swift channel's
   `maxQUICConnections`, the connections its pool grows to under load: by
-  default the schedulers online, from one to four, in Erlang, and half the
-  processors online, from one to four, in Swift. (The Rust channel's default
-  is half the available parallelism.)
+  default half the processors online, from one to four, as the Rust
+  channel's.
 - `--rate` (default 100) is the number of messages per second each
   worker of a paced scenario sends. Fractions are allowed. A worker sends on a
   schedule, message `i` at `i / rate` seconds after it starts, as precisely as

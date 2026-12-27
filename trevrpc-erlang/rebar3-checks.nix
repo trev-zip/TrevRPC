@@ -43,9 +43,12 @@ in
   directory,
   # Shell commands that put the locked Hex packages in _checkouts (deps.nix's `checkouts`), if any.
   hexCheckouts ? "",
-  # The projects of this repository that rebar3 takes from _checkouts, as { name, src, directory }:
-  # the checkout's name, the source the check copies, and the project's directory here.
+  # The projects of this repository that rebar3 takes from _checkouts, as { name, src, directory,
+  # nif }: the checkout's name, the source the check copies, the project's directory here, and the
+  # NIF for its priv directory, if it has one.
   pathCheckouts ? [ ],
+  # The NIF for the project's own priv directory, if it has one.
+  nif ? null,
   # The rebar3 commands, in order.
   commands ? [
     "eunit"
@@ -64,6 +67,11 @@ let
     ) pathCheckouts}
     chmod -R u+w _checkouts
   '';
+
+  # A shell command that puts a NIF in the priv directory of the project in `project`.
+  installNif =
+    project: nif:
+    lib.optionalString (nif != null) "install -Dm755 -t ${project}/priv ${nif}/lib/*.so\n";
 
   src = lib.fileset.toSource {
     inherit root;
@@ -100,6 +108,10 @@ in
   # For a check of the package: mkCheck has set HOME to a directory of its own.
   testScript = ''
     ${checkouts (checkout: checkout.src)}
+    ${installNif "." nif}
+    ${lib.concatMapStrings (
+      checkout: installNif "_checkouts/${checkout.name}" (checkout.nif or null)
+    ) pathCheckouts}
     mkdir -p "$HOME/.cache/rebar3" _build/default
     install -m644 ${plt}/base/* "$HOME/.cache/rebar3/"
     install -m644 ${plt}/project/* _build/default/

@@ -14,7 +14,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,28 @@ pub struct QuicEndpoint {
     endpoint: quinn::Endpoint,
     /// The clients trusted proxies name, or `None` when none are trusted.
     clients: Option<Arc<ProxiedClients>>,
+    /// The socket, unless a bare endpoint came with one of its own.
+    socket: Option<Weak<dyn quinn::AsyncUdpSocket>>,
+}
+
+/// Tells when the UDP socket of a [`QuicEndpoint`] is closed (see [`QuicEndpoint::socket`]).
+pub struct EndpointSocket(Option<Weak<dyn quinn::AsyncUdpSocket>>);
+
+impl EndpointSocket {
+    /// Waits until the socket is closed, so that its port is free to bind again. The endpoint keeps
+    /// it for a moment after a server that served it returned, and for as long as there is a clone
+    /// of it. Returns at once for the socket of an endpoint that was not bound with
+    /// [`QuicEndpoint::server`].
+    pub async fn closed(self) {
+        // Nothing tells when Quinn drops it.
+        while self
+            .0
+            .as_ref()
+            .is_some_and(|socket| socket.strong_count() > 0)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 }
 
 impl QuicEndpoint {
@@ -162,22 +184,19 @@ impl QuicEndpoint {
         let socket = bind_socket(addr)?;
         let runtime =
             quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
-        if trusted.is_empty() {
-            return quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                Some(config),
-                socket,
-                runtime,
-            )
-            .map(Self::from);
+        let mut socket = runtime.wrap_udp_socket(socket)?;
+        let mut clients = None;
+        if !trusted.is_empty() {
+            let trusted_clients = Arc::new(ProxiedClients::default());
+            socket = Arc::new(ProxiedSocket {
+                inner: socket,
+                trusted,
+                clients: Arc::clone(&trusted_clients),
+                flows: Mutex::new(Flows::default()),
+            });
+            clients = Some(trusted_clients);
         }
-        let clients = Arc::new(ProxiedClients::default());
-        let socket = Arc::new(ProxiedSocket {
-            inner: runtime.wrap_udp_socket(socket)?,
-            trusted,
-            clients: Arc::clone(&clients),
-            flows: Mutex::new(Flows::default()),
-        });
+        let open = Arc::downgrade(&socket);
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(config),
@@ -186,7 +205,8 @@ impl QuicEndpoint {
         )?;
         Ok(Self {
             endpoint,
-            clients: Some(clients),
+            clients,
+            socket: Some(open),
         })
     }
 
@@ -194,6 +214,12 @@ impl QuicEndpoint {
     #[must_use]
     pub const fn endpoint(&self) -> &quinn::Endpoint {
         &self.endpoint
+    }
+
+    /// The endpoint's socket, to wait for its end once a server has served it.
+    #[must_use]
+    pub fn socket(&self) -> EndpointSocket {
+        EndpointSocket(self.socket.clone())
     }
 
     pub(crate) fn into_parts(self) -> (quinn::Endpoint, Option<Arc<ProxiedClients>>) {
@@ -207,6 +233,7 @@ impl From<quinn::Endpoint> for QuicEndpoint {
         Self {
             endpoint,
             clients: None,
+            socket: None,
         }
     }
 }
@@ -553,7 +580,7 @@ impl Flows {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use quinn::udp::RecvMeta;
 
@@ -564,6 +591,33 @@ mod tests {
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().unwrap()
+    }
+
+    /// Once the socket of a dropped endpoint is closed, its port can be bound again.
+    #[tokio::test]
+    async fn a_closed_socket_frees_its_port() {
+        let bind = |addr| {
+            let certified =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let key = quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(
+                certified.signing_key.serialize_der(),
+            );
+            let tls = crate::crypto::server_config_builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![certified.cert.into()], key.into())
+                .unwrap();
+            let config = crate::server::Server::new().quic_config(tls).unwrap();
+            super::QuicEndpoint::server(config, addr, [])
+        };
+        let first = bind(addr("127.0.0.1:0")).unwrap();
+        let bound = first.endpoint().local_addr().unwrap();
+        assert!(bind(bound).is_err(), "the port is taken");
+        let socket = first.socket();
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), socket.closed())
+            .await
+            .expect("the socket closes in time");
+        bind(bound).expect("the port is free");
     }
 
     /// Linux grants a buffer request up to `net.core.rmem_max` or `net.core.wmem_max`, and

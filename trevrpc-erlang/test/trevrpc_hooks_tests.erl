@@ -22,8 +22,6 @@
 -define(PANIC, <<"/test.Hooks/Panic">>).
 -define(GARBAGE, <<"/test.Hooks/Garbage">>).
 -define(TRAP, <<"/test.Hooks/Trap">>).
--define(HOLD, <<"/test.Hooks/Hold">>).
--define(HOLD_STREAM, <<"/test.Hooks/HoldStream">>).
 -define(TOKEN, <<"s3cret">>).
 
 %%% The server
@@ -81,22 +79,6 @@ routes() ->
                 {ok, <<>>}
             end
         },
-        %% Hand their process to the test, then answer once it releases
-        %% them: one with a single response, one with a single request.
-        ?HOLD => #{
-            kind => client_streaming,
-            handler => fun(Call) ->
-                hold(Call),
-                {ok, <<"held">>}
-            end
-        },
-        ?HOLD_STREAM => #{
-            kind => server_streaming,
-            handler => fun(_Request, Call) ->
-                hold(Call),
-                ok
-            end
-        },
         %% Answers with what the call travelled over, as the handler knows it.
         ?TRANSPORT => #{
             kind => unary,
@@ -113,13 +95,6 @@ routes() ->
         %% Answers with the stats of its connection.
         ?STATS => trevrpc_test_stats:route()
     }.
-
-hold(Call) ->
-    #{<<"x-test">> := Pid} = trevrpc_call:metadata(Call),
-    binary_to_term(Pid) ! {holding, self()},
-    receive
-        release -> ok
-    end.
 
 echo(Call) ->
     case trevrpc_call:recv(Call) of
@@ -145,7 +120,7 @@ with_server(Transport, Opts0, Test) ->
             {Taken, Rest} -> {Taken, Rest};
             error -> {#{}, Opts0}
         end,
-    {ok, _} = application:ensure_all_started(quic),
+    {ok, _} = application:ensure_all_started(trevrpc),
     Credentials = trevrpc_test_tls:credentials(),
     {ok, Server} = trevrpc_server:start(
         maps:merge(
@@ -246,8 +221,6 @@ hooks_test_() ->
             {"channel reads its connection's stats over QMux", fun() ->
                 channel_connection_stats(tcp)
             end},
-            {"a channel stopping during a QMux socket handover leaves nothing behind",
-                fun qmux_handover_after_stop/0},
             {"authorizer runs on an admitted call", fun admitted_first/0},
             {"hook failures do not log the call's metadata", fun hook_logs/0},
             {"authorizer and interceptors pass a context on", fun context/0},
@@ -264,7 +237,6 @@ hooks_test_() ->
             {"finish that crashes", fun crashing_finish/0},
             {"call process stopped from outside", fun crashed_call/0},
             {"call whose connection closes", fun closed_connection/0},
-            {"call stopped while it writes its end", fun stopped_writing/0},
             {"telemetry: a call", fun telemetry_call/0},
             {"telemetry: an unknown method", fun telemetry_unknown/0},
             {"telemetry: a call over QMux", fun telemetry_qmux/0},
@@ -273,9 +245,7 @@ hooks_test_() ->
             {"telemetry: a malformed REQUEST", fun telemetry_malformed/0},
             {"telemetry: a call past its deadline", fun telemetry_deadline/0},
             {"telemetry: a call whose deadline passes at once", fun telemetry_instant_deadline/0},
-            {"telemetry: a call stopped while it writes its end", fun telemetry_stopped_writing/0},
             {"telemetry: a call whose connection closes", fun telemetry_closed_connection/0},
-            {"telemetry: a call whose client stops reading before its end", fun telemetry_unsent/0},
             {"telemetry: off by default", fun telemetry_off/0},
             {"reports: handler failures", fun handler_reports/0},
             {"reports: an incomplete shutdown", fun shutdown_report/0},
@@ -343,62 +313,6 @@ handler_transport(Transport) ->
             {ok, atom_to_binary(expected_transport(Transport))}, unary(Channel, ?TRANSPORT)
         )
     end).
-
-%% A channel that stops while a QMux attempt's helper waits for it to take
-%% the attempt's TCP socket leaves neither the helper nor its connection
-%% behind. The test's own TLS server holds the handshake until the channel
-%% is suspended, so the helper's handover is queued when the channel stops,
-%% normally, which the link alone does not pass on.
-qmux_handover_after_stop() ->
-    {ok, _} = application:ensure_all_started(ssl),
-    #{cert := Cert, key := Key, cacerts := CaCerts} = trevrpc_test_tls:credentials(),
-    KeyType = element(1, Key),
-    {ok, Listen} = ssl:listen(0, [
-        binary,
-        {active, false},
-        {ip, {127, 0, 0, 1}},
-        {alpn_preferred_protocols, [trevrpc:qmux_alpn()]},
-        {certs_keys, [#{cert => [Cert], key => {KeyType, public_key:der_encode(KeyType, Key)}}]}
-    ]),
-    {ok, {_, Port}} = ssl:sockname(Listen),
-    {ok, Channel} = trevrpc_channel:start(#{
-        host => {127, 0, 0, 1},
-        port => Port,
-        transport => tcp,
-        server_name => "localhost",
-        cacerts => CaCerts
-    }),
-    {ok, Accepted} = ssl:transport_accept(Listen, 5000),
-    ok = sys:suspend(Channel),
-    {ok, _Server} = ssl:handshake(Accepted, 5000),
-    {Helper, Tcp} = await_handover(Channel, erlang:monotonic_time(millisecond) + 5000),
-    HelperMonitor = monitor(process, Helper),
-    %% The TLS connection process owns the TCP socket, which closes when
-    %% that process exits, after its `ssl:close/1` reply has reached the
-    %% helper. The socket can outlive the helper briefly, so the test waits
-    %% for the socket itself.
-    TcpMonitor = monitor(port, Tcp),
-    ok = sys:terminate(Channel, normal),
-    receive
-        {'DOWN', HelperMonitor, process, Helper, _} -> ok
-    after 5000 -> error(helper_left)
-    end,
-    receive
-        {'DOWN', TcpMonitor, port, Tcp, _} -> ok
-    after 5000 -> error({tcp_left, erlang:port_info(Tcp)})
-    end,
-    ok = ssl:close(Listen).
-
-await_handover(Channel, Deadline) ->
-    {messages, Messages} = process_info(Channel, messages),
-    case [{Helper, Tcp} || {qmux_tcp, _Ref, Helper, Tcp} <- Messages] of
-        [Handover | _] ->
-            Handover;
-        [] ->
-            ?assert(erlang:monotonic_time(millisecond) < Deadline),
-            timer:sleep(5),
-            await_handover(Channel, Deadline)
-    end.
 
 %% A channel reads the stats of its connection, which grow with what it sent
 %% in between: a 64 KiB request. A closed channel has none.
@@ -624,9 +538,14 @@ replayed() ->
         ok = trevrpc_client:close_send(Call),
         [{ok, <<"x">>} = trevrpc_client:recv(Call) || _ <- lists:seq(1, 4)],
         {eof, _} = trevrpc_client:recv(Call),
+        %% A replay is authorized again, and intercepted once.
         receive
             authorized -> ok
         after 5000 -> error(not_authorized)
+        end,
+        receive
+            authorized -> ok
+        after 5000 -> error(not_authorized_again)
         end,
         _ = intercepted(a),
         _ = finished(a),
@@ -815,62 +734,14 @@ crashed_call() ->
         end
     end).
 
-%% A call whose connection closes under it is cancelled.
+%% A call whose connection closes under it ends with `unavailable`.
 closed_connection() ->
     with_server(#{interceptors => [recorder(a)]}, fun(#{channel := Channel}) ->
         {ok, _Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 5000}),
         _ = intercepted(a),
         trevrpc_channel:close(Channel),
-        ?assertMatch(#{status := #{code := cancelled}}, finished(a))
+        ?assertMatch(#{status := #{code := unavailable}}, finished(a))
     end).
-
-%% A call that the end of the graceful shutdown stops while it writes its
-%% end reports the shutdown, not the `ok` it gave in its finish request.
-stopped_writing() ->
-    Opts = #{interceptors => [recorder(a)], graceful_shutdown_timeout => 200},
-    with_server(Opts, fun(#{channel := Channel, server := Server}) ->
-        stop_while_writing(Channel, Server, fun() ->
-            _ = intercepted(a),
-            ?assertMatch(#{status := #{code := unavailable}}, finished(a))
-        end)
-    end).
-
-%% Stops `Server` while a call to ?HOLD writes its end, and runs `Check`
-%% before the write can complete. A client that leaves the response unread
-%% cannot hold the write back: erlang_quic queues up to 16 MiB beyond the
-%% peer's window and returns at once. So the test suspends the server's
-%% QUIC connection before it releases the handler, and waits until the
-%% call's write is queued there. The call has asked to finish by then, so
-%% only the end of the grace period stops it. The connection resumes once
-%% `Check` returns, and the server's stop, which waits for the connection,
-%% completes.
-stop_while_writing(Channel, Server, Check) ->
-    Test = self(),
-    Opts = #{metadata => #{<<"x-test">> => term_to_binary(Test)}, timeout => 10000},
-    {ok, Call} = trevrpc_client:client_stream(Channel, ?HOLD, Opts),
-    ok = trevrpc_client:close_send(Call),
-    Handler =
-        receive
-            {holding, Pid} -> Pid
-        after 5000 -> error(not_holding)
-        end,
-    [Quic] = [Q || {quic, Q} <- tuple_to_list(sys:get_state(server_conn(Handler))), is_pid(Q)],
-    ok = sys:suspend(Quic),
-    try
-        Handler ! release,
-        queued(Quic, fun
-            ({'$gen_call', _, {send_data, _, _, true}}) -> true;
-            (_) -> false
-        end),
-        _ = spawn_link(fun() -> Test ! {stopped, trevrpc_server:stop(Server)} end),
-        Check()
-    after
-        sys:resume(Quic)
-    end,
-    receive
-        {stopped, Stopped} -> ok = Stopped
-    after 10000 -> error(not_stopped)
-    end.
 
 %%% Telemetry
 
@@ -1033,7 +904,7 @@ telemetry_malformed() ->
             {_, Meta, _, Status} = events(),
             ?assertMatch(
                 #{
-                    method := <<"nope">>,
+                    method := <<>>,
                     service := <<>>,
                     method_name := <<>>,
                     registered := false,
@@ -1046,7 +917,7 @@ telemetry_malformed() ->
         end)
     end).
 
-%% The connection emits the stop of a call it stopped, once.
+%% The stop of a call that its deadline stopped is emitted once.
 telemetry_deadline() ->
     with_events(fun() ->
         with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
@@ -1060,7 +931,7 @@ telemetry_deadline() ->
     end).
 
 %% A deadline that passes as soon as the call is admitted still pairs its
-%% events: the connection emits both.
+%% events.
 telemetry_instant_deadline() ->
     with_events(fun() ->
         with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
@@ -1068,7 +939,8 @@ telemetry_instant_deadline() ->
                 begin
                     {ok, _Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 1}),
                     {_, _, _, Status} = events(),
-                    ?assertMatch(#{code := deadline_exceeded}, Status)
+                    %% The client gives the call up at the same time.
+                    ?assert(lists:member(maps:get(code, Status), [deadline_exceeded, cancelled]))
                 end
              || _ <- lists:seq(1, 20)
             ],
@@ -1076,23 +948,7 @@ telemetry_instant_deadline() ->
         end)
     end).
 
-%% A call that the end of the graceful shutdown stops while it writes its
-%% end reports once, from the connection, with the shutdown's status, not
-%% the `ok` it gave in its finish request, which its client never got.
-telemetry_stopped_writing() ->
-    with_events(fun() ->
-        Opts = #{telemetry => true, graceful_shutdown_timeout => 200},
-        with_server(Opts, fun(#{channel := Channel, server := Server}) ->
-            stop_while_writing(Channel, Server, fun() ->
-                {_, _, _, Status} = events(),
-                ?assertMatch(#{code := unavailable}, Status),
-                no_more_events()
-            end)
-        end)
-    end).
-
-%% A call whose connection closes under it reports once, from the
-%% connection's end.
+%% A call whose connection closes under it reports once.
 telemetry_closed_connection() ->
     with_events(fun() ->
         with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
@@ -1103,92 +959,13 @@ telemetry_closed_connection() ->
             end,
             trevrpc_channel:close(Channel),
             {_, _, _, Status} = events(),
-            ?assertMatch(#{code := cancelled}, Status),
+            ?assertMatch(#{code := unavailable}, Status),
             no_more_events()
         end)
     end).
-
-%% A call whose client stops reading before the call writes its end
-%% reports `cancelled`, with the bytes of its messages, from its stop event
-%% and to its finish functions: the write fails, and the call says so with
-%% unsent/3. The test holds the connection while the call asks it to finish
-%% and the client cancels, so that the write meets a stream that erlang_quic
-%% already reset. QMux drops such a write without an error, so this is
-%% native QUIC's alone.
-telemetry_unsent() ->
-    with_events(fun() ->
-        with_server(#{telemetry => true, interceptors => [recorder(a)]}, fun(
-            #{channel := Channel}
-        ) ->
-            Opts = #{metadata => #{<<"x-test">> => term_to_binary(self())}, timeout => 5000},
-            {ok, Upload} = trevrpc_client:client_stream(Channel, ?HOLD, Opts),
-            ok = trevrpc_client:close_send(Upload),
-            unsent(Upload, #{request_body_len => 0, response_body_len => 4}),
-            {ok, Download} = trevrpc_client:server_stream(Channel, ?HOLD_STREAM, <<"hi">>, Opts),
-            unsent(Download, #{request_body_len => 2, response_body_len => 0}),
-            nothing_more(),
-            no_more_events()
-        end)
-    end).
-
-unsent(Call, Bytes) ->
-    _ = intercepted(a),
-    Handler =
-        receive
-            {holding, Pid} -> Pid
-        after 5000 -> error(not_holding)
-        end,
-    Conn = server_conn(Handler),
-    ok = sys:suspend(Conn),
-    Handler ! release,
-    queued(Conn, fun
-        ({'$gen_call', _, {finish, _, _, _}}) -> true;
-        (_) -> false
-    end),
-    ok = trevrpc_client:cancel(Call),
-    queued(Conn, fun
-        ({quic, _, {stop_sending, _, _}}) -> true;
-        (_) -> false
-    end),
-    ok = sys:resume(Conn),
-    {_, _, Stop, Status} = events(),
-    Cancelled = #{code => cancelled, message => <<"response stream closed">>},
-    ?assertMatch(Cancelled, maps:with([code, message], Status)),
-    ?assertEqual(Bytes, maps:with([request_body_len, response_body_len], Stop)),
-    #{status := Finished} = finished(a),
-    ?assertMatch(Cancelled, maps:with([code, message], Finished)).
-
-%% The connection process of the call process `Handler`, which links them.
-server_conn(Handler) ->
-    {links, Links} = process_info(Handler, links),
-    [Conn] = [
-        P
-     || P <- Links,
-        is_pid(P),
-        proc_lib:translate_initial_call(P) =:= {trevrpc_server_conn, init, 1}
-    ],
-    Conn.
-
-%% Waits until the queue of `Pid`, which is suspended, holds a message that
-%% `Match` takes.
-queued(Pid, Match) ->
-    queued(Pid, Match, 500).
-
-queued(_Pid, _Match, 0) ->
-    error(not_queued);
-queued(Pid, Match, Tries) ->
-    {messages, Messages} = process_info(Pid, messages),
-    case lists:any(Match, Messages) of
-        true ->
-            ok;
-        false ->
-            timer:sleep(10),
-            queued(Pid, Match, Tries - 1)
-    end.
 
 %% A server without telemetry emits no events, and still runs the finish
-%% functions of its interceptors, which the connection runs where it would
-%% have emitted the call's stop.
+%% functions of its interceptors.
 telemetry_off() ->
     with_events(fun() ->
         with_server(#{interceptors => [recorder(a)]}, fun(#{channel := Channel}) ->

@@ -18,7 +18,7 @@ Every transport requires TLS. QUIC transports (native QUIC, HTTP/3, WebTransport
 
 You supply the TLS material: `ListenOptions.TLSConfig` in Go, a `quinn::rustls::ServerConfig` in Rust (cloned for the TCP listener, which `Server::tcp_tls_config` finishes), and `certfile` and `keyfile` (or `cert` and `key`) in Erlang. Go and Rust clients take `DialOptions.TLSConfig` and a `quinn::rustls::ClientConfig` respectively (reused by `with_tcp_fallback`), which is also where client certificates (mTLS) go; Erlang channels take `cacertfile` or `cacerts`, and use the OS trust store without them.
 
-The TLS handshake on TCP is bounded to 10 seconds (Go: `ListenOptions.TLSHandshakeTimeout`; Erlang: `tls_handshake_timeout`).
+The TLS handshake on TCP is bounded to 10 seconds (Go: `ListenOptions.TLSHandshakeTimeout`).
 
 Use real certificates and trust roots in production. Self-signed certificates and `serverCertificateHashes` (browsers, ECDSA, at most 14 days) are for development and tests. `serverCertificateHashes` applies to WebTransport only; the browser WebSocket fallback needs a certificate the browser trusts. Android clients use the device trust store.
 

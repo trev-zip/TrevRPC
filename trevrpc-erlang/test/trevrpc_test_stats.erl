@@ -32,33 +32,20 @@ check(Stats, Transport) ->
     ],
     Stats.
 
-%% erlang_quic has every field; TCP_INFO has no latest RTT, and only Linux
-%% has it.
-known(Transport) when Transport =:= quic; Transport =:= http3; Transport =:= webtransport ->
-    [
+%% QUIC knows neither the latest RTT nor its variation, TCP_INFO no latest RTT,
+%% and only Linux has it.
+known(Transport) ->
+    Counters = [
         smoothed_rtt,
         min_rtt,
-        latest_rtt,
-        rtt_variation,
         congestion_window,
         bytes_sent,
         packets_sent,
         bytes_lost,
         packets_lost
-    ];
-known(_TcpFallback) ->
-    case os:type() of
-        {unix, linux} ->
-            [
-                smoothed_rtt,
-                min_rtt,
-                rtt_variation,
-                congestion_window,
-                bytes_sent,
-                packets_sent,
-                bytes_lost,
-                packets_lost
-            ];
-        _ ->
-            []
+    ],
+    case {lists:member(Transport, [quic, http3, webtransport]), os:type()} of
+        {true, _} -> Counters;
+        {false, {unix, linux}} -> [rtt_variation | Counters];
+        {false, _} -> []
     end.

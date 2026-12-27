@@ -4,15 +4,15 @@ The server's call metrics, as `telemetry` events.
 
 A server started with `telemetry => true` (see `m:trevrpc_server`)
 emits two events for every call whose REQUEST arrived, whatever
-becomes of it, calls the protocol's checks, the admission, the
+becomes of it, calls that the protocol's checks, the admission, the
 authorizer or an unknown method rejected before a handler ran included,
 as the Go and Rust servers' metrics see them:
 
 - `[trevrpc, server, call, start]`, with the measurements
-  `monotonic_time` and `system_time`, when the stream opened, in native
+  `monotonic_time` and `system_time`, when the REQUEST arrived, in native
   units.
 - `[trevrpc, server, call, stop]`, once the call ended, with the
-  measurements `duration` (native units since the stream opened),
+  measurements `duration` (native units since the REQUEST arrived),
   `monotonic_time`, and `request_body_len` and `response_body_len`, the
   bytes of a call's single request and single response messages (0 for
   a direction that streams, and for a message that never came).
@@ -41,90 +41,67 @@ telemetry:attach(my_metrics, [trevrpc, server, call, stop],
     end, []).
 ```
 
-Each call's events are emitted once and in pairs: an admitted call's by
-its connection's process, which admits it and alone learns how it ended,
-however it ended, and a call rejected before it was admitted by its own
-process, both at once. Handlers run inline there, so they must not block;
-`telemetry` detaches one that crashes. Neither event holds the request's
-metadata or messages.
+Each call's events are emitted once and in pairs, however it ended, by one
+of the server's telemetry processes, one per scheduler. Handlers run inline
+there, so one that blocks delays the events of other calls, though never the
+calls; `telemetry` detaches one that crashes. Neither event holds the
+request's metadata or messages.
 """.
 
--export([meta/5, start/2, stop/4, rejected/3]).
-
--export_type([meta/0]).
+-export([loop/1]).
 
 -define(START, [trevrpc, server, call, start]).
 -define(STOP, [trevrpc, server, call, stop]).
 
-%% A call's metadata for its events.
--type meta() :: #{
-    method := binary(),
-    service := binary(),
-    method_name := binary(),
-    kind := trevrpc_wire:kind() | undefined,
-    registered := boolean(),
-    peer := {inet:ip_address(), inet:port_number()} | undefined,
-    transport := trevrpc:transport(),
-    telemetry_span_context := reference()
-}.
-
-%% The metadata of a call to `Method` (empty for a REQUEST that did
-%% not decode), of `Kind`, that came in on `Transport`.
+%% Emits the events of the calls that the runtime reports to this process:
+%% `Calls` has the metadata of those that started.
 -doc false.
--spec meta(binary(), trevrpc_wire:kind() | undefined, boolean(), meta_peer(), trevrpc:transport()) ->
-    meta().
-meta(Method, Kind, Registered, Peer, Transport) ->
-    {Service, Name} = trevrpc_wire:method_names(Method),
+-spec loop(#{pos_integer() => {integer(), map()}}) -> no_return().
+loop(Calls) ->
+    receive
+        {started, Call, At, Reported} ->
+            Now = erlang:monotonic_time(),
+            Age = erlang:convert_time_unit(trevrpc_nif:now() - At, nanosecond, native),
+            Started = Now - Age,
+            Meta = meta(Reported),
+            telemetry:execute(
+                ?START,
+                #{monotonic_time => Started, system_time => Started + erlang:time_offset()},
+                Meta
+            ),
+            loop(Calls#{Call => {Started, Meta}});
+        {finished, Call, Elapsed, Status, RequestBytes, ResponseBytes} ->
+            {{Started, Meta}, Rest} = maps:take(Call, Calls),
+            Duration = erlang:convert_time_unit(Elapsed, nanosecond, native),
+            telemetry:execute(
+                ?STOP,
+                #{
+                    duration => Duration,
+                    monotonic_time => Started + Duration,
+                    request_body_len => RequestBytes,
+                    response_body_len => ResponseBytes
+                },
+                Meta#{status => trevrpc_nif:status(Status)}
+            ),
+            loop(Rest)
+    end.
+
+meta({Service, Name, Kind, Registered, Peer, Transport}) ->
     #{
-        method => Method,
+        method =>
+            case Service of
+                <<>> -> <<>>;
+                _ -> <<$/, Service/binary, $/, Name/binary>>
+            end,
         service => Service,
         method_name => Name,
-        kind => Kind,
+        kind =>
+            case Kind of
+                undefined -> undefined;
+                _ -> trevrpc_method:from_kind(Kind)
+            end,
         registered => Registered,
         peer => Peer,
         transport => Transport,
         telemetry_span_context => make_ref()
     }.
-
--type meta_peer() :: {inet:ip_address(), inet:port_number()} | undefined.
-
-%% The start of a call whose stream opened at `Started`
-%% (`erlang:monotonic_time()`). These functions do nothing for a call with
-%% no metadata, that of a server without telemetry.
--doc false.
--spec start(integer(), meta() | undefined) -> ok.
-start(_Started, undefined) ->
-    ok;
-start(Started, Meta) ->
-    telemetry:execute(
-        ?START, #{monotonic_time => Started, system_time => Started + erlang:time_offset()}, Meta
-    ).
-
-%% The end of a call with `Status`, and the bytes of its single
-%% request and response messages.
--doc false.
--spec stop(
-    integer(), meta() | undefined, trevrpc_status:status(), {non_neg_integer(), non_neg_integer()}
-) ->
-    ok.
-stop(_Started, undefined, _Status, _Bytes) ->
-    ok;
-stop(Started, Meta, Status, {RequestBytes, ResponseBytes}) ->
-    Now = erlang:monotonic_time(),
-    telemetry:execute(
-        ?STOP,
-        #{
-            duration => Now - Started,
-            monotonic_time => Now,
-            request_body_len => RequestBytes,
-            response_body_len => ResponseBytes
-        },
-        Meta#{status => Status}
-    ).
-
-%% Both events of a call rejected before it was admitted.
--doc false.
--spec rejected(integer(), meta() | undefined, trevrpc_status:status()) -> ok.
-rejected(Started, Meta, Status) ->
-    start(Started, Meta),
-    stop(Started, Meta, Status, {0, 0}).

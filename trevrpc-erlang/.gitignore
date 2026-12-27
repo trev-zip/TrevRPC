@@ -32,3 +32,6 @@ rebar3.crashdump
 /protoc-gen-trevrpc-gleam/build/
 /protoc-gen-trevrpc-erlang/deps/
 /protoc-gen-trevrpc-elixir/deps/
+
+# The runtime of a local build.
+/priv/

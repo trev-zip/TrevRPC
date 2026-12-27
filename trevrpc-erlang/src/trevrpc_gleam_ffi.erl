@@ -81,7 +81,7 @@
 -type gleam_resolver() ::
     fun(
         ({hello, option(binary()), quic | tcp, boolean()}) ->
-            {ok, trevrpc_quic:certificate()} | {error, nil}
+            {ok, trevrpc_certificate:certificate()} | {error, nil}
     ).
 -type gleam_interceptor() ::
     fun((call_info()) -> {ok, option(fun((finished()) -> nil))} | {error, status()}).
@@ -556,17 +556,18 @@ resolver(Resolve) ->
         end
     end.
 
--spec certificate_from_dynamic(term()) -> {ok, trevrpc_quic:certificate()} | {error, binary()}.
+-spec certificate_from_dynamic(term()) ->
+    {ok, trevrpc_certificate:certificate()} | {error, binary()}.
 certificate_from_dynamic(Term) ->
-    case trevrpc_quic:certificate(Term) of
+    case trevrpc_certificate:certificate(Term) of
         {ok, Certificate} -> {ok, Certificate};
         error -> {error, <<"not a certificate with its key">>}
     end.
 
 -spec certificate_from_pem(binary(), binary()) ->
-    {ok, trevrpc_quic:certificate()} | {error, binary()}.
+    {ok, trevrpc_certificate:certificate()} | {error, binary()}.
 certificate_from_pem(CertPem, KeyPem) ->
-    case trevrpc_quic:pem_certificate(CertPem, KeyPem) of
+    case trevrpc_certificate:pem_certificate(CertPem, KeyPem) of
         {ok, Certificate} -> {ok, Certificate};
         {error, {no_certificate, pem}} -> {error, <<"no certificate in the PEM">>};
         {error, {no_private_key, pem}} -> {error, <<"no private key in the PEM">>};

@@ -215,7 +215,7 @@ wait_stdin() ->
 The compression settings of --dictionary: that dictionary, for the
 Echo message types.
 """.
--spec compression(#{string() => string()}) -> trevrpc_zstd:settings().
+-spec compression(#{string() => string()}) -> trevrpc_compression:settings().
 compression(#{"dictionary" := Path}) ->
     {ok, Data} = file:read_file(Path),
     #{

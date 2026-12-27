@@ -7,7 +7,7 @@ executable use, so they take their Hex dependencies from the Gleam files:
 
 - rebar.config requires each package with gleam.toml's range, verbatim, as
   rebar3 reads Hex's requirement syntax, and each of gleam.toml's path
-  dependencies, such as qmux, by its bare name, as rebar3 takes those from
+  dependencies, if it has any, by its bare name, as rebar3 takes those from
   _checkouts, which links them, and never locks them;
 - rebar.lock locks what manifest.toml locks for those packages and the ones
   they depend on, at their depth below the runtime, with the outer checksum

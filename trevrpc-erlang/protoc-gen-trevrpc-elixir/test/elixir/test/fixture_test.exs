@@ -132,26 +132,27 @@ defmodule FixtureTest do
 
   setup_all do
     {:ok, _} = Application.ensure_all_started(:trevrpc)
-    san = {:Extension, {2, 5, 29, 17}, false, [{:dNSName, ~c"localhost"}]}
+    {:ok, certificate} = :trevrpc_dev_certificate.start()
 
-    %{cert: cert, key: key} =
-      :public_key.pkix_test_root_cert(~c"localhost", [
-        {:key, {:namedCurve, :secp256r1}},
-        {:digest, :sha256},
-        {:extensions, [san]}
-      ])
+    cacerts =
+      for {:Certificate, der, :not_encrypted} <-
+            :public_key.pem_decode(:trevrpc_dev_certificate.pem(certificate)),
+          do: der
 
     {:ok, server} =
       :trevrpc_server.start(%{
         ip: {127, 0, 0, 1},
         port: 0,
-        cert: cert,
-        key: key,
+        development_certificate: certificate,
         routes: Greeter.routes(Fixture.Handler)
       })
 
-    on_exit(fn -> :trevrpc_server.stop(server) end)
-    %{server: server, cacerts: [cert]}
+    on_exit(fn ->
+      :trevrpc_server.stop(server)
+      :trevrpc_dev_certificate.stop(certificate)
+    end)
+
+    %{server: server, cacerts: cacerts}
   end
 
   for transport <- [:quic, :tcp] do

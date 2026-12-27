@@ -668,14 +668,13 @@ pub fn priority_test() {
   |> should.equal("none")
 }
 
-/// Handlers and channels read the stats of their connection: erlang_quic's
-/// RTTs, congestion window, and packets and bytes sent and lost over QUIC,
+/// Handlers and channels read the stats of their connection: Quinn's RTTs, congestion window, and packets and bytes sent and lost over QUIC,
 /// and TCP_INFO over QMux, where the platform has it.
 pub fn connection_stats_test() {
   use transport, ch <- both()
   let known = case transport, has_tcp_info() {
     channel.Quic, _ ->
-      "quic smoothed_rtt min_rtt latest_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
+      "quic smoothed_rtt min_rtt congestion_window bytes_sent packets_sent bytes_lost packets_lost"
     _, True ->
       "qmux smoothed_rtt min_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
     _, False -> "qmux"
@@ -1271,18 +1270,11 @@ fn download_part(n: Int) -> bytes_tree.BytesTree {
   bytes_tree.from_string(string.repeat(letter, 65_536))
 }
 
-type HttpVersion {
-  H3
-  H2
-  H1
-}
-
 @external(erlang, "trevrpc_test_ffi", "http_unfinished")
-fn http_unfinished(version: HttpVersion, port: Int, path: String) -> Int
+fn http_unfinished(port: Int, path: String) -> Int
 
 @external(erlang, "trevrpc_test_ffi", "http_upload_in_two")
 fn http_upload_in_two(
-  version: HttpVersion,
   port: Int,
   path: String,
   first: BitArray,
@@ -1290,16 +1282,10 @@ fn http_upload_in_two(
 ) -> #(Int, BitArray)
 
 @external(erlang, "trevrpc_test_ffi", "http_status_for")
-fn http_status_for(
-  version: HttpVersion,
-  port: Int,
-  server_name: String,
-  authority: String,
-) -> Int
+fn http_status_for(port: Int, server_name: String, authority: String) -> Int
 
 @external(erlang, "trevrpc_test_ffi", "http_exchange")
 fn http_exchange(
-  version: HttpVersion,
   port: Int,
   method: String,
   path: String,
@@ -1307,9 +1293,9 @@ fn http_exchange(
   body: BitArray,
 ) -> #(Int, List(#(String, String)), BitArray)
 
-/// Runs `run` with the UDP and TCP ports of a server with only the
-/// fallback.
-fn with_fallback(run: fn(Int, Int) -> a) -> a {
+/// Runs `run` with the TCP port of a server with only the fallback, whose
+/// clients here speak HTTP/1.1.
+fn with_fallback(run: fn(Int) -> a) -> a {
   let #(cert, key, dir) = credentials()
   let assert Ok(srv) =
     server.start(
@@ -1318,32 +1304,12 @@ fn with_fallback(run: fn(Int, Int) -> a) -> a {
         http_fallback: Some(fallback),
       ),
     )
-  let assert Ok(port) = server.port(srv)
-  let assert Ok(tcp_port) = server.tcp_port(srv)
-  let result = run(port, tcp_port)
+  let assert Ok(port) = server.tcp_port(srv)
+  let result = run(port)
   server.stop(srv)
   remove(dir)
   result
 }
-
-/// Runs `run` over each of `versions`, against a server with only the
-/// fallback, with the port and the protocol `http_request.protocol` gives.
-fn each_http(
-  versions: List(HttpVersion),
-  run: fn(HttpVersion, Int, String) -> a,
-) -> Nil {
-  use port, tcp_port <- with_fallback()
-  versions
-  |> list.each(fn(version) {
-    case version {
-      H3 -> run(H3, port, "HTTP/3.0")
-      H2 -> run(H2, tcp_port, "HTTP/2.0")
-      H1 -> run(H1, tcp_port, "HTTP/1.1")
-    }
-  })
-}
-
-const all_http = [H3, H2, H1]
 
 /// A request for another name than the connection's TLS server name gets
 /// 421, unless `misdirected_request_check` is off.
@@ -1360,81 +1326,69 @@ pub fn http_fallback_misdirected_request_test() {
           misdirected_request_check: check,
         ),
       )
-    let assert Ok(port) = server.port(srv)
-    let assert Ok(tcp_port) = server.tcp_port(srv)
-    [#(H3, port), #(H2, tcp_port), #(H1, tcp_port)]
-    |> list.each(fn(client) {
-      let #(version, port) = client
-      http_status_for(version, port, "localhost", "other.example")
-      |> should.equal(want)
-      http_status_for(version, port, "localhost", "localhost")
-      |> should.equal(200)
-    })
+    let assert Ok(port) = server.tcp_port(srv)
+    http_status_for(port, "localhost", "other.example") |> should.equal(want)
+    http_status_for(port, "localhost", "localhost") |> should.equal(200)
     server.stop(srv)
     remove(dir)
   })
 }
 
 pub fn http_fallback_request_test() {
-  use version, port, protocol <- each_http(all_http)
+  use port <- with_fallback()
   let #(status, headers, body) =
-    http_exchange(version, port, "POST", "/some/path?n=1", [#("x-test", "t")], <<
+    http_exchange(port, "POST", "/some/path?n=1", [#("x-test", "t")], <<
       "hello":utf8,
     >>)
   status |> should.equal(200)
   list.key_find(headers, "content-type") |> should.equal(Ok("text/plain"))
   body
   |> should.equal(<<
-    protocol:utf8,
-    " POST /some/path n=1 localhost t True 127.0.0.1 True\nhello":utf8,
+    "HTTP/1.1 POST /some/path n=1 localhost t True 127.0.0.1 True\nhello":utf8,
   >>)
   // A request without a body, query or header.
-  let #(_, _, body) = http_exchange(version, port, "GET", "/", [], <<>>)
+  let #(_, _, body) = http_exchange(port, "GET", "/", [], <<>>)
   body
   |> should.equal(<<
-    protocol:utf8,
-    " GET /  localhost - False 127.0.0.1 True\n":utf8,
+    "HTTP/1.1 GET /  localhost - False 127.0.0.1 True\n":utf8,
   >>)
 }
 
 pub fn http_fallback_upload_test() {
-  use version, port, _ <- each_http(all_http)
+  use port <- with_fallback()
   let upload = bit_array.from_string(string.repeat("0123456789abcdef", 16_384))
-  let #(status, _, body) =
-    http_exchange(version, port, "POST", "/upload", [], upload)
+  let #(status, _, body) = http_exchange(port, "POST", "/upload", [], upload)
   status |> should.equal(200)
   body |> should.equal(upload)
 }
 
-/// A body read before it all arrived comes as `More`, then `Last`. HTTP/1.1
-/// is left out: its client sends the body whole.
+/// A body read before it all arrived comes as `More`, then `Last`.
 pub fn http_fallback_read_parts_test() {
-  use version, port, _ <- each_http([H3, H2])
+  use port <- with_fallback()
   let first = <<"first part":utf8>>
   let rest = bit_array.from_string(string.repeat("rest", 16_384))
-  http_upload_in_two(version, port, "/upload-in-two", first, rest)
+  http_upload_in_two(port, "/upload-in-two", first, rest)
   |> should.equal(#(200, bit_array.append(first, rest)))
 }
 
-/// `read_body` gives up on a body that does not come. HTTP/1.1 is left out:
-/// its client cannot hold a body back.
+/// `read_body` gives up on a body that does not come.
 pub fn http_fallback_read_timeout_test() {
-  use version, port, _ <- each_http([H3, H2])
-  http_unfinished(version, port, "/timeout") |> should.equal(408)
+  use port <- with_fallback()
+  http_unfinished(port, "/timeout") |> should.equal(408)
 }
 
 /// A handler that panics before it answered gets 500.
 pub fn http_fallback_panic_test() {
   use <- quietly()
-  use version, port, _ <- each_http(all_http)
-  let #(status, _, _) = http_exchange(version, port, "GET", "/panic", [], <<>>)
+  use port <- with_fallback()
+  let #(status, _, _) = http_exchange(port, "GET", "/panic", [], <<>>)
   status |> should.equal(500)
 }
 
 pub fn http_fallback_download_test() {
-  use version, port, _ <- each_http(all_http)
+  use port <- with_fallback()
   let #(status, headers, body) =
-    http_exchange(version, port, "GET", "/download?8", [], <<>>)
+    http_exchange(port, "GET", "/download?8", [], <<>>)
   status |> should.equal(200)
   list.key_find(headers, "content-type")
   |> should.equal(Ok("application/octet-stream"))
@@ -2023,7 +1977,7 @@ fn hashes_json(
 }
 
 /// A server with a development certificate answers its hashes path itself,
-/// over every HTTP version, and a fallback can publish them elsewhere.
+/// and a fallback can publish them elsewhere.
 pub fn development_certificate_hashes_test() {
   let assert Ok(certificate) = dev_certificate.start()
   dev_certificate.hashes(certificate) |> list.length |> should.equal(2)
@@ -2040,20 +1994,14 @@ pub fn development_certificate_hashes_test() {
         }),
       ),
     )
-  let assert Ok(port) = server.port(srv)
-  let assert Ok(tcp_port) = server.tcp_port(srv)
-  [#(H3, port), #(H2, tcp_port), #(H1, tcp_port)]
-  |> list.each(fn(client) {
-    let #(version, port) = client
-    ["/trevrpc/certificate-hashes", "/hashes"]
-    |> list.each(fn(path) {
-      let #(status, headers, body) =
-        http_exchange(version, port, "GET", path, [], <<>>)
-      status |> should.equal(200)
-      list.key_find(headers, "access-control-allow-origin")
-      |> should.equal(Ok("*"))
-      body |> should.equal(hashes_json(certificate))
-    })
+  let assert Ok(port) = server.tcp_port(srv)
+  ["/trevrpc/certificate-hashes", "/hashes"]
+  |> list.each(fn(path) {
+    let #(status, headers, body) = http_exchange(port, "GET", path, [], <<>>)
+    status |> should.equal(200)
+    list.key_find(headers, "access-control-allow-origin")
+    |> should.equal(Ok("*"))
+    body |> should.equal(hashes_json(certificate))
   })
   server.stop(srv)
   dev_certificate.stop(certificate)
@@ -2062,23 +2010,12 @@ pub fn development_certificate_hashes_test() {
 /// Without a development certificate the hashes path answers 404, rather
 /// than going to the fallback.
 pub fn development_certificate_not_found_test() {
-  use port, tcp_port <- with_fallback()
-  [#(H3, port), #(H2, tcp_port), #(H1, tcp_port)]
-  |> list.each(fn(client) {
-    let #(version, port) = client
-    let #(status, headers, _) =
-      http_exchange(
-        version,
-        port,
-        "GET",
-        "/trevrpc/certificate-hashes",
-        [],
-        <<>>,
-      )
-    status |> should.equal(404)
-    list.key_find(headers, "access-control-allow-origin")
-    |> should.equal(Ok("*"))
-  })
+  use port <- with_fallback()
+  let #(status, headers, _) =
+    http_exchange(port, "GET", "/trevrpc/certificate-hashes", [], <<>>)
+  status |> should.equal(404)
+  list.key_find(headers, "access-control-allow-origin")
+  |> should.equal(Ok("*"))
 }
 
 pub fn development_certificate_errors_test() {

@@ -260,7 +260,7 @@ async fn handle_http_request(
         && !server.options().claims_path(request.uri().path())
     {
         // The stream permit is held until the response ends.
-        serve_fallback(fallback, request, stream).await;
+        serve_fallback(fallback, request, connection.client_addr(), stream).await;
         return;
     }
     let remote_addr = connection.client_addr();
@@ -289,10 +289,19 @@ async fn handle_http_request(
     .await;
 }
 
-async fn serve_fallback(fallback: &HttpFallback, request: Request<()>, stream: H3RequestStream) {
+async fn serve_fallback(
+    fallback: &HttpFallback,
+    request: Request<()>,
+    remote_addr: SocketAddr,
+    stream: H3RequestStream,
+) {
     let (send, recv) = stream.split();
     let response = fallback
-        .call(request.map(|()| FallbackBody::http3(recv)), None)
+        .call(
+            request.map(|()| FallbackBody::http3(recv)),
+            remote_addr,
+            None,
+        )
         .await;
     send_response(response, send).await;
 }

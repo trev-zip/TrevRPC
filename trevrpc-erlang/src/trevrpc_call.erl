@@ -7,7 +7,7 @@ and write the call. The server ends the process when the call's deadline
 passes, when the client cancels it, when the server shuts down (giving
 handlers that trap exits its graceful shutdown timeout first), and, with
 a `stream_idle_timeout`, when a streaming handler sends no response
-message for that long, not counting its waits for requests.
+message for that long.
 
 ```erlang
 %% A bidirectional handler echoing every request.
@@ -25,8 +25,6 @@ echo(Call) ->
     end.
 ```
 """.
-
--include("trevrpc_call.hrl").
 
 -export([
     method/1,
@@ -52,28 +50,54 @@ echo(Call) ->
     message_streams_received/1
 ]).
 
-%% Used by trevrpc_server_call.
--export([
-    state/1,
-    put_state/2,
-    read/2,
-    read_status/2,
-    decode/3,
-    encode_message/2,
-    send_answer/1,
-    busy/1,
-    waiting/1,
-    priority_cell/1
-]).
+%% Used by trevrpc_server.
+-export([route/3, run/2, run_finishes/4]).
 
--export_type([call/0]).
+-export_type([call/0, route/0, hooks/0]).
 
-%% Opaque to handlers; trevrpc_server_call builds it.
--type call() :: #call{}.
+%% What a server knows of a method.
+-record(route, {
+    method :: binary(),
+    kind :: trevrpc_method:kind(),
+    handler :: trevrpc_server:handler(),
+    codec :: trevrpc_codec:codec() | undefined,
+    validate :: trevrpc_validator:validate() | undefined
+}).
+
+%% What a handler holds: the call's immutable facts.
+-record(call, {
+    resource :: trevrpc_nif:resource(),
+    id :: pos_integer(),
+    route :: #route{},
+    metadata :: trevrpc_metadata:metadata(),
+    deadline :: deadline(),
+    %% What the server's authorizer and interceptors passed on.
+    context = #{} :: map(),
+    owner :: pid()
+}).
+
+-opaque route() :: #route{}.
+%% Opaque to handlers.
+-opaque call() :: #call{}.
+
+-type deadline() :: integer() | infinity.
+
+%% What runs around the handlers of a server, and its routes.
+-type hooks() :: #{
+    routes := tuple(),
+    authorizer := trevrpc_server:authorizer() | undefined,
+    interceptors := [trevrpc_server:interceptor()]
+}.
+
+%% The process dictionary's keys, as a process handles one call: the requests
+%% that arrived and what follows them, how far the response came, and the
+%% trailers.
+-define(REQUESTS, {?MODULE, requests}).
+-define(TRAILERS, {?MODULE, trailers}).
 
 -doc "The method path, `/package.Service/Method`.".
 -spec method(call()) -> binary().
-method(#call{method = Method}) -> Method.
+method(#call{route = #route{method = Method}}) -> Method.
 
 -doc "The request metadata, with the connection metadata merged in.".
 -spec metadata(call()) -> trevrpc_metadata:metadata().
@@ -83,7 +107,7 @@ metadata(#call{metadata = Metadata}) -> Metadata.
 The call's deadline in `erlang:monotonic_time(millisecond)` units,
 or `infinity`.
 """.
--spec deadline(call()) -> trevrpc_stream:deadline().
+-spec deadline(call()) -> deadline().
 deadline(#call{deadline = Deadline}) -> Deadline.
 
 -doc """
@@ -101,7 +125,7 @@ The client's address: the source address of its QUIC or TCP
 connection, or `undefined` when the transport does not know it.
 """.
 -spec peer(call()) -> {inet:ip_address(), inet:port_number()} | undefined.
-peer(#call{peer = Peer}) -> Peer.
+peer(#call{resource = Resource}) -> element(2, trevrpc_nif:call_info(Resource)).
 
 -doc """
 What the call travelled over: `quic` or `qmux` for native TrevRPC,
@@ -110,7 +134,7 @@ with WebTransport and `websocket` for QMux over WebSocket (see `t:trevrpc:transp
 fallbacks, so a handler can tell a client that fell back from UDP.
 """.
 -spec transport(call()) -> trevrpc:transport().
-transport(#call{transport = Transport}) -> Transport.
+transport(#call{resource = Resource}) -> element(1, trevrpc_nif:call_info(Resource)).
 
 -doc """
 Whether the call runs from 0-RTT early data, before the handshake of its
@@ -123,25 +147,19 @@ has none: it gets `false`. Do not key rate limits or authorization on
 `peer/1` when this is `true`.
 """.
 -spec early_data(call()) -> boolean().
-early_data(#call{early_data = EarlyData}) -> EarlyData.
+early_data(#call{resource = Resource}) -> element(3, trevrpc_nif:call_info(Resource)).
 
 -doc """
 A snapshot of the stats of the connection the call runs on, read now:
 its round-trip time, congestion window, and what the server sent and
 lost, as a map whose RTTs are in microseconds and which lacks the fields
 the transport does not know (see `t:trevrpc_connection_stats:stats/0`
-for what each transport reports). Any process may call it.
-
-Over TCP a read is one getsockopt. Over QUIC it is two synchronous calls
-to the connection's process, which also handles every packet of the
-connection and every call on it, without a timeout, so a read waits
-while that process is busy, and its RTTs and its packet count come from
-two moments. Read the stats of a QUIC call on a timer, such as every
-100 ms or every second, rather than for every message.
+for what each transport reports). Any process may call it, for every message
+if need be.
 """.
 -spec connection_stats(call()) -> trevrpc_connection_stats:stats().
-connection_stats(#call{stats = Source, transport = Transport}) ->
-    trevrpc_connection_stats:read(Source, Transport).
+connection_stats(#call{resource = Resource}) ->
+    trevrpc_connection_stats:decode(trevrpc_nif:call_stats(Resource)).
 
 -doc """
 The priority the client gave the call (see `m:trevrpc_priority`): the
@@ -150,11 +168,8 @@ client changes it with a priority update, or `undefined` when neither
 carries one. Any process may call it.
 """.
 -spec request_priority(call()) -> trevrpc_priority:priority() | undefined.
-request_priority(#call{priority = Cell}) ->
-    case atomics:get(Cell, 1) of
-        0 -> undefined;
-        Encoded -> #{urgency => (Encoded - 1) bsr 1, incremental => (Encoded - 1) band 1 =:= 1}
-    end.
+request_priority(#call{resource = Resource}) ->
+    trevrpc_nif:priority(trevrpc_nif:call_priority(Resource)).
 
 -doc """
 Changes the priority of the call's response stream (see `m:trevrpc_priority`), for the response data not sent yet, so it matters to
@@ -165,47 +180,11 @@ replaces the client's earlier ones. HTTP/2 ignores it. Raises `badarg` for a
 priority that is not a `t:trevrpc_priority:spec/0`.
 """.
 -spec set_priority(call(), trevrpc_priority:spec()) -> ok.
-set_priority(Call, Spec) ->
-    case trevrpc_priority:new(Spec) of
-        {ok, Priority} -> prioritize(Priority, state(Call));
+set_priority(#call{resource = Resource}, Spec) ->
+    case trevrpc_nif:encode_priority(Spec) of
+        {ok, Priority} -> trevrpc_nif:call_set_priority(Resource, Priority);
         error -> erlang:error(badarg)
     end.
-
-%% Gives the call's response stream and its response message streams
-%% `Priority`, from whichever process applies it: the call's, or the reader
-%% of its request stream. The latest change wins: each reaches the transport,
-%% and the message stream sender, as it is made.
-prioritize(Priority, #call_state{stream = Stream, message_sender = Sender}) ->
-    ok = trevrpc_message_stream_sender:set_priority(Priority, Sender),
-    trevrpc_transport:set_priority(
-        trevrpc_stream:transport(Stream), trevrpc_stream:id(Stream), Priority
-    ).
-
-%% Applies a PRIORITY_UPDATE the client sent: the response streams take it,
-%% and then request_priority/1 returns it, so a handler that sees the new
-%% priority there finds its stream at it already.
-update_priority(Priority, #call_state{priority = Cell} = State) ->
-    ok = prioritize(Priority, State),
-    atomics:put(Cell, 1, encode_priority(Priority)).
-
-%% The atomics that keep a call's client priority, starting with `Priority`,
-%% the one its REQUEST carries, if any.
--doc false.
--spec priority_cell(trevrpc_priority:priority() | undefined) -> atomics:atomics_ref().
-priority_cell(Priority) ->
-    Cell = atomics:new(1, [{signed, false}]),
-    atomics:put(Cell, 1, encode_priority(Priority)),
-    Cell.
-
-%% 0 for none, else 1 + urgency * 2 + incremental.
-encode_priority(undefined) ->
-    0;
-encode_priority(#{urgency := Urgency, incremental := Incremental}) ->
-    1 + Urgency * 2 +
-        case Incremental of
-            true -> 1;
-            false -> 0
-        end.
 
 -doc """
 Abandons the response messages that are still being written on
@@ -262,9 +241,8 @@ above; messages that went in datagrams, or on the call's stream, ignore their
 tags and are never dropped.
 """.
 -spec supersede(call(), [trevrpc_message_options:filter()]) -> ok.
-supersede(Call, Filters) ->
-    Selected = trevrpc_message_options:filters(Filters),
-    trevrpc_message_stream_sender:supersede(Selected, (state(Call))#call_state.message_sender).
+supersede(#call{resource = Resource}, Filters) ->
+    trevrpc_nif:call_supersede(Resource, trevrpc_message_options:filters(Filters)).
 
 -doc """
 Reads the next request message of a client-streaming or
@@ -276,33 +254,38 @@ validator rejects returns the status the validator gave (see `m:trevrpc_validato
 request side with an `unavailable` status.
 """.
 -spec recv(call()) -> {ok, term()} | eof | {error, trevrpc_status:status()}.
-recv(#call{kind = Kind} = Call) when Kind =:= client_streaming; Kind =:= bidirectional_streaming ->
-    State = state(Call),
-    case State#call_state.request_end of
-        undefined ->
-            %% The request side owns the wait: the response side does not
-            %% count it (see trevrpc_server_conn:idle/3).
-            busy(State),
-            {Result, Next} = read_within(State, Call#call.deadline),
-            waiting(State),
-            put_state(Call, ended(Result, Next)),
-            case Result of
-                {ok, {message, Message}} -> decode(Call, Message, <<"failed to decode message">>);
-                eof -> eof;
-                {error, Reason} -> {error, read_status(Reason, State)}
-            end;
-        End ->
-            End
-    end;
+recv(#call{route = #route{kind = Kind}} = Call) when
+    Kind =:= client_streaming; Kind =:= bidirectional_streaming
+->
+    ok = owned(Call),
+    next(Call);
 recv(_Call) ->
     erlang:error(badarg).
 
-%% Decodes a request message with the route's codec, and checks
-%% it with the route's validation if it has one; `Failure` is the status
-%% message of one the codec cannot decode.
--doc false.
--spec decode(call(), binary(), binary()) -> {ok, term()} | {error, trevrpc_status:status()}.
-decode(#call{codec = Codec, validate = Validate, method = Method}, Message, Failure) ->
+next(#call{resource = Resource, id = Id} = Call) ->
+    case get(?REQUESTS) of
+        {[Message | Rest], End} ->
+            put(?REQUESTS, {Rest, End}),
+            decode(Call, Message, <<"failed to decode message">>);
+        {[], eof} ->
+            eof;
+        {[], {error, _Status} = Error} ->
+            Error;
+        _ ->
+            receive
+                {trevrpc, Id, Messages, more} ->
+                    ok = trevrpc_nif:call_ack(Resource),
+                    put(?REQUESTS, {Messages, more});
+                {trevrpc, Id, Messages, eof} ->
+                    put(?REQUESTS, {Messages, eof});
+                {trevrpc, Id, Messages, {error, Status}} ->
+                    put(?REQUESTS, {Messages, {error, trevrpc_nif:status(Status)}})
+            end,
+            next(Call)
+    end.
+
+decode(#call{route = Route}, Message, Failure) ->
+    #route{codec = Codec, validate = Validate, method = Method} = Route,
     case trevrpc_codec:decode(Codec, Message) of
         {ok, Decoded} ->
             case trevrpc_validator:validate(Validate, Method, Decoded, Message) of
@@ -313,28 +296,9 @@ decode(#call{codec = Codec, validate = Validate, method = Method}, Message, Fail
             {error, trevrpc_status:new(invalid_argument, Failure)}
     end.
 
-%% Reads within the stream idle timeout, if it comes before the deadline:
-%% a read that runs out of it is `idle`.
-read_within(#call_state{idle_timeout = infinity} = State, Deadline) ->
-    read(State, Deadline);
-read_within(#call_state{idle_timeout = Timeout} = State, Deadline) ->
-    %% Numbers sort before atoms, so an infinite deadline is later.
-    case erlang:monotonic_time(millisecond) + Timeout of
-        Idle when Idle < Deadline ->
-            case read(State, Idle) of
-                {{error, timeout}, Next} -> {{error, idle}, Next};
-                Read -> Read
-            end;
-        _ ->
-            read(State, Deadline)
-    end.
-
-ended({ok, _}, State) ->
-    State;
-ended(eof, State) ->
-    State#call_state{request_end = eof};
-ended({error, Reason}, State) ->
-    State#call_state{request_end = {error, read_status(Reason, State)}}.
+%% Only the call's process gets its messages.
+owned(#call{owner = Owner}) when Owner =:= self() -> ok;
+owned(_Call) -> erlang:error(not_owner).
 
 -doc """
 Sends a response message of a server-streaming or bidirectional
@@ -379,10 +343,11 @@ message that goes on a message stream, as `supersede/1` describes. Raises
 """.
 -spec send(call(), term(), trevrpc_message_options:options()) ->
     ok | {error, trevrpc_status:status()}.
-send(#call{kind = Kind, codec = Codec} = Call, Response, Options) when
+send(#call{route = #route{kind = Kind, codec = Codec}} = Call, Response, Options) when
     Kind =:= server_streaming; Kind =:= bidirectional_streaming
 ->
-    Tag = trevrpc_message_options:normalize(Options),
+    ok = owned(Call),
+    Tag = trevrpc_nif:tag(Options),
     case trevrpc_codec:encode(Codec, Response) of
         {ok, Message} -> send_message(Call, Message, Tag);
         error -> {error, trevrpc_status:new(internal, <<"failed to encode response">>)}
@@ -390,69 +355,17 @@ send(#call{kind = Kind, codec = Codec} = Call, Response, Options) when
 send(_Call, _Message, _Options) ->
     erlang:error(badarg).
 
-send_message(Call, Message, Tag) ->
-    #call_state{max_frame_size = Max} = State = state(Call),
-    case iolist_size(Message) of
-        Size when Size > Max ->
-            {error,
-                trevrpc_status:new(
-                    resource_exhausted,
-                    iolist_to_binary(
-                        io_lib:format("frame length ~b exceeds maximum ~b", [Size, Max])
-                    )
-                )};
-        _ ->
-            busy(State),
-            {Frame, Encoded} = encode_message(State, Message),
-            Sent =
-                case Encoded of
-                    #call_state{datagram_sender = undefined, message_sender = undefined} ->
-                        write(Call, Encoded#call_state{messages_sent = true}, Frame);
-                    _ ->
-                        send_apart(Call, Encoded, Frame, Tag)
-                end,
-            waiting(State),
-            Sent
-    end.
-
-%% A response of a route whose responses travel apart from the call's
-%% stream, on a call with a flow: in a datagram if the route is unreliable,
-%% on a message stream if it is droppable or the message does not go in a
-%% datagram, always after the HEADERS (empty if the handler sent none), so
-%% that the client knows the call was accepted. On the stream when the call
-%% has no message streams.
-send_apart(Call, #call_state{headers_sent = false} = State, Frame, Tag) ->
-    Headers = trevrpc_frame:encode(headers, trevrpc_wire:encode_headers(#{metadata => #{}})),
-    case write(Call, State#call_state{headers_sent = true}, Headers) of
-        ok -> send_apart(Call, state(Call), Frame, Tag);
-        Error -> Error
-    end;
-send_apart(Call, #call_state{datagram_sender = undefined} = State, Frame, Tag) ->
-    stream_message(Call, State#call_state{messages_sent = true}, Frame, Tag);
-send_apart(Call, #call_state{datagram_sender = Sender} = State, Frame, Tag) ->
-    case trevrpc_datagram_sender:send(Frame, Tag, Call#call.deadline, Sender) of
-        {sent, Next} ->
-            put_state(Call, State#call_state{datagram_sender = Next, messages_sent = true});
-        {stream, Next} ->
-            Sent = State#call_state{datagram_sender = Next, messages_sent = true},
-            case trevrpc_message_stream_sender:enabled(State#call_state.message_sender) of
-                true -> stream_message(Call, Sent, Frame, Tag);
-                false -> write(Call, Sent, Frame)
-            end
-    end.
-
-%% A response on a message stream of its own, which waits for a free slot
-%% within the call's deadline.
-stream_message(Call, #call_state{message_sender = Sender} = State, Frame, Tag) ->
-    case trevrpc_message_stream_sender:send(Frame, Tag, Call#call.deadline, Sender) of
+send_message(#call{resource = Resource, id = Id}, Message, Tag) ->
+    case trevrpc_nif:call_send(Resource, Message, Tag) of
         ok ->
-            put_state(Call, State);
-        {error, timeout} ->
-            put_state(Call, State),
-            {error, write_status(timeout)};
-        {error, closed} ->
-            put_state(Call, State),
-            {error, write_status(closed)}
+            ok;
+        %% The process is stopped should the call end meanwhile.
+        wait ->
+            receive
+                {trevrpc, Id, room} -> ok
+            end;
+        closed ->
+            {error, trevrpc_status:new(cancelled, <<"the call ended">>)}
     end.
 
 -doc """
@@ -460,32 +373,32 @@ Sends the response headers at once, before any response message.
 They can be sent once, and only before the first response message.
 """.
 -spec send_headers(call(), trevrpc_metadata:metadata()) -> ok | {error, trevrpc_status:status()}.
-send_headers(Call, Metadata) ->
-    State = state(Call),
-    if
-        State#call_state.headers_sent; State#call_state.messages_sent ->
-            {error, trevrpc_status:new(internal, <<"response headers already sent">>)};
-        true ->
-            case trevrpc_metadata:validate(Metadata) of
-                ok ->
-                    Frame = trevrpc_frame:encode(
-                        headers, trevrpc_wire:encode_headers(#{metadata => Metadata})
-                    ),
-                    write(Call, State#call_state{headers_sent = true}, Frame);
-                {error, Message} ->
-                    {error, trevrpc_status:new(internal, Message)}
-            end
+send_headers(#call{resource = Resource}, Metadata) ->
+    case trevrpc_metadata:validate(Metadata) of
+        ok ->
+            case trevrpc_nif:call_headers(Resource, Metadata) of
+                ok -> ok;
+                {error, Status} -> {error, trevrpc_nif:status(Status)}
+            end;
+        {error, Message} ->
+            {error, trevrpc_status:new(internal, Message)}
     end.
 
 -doc "Sets the trailing metadata the call's terminal status carries.".
 -spec set_trailers(call(), trevrpc_metadata:metadata()) -> ok.
 set_trailers(Call, Metadata) ->
-    put_state(Call, (state(Call))#call_state{trailers = Metadata}).
+    ok = owned(Call),
+    put(?TRAILERS, Metadata),
+    ok.
 
 -doc "The trailing metadata set so far.".
 -spec trailers(call()) -> trevrpc_metadata:metadata().
 trailers(Call) ->
-    (state(Call))#call_state.trailers.
+    ok = owned(Call),
+    case get(?TRAILERS) of
+        undefined -> #{};
+        Trailers -> Trailers
+    end.
 
 -doc """
 How many of the request messages read so far arrived compressed
@@ -501,13 +414,8 @@ ZSTD_FIELD_MESSAGE frames).
         stream := non_neg_integer(),
         field := non_neg_integer()
     }.
-compressed_received(Call) ->
-    #call_state{
-        dictionary_received = Dictionary,
-        plain_received = Plain,
-        stream_received = Stream,
-        field_received = Field
-    } = state(Call),
+compressed_received(#call{resource = Resource}) ->
+    {_, _, Stream, Field, Plain, Dictionary} = trevrpc_nif:call_counts(Resource),
     #{dictionary => Dictionary, plain => Plain, stream => Stream, field => Field}.
 
 -doc """
@@ -515,8 +423,8 @@ How many of the request messages read so far arrived as datagrams:
 none on transports without datagrams and on calls without a flow.
 """.
 -spec datagrams_received(call()) -> non_neg_integer().
-datagrams_received(Call) ->
-    (state(Call))#call_state.datagrams_received.
+datagrams_received(#call{resource = Resource}) ->
+    element(1, trevrpc_nif:call_counts(Resource)).
 
 -doc """
 How many of the request messages read so far arrived on message
@@ -524,392 +432,277 @@ streams: none on transports without them and on calls that did not
 negotiate them.
 """.
 -spec message_streams_received(call()) -> non_neg_integer().
-message_streams_received(Call) ->
-    (state(Call))#call_state.message_streams_received.
+message_streams_received(#call{resource = Resource}) ->
+    element(2, trevrpc_nif:call_counts(Resource)).
 
-%% Any ANSWER still waiting goes first.
-write(Call, #call_state{stream = Stream, answer = Answer} = State, Frame) ->
-    case trevrpc_stream:send(Stream, [Answer | Frame], false, Call#call.deadline) of
-        {ok, Next} ->
-            put_state(Call, State#call_state{stream = Next, answer = []});
-        {error, Reason, Next} ->
-            put_state(Call, State#call_state{stream = Next, answer = []}),
-            {error, write_status(Reason)}
-    end.
+%%% The call's process
 
-write_status(timeout) -> trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>);
-write_status(closed) -> trevrpc_status:new(unavailable, <<"connection closed">>);
-write_status(_Reason) -> trevrpc_status:new(cancelled, <<"client stopped reading">>).
-
-%%% Shared with trevrpc_server_call
-
-%% The frame of a response message: a FIELD_MESSAGE or ZSTD_FIELD_MESSAGE once
-%% the client enabled field compression for the responses and the field
-%% encoder takes the message, else a ZSTD_STREAM_MESSAGE once the response
-%% stream's context runs, else a ZSTD_MESSAGE when the call negotiated a
-%% dictionary for its responses and it makes the message shorter, else a
-%% MESSAGE.
 -doc false.
--spec encode_message(#call_state{}, iodata()) -> {iodata(), #call_state{}}.
-encode_message(#call_state{response_sender = undefined} = State, Message) ->
-    {per_message(State, Message), State};
-encode_message(#call_state{response_sender = Sender, compression = Compression} = State, Message) ->
-    %% The context starts from the responses' dictionary, if they have one.
-    Seed =
-        case State#call_state.response_dict of
-            none -> 0;
-            Id -> Id
+-spec route(binary(), trevrpc_server:route(), trevrpc_validator:validate() | undefined) -> route().
+route(Method, #{kind := Kind, handler := Handler} = Route, Validate) ->
+    #route{
+        method = Method,
+        kind = Kind,
+        handler = Handler,
+        codec = maps:get(codec, Route, undefined),
+        validate = Validate
+    }.
+
+%% Handles, in the calling process, a call that the runtime sent: at once, or,
+%% on a server with an authorizer, once the call is authorized and the runtime
+%% found its route.
+-doc false.
+-spec run(hooks(), tuple()) -> ok.
+run(Hooks, {authorize, Authorization, Info}) ->
+    case trevrpc_nif:authorization_start(Authorization) of
+        cancelled -> ok;
+        ok -> authorize(Hooks, Authorization, Info)
+    end;
+run(Hooks, {call, _, _, _, _, _, _} = Message) ->
+    handle(Hooks, Message, #{}).
+
+authorize(#{authorizer := Authorizer} = Hooks, Authorization, Reported) ->
+    {Method, Kind, Metadata, Peer, Transport, Early, Left} = Reported,
+    {Service, Name} = trevrpc_method:names(Method),
+    Info = #{
+        method => Method,
+        service => Service,
+        method_name => Name,
+        kind => trevrpc_method:from_kind(Kind),
+        metadata => Metadata,
+        peer => Peer,
+        transport => Transport,
+        early_data => Early,
+        deadline => deadline_in(Left)
+    },
+    Authorized =
+        try Authorizer(Info) of
+            ok -> {ok, #{}};
+            {ok, Context} when is_map(Context) -> {ok, Context};
+            {error, #{code := Code} = Status} when Code =/= ok -> {error, Status};
+            Other -> invalid_hook(authorizer, Method, Other)
+        catch
+            Class:Reason:Stack -> failed_hook(authorizer, Method, {Class, Reason, Stack})
         end,
-    case trevrpc_zstd_stream:next(Sender, Message, Compression, Seed, State#call_state.reserve) of
-        {message, Next} ->
-            {per_message(State, Message), State#call_state{response_sender = Next}};
-        {Kind, Payload, Next} ->
-            {
-                trevrpc_frame:encode(trevrpc_zstd_stream:frame_type(Kind), Payload),
-                State#call_state{response_sender = Next}
-            }
+    case Authorized of
+        {ok, Passed} ->
+            ok = trevrpc_nif:authorization_reply(Authorization, ok),
+            %% The process is stopped should the call go no further.
+            receive
+                {call, _, _, _, _, _, _} = Message -> handle(Hooks, Message, Passed)
+            end;
+        {error, Rejected} ->
+            _ = log_internal(Method, Rejected),
+            trevrpc_nif:authorization_reply(Authorization, trevrpc_nif:encode_status(Rejected))
     end.
 
-per_message(#call_state{response_dict = none}, Message) ->
-    trevrpc_frame:encode(message, Message);
-per_message(#call_state{response_dict = Id, compression = Compression}, Message) ->
-    case trevrpc_zstd:compress(Compression, Id, Message) of
-        {ok, Payload} -> trevrpc_frame:encode(zstd_message, Payload);
-        none -> trevrpc_frame:encode(message, Message)
-    end.
+deadline_in(infinity) -> infinity;
+deadline_in(Left) -> erlang:monotonic_time(millisecond) + Left.
 
-%% Sends the call's ANSWER now, if one is waiting.
--doc false.
--spec send_answer(call()) -> ok | {error, trevrpc_status:status()}.
-send_answer(Call) ->
-    case state(Call) of
-        #call_state{answer = []} -> ok;
-        State -> write(Call, State, [])
-    end.
-
-%% The call no longer waits on its handler for a response message,
-%% which its stream idle timeout does not count (see
-%% trevrpc_server_conn:idle/3).
--doc false.
--spec busy(#call_state{}) -> ok.
-busy(#call_state{activity = undefined}) ->
-    ok;
-busy(#call_state{activity = Activity}) ->
-    atomics:put(Activity, 1, ?BUSY).
-
-%% The call waits on its handler for a response message from now
-%% on, which its stream idle timeout counts.
--doc false.
--spec waiting(#call_state{}) -> ok.
-waiting(#call_state{activity = undefined}) ->
-    ok;
-waiting(#call_state{activity = Activity}) ->
-    atomics:put(Activity, 1, erlang:monotonic_time(millisecond)).
-
--doc false.
--spec state(call()) -> #call_state{}.
-state(#call{ref = Ref, owner = Owner}) when Owner =:= self() ->
-    get({trevrpc_call, Ref});
-state(#call{}) ->
-    erlang:error(not_owner).
-
--doc false.
--spec put_state(call(), #call_state{}) -> ok.
-put_state(#call{ref = Ref}, State) ->
-    put({trevrpc_call, Ref}, State),
-    ok.
-
-%% Reads the next request message, counting messages against the
-%% limit and decompressing ZSTD_MESSAGE frames. A DATAGRAM_COUNT and a
-%% STREAM_COUNT are taken and checked here: each appears once, the
-%% STREAM_COUNT after any DATAGRAM_COUNT, and only the end of the stream
-%% follows them. The runtime keeps their values but acts on neither. A
-%% PRIORITY_UPDATE before them is applied as it is read, from the process
-%% reading (see update_priority/2), and never returned. Other frames than
-%% MESSAGE and ZSTD_MESSAGE are errors on a request stream past its REQUEST.
-%%
-%% Messages that arrived as datagrams are read in between, counting
-%% towards the same limits. At the end of the stream, the datagrams its
-%% DATAGRAM_COUNT announced that have not arrived yet get 10 ms more.
-%%
-%% So are the messages that arrived on message streams, whose frames count
-%% towards the same limits as those on the stream, and failures end the call.
-%% At the end of the stream, the call keeps reading until it has read as
-%% many message streams as its STREAM_COUNT announced, without a time limit
-%% of its own, and stops the streams that are still being read or arrive
-%% after.
--doc false.
--spec read(#call_state{}, trevrpc_stream:deadline()) ->
-    {{ok, {message, binary()}} | eof | {error, term()}, #call_state{}}.
-read(#call_state{datagram_messages = [{Message, Id} | Rest]} = State, _Deadline) ->
-    datagram_message(Message, Id, State#call_state{datagram_messages = Rest});
-read(#call_state{stream = Stream, received = Received, max_messages = Max} = State, Deadline) ->
-    case trevrpc_stream:next_frame(Stream, Deadline) of
-        {datagram, Messages, Next} ->
-            #call_state{compression = Compression, max_frame_size = MaxFrame} = State,
-            Read =
-                case trevrpc_datagram:messages(Messages, Compression, all, MaxFrame) of
-                    {ok, Decoded} -> State#call_state{stream = Next, datagram_messages = Decoded};
-                    drop -> State#call_state{stream = Next}
-                end,
-            read(Read, Deadline);
-        {stream_message, Message, Next} ->
-            stream_message(Message, State#call_state{stream = Next});
-        {eof, Next} when State#call_state.reads_streams ->
-            %% The streams its STREAM_COUNT announced, which can arrive after
-            %% the stream's end.
-            Count =
-                case State#call_state.stream_count of
-                    undefined -> 0;
-                    Announced -> Announced
-                end,
-            case trevrpc_stream:next_stream_message(Count, Next, Deadline) of
-                {ok, Message, Following} ->
-                    stream_message(Message, State#call_state{stream = Following});
-                {done, Following} ->
-                    read(State#call_state{stream = Following, reads_streams = false}, Deadline);
-                {error, Reason, Following} ->
-                    {{error, Reason}, State#call_state{stream = Following}}
-            end;
-        {eof, Next} when
-            State#call_state.datagram_flow =/= undefined, not State#call_state.datagrams_ended
-        ->
-            Count =
-                case State#call_state.datagram_count of
-                    undefined -> 0;
-                    Announced -> Announced
-                end,
-            Ended = trevrpc_stream:end_datagrams(
-                State#call_state.datagram_flow, Count, trevrpc_datagram:count_wait(Deadline), Next
-            ),
-            read(State#call_state{stream = Ended, datagrams_ended = true}, Deadline);
-        {ok, {Type, _}, Next} when State#call_state.stream_count =/= undefined ->
-            {{error, {after_stream_count, Type}}, State#call_state{stream = Next}};
-        {ok, {stream_count, Payload}, Next} ->
-            case trevrpc_frame:decode_stream_count(Payload) of
-                {ok, Count} ->
-                    read(State#call_state{stream = Next, stream_count = Count}, Deadline);
-                error ->
-                    {{error, {invalid, <<"malformed STREAM_COUNT">>}}, State#call_state{
-                        stream = Next
-                    }}
-            end;
-        {ok, {Type, _}, Next} when State#call_state.datagram_count =/= undefined ->
-            {{error, {after_datagram_count, Type}}, State#call_state{stream = Next}};
-        {ok, {datagram_count, Payload}, Next} ->
-            case trevrpc_frame:decode_datagram_count(Payload) of
-                {ok, Count} ->
-                    read(State#call_state{stream = Next, datagram_count = Count}, Deadline);
-                error ->
-                    {{error, {invalid, <<"malformed DATAGRAM_COUNT">>}}, State#call_state{
-                        stream = Next
-                    }}
-            end;
-        {ok, {priority_update, Payload}, Next} ->
-            Read = State#call_state{stream = Next},
-            case trevrpc_frame:decode_priority_update(Payload) of
-                {ok, Priority} ->
-                    update_priority(Priority, Read),
-                    read(Read, Deadline);
-                error ->
-                    {{error, {invalid, <<"malformed PRIORITY_UPDATE">>}}, Read}
-            end;
-        {ok, {Type, _}, Next} when
-            Type =:= message orelse Type =:= zstd_message orelse
-                ((Type =:= zstd_stream_message orelse Type =:= field_message orelse
-                    Type =:= zstd_field_message) andalso
-                    State#call_state.stream_decoder =/= undefined),
-            Received >= Max
-        ->
-            {{error, {too_many_messages, Max}}, State#call_state{stream = Next}};
-        {ok, {message, _} = Frame, Next} ->
-            {{ok, Frame}, State#call_state{stream = Next, received = Received + 1}};
-        {ok, {zstd_message, Payload}, Next} ->
-            inflate(Payload, State#call_state{stream = Next});
-        {ok, {Type, Payload}, Next} when
-            Type =:= zstd_stream_message; Type =:= field_message; Type =:= zstd_field_message
-        ->
-            case State#call_state.stream_decoder of
-                undefined ->
-                    {{error, {unexpected, Type}}, State#call_state{stream = Next}};
-                Decoder ->
-                    case trevrpc_zstd_stream:takes(Type, Decoder) of
-                        true -> inflate_stream(Type, Payload, State#call_state{stream = Next});
-                        false -> {{error, {unexpected, Type}}, State#call_state{stream = Next}}
-                    end
-            end;
-        {ok, {Type, _}, Next} ->
-            {{error, {unexpected, Type}}, State#call_state{stream = Next}};
-        {eof, Next} ->
-            {eof, State#call_state{stream = Next}};
-        {error, Reason, Next} ->
-            {{error, Reason}, State#call_state{stream = Next}}
-    end.
-
-%% A request message that arrived on a message stream: a MESSAGE frame was
-%% charged to the call's byte limit already, and a ZSTD_MESSAGE is as soon
-%% as it is decompressed.
-stream_message(_Message, #call_state{received = Received, max_messages = Max} = State) when
-    Received >= Max
-->
-    {{error, {too_many_messages, Max}}, State};
-stream_message({message, Payload}, #call_state{} = State) ->
-    {{ok, {message, Payload}}, State#call_state{
-        received = State#call_state.received + 1,
-        message_streams_received = State#call_state.message_streams_received + 1
-    }};
-stream_message({zstd_message, Payload}, #call_state{} = State) ->
-    case inflate(Payload, State) of
-        {{ok, _} = Read, Inflated} ->
-            {Read, Inflated#call_state{
-                message_streams_received = Inflated#call_state.message_streams_received + 1
-            }};
-        Failed ->
-            Failed
-    end.
-
-%% A request message that arrived in a datagram.
-datagram_message(_Message, _Id, #call_state{received = Received, max_messages = Max} = State) when
-    Received >= Max
-->
-    {{error, {too_many_messages, Max}}, State};
-datagram_message(Message, Id, #call_state{stream = Stream} = State) ->
-    case trevrpc_stream:charge_message(byte_size(Message), Stream) of
-        {ok, Charged} ->
-            Read = State#call_state{
-                stream = Charged,
-                received = State#call_state.received + 1,
-                datagrams_received = State#call_state.datagrams_received + 1
+handle(#{routes := Routes} = Hooks, {call, Index, Resource, Id, Body, Metadata, Left}, Context) ->
+    case trevrpc_nif:call_start(Resource) of
+        cancelled ->
+            ok;
+        ok ->
+            Call = #call{
+                resource = Resource,
+                id = Id,
+                route = element(Index, Routes),
+                metadata = Metadata,
+                deadline = deadline_in(Left),
+                context = Context,
+                owner = self()
             },
-            case Id of
-                raw -> {{ok, {message, Message}}, Read};
-                _ -> {{ok, {message, Message}}, count_compressed(Id, Read)}
-            end;
-        {error, Reason, Failed} ->
-            {{error, Reason}, State#call_state{stream = Failed}}
+            finish(Call, intercepted(Hooks, Call, Body))
     end.
 
-%% A server accepts every dictionary it holds, and compression without one.
-%% The decompressed size counts towards the cumulative limit, as a
-%% MESSAGE's payload would.
-inflate(Payload, #call_state{compression = Compression, max_frame_size = Max} = State) ->
-    case trevrpc_zstd:inflate(Compression, all, Payload, Max) of
-        {ok, Message, Id} ->
-            case trevrpc_stream:charge_message(byte_size(Message), State#call_state.stream) of
-                {ok, Charged} ->
-                    Read = State#call_state{
-                        stream = Charged, received = State#call_state.received + 1
-                    },
-                    {{ok, {message, Message}}, count_compressed(Id, Read)};
-                {error, Reason, Failed} ->
-                    {{error, Reason}, State#call_state{stream = Failed}}
-            end;
-        {error, {too_large, Size}} ->
-            {{error, {frame_too_large, Size}}, State};
-        {error, {invalid, Message}} ->
-            {{error, {invalid, Message}}, State}
+intercepted(#{interceptors := []}, Call, Body) ->
+    invoke(Call, Body);
+intercepted(#{interceptors := Interceptors}, Call, Body) ->
+    #call{route = #route{method = Method, kind = Kind}, resource = Resource} = Call,
+    {Service, Name} = trevrpc_method:names(Method),
+    {Transport, Peer, Early} = trevrpc_nif:call_info(Resource),
+    Info = #{
+        method => Method,
+        service => Service,
+        method_name => Name,
+        kind => Kind,
+        metadata => Call#call.metadata,
+        peer => Peer,
+        transport => Transport,
+        early_data => Early,
+        deadline => Call#call.deadline,
+        context => Call#call.context
+    },
+    case intercept(Interceptors, Info, Resource) of
+        {ok, Context} -> invoke(Call#call{context = Context}, Body);
+        Error -> Error
     end.
 
-%% A ZSTD_STREAM_MESSAGE, FIELD_MESSAGE or ZSTD_FIELD_MESSAGE of a request
-%% stream whose call decodes them.
-inflate_stream(Type, Payload, #call_state{stream_decoder = Decoder, max_frame_size = Max} = State) ->
-    case trevrpc_zstd_stream:decode(Type, Decoder, Payload, Max) of
-        {ok, Message, Next} ->
-            case trevrpc_stream:charge_message(byte_size(Message), State#call_state.stream) of
-                {ok, Charged} ->
-                    {
-                        {ok, {message, Message}},
-                        field_received(Type, State#call_state{
-                            stream = Charged,
-                            stream_decoder = Next,
-                            received = State#call_state.received + 1,
-                            stream_received = State#call_state.stream_received + 1
-                        })
-                    };
-                {error, Reason, Failed} ->
-                    {{error, Reason}, State#call_state{stream = Failed}}
-            end;
-        {error, {too_large, Size}} ->
-            {{error, {frame_too_large, Size}}, State};
-        {error, {invalid, Message}} ->
-            {{error, {invalid, Message}}, State}
+%% Runs the interceptors in order, each with the context the ones before it
+%% passed on, and registers their finish functions: the context the handler
+%% gets, or the status that ends the call instead.
+intercept([], #{context := Context}, _Resource) ->
+    {ok, Context};
+intercept([Interceptor | Rest], #{method := Method} = Info, Resource) ->
+    Result =
+        try Interceptor(Info) of
+            ok -> {ok, undefined, #{}};
+            {ok, Finish} -> {ok, Finish, #{}};
+            {ok, Finish, Context} when is_map(Context) -> {ok, Finish, Context};
+            {error, #{code := Code} = Status} when Code =/= ok -> {error, Status};
+            Other -> invalid_hook(interceptor, Method, Other)
+        catch
+            Class:Reason:Stack -> failed_hook(interceptor, Method, {Class, Reason, Stack})
+        end,
+    case Result of
+        {ok, undefined, Added} ->
+            intercept(Rest, merge_context(Info, Added), Resource);
+        {ok, Finish1, Added} when is_function(Finish1, 1) ->
+            _ =
+                case trevrpc_nif:call_on_finish(Resource, Finish1) of
+                    ok ->
+                        ok;
+                    %% The call ended while the interceptor ran.
+                    {ended, Ended} ->
+                        #{kind := Kind} = Info,
+                        run_finishes([Finish1], Method, trevrpc_method:kind(Kind), Ended)
+                end,
+            intercept(Rest, merge_context(Info, Added), Resource);
+        {ok, Other1, _} ->
+            invalid_hook(interceptor, Method, {ok, Other1});
+        {error, Status1} ->
+            {error, Status1}
     end.
 
-%% Counts a request that arrived field-compressed.
-field_received(zstd_stream_message, State) ->
-    State;
-field_received(_Field, #call_state{field_received = Received} = State) ->
-    State#call_state{field_received = Received + 1}.
+merge_context(#{context := Context} = Info, Added) ->
+    Info#{context := maps:merge(Context, Added)}.
 
-count_compressed(0, #call_state{plain_received = Plain} = State) ->
-    State#call_state{plain_received = Plain + 1};
-count_compressed(_Id, #call_state{dictionary_received = Dictionary} = State) ->
-    State#call_state{dictionary_received = Dictionary + 1}.
+%% A hook gets the call's metadata, credentials included, so what it
+%% returned or raised is reported by its shape, never its terms.
+invalid_hook(Hook, Method, Result) ->
+    trevrpc_log:log(error, server, invalid_response, #{
+        source => Hook, method => Method, returned => trevrpc_log:shape(Result)
+    }),
+    internal().
 
-%% The status a failed read of the request stream ends the call
-%% with.
+failed_hook(Hook, Method, {Class, Reason, Stack}) ->
+    Phase =
+        case Hook of
+            authorizer -> authorizer_panic;
+            interceptor -> interceptor_panic
+        end,
+    trevrpc_log:log(error, server, Phase, (trevrpc_log:exception(Class, Reason, Stack))#{
+        method => Method
+    }),
+    internal().
+
+%% Runs the finish functions of a call that ended, in a process of their own.
 -doc false.
--spec read_status(term(), #call_state{}) -> trevrpc_status:status().
-read_status({frame_too_large, Length}, #call_state{max_frame_size = Max}) ->
-    exhausted(io_lib:format("frame length ~b exceeds maximum ~b", [Length, Max]));
-read_status({body_too_large, Max}, _State) ->
-    exhausted(io_lib:format("request stream exceeded maximum body size of ~b bytes", [Max]));
-read_status({too_many_messages, Max}, _State) ->
-    exhausted(io_lib:format("request stream exceeded maximum of ~b messages", [Max]));
-read_status({invalid, Message}, _State) ->
-    trevrpc_status:new(invalid_argument, Message);
-read_status(invalid_message_stream, _State) ->
-    trevrpc_status:new(invalid_argument, <<"malformed request message stream">>);
-read_status({after_datagram_count, Type}, _State) ->
-    trevrpc_status:new(
-        invalid_argument,
-        iolist_to_binary(
-            io_lib:format("request stream carried ~s after DATAGRAM_COUNT", [
-                trevrpc_frame:name(Type)
-            ])
-        )
-    );
-read_status({after_stream_count, Type}, _State) ->
-    trevrpc_status:new(
-        invalid_argument,
-        iolist_to_binary(
-            io_lib:format("request stream carried ~s after STREAM_COUNT", [
-                trevrpc_frame:name(Type)
-            ])
-        )
-    );
-read_status({unexpected, zstd_stream_message}, _State) ->
-    trevrpc_status:new(
-        invalid_argument,
-        <<"request stream carried ZSTD_STREAM_MESSAGE without stream compression">>
-    );
-read_status({unexpected, field_message}, _State) ->
-    trevrpc_status:new(
-        invalid_argument,
-        <<"request stream carried FIELD_MESSAGE without field compression">>
-    );
-read_status({unexpected, zstd_field_message}, _State) ->
-    trevrpc_status:new(
-        invalid_argument,
-        <<"request stream carried ZSTD_FIELD_MESSAGE without stream compression and field compression">>
-    );
-read_status({unexpected, Type}, _State) ->
-    trevrpc_status:new(
-        invalid_argument,
-        iolist_to_binary(
-            io_lib:format("request stream carried ~s after REQUEST", [trevrpc_frame:name(Type)])
-        )
-    );
-read_status(truncated, _State) ->
-    trevrpc_status:new(invalid_argument, <<"request stream ended inside a frame">>);
-read_status({reset, _Code}, _State) ->
-    trevrpc_status:new(cancelled, <<"request stream reset by the client">>);
-read_status(closed, _State) ->
-    trevrpc_status:new(unavailable, <<"connection closed">>);
-read_status(timeout, _State) ->
-    trevrpc_status:new(deadline_exceeded, <<"deadline exceeded">>);
-read_status(idle, _State) ->
-    trevrpc_status:new(unavailable, <<"request stream idle timeout">>).
+-spec run_finishes([trevrpc_server:finish()], binary(), 0..3, {term(), non_neg_integer()}) -> pid().
+run_finishes(Finishes, Method, Kind, {Status, Elapsed}) ->
+    {Service, Name} = trevrpc_method:names(Method),
+    Finished = #{
+        method => Method,
+        service => Service,
+        method_name => Name,
+        kind => trevrpc_method:from_kind(Kind),
+        status => trevrpc_nif:status(Status),
+        elapsed => Elapsed
+    },
+    spawn(fun() -> lists:foreach(fun(Finish) -> run_finish(Finish, Finished) end, Finishes) end).
 
-exhausted(Message) ->
-    trevrpc_status:new(resource_exhausted, iolist_to_binary(Message)).
+run_finish(Finish, #{method := Method} = Finished) ->
+    try
+        Finish(Finished)
+    catch
+        Class:Reason:Stack ->
+            trevrpc_log:log(error, server, interceptor_panic, (trevrpc_log:exception(
+                Class, Reason, Stack
+            ))#{
+                method => Method, finish => true
+            })
+    end.
+
+invoke(#call{route = #route{handler = Handler, method = Method}} = Call, Body) ->
+    try
+        case Body of
+            undefined ->
+                encoded(Call, Handler(Call));
+            _ ->
+                case decode(Call, Body, <<"failed to decode request">>) of
+                    {ok, Request} -> encoded(Call, Handler(Request, Call));
+                    Error -> Error
+                end
+        end
+    catch
+        Class:Reason:Stack ->
+            trevrpc_log:log(error, server, handler_panic, (trevrpc_log:exception(
+                Class, Reason, Stack
+            ))#{
+                method => Method
+            }),
+            internal()
+    end.
+
+%% A single response, encoded with the route's codec. One it cannot encode
+%% ends the call with an `internal` status, which the client sees as an
+%% internal server error, as for a crashing handler.
+encoded(#call{route = #route{kind = Kind, codec = Codec}}, {ok, Response}) when
+    Kind =:= unary; Kind =:= client_streaming
+->
+    case trevrpc_codec:encode(Codec, Response) of
+        {ok, Message} -> {ok, Message};
+        error -> {error, trevrpc_status:new(internal, <<"failed to encode response">>)}
+    end;
+encoded(_Call, Result) ->
+    Result.
+
+finish(#call{resource = Resource, route = Route} = Call, Result) ->
+    #route{method = Method, kind = Kind} = Route,
+    Single = Kind =:= unary orelse Kind =:= client_streaming,
+    case Result of
+        {ok, Message} when Single ->
+            finished(Call, Message);
+        ok when not Single ->
+            finished(Call, undefined);
+        {error, #{code := Code} = Status} when Code =/= ok ->
+            _ = log_internal(Method, Status),
+            trevrpc_nif:call_fail(Resource, trevrpc_nif:encode_status(Status));
+        Other ->
+            trevrpc_log:log(error, server, invalid_response, #{
+                source => handler, method => Method, returned => trevrpc_log:shape(Other)
+            }),
+            {error, Status} = internal(),
+            trevrpc_nif:call_fail(Resource, trevrpc_nif:encode_status(Status))
+    end.
+
+finished(#call{resource = Resource} = Call, Message) ->
+    try
+        trevrpc_nif:call_finish(Resource, Message, trailers(Call))
+    catch
+        %% A response without a codec that is no iodata, or trailers that are
+        %% no metadata.
+        error:badarg ->
+            #call{route = #route{method = Method}} = Call,
+            trevrpc_log:log(error, server, invalid_response, #{
+                source => handler, method => Method, returned => trevrpc_log:shape(Message)
+            }),
+            {error, Status} = internal(),
+            trevrpc_nif:call_fail(Resource, trevrpc_nif:encode_status(Status))
+    end.
+
+internal() ->
+    {error, trevrpc_status:new(internal, <<"internal server error">>)}.
+
+%% The client does not see what an `internal` status says, which the runtime
+%% leaves out, so it is logged; the ones made here are logged already.
+log_internal(Method, #{code := internal} = Status) ->
+    case trevrpc_status:message(Status) of
+        <<"internal server error">> ->
+            ok;
+        Message ->
+            trevrpc_log:log(error, server, internal_error, #{method => Method, message => Message})
+    end;
+log_internal(_Method, _Status) ->
+    ok.

@@ -5,8 +5,7 @@ connects, runs one scenario from the start of the warmup to the end of the
 measured window, and prints the result as one JSON line.
 
 It runs every scenario and compression mode of the contract. It reports
-no `wire_bytes_per_msg`: erlang_quic counts application bytes, not the
-UDP payload the other clients count.
+no `wire_bytes_per_msg`.
 
 The first-call scenarios connect nothing up front: each operation starts a
 channel of its own with one QUIC connection, and measures from its start
