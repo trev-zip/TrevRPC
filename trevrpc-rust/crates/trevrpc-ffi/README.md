@@ -21,7 +21,7 @@ Send it `DROPPABLE`, give each tick a group, and supersede the older ones before
 | `DROPPABLE`                   | 1.9 s  | 2.1 s          |
 | `DROPPABLE`, with a supersede | 0.58 s | 0.58 s         |
 
-`UNRELIABLE` messages can queue on a link that is too slow for them as well, see [#1338](https://trev.zip/llc/TrevRPC/issues/1338), and a supersede cannot take them back.
+The runtime drops `UNRELIABLE` messages that a slow link has no room for, all but the newest, and in the same test the newest came back about 1.1 s old. A supersede cannot take them back.
 
 ## Unity
 

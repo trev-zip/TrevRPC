@@ -427,7 +427,9 @@ impl ChannelConfig {
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(Error::transport)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
-        transport.congestion_controller_factory(crate::congestion::factory());
+        transport.congestion_controller_factory(crate::congestion::factory(
+            crate::congestion::Side::Client,
+        ));
         let (stream_window, connection_window) =
             crate::quic::client_receive_windows(self.max_frame_size);
         transport.stream_receive_window(crate::quic::varint(stream_window));

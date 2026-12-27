@@ -14,6 +14,10 @@
 //! so a loss's cut leaves it room for the next one. Bulk senders, which fill the window anyway,
 //! see no change.
 //!
+//! Cubic also grows the window until packets are lost, which on a slow link with a deep queue takes
+//! seconds, and every message then waits as long in that queue. [`OwnQueue`] caps the window before
+//! that, unless the queue is not the connection's own.
+//!
 //! It also learns, with every acknowledgement, whether quinn had sent everything it was given,
 //! which quinn tells no one else. [`Progress`] passes that on to the message streams, whose writer
 //! keeps a message to itself, where it can still be abandoned, until then (see
@@ -29,13 +33,27 @@ use quinn_proto::RttEstimator;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
+use self::own_queue::{Flight, OwnQueue};
+
+mod own_queue;
+
 /// How many full-size packets of room in the window still count as being limited by it: quic-go's
 /// maximum burst.
 const HEADROOM_PACKETS: u64 = 3;
 
+/// Which end of the connection a controller is for.
+#[derive(Clone, Copy, Debug)]
+pub enum Side {
+    Client,
+    Server,
+}
+
 /// The controller factory of every QUIC connection this crate configures.
-pub fn factory() -> Arc<dyn ControllerFactory + Send + Sync> {
-    Arc::new(HeadroomFactory(Arc::new(CubicConfig::default())))
+pub fn factory(side: Side) -> Arc<dyn ControllerFactory + Send + Sync> {
+    Arc::new(HeadroomFactory {
+        inner: Arc::new(CubicConfig::default()),
+        side,
+    })
 }
 
 /// What a connection's controller tells those who write message streams on it, without a lock or
@@ -132,17 +150,21 @@ pub(crate) fn progress(connection: &quinn::Connection) -> Option<Arc<Progress>> 
     Some(headroom.progress)
 }
 
-struct HeadroomFactory(Arc<CubicConfig>);
+struct HeadroomFactory {
+    inner: Arc<CubicConfig>,
+    side: Side,
+}
 
 impl ControllerFactory for HeadroomFactory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         let controller = Headroom {
-            inner: Arc::clone(&self.0).build(now, current_mtu),
+            inner: Arc::clone(&self.inner).build(now, current_mtu),
             in_flight: 0,
             peak: 0,
             peak_at: now,
             rtt: Duration::ZERO,
             mtu: u64::from(current_mtu),
+            own_queue: OwnQueue::new(self.side),
             drained: false,
             progress: Arc::default(),
         };
@@ -164,6 +186,7 @@ struct Headroom {
     /// The smoothed round trip, as of the last acknowledgement.
     rtt: Duration,
     mtu: u64,
+    own_queue: OwnQueue,
     /// As of the last acknowledgements, quinn had sent everything it was given, and neither the
     /// window nor the pacer held anything back.
     drained: bool,
@@ -174,7 +197,7 @@ impl Headroom {
     /// Tells the message streams' writers the window and whether the connection is drained, and
     /// returns the latter.
     fn publish(&self) -> bool {
-        let window = self.inner.window();
+        let window = self.window();
         // Quinn holds back a packet that would fill the window.
         let drained = self.drained && self.in_flight.saturating_add(self.mtu) < window;
         self.progress.window.store(window, Ordering::Release);
@@ -183,9 +206,13 @@ impl Headroom {
     }
 
     /// Whether the sender counts as application-limited: Quinn says it is, and the most it had in
-    /// flight recently left more than half the window, and more than [`HEADROOM_PACKETS`], free.
+    /// flight recently left more than half the window, and more than [`HEADROOM_PACKETS`], free. So
+    /// does one that [`OwnQueue`] holds back: it does not use what the window already allows.
     fn app_limited(&self, app_limited: bool) -> bool {
         let window = self.inner.window();
+        if self.own_queue.holds_back(window) {
+            return true;
+        }
         let room = window.saturating_sub(self.peak.max(self.in_flight));
         app_limited && room > self.mtu.saturating_mul(HEADROOM_PACKETS) && room > window / 2
     }
@@ -203,6 +230,7 @@ impl Controller for Headroom {
         // acknowledgements tell.
         let handed = self.progress.handed.load(Ordering::Acquire);
         self.drained &= !handed;
+        self.own_queue.on_sent(now);
         self.inner.on_sent(now, bytes, last_packet_number);
         self.publish();
         // After `drained`: see `Progress::has_room`.
@@ -222,6 +250,7 @@ impl Controller for Headroom {
         self.rtt = rtt.get();
         let app_limited = self.app_limited(app_limited);
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+        self.own_queue.on_ack(sent, bytes, rtt.min());
         self.in_flight = self.in_flight.saturating_sub(bytes);
     }
 
@@ -237,6 +266,15 @@ impl Controller for Headroom {
         let app_limited = self.app_limited(app_limited);
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        self.own_queue.on_end_acks(
+            now,
+            Flight {
+                now: in_flight,
+                peak: self.peak,
+                window: self.inner.window(),
+                mtu: self.mtu,
+            },
+        );
         // Nothing else makes a connection drained, so nothing else has to wake a writer.
         if self.publish() {
             self.progress.room.notify_one();
@@ -265,11 +303,14 @@ impl Controller for Headroom {
     }
 
     fn window(&self) -> u64 {
-        self.inner.window()
+        let window = self.inner.window();
+        self.own_queue.cap().map_or(window, |cap| cap.min(window))
     }
 
     fn metrics(&self) -> ControllerMetrics {
-        self.inner.metrics()
+        let mut metrics = self.inner.metrics();
+        metrics.congestion_window = self.window();
+        metrics
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -280,6 +321,7 @@ impl Controller for Headroom {
             peak_at: self.peak_at,
             rtt: self.rtt,
             mtu: self.mtu,
+            own_queue: self.own_queue.clone(),
             drained: self.drained,
             progress: Arc::clone(&self.progress),
         })
@@ -346,6 +388,7 @@ mod tests {
             peak_at: now,
             rtt: Duration::from_millis(20),
             mtu: MTU,
+            own_queue: OwnQueue::new(Side::Client),
             drained: false,
             progress: Arc::default(),
         };

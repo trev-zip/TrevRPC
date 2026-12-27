@@ -2124,7 +2124,7 @@ mod tests {
     ) {
         let mut transport = quinn::TransportConfig::default();
         transport
-            .congestion_controller_factory(congestion::factory())
+            .congestion_controller_factory(congestion::factory(congestion::Side::Client))
             .mtu_discovery_config(None);
         crate::test_io::quic_pair_with(transport).await
     }
