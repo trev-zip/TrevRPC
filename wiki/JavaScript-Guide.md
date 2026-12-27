@@ -1,8 +1,8 @@
 # JavaScript Guide
 
-`@trevrpc/trevrpc-js` is the **browser client**: a WebTransport runtime with a QMux over WebSocket fallback, for the messages and service descriptors that [protobuf-es](https://github.com/bufbuild/protobuf-es) generates. It has no Node.js runtime; the library runs only in browsers.
+`@trevrpc/trevrpc-js` is the client for **browsers and Node.js**, and a **server for Node.js**, for the messages and service descriptors that [protobuf-es](https://github.com/bufbuild/protobuf-es) generates. The same import gives each platform its own transports: in a browser WebTransport, with QMux over WebSocket as the fallback, and in [Node.js](#nodejs) native QUIC, with QMux over TLS as the fallback, which TrevRPC's Rust runtime carries. Clients, calls and channels are the same on both, so code that uses them runs on either. The [server](#server) is an entry point of its own, `@trevrpc/trevrpc-js/server`, which a browser cannot import.
 
-The client speaks to Go, Rust, and Erlang servers over [WebTransport](WebTransport.md) and falls back to QMux over WebSocket ([TCP Fallback](TCP-Fallback.md)) when WebTransport is missing or UDP is blocked. It is supported on Chromium, Firefox, and Safari with the Go, Rust, and Erlang servers. Browsers with no `WebTransport` API use the WebSocket fallback instead of failing.
+In a browser, the client speaks to Go, Rust, Erlang, and Node.js servers over [WebTransport](WebTransport.md) and falls back to QMux over WebSocket ([TCP Fallback](TCP-Fallback.md)) when WebTransport is missing or UDP is blocked. It is supported on Chromium, Firefox, and Safari with every server. Browsers with no `WebTransport` API use the WebSocket fallback instead of failing.
 
 The TrevRPC runtimes share one version, and runtimes of the same version are compatible with each other; see [Releases](Current-Limitations.md#releases).
 
@@ -10,13 +10,15 @@ The TrevRPC runtimes share one version, and runtimes of the same version are com
 
 | Package                                                                                          | Install                                                      | Purpose                                                                                                |
 | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
-| [`@trevrpc/trevrpc-js`](https://www.npmjs.com/package/@trevrpc/trevrpc-js)                       | `npm install @trevrpc/trevrpc-js @bufbuild/protobuf`         | Browser client runtime                                                                                 |
+| [`@trevrpc/trevrpc-js`](https://www.npmjs.com/package/@trevrpc/trevrpc-js)                       | `npm install @trevrpc/trevrpc-js @bufbuild/protobuf`         | Client for browsers and Node.js, and server for Node.js                                                |
 | [`@trevrpc/qmux`](https://www.npmjs.com/package/@trevrpc/qmux)                                   | `npm install @trevrpc/qmux`                                  | Standalone [QMux](TCP-Fallback.md) (draft-ietf-quic-qmux-02) over WebSocket, with the WebTransport API |
 | [`@trevrpc/zstd`](https://www.npmjs.com/package/@trevrpc/zstd)                                   | `npm install @trevrpc/zstd`                                  | Standalone libzstd as WebAssembly: dictionaries, one-shot frames and streams flushed per message       |
 | [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`      | Optional `protoc` plugin: [message codecs](#message-codecs), faster than protobuf-es                   |
 | [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`               | [Imports `.proto` files](#import-proto-files) in TypeScript and Vite without generated files           |
 | [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](#effect) clients whose calls are effects and streams                                          |
 | [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against [protovalidate](#request-validation) rules before sending                      |
+
+npm installs `@trevrpc/native` with `@trevrpc/trevrpc-js`, and with it the addon for your platform (about 5 MB), which only Node.js loads. A project that is only ever a web app can leave it out with `npm install --omit=optional`.
 
 The `@trevrpc/trevrpc-js/zstd` entry point provides `createCompression()` for [compressed messages](#compressed-messages); it loads libzstd as WebAssembly from `@trevrpc/zstd` (about 130 KB gzipped), so applications without compression never load it.
 
@@ -544,6 +546,137 @@ console.log(channel.transport); // "webtransport" or "websocket"
 - The QMux client is the in-tree [`@trevrpc/qmux`](#packages) package (`trevrpc-js/qmux/`), which is published on its own for applications other than TrevRPC. WebSocket backpressure polls `bufferedAmount` against a 1 MiB limit.
 - `transports: ["webtransport"]` or `["websocket"]` disables the race and uses one transport only.
 - `await channel.connectionStats()` reads a snapshot of the [stats of the current connection](Connection-Lifecycle.md#connection-stats) as a `ConnectionStats`, with RTTs in milliseconds, or `undefined` while the channel is not ready. Over WebTransport it maps what the browser's `WebTransport.getStats()` has (Chromium has the RTTs and the sent and lost counts, without a latest RTT or congestion window); over the WebSocket it has only the transport.
+
+## Node.js
+
+In Node.js 24 or later, `@trevrpc/trevrpc-js` is the same client over other transports: `connect("https://example.com:4433/trevrpc")` opens native QUIC to that host and port, or QMux over TLS to the same TCP port where UDP is blocked. The path of the URL, which browsers need, is ignored, so one URL serves both.
+
+```ts
+import { connect, createClient } from "@trevrpc/trevrpc-js";
+import { Greeter } from "./gen/greeter_pb.js";
+
+const channel = await connect("https://localhost:4433", {
+  tls: { ca: await readFile("ca.pem") }, // Mozilla's roots without it
+});
+const reply = await createClient(Greeter, channel).sayHello({ name: "TrevRPC" });
+console.log(channel.transport, reply.message); // "quic" or "qmux"
+channel.close();
+```
+
+The transports run in `@trevrpc/native`, TrevRPC's [Rust runtime](Rust-Guide.md) as a [Node-API](https://nodejs.org/api/n-api.html) addon, on threads of its own: framing, compression, flow control and TLS never hold the event loop up. It has builds for Linux (x64 and arm64, glibc 2.34 or later and musl), macOS 14 or later (arm64), and Windows (x64). Bun and Deno load it as well, but only Node.js is tested. Without one, importing the package works, and connecting fails with `Code.FailedPrecondition`, unless `transports` names `"websocket"`, which Node.js has itself. A bundle for Node.js finds `@trevrpc/native` at run time, so install it where the bundle runs.
+
+What differs from browsers:
+
+| Option or behavior                               | In Node.js                                                                                                                                                                                                                                                                      |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `transports`                                     | `["quic", "qmux"]` by default. Browsers throw for these two.                                                                                                                                                                                                                    |
+| `tls`                                            | `ca` (PEM or DER) instead of Mozilla's roots and those of `NODE_EXTRA_CA_CERTS`, `serverName` where the certificate is not for the URL's host, `cert` and `key` for a server that asks for a client certificate, and `rejectUnauthorized: false`, for tests, to trust everyone. |
+| `serverCertificateHashes`                        | Trusts these certificates, of any kind and age, and no others, over both transports.                                                                                                                                                                                            |
+| `tcpAddress`                                     | The IP address and port of the TCP listener, where they are not the URL's.                                                                                                                                                                                                      |
+| `maxFrameSize`                                   | The largest message of the channel (4 MiB), and of its calls unless their own `maxFrameSize` is lower.                                                                                                                                                                          |
+| `earlyData`                                      | `true` lets a connection that resumes a TLS session send calls of methods with the `early_data` option as [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt). Channels with the same trust share their sessions, so new channels resume too.                  |
+| `compression`                                    | zstd is always there, so methods that allow compression use it without settings. Settings from `createCompression()` add dictionaries and the level, and are those of browsers.                                                                                                 |
+| `connectionStats()`                              | From the QUIC connection, with the congestion window, or on Linux from the kernel's TCP connection.                                                                                                                                                                             |
+| Clients on a transport that wraps the channel    | Are not possible over `"quic"` and `"qmux"`: the channel runs its calls itself and opens no streams for others. Use [interceptors](#interceptors) instead.                                                                                                                      |
+| `headers` of a call that fails before it has any | Rejects with the call's error, where a browser may resolve with none.                                                                                                                                                                                                           |
+
+An idle channel does not keep the process running, not even while it reconnects; calls in flight, `connect()` and `waitUntilReady()` until they settle, and servers do. `TREVRPC_WORKER_THREADS` sets how many threads carry the connections of a process, 2 by default. Worker threads can use the package, each with channels and servers of its own; they share those threads.
+
+### Server
+
+`createServer()` from `@trevrpc/trevrpc-js/server` returns a server for the same service descriptors. It serves every transport of the Rust server on one UDP and one TCP port: native QUIC and QMux over TLS always, and browsers and HTTP when they are enabled.
+
+```ts
+import { readFile } from "node:fs/promises";
+import { Code, TrevRpcError } from "@trevrpc/trevrpc-js";
+import { createServer } from "@trevrpc/trevrpc-js/server";
+import { Greeter } from "./gen/greeter_pb.js";
+
+const server = createServer({
+  tls: { cert: await readFile("cert.pem"), key: await readFile("key.pem") },
+  webTransport: { allowedOrigins: ["https://app.example.com"] },
+});
+
+server.addService(Greeter, {
+  // Unary: returns the response, or a promise of it.
+  sayHello({ name }, context) {
+    if (name === "") {
+      throw new TrevRpcError(Code.InvalidArgument, "name is empty");
+    }
+    context.setResponseHeader("served-by", "node");
+    return { message: `hello, ${name}` };
+  },
+  // Server streaming: yields the responses.
+  async *lotsOfReplies({ name }, { signal }) {
+    for (let index = 0; index < 3 && !signal.aborted; index += 1) {
+      yield { message: `hello ${index}, ${name}` };
+    }
+  },
+  // Client streaming: iterates over the requests.
+  async lotsOfGreetings(requests) {
+    const names = [];
+    for await (const { name } of requests) {
+      names.push(name);
+    }
+    return { message: `hello, ${names.join(" and ")}` };
+  },
+  // Bidirectional streaming: both.
+  async *bidiHello(requests) {
+    for await (const { name } of requests) {
+      yield { message: `hello, ${name}` };
+    }
+  },
+});
+
+const { port } = await server.listen({ port: 4433 });
+process.once("SIGTERM", () => server.close());
+```
+
+- **A browser cannot import it.** The package has no `./server` for the `browser` condition, so a bundler fails to resolve the import, as Node.js does with `--conditions=browser`. Its types, such as `ServiceImplementation`, resolve everywhere for `import type`.
+- **Requests and responses** are what clients take and get: handlers receive messages and return messages or init objects. A method without a handler is `Unimplemented`.
+- **Errors:** a `TrevRpcError` that a handler throws fails the call with its status, metadata and details. Any other error is a mistake of the server's: `onError` gets it, `console.error` by default, and the client learns only that the call failed as `Internal`.
+- **Backpressure:** the runtime asks a generator for its next response only while the client keeps up, and reads the requests of a stream only as far ahead as 128 messages or 1 MiB of what the handler took.
+- **Cancellation:** `context.signal` aborts when the client cancels the call, its deadline passes, its connection is lost, or the server stops, with a `TrevRpcError` that says which. Iterating over the requests then throws it, and a generator runs its `finally` blocks. Pass the signal to whatever else the handler waits for: one that goes on regardless counts towards `maxConcurrentRequests` until it is done.
+- **The context** also has the call's `metadata`, `remoteAddress`, `transport`, `timeRemainingMs`, `earlyData`, `descriptor` and `connectionStats()`, sets headers and trailing metadata, and has `values`, a `Map` in which interceptors pass on what they found. `sendHeaders()` sends the headers of a stream ahead of its first response.
+- **Priority and supersession:** `context.priority` is what the client asked for, `setPriority()` changes how the responses rank, and `setMessageOptions()` and `supersedeResponses()` do for the responses of [droppable methods](#message-streams) what the options of `send()` and `supersedeRequests()` do for requests. Set the options right before yielding a message.
+- **Handlers share one thread.** One that computes for long holds up every other call of the process, though not their connections; move such work to a worker.
+
+Interceptors, a [validator](#request-validation) and [codecs](#message-codecs) are options of the server, for all of its services, and of `addService()`, for one. A server interceptor is like a [client's](#interceptors): it gets the call's context, can wait, refuse the call by throwing, and return a function that is called with how the call ended.
+
+```ts
+import { createRequestValidator } from "@trevrpc/protovalidate";
+
+server.addService(Accounts, accounts, {
+  codecs: AccountsCodecs,
+  validator: createRequestValidator(),
+  interceptors: [
+    async (context) => {
+      context.values.set("user", await authenticate(context.metadata));
+      const startedAt = performance.now();
+      return ({ code }) => log(context.method, code, performance.now() - startedAt);
+    },
+  ],
+});
+```
+
+They do not see calls of methods the server does not have, which are `Unimplemented` whoever asks. The Go, Rust and Erlang servers have authorizers for that.
+
+| Option                                                                                           | Meaning                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tls`                                                                                            | `cert` and `key`, in PEM. `server.setCertificate()` replaces them, for a renewed certificate, without closing any connection.                                                                               |
+| `developmentCertificate`                                                                         | `true`, or a list of hosts: a self-signed certificate for [local development](WebTransport.md#development-certificates) instead of `tls`. `server.developmentCertificate` has its hashes and PEM.           |
+| `webTransport`                                                                                   | Serves browsers: `true` for pages of the server's own origin, `{ allowedOrigins }` for others too, or `"*"` for all.                                                                                        |
+| `http`                                                                                           | Serves the [HTTP mapping](HTTP3.md), as for Android.                                                                                                                                                        |
+| `fetch`                                                                                          | Answers every other HTTP request, over HTTP/3, HTTP/2 and HTTP/1.1, with a `Response` for a `Request`, so that a web app and its API share a port. Frameworks with a `fetch` handler, such as Hono, fit it. |
+| `path`                                                                                           | The path of browser sessions and the HTTP mapping, `/trevrpc`.                                                                                                                                              |
+| `compression`, `streamCompressionMemory`, `fieldCompression`                                     | As for [channels](#compressed-messages) in Node.js.                                                                                                                                                         |
+| `earlyData`                                                                                      | Accepts 0-RTT early data, for methods with the `early_data` option.                                                                                                                                         |
+| `maxFrameSize`, `maxConnections`, `maxStreamsPerConnection`, `maxConcurrentRequests`, and others | The [limits and timeouts](Operations-Limits-and-Security.md) of the Rust server, with its defaults.                                                                                                         |
+| `trustedUdpProxies`, `trustedTcpProxies`, `addressValidation`                                    | As in the [Rust server](Operations-Limits-and-Security.md).                                                                                                                                                 |
+
+`listen({ host, port, tcpPort, tcp })` resolves with the ports. `close()` cancels the calls that run, and resolves once they ended.
+
+ACME, metrics, OpenTelemetry and rate limiting, which the other servers have, are not there yet.
 
 ## Development
 

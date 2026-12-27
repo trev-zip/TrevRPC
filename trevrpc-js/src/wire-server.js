@@ -1,11 +1,12 @@
 // The server direction of the wire payload codecs: decoding REQUEST and PRIORITY_UPDATE and
-// encoding HEADERS, ANSWER and STATUS, and the frames of the last three. The browser client never
-// needs it, so it lives with the tests, which play the server, on the building blocks of
-// src/wire.js. The codecs here have both directions, so tests can round-trip every payload.
+// encoding HEADERS, ANSWER and STATUS, and the frames of the last three, on the building blocks of
+// wire.js. The browser client never needs it: it is for Node.js, whose addon takes statuses and
+// metadata so, and for the tests, which play the server. The codecs here have both directions, so
+// tests can round-trip every payload.
 import { WireType } from "@bufbuild/protobuf/wire";
 
-import { DefaultMaxFrameSize, FrameType, encodeFrame, encodeWireMessage } from "../src/framing.js";
-import * as client from "../src/wire.js";
+import { DefaultMaxFrameSize, FrameType, encodeFrame, encodeWireMessage } from "./framing.js";
+import * as client from "./wire.js";
 import {
   WireReader,
   encodeWith,
@@ -14,15 +15,15 @@ import {
   writeMetadata,
   writeString,
   writeUint32,
-} from "../src/wire.js";
+} from "./wire.js";
 
-/** The REQUEST payload; see src/wire.js. Decoded 64-bit fields are bigints. */
+/** The REQUEST payload; see wire.js. Decoded 64-bit fields are bigints. */
 export const RpcRequest = Object.freeze({
   ...client.RpcRequest,
   decode: (bytes) => decodeRequest(new WireReader(bytes)),
 });
 
-/** The PRIORITY_UPDATE payload; see src/wire.js. */
+/** The PRIORITY_UPDATE payload; see wire.js. */
 export const RpcPriority = Object.freeze({
   ...client.RpcPriority,
   decode: (bytes) => decodePriority(new WireReader(bytes), "priority"),
@@ -43,7 +44,7 @@ export const RpcAnswer = Object.freeze({
   encode: (answer) => encodeWith(writeAnswer, answer),
 });
 
-/** The STATUS payload; see src/wire.js. */
+/** The STATUS payload; see wire.js. */
 export const RpcStatus = Object.freeze({
   ...client.RpcStatus,
   encode: (status) => encodeWith(writeStatus, status),

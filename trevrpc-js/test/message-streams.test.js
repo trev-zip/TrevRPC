@@ -19,6 +19,7 @@ import {
 import { MessageStreamLimit } from "../src/message-stream-intake.js";
 import { MessageStreamStopCode, encodeOutgoingMessageStream } from "../src/message-stream.js";
 import { Code } from "../src/status.js";
+import { encodeStatusFrame } from "../src/wire-server.js";
 import {
   concatBytes,
   deferred,
@@ -32,7 +33,6 @@ import {
   serving,
   turn,
 } from "./support.js";
-import { encodeStatusFrame } from "./wire-server.js";
 
 const flowOf = (request) => Number(request.datagramFlow);
 

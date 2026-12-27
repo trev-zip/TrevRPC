@@ -42,6 +42,7 @@ import { join } from "node:path";
 import { parseCertHash, parseOptions, UsageError } from "./arguments.js";
 import { Browsers, describe, pageHtml, readDictionary, runPage } from "./driver.js";
 import { ScenarioNames } from "./names.js";
+import { parseScenarios } from "./scenario-list.js";
 
 export const InteropUsage =
   "usage: trevrpc-interop-browser --browser chromium|firefox|safari --url <url> --cert-hash <hex>" +
@@ -153,20 +154,6 @@ export function parseInteropArguments(args) {
     expectTransport: values["expect-transport"],
     dictionaryFile: values.dictionary,
   };
-}
-
-/** The scenarios a --scenarios list names, every one without it; throws a UsageError otherwise. */
-function parseScenarios(list) {
-  if (list === undefined) {
-    return [...ScenarioNames];
-  }
-  const names = list.split(",");
-  for (const name of names) {
-    if (!ScenarioNames.includes(name)) {
-      throw new UsageError(`--scenarios: unknown scenario ${JSON.stringify(name)}`);
-    }
-  }
-  return ScenarioNames.filter((name) => names.includes(name));
 }
 
 /** Writes the page to dir: index.html, and the page.js bundle it loads. */

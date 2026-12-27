@@ -63,26 +63,29 @@ pub fn client_endpoint(addr: SocketAddr) -> io::Result<quinn::Endpoint> {
     quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         None,
-        bind_socket(addr, true)?,
+        bind_socket(addr)?,
         runtime,
     )
 }
 
-/// Binds a UDP socket for a QUIC endpoint and sizes its buffers. With `dual_stack`, an IPv6 socket
-/// also takes IPv4 where the system allows it, as [`quinn::Endpoint::client`] does; otherwise it
-/// keeps the system's default, as [`quinn::Endpoint::server`] does.
-fn bind_socket(addr: SocketAddr, dual_stack: bool) -> io::Result<std::net::UdpSocket> {
+/// Has an IPv6 `socket` for `addr` take IPv4 too where the system allows it. Linux and macOS do so by
+/// default, and Windows does not.
+pub(crate) fn dual_stack(socket: &socket2::Socket, addr: SocketAddr) {
+    if addr.is_ipv6()
+        && let Err(error) = socket.set_only_v6(false)
+    {
+        tracing::debug!(%error, "unable to make the socket dual-stack");
+    }
+}
+
+/// Binds a UDP socket for a QUIC endpoint, [dual-stack](dual_stack), and sizes its buffers.
+fn bind_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     )?;
-    if dual_stack
-        && addr.is_ipv6()
-        && let Err(error) = socket.set_only_v6(false)
-    {
-        tracing::debug!(%error, "unable to make the UDP socket dual-stack");
-    }
+    dual_stack(&socket, addr);
     socket.bind(&addr.into())?;
     let socket = socket.into();
     size_buffers(&socket);
@@ -133,6 +136,7 @@ pub struct QuicEndpoint {
 impl QuicEndpoint {
     /// Binds a server endpoint on `addr`, as [`quinn::Endpoint::server`] does, behind the UDP
     /// load balancers in `trusted_proxies`, with the larger socket buffers of [`client_endpoint`].
+    /// An IPv6 address such as `[::]` also takes IPv4 where the system allows it, on Windows too.
     ///
     /// Every datagram from a trusted proxy must start with a PROXY protocol version 2 header,
     /// which is stripped. The source address of the headers from a proxy's address when the
@@ -155,7 +159,7 @@ impl QuicEndpoint {
         trusted_proxies: impl IntoIterator<Item = IpPrefix>,
     ) -> io::Result<Self> {
         let trusted: Vec<IpPrefix> = trusted_proxies.into_iter().collect();
-        let socket = bind_socket(addr, false)?;
+        let socket = bind_socket(addr)?;
         let runtime =
             quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
         if trusted.is_empty() {
@@ -574,7 +578,7 @@ mod tests {
                 .parse()
                 .unwrap()
         };
-        let socket = super::bind_socket(addr("127.0.0.1:0"), false).unwrap();
+        let socket = super::bind_socket(addr("127.0.0.1:0")).unwrap();
         let state = quinn::udp::UdpSocketState::new((&socket).into()).unwrap();
         let received = state.recv_buffer_size((&socket).into()).unwrap();
 
@@ -605,8 +609,8 @@ mod tests {
     }
 
     #[test]
-    fn client_sockets_on_ipv6_take_ipv4_too() {
-        let Ok(socket) = super::bind_socket(addr("[::]:0"), true) else {
+    fn sockets_on_ipv6_take_ipv4_too() {
+        let Ok(socket) = super::bind_socket(addr("[::]:0")) else {
             return; // No IPv6 here.
         };
         let socket = socket2::SockRef::from(&socket);

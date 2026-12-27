@@ -1,0 +1,688 @@
+// The TrevRPC server for Node.js, the @trevrpc/trevrpc-js/server entry point: trevrpc-rust serves,
+// and the handlers run here.
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { setImmediate as nextTurn } from "node:timers/promises";
+
+import { deferred } from "../async.js";
+import { codecsBySchema } from "../codecs.js";
+import { checkFrameLength, marshalMessage, unmarshalMessage } from "../framing.js";
+import { interceptorList, runFinishes } from "../interceptor.js";
+import { DefaultMaxFrameSize } from "../limits.js";
+import { methodPath, methodSettings } from "../method-options.js";
+import {
+  Code,
+  TrevRpcError,
+  failedPrecondition,
+  internal,
+  invalidArgument,
+  statusError,
+  unavailable,
+} from "../status.js";
+import { requestValidation } from "../validator.js";
+import { Sent, checked, nativeBridge, reportUncaught } from "./bridge.js";
+import { bytesOf, nativeCompression } from "./channel.js";
+import { CallContext } from "./context.js";
+import { HttpExchange } from "./http.js";
+import { Incoming } from "./incoming.js";
+import { hold, release } from "./keep-alive.js";
+import { methodOptions } from "./session.js";
+import { Turns } from "./turns.js";
+import { marshalStatus } from "./wire.js";
+
+/** The names of the addon's limits and timeouts, which pass through; see `NativeServerOptions`. */
+const LimitOptions = Object.freeze([
+  "maxFrameSize",
+  "maxConnections",
+  "maxStreamsPerConnection",
+  "maxConcurrentRequests",
+  "maxStreamMessages",
+  "maxStreamBodySize",
+  "streamCompressionMemory",
+  "misdirectedRequestCheck",
+]);
+
+/** The addon's timeouts, by the names of the options, which give them in milliseconds. */
+const TimeoutOptions = Object.freeze({
+  initialRequestTimeoutMs: "initialRequestTimeout",
+  streamIdleTimeoutMs: "streamIdleTimeout",
+  connectionIdleTimeoutMs: "connectionIdleTimeout",
+  shutdownTimeoutMs: "shutdownTimeout",
+});
+
+/** Returns a server without services; see ServerOptions in server.d.ts. */
+export function createServer(options = {}) {
+  return new Server(options);
+}
+
+export class Server {
+  #bridge;
+  #options;
+  #native;
+  #id;
+  #development;
+  #interceptors;
+  #validator;
+  #codecs;
+  #onError;
+  #fetch;
+  #maxFrameSize;
+  /** The methods, by the index their calls name. */
+  #routes = [];
+  #paths = new Set();
+  #closed = deferred();
+  /** Whether listen() was called and did not fail. */
+  #isListening = false;
+  /** Whether close() was called. */
+  #isClosing = false;
+  /** The handlers that run, of cancelled calls too, and the most that may. */
+  #running = 0;
+  #maxRunning;
+
+  /** Settles once the server stopped, and rejects if that is because it failed. */
+  closed = this.#closed.promise;
+
+  constructor(options) {
+    const { tls, developmentCertificate, interceptors, validator, codecs, onError, fetch } =
+      options;
+    if ((tls === undefined) === (developmentCertificate === undefined)) {
+      throw invalidArgument("a server needs either tls or developmentCertificate");
+    }
+    if (tls !== undefined && (tls.cert === undefined || tls.key === undefined)) {
+      throw invalidArgument("tls needs a cert and a key");
+    }
+    if (fetch !== undefined && typeof fetch !== "function") {
+      throw invalidArgument("fetch must be a function");
+    }
+    this.#bridge = nativeBridge();
+    this.#options = options;
+    this.#interceptors = interceptorList(interceptors, "interceptors");
+    this.#validator = validator;
+    this.#codecs = codecs;
+    this.#fetch = fetch;
+    this.#onError = onError ?? ((error) => console.error(error));
+    this.#maxFrameSize = options.maxFrameSize ?? DefaultMaxFrameSize;
+    if (developmentCertificate !== undefined) {
+      const hosts = Array.isArray(developmentCertificate) ? developmentCertificate : [];
+      this.#development = checked(() => new this.#bridge.addon.NativeDevelopmentCertificate(hosts));
+    }
+    this.closed.catch(() => {});
+  }
+
+  /**
+   * Serves `service`, a service descriptor that protoc-gen-es generates, with the methods of
+   * `implementation`, named by their `localName`. A method it lacks is Unimplemented. `options` can
+   * have interceptors, which run after the server's, a validator and codecs of its own.
+   */
+  addService(service, implementation, options = {}) {
+    if (service?.kind !== "service" || !Array.isArray(service.methods)) {
+      throw invalidArgument("addService needs a protobuf-es service descriptor");
+    }
+    if (this.#native !== undefined) {
+      throw failedPrecondition("add services before the server listens");
+    }
+    const interceptors = [
+      ...this.#interceptors,
+      ...interceptorList(options.interceptors, "interceptors"),
+    ];
+    const validator = options.validator ?? this.#validator;
+    const codecs = codecsBySchema(options.codecs ?? this.#codecs);
+    for (const method of service.methods) {
+      const handler = implementation[method.localName];
+      if (handler == null) {
+        continue;
+      }
+      if (typeof handler !== "function") {
+        throw invalidArgument(`${service.typeName}.${method.localName} must be a function`);
+      }
+      const path = methodPath(service, method);
+      if (this.#paths.has(path)) {
+        throw invalidArgument(`${path} is served already`);
+      }
+      const settings = methodSettings(method);
+      this.#paths.add(path);
+      this.#routes.push({
+        path,
+        service: service.typeName,
+        name: method.name,
+        kind: settings.kind,
+        descriptor: method,
+        settings,
+        handler: handler.bind(implementation),
+        interceptors,
+        requestType: method.input,
+        responseType: method.output,
+        requestCodec: codecs.get(method.input),
+        responseCodec: codecs.get(method.output),
+        validate: requestValidation(validator, method.input),
+      });
+    }
+    return this;
+  }
+
+  /**
+   * Listens on `host`, all addresses by default, on UDP port `port`, and on the same TCP port or
+   * `tcpPort`, unless `tcp` is false. Resolves with the ports once it accepts connections. The
+   * server keeps the process running until it is closed.
+   */
+  async listen({ host = "::", port = 0, tcpPort, tcp = true } = {}) {
+    if (this.#isListening || this.#isClosing) {
+      throw failedPrecondition("the server listens already or was closed");
+    }
+    this.#isListening = true;
+    let address;
+    try {
+      const ip = isIP(host) === 0 ? (await lookup(host)).address : host;
+      this.#checkOpen();
+      this.#start();
+      address = await this.#bind(ip, port, tcp, tcpPort);
+    } catch (error) {
+      this.#isListening = false;
+      if (this.#isClosing) {
+        // close() waits for this attempt, after which nothing runs.
+        this.#stopped();
+      }
+      throw error;
+    }
+    // Closed meanwhile, it stops again.
+    this.#checkOpen();
+    return address;
+  }
+
+  #checkOpen() {
+    if (this.#isClosing) {
+      throw failedPrecondition("the server was closed");
+    }
+  }
+
+  /** Has the addon's server listen, and settles `closed` once it stopped. */
+  async #bind(host, port, tcp, tcpPort) {
+    const end = () => {
+      this.#bridge.forget(id);
+      release();
+    };
+    const id = this.#bridge.register({
+      done: () => {
+        end();
+        this.#stopped();
+      },
+      failed: (error) => {
+        end();
+        this.#stopped(error);
+      },
+    });
+    hold();
+    try {
+      const [udp, tcpListening] = await this.#bridge.operation((operation) =>
+        checked(() => this.#native.listen(operation, id, host, port, tcp, tcpPort)),
+      );
+      return { host, port: udp, tcpPort: tcpListening === 0 ? undefined : tcpListening };
+    } catch (error) {
+      end();
+      throw error;
+    }
+  }
+
+  /** Settles `closed`: the server runs no more, because of `error` if it failed. */
+  #stopped(error) {
+    this.#bridge.forget(this.#id);
+    if (error === undefined) {
+      this.#closed.resolve();
+    } else {
+      this.#closed.reject(error);
+    }
+  }
+
+  /** Makes the addon's server, once. */
+  #start() {
+    if (this.#native !== undefined) {
+      return;
+    }
+    const options = this.#options;
+    const { http = false, webTransport = false, tls } = options;
+    const origins = webTransport === true ? [] : (webTransport.allowedOrigins ?? []);
+    const settings = {
+      http,
+      webTransport: webTransport !== false,
+      fetch: this.#fetch !== undefined,
+      path: options.path,
+      allowedOrigins: origins === "*" ? undefined : [...origins],
+      earlyData: options.earlyData === true,
+      fieldCompression: options.fieldCompression !== false,
+      compression: nativeCompression(options.compression),
+      trustedUdpProxies: options.trustedUdpProxies ?? [],
+      trustedTcpProxies: options.trustedTcpProxies ?? [],
+      addressValidationRate:
+        options.addressValidation === "always" ? 0 : options.addressValidation?.aboveRate,
+    };
+    for (const name of LimitOptions) {
+      settings[name] = options[name];
+    }
+    for (const [name, addonName] of Object.entries(TimeoutOptions)) {
+      settings[addonName] = options[name];
+    }
+    const id = this.#bridge.register(this);
+    try {
+      this.#native = checked(
+        () =>
+          new this.#bridge.addon.NativeServer(
+            this.#bridge.native,
+            id,
+            settings,
+            tls === undefined ? undefined : identityOf(tls),
+            this.#development,
+            this.#routes.map(({ path, descriptor, settings: method }) =>
+              methodOptions(
+                path,
+                { request: descriptor.input.typeName, response: descriptor.output.typeName },
+                method,
+              ),
+            ),
+          ),
+      );
+    } catch (error) {
+      this.#bridge.forget(id);
+      throw error;
+    }
+    this.#id = id;
+    this.#maxRunning = this.#native.maxConcurrentRequests ?? Infinity;
+  }
+
+  /** Presents another certificate to the clients that connect from now on, such as a renewed one. */
+  setCertificate(tls) {
+    if (this.#options.tls === undefined) {
+      throw failedPrecondition("the server has a development certificate");
+    }
+    if (this.#native === undefined) {
+      this.#options = { ...this.#options, tls };
+      return;
+    }
+    checked(() => this.#native.setIdentity(identityOf(tls)));
+  }
+
+  /** The hashes and PEM of the development certificate now, or undefined without one. */
+  get developmentCertificate() {
+    if (this.#development === undefined) {
+      return undefined;
+    }
+    return {
+      hashes: this.#development.hashes().map((value) => ({ algorithm: "sha-256", value })),
+      pem: this.#development.pem(),
+    };
+  }
+
+  /**
+   * Stops accepting calls, cancels those that run, and resolves once the server stopped, which is
+   * after `shutdownTimeoutMs` at the latest.
+   */
+  async close() {
+    this.#isClosing = true;
+    if (this.#isListening) {
+      // Not made yet while listen() looks its host up, which then goes no further.
+      this.#native?.stop();
+    } else {
+      // Closed before it listened, which it then never does.
+      this.#stopped();
+    }
+    await this.closed;
+  }
+
+  // Events, which the bridge calls.
+
+  /** A call arrived. */
+  call(arrived) {
+    const route = this.#routes[arrived.route];
+    const context = new CallContext(this.#bridge.native, route, arrived);
+    const call = new ServerCall(this.#bridge, route, context, arrived, {
+      maxFrameSize: this.#maxFrameSize,
+      onError: (error) => this.#report(error, context),
+    });
+    this.#bridge.adopt(arrived.id, call);
+    void this.#run(call, arrived.body);
+  }
+
+  /**
+   * Runs a call, unless too many handlers run. The addon limits the calls, of which a cancelled one
+   * is over at once, but its handler goes on until it notices.
+   */
+  async #run(call, body) {
+    if (this.#running >= this.#maxRunning) {
+      // Those that were cancelled along with the arrival of this call may just be ending.
+      await nextTurn();
+      if (this.#running >= this.#maxRunning) {
+        // As the addon refuses one.
+        call.refuse(unavailable("too many concurrent RPCs"));
+        return;
+      }
+    }
+    this.#running += 1;
+    try {
+      await call.run(body);
+    } finally {
+      this.#running -= 1;
+    }
+  }
+
+  /** An HTTP request that is no call arrived. */
+  request(id, head) {
+    const exchange = new HttpExchange(this.#bridge, id, head, (error) => this.#report(error));
+    this.#bridge.adopt(id, exchange);
+    void exchange.run(this.#fetch);
+  }
+
+  /** Reports an error that a client is only told of as an internal one. */
+  #report(error, context) {
+    try {
+      this.#onError(error, context);
+    } catch (thrown) {
+      reportUncaught(thrown);
+    }
+  }
+}
+
+function identityOf({ cert, key }) {
+  return { cert: bytesOf(cert), key: bytesOf(key) };
+}
+
+/** One call to a server: runs its handler, and answers with what that returns. */
+class ServerCall {
+  #bridge;
+  #native;
+  #id;
+  #route;
+  #context;
+  #maxFrameSize;
+  #onError;
+  /** The requests of a method that streams them. */
+  #incoming;
+  /** The iterator over the responses of a method that streams them, once it has one. */
+  #responses;
+  /** Settles once `#responses` ran its finally blocks, after the call was given up. */
+  #left;
+  /** Settles once the call takes messages again, while it does not. */
+  #room;
+  #turns = new Turns();
+  #ended = false;
+  #isTouched = false;
+
+  constructor(bridge, route, context, { id }, { maxFrameSize, onError }) {
+    this.#bridge = bridge;
+    this.#native = bridge.native;
+    this.#id = id;
+    this.#route = route;
+    this.#context = context;
+    this.#maxFrameSize = maxFrameSize;
+    this.#onError = onError;
+    if (route.settings.streamsRequest) {
+      this.#incoming = new Incoming(bridge.native, id, (body) => this.#decode(body));
+    }
+  }
+
+  /** Fails the call before any of the server's code sees it. */
+  refuse(error) {
+    this.#fail(error);
+  }
+
+  /**
+   * Runs the interceptors and the handler, with the request in `body` unless it streams them, and
+   * resolves once they are done.
+   */
+  async run(body) {
+    if (this.#ended) {
+      return;
+    }
+    const finishes = [];
+    let error;
+    try {
+      const response = await this.#handle(body, finishes);
+      if (!this.#ended) {
+        // Before the end, so that a finish function can still ask about the call.
+        runFinishes(finishes.splice(0), undefined);
+        this.#succeed(response);
+      }
+    } catch (thrown) {
+      error = this.#failure(thrown);
+    }
+    error = this.#context.cancelled ?? error;
+    if (error !== undefined) {
+      runFinishes(finishes, error);
+      this.#fail(error);
+    }
+  }
+
+  /** Runs the call but for its end, and returns the encoded response of one that has a single one. */
+  async #handle(body, finishes) {
+    const { handler, interceptors, settings } = this.#route;
+    const context = this.#context;
+    for (const interceptor of interceptors) {
+      const finish = await interceptor(context);
+      if (finish != null) {
+        if (typeof finish !== "function") {
+          throw new TypeError("a server interceptor must return a function or nothing");
+        }
+        finishes.push(finish);
+      }
+      if (context.cancelled !== undefined) {
+        return undefined;
+      }
+    }
+    const request = settings.streamsRequest
+      ? new RequestStream(this.#incoming)
+      : this.#decode(body);
+    const result = handler(request, context);
+    if (settings.streamsResponse) {
+      await this.#respondEach(await result);
+      return undefined;
+    }
+    return this.#encode(await result);
+  }
+
+  /** Sends every message that `responses`, an iterable or async iterable, yields. */
+  async #respondEach(responses) {
+    const iterator =
+      responses?.[Symbol.asyncIterator]?.() ?? responses?.[Symbol.iterator]?.() ?? undefined;
+    if (iterator === undefined) {
+      throw internalMistake(this.#route, "must return an iterable or async iterable of responses");
+    }
+    this.#responses = iterator;
+    while (!this.#ended) {
+      const { done, value } = await iterator.next();
+      if (done) {
+        return;
+      }
+      if (this.#ended) {
+        break;
+      }
+      let body;
+      try {
+        body = this.#encode(value);
+      } catch (error) {
+        void this.#leave();
+        throw error;
+      }
+      const wait = this.#respond(body);
+      if (wait !== undefined) {
+        await wait;
+      }
+    }
+    // The call was cancelled, and its handler is done once this is.
+    await this.#leave();
+  }
+
+  /**
+   * Has a generator run its finally blocks, once. One that waits for something does so afterwards.
+   * Resolves once it did.
+   */
+  #leave() {
+    this.#left ??= (async () => {
+      try {
+        await this.#responses.return?.();
+      } catch {
+        // The call failed already.
+      }
+    })();
+    return this.#left;
+  }
+
+  /** Sends a response message; returns what to await before the next one, if anything. */
+  #respond(body) {
+    const context = this.#context;
+    context.startResponse();
+    const options = context.messageOptions;
+    const sent = this.#native.respond(
+      this.#id,
+      body,
+      options !== undefined,
+      options?.group ?? 0,
+      options?.layer ?? 0,
+      options?.urgency ?? -1,
+    );
+    if (sent === Sent.Done) {
+      return this.#turns.taken(body.byteLength);
+    }
+    // A closed call is about to be cancelled, which has to be waited for too: a handler that goes on
+    // meanwhile without waiting for anything would keep the event from being delivered.
+    this.#turns.waited();
+    this.#room ??= deferred();
+    return this.#room.promise;
+  }
+
+  #decode(body) {
+    const { requestType, requestCodec, validate } = this.#route;
+    const message = unmarshalMessage(requestType, body, requestCodec);
+    validate?.(message);
+    return message;
+  }
+
+  #encode(message) {
+    const { responseType, responseCodec } = this.#route;
+    let body;
+    try {
+      body = marshalMessage(responseType, message, undefined, responseCodec);
+    } catch (error) {
+      throw internalMistake(this.#route, `returned no ${responseType.typeName}`, error);
+    }
+    checkFrameLength(body.byteLength, this.#maxFrameSize);
+    return body;
+  }
+
+  /** The status that a thrown error fails the call with. Its client learns only that it failed. */
+  #failure(error) {
+    if (error instanceof TrevRpcError && error.code !== Code.Ok) {
+      return error;
+    }
+    if (this.#context.cancelled === undefined) {
+      this.#onError(error);
+    }
+    return internal("internal server error", error);
+  }
+
+  #end() {
+    this.#ended = true;
+    this.#bridge.forget(this.#id);
+  }
+
+  #succeed(body) {
+    this.#end();
+    const context = this.#context;
+    this.#native.succeed(this.#id, body, context.takeHeaders(), context.trailers);
+  }
+
+  #fail(error) {
+    if (this.#ended) {
+      return;
+    }
+    this.#end();
+    let status;
+    try {
+      status = marshalStatus(error);
+    } catch (failure) {
+      this.#onError(failure);
+      status = marshalStatus(statusError(error.code, error.statusMessage));
+    }
+    this.#native.fail(this.#id, status);
+  }
+
+  // Events.
+
+  message(body) {
+    this.#incoming.push(body, undefined);
+    this.#touch();
+  }
+
+  ended({ error }) {
+    this.#incoming.end(error);
+    this.#touch();
+  }
+
+  #touch() {
+    if (!this.#isTouched) {
+      this.#isTouched = true;
+      this.#bridge.touch(this);
+    }
+  }
+
+  flush() {
+    this.#isTouched = false;
+    this.#incoming.flush();
+  }
+
+  room() {
+    this.#room?.resolve();
+    this.#room = undefined;
+  }
+
+  /** The call ended before its handler did: whatever the handler waits for or asks for fails. */
+  cancelled(reason) {
+    const error = this.#context.cancel(reason);
+    this.#fail(error);
+    this.#incoming?.fail(error);
+    this.room();
+    if (this.#responses !== undefined) {
+      void this.#leave();
+    }
+  }
+}
+
+/** An error of the server's own code, which is reported and only named internal to the client. */
+function internalMistake({ path }, what, cause) {
+  return new TypeError(`the handler of ${path} ${what}`, { cause });
+}
+
+/** The requests of a call that streams them; see server.d.ts. */
+class RequestStream {
+  #incoming;
+
+  constructor(incoming) {
+    this.#incoming = incoming;
+  }
+
+  recv() {
+    return this.#incoming.recv();
+  }
+
+  recvAvailable() {
+    return this.#incoming.recvAvailable();
+  }
+
+  batches() {
+    return iterate(() => this.#incoming.recvAvailable());
+  }
+
+  [Symbol.asyncIterator]() {
+    return iterate(() => this.#incoming.recv());
+  }
+}
+
+/** Iterates over what `receive` returns. Leaving the loop leaves the rest to other receives. */
+function iterate(receive) {
+  return {
+    next: async () => {
+      const value = await receive();
+      return value === undefined ? { done: true, value: undefined } : { done: false, value };
+    },
+    [Symbol.asyncIterator]() {
+      return this;
+    },
+  };
+}

@@ -1,0 +1,455 @@
+// How channels and servers of Node.js come and go.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+
+import { rolldown } from "rolldown";
+
+import { Code, TrevRpcError, connect, createChannel, createClient } from "../../src/node/index.js";
+import { createServer } from "../../src/node/server.js";
+import { Echo, dial, echo as handlers, echoClient, serve, until } from "./support.js";
+
+const root = fileURLToPath(new URL("../..", import.meta.url));
+const failsWith = (code) => (error) => error instanceof TrevRpcError && error.code === code;
+
+/**
+ * Runs `script`, a module, in a Node.js of its own, and returns its exit code and output. Calls
+ * `onOutput` when there is some.
+ */
+async function run(script, env = {}, flags = [], onOutput = () => {}) {
+  const child = spawn(process.execPath, [...flags, "--input-type=module", "-e", script], {
+    cwd: root,
+    env: { ...process.env, ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 20_000,
+  });
+  let output = "";
+  child.stdout.on("data", (data) => {
+    output += data;
+    onOutput();
+  });
+  child.stderr.on("data", (data) => (output += data));
+  const [code, signal] = await once(child, "close");
+  return { code: code ?? signal, output };
+}
+
+test("a channel trusts a server by its CA, by a hash, or at all", async (t) => {
+  const served = await serve(t);
+  const { url, tls, server } = served;
+  const { hashes } = server.developmentCertificate;
+  const works = async (options) => {
+    const channel = await connect(url, { transports: ["quic"], ...options });
+    try {
+      const client = createClient(Echo, channel);
+      assert.equal((await client.unary({ message: "m" })).message, "m");
+    } finally {
+      channel.close();
+    }
+  };
+  await works({ tls });
+  await works({ serverCertificateHashes: hashes });
+  await works({ tls: { rejectUnauthorized: false } });
+  const wrong = [{ algorithm: "sha-256", value: new Uint8Array(32) }];
+  for (const options of [{}, { serverCertificateHashes: wrong }]) {
+    await assert.rejects(works(options), failsWith(Code.Unavailable));
+  }
+  await assert.rejects(works({ tls: { ca: [] } }), failsWith(Code.InvalidArgument));
+  assert.throws(
+    () => createChannel(url, { tls: { ca: "-----BEGIN nonsense" } }),
+    failsWith(Code.InvalidArgument),
+  );
+  await assert.rejects(works({ transports: ["carrier pigeon"] }), TypeError);
+  await assert.rejects(connect("http://localhost"), failsWith(Code.InvalidArgument));
+});
+
+test("a channel falls back to QMux over TLS where UDP does not get through", async (t) => {
+  const { tls, tcpPort } = await serve(t);
+  // Nothing listens on this UDP port, but the server does on this TCP port.
+  const channel = await dial(t, { url: "https://127.0.0.1:24999", tls, tcpPort });
+  assert.equal(channel.transport, "qmux");
+});
+
+test("a channel reconnects when the server comes back", async (t) => {
+  const first = await serve(t);
+  const states = [];
+  const channel = await dial(t, first, {
+    onStateChange: ({ state, attempt }) => states.push(attempt ? `${state} ${attempt}` : state),
+  });
+  const client = createClient(Echo, channel);
+  await client.unary({});
+  const { cert, key } = await certificate();
+  await first.server.close();
+  await until(() => channel.state === "reconnecting");
+  await assert.rejects(client.unary({}), failsWith(Code.Unavailable));
+  assert.equal(await channel.connectionStats(), undefined);
+  const second = createServer({ tls: { cert, key } });
+  second.addService(Echo, handlers);
+  await second.listen({ host: "127.0.0.1", port: first.port, tcpPort: first.tcpPort });
+  t.after(() => second.close());
+  // Another certificate, which the channel does not trust.
+  await until(() => states.includes("reconnecting 3"));
+  await second.close();
+  channel.close();
+  assert.equal(channel.state, "closed");
+  assert.equal(states[0], "ready");
+  assert.equal(states.at(-1), "closed");
+});
+
+test("a server that restarts with its certificate gets its clients back", async (t) => {
+  const { cert, key } = await certificate();
+  const start = async (listen) => {
+    const server = createServer({ tls: { cert, key } });
+    server.addService(Echo, handlers);
+    const address = await server.listen({ host: "127.0.0.1", ...listen });
+    t.after(() => server.close());
+    return { server, address };
+  };
+  const { server, address } = await start();
+  const url = `https://127.0.0.1:${address.port}`;
+  const channel = createChannel(url, { tls: { ca: cert, serverName: "localhost" } });
+  t.after(() => channel.close());
+  // Waits for the first connection.
+  const client = createClient(Echo, channel, { timeoutMs: 5000 });
+  assert.equal((await client.unary({ message: "1" })).message, "1");
+  const call = await client.bidi();
+  await call.send({ message: "in flight" });
+  assert.equal((await call.recv()).message, "in flight");
+  await server.close();
+  await assert.rejects(call.recv(), TrevRpcError);
+  await until(() => channel.state === "reconnecting");
+  await start({ port: address.port, tcpPort: address.tcpPort });
+  await channel.waitUntilReady();
+  assert.equal((await client.unary({ message: "2" })).message, "2");
+});
+
+test("calls wait for a channel that connects, within their own limits", async (t) => {
+  // Nothing answers there.
+  const channel = createChannel("https://127.0.0.1:24998", { transports: ["quic"] });
+  t.after(() => channel.close());
+  const client = createClient(Echo, channel);
+  await assert.rejects(client.unary({}, { timeoutMs: 50 }), failsWith(Code.DeadlineExceeded));
+  const signal = AbortSignal.timeout(50);
+  await assert.rejects(client.bidi({ signal }), failsWith(Code.Cancelled));
+  for (const transports of [undefined, ["quic"]]) {
+    await assert.rejects(
+      connect("https://127.0.0.1:24998", { transports, signal: AbortSignal.timeout(50) }),
+      failsWith(Code.Cancelled),
+    );
+  }
+});
+
+test("connection metadata goes with every call, and can change", async (t) => {
+  const client = await echoClient(
+    t,
+    { unary: (_, { metadata }) => ({ message: new TextDecoder().decode(metadata.token) }) },
+    { channel: { connectionMetadata: { token: "a" } } },
+  );
+  assert.equal((await client.unary({})).message, "a");
+  assert.equal((await client.unary({}, { metadata: { token: "own" } })).message, "own");
+});
+
+test("a server stops with its calls, and says why it cannot start", async (t) => {
+  let reason;
+  const called = Promise.withResolvers();
+  const served = await serve(t, {
+    unary: (_request, { signal }) =>
+      new Promise((resolve) => {
+        signal.addEventListener("abort", () => {
+          reason = signal.reason;
+          resolve({});
+        });
+        called.resolve();
+      }),
+  });
+  const channel = await dial(t, served);
+  const pending = createClient(Echo, channel).unary({});
+  const second = createServer({ developmentCertificate: true });
+  await assert.rejects(
+    second.listen({ host: "127.0.0.1", port: served.port }),
+    (error) => failsWith(Code.Unavailable)(error) && /address already in use/i.test(error.message),
+  );
+  await second.close();
+  await called.promise;
+  await Promise.all([assert.rejects(pending, TrevRpcError), served.server.close()]);
+  assert.equal(reason.code, Code.Unavailable);
+  await served.server.closed;
+  await assert.rejects(served.server.listen(), failsWith(Code.FailedPrecondition));
+});
+
+test("closing a server that is about to listen stops that", async (t) => {
+  const served = await serve(t);
+  const cases = [
+    // Closed while it looks the host up, and while it binds.
+    [{ host: "localhost" }, Code.FailedPrecondition],
+    [{ host: "127.0.0.1" }, Code.FailedPrecondition],
+    // It fails by itself.
+    [{ host: "127.0.0.1", port: served.port }, Code.Unavailable],
+  ];
+  for (const [options, code] of cases) {
+    const server = createServer({ developmentCertificate: true });
+    const listening = assert.rejects(server.listen(options), failsWith(code));
+    await Promise.all([listening, server.close()]);
+    await server.closed;
+    await assert.rejects(server.listen(), failsWith(Code.FailedPrecondition));
+  }
+});
+
+test("invalid server options are InvalidArgument", async () => {
+  const invalid = failsWith(Code.InvalidArgument);
+  assert.throws(() => createServer(), invalid);
+  assert.throws(() => createServer({ tls: { cert: "x" } }), invalid);
+  assert.throws(() => createServer({ developmentCertificate: true, fetch: 1 }), invalid);
+  await assert.rejects(createServer({ tls: { cert: "x", key: "y" } }).listen(), invalid);
+  const server = createServer({ developmentCertificate: true });
+  assert.throws(() => server.addService({}, {}), invalid);
+  assert.throws(() => server.addService(Echo, { unary: 5 }), invalid);
+  server.addService(Echo, handlers);
+  assert.throws(() => server.addService(Echo, handlers), invalid);
+  await assert.rejects(
+    createServer({ developmentCertificate: true, trustedUdpProxies: ["x"] }).listen(),
+    invalid,
+  );
+});
+
+test("a server presents a certificate that replaces its own", async (t) => {
+  const before = await certificate();
+  const after = await certificate();
+  const { server, url } = await serve(t, {}, { developmentCertificate: undefined, tls: before });
+  const trusts = (ca) =>
+    connect(url, { transports: ["quic"], tls: { ca, serverName: "localhost" } }).then((channel) =>
+      channel.close(),
+    );
+  await trusts(before.cert);
+  await assert.rejects(trusts(after.cert));
+  server.setCertificate(after);
+  await trusts(after.cert);
+  assert.throws(() => server.setCertificate({ cert: "x", key: "y" }), TrevRpcError);
+});
+
+test("a server answers other HTTP requests with fetch", async (t) => {
+  const errors = [];
+  const { tcpPort, server } = await serve(
+    t,
+    {},
+    {
+      http: true,
+      onError: (error) => errors.push(error),
+      async fetch(request, { protocol }) {
+        const url = new URL(request.url);
+        if (url.pathname === "/fail") {
+          throw new Error("no");
+        }
+        const body = await request.text();
+        return new Response(`${request.method} ${url.pathname}${url.search} ${body} ${protocol}`, {
+          status: 201,
+          headers: [
+            ["x-seen", request.headers.get("x-sent") ?? ""],
+            ["set-cookie", "a=1"],
+            ["set-cookie", "b=2"],
+          ],
+        });
+      },
+    },
+  );
+  const { pem } = server.developmentCertificate;
+  const https = await import("node:https");
+  const send = (path, options, body) =>
+    new Promise((resolve, reject) => {
+      const target = { host: "127.0.0.1", port: tcpPort, servername: "localhost", ca: pem, path };
+      const request = https.request({ ...target, ...options }, async (response) => {
+        const parts = await response.toArray();
+        resolve({ response, text: Buffer.concat(parts).toString() });
+      });
+      request.on("error", reject).end(body);
+    });
+  const posted = await send(
+    "/path?q=1",
+    { method: "POST", headers: { "x-sent": "ü" } },
+    // As bytes: with a string, Node.js encodes the headers as UTF-8 too.
+    Buffer.alloc(200_000, "x"),
+  );
+  assert.equal(posted.text, `POST /path?q=1 ${"x".repeat(200_000)} HTTP/1.1`);
+  assert.equal(posted.response.statusCode, 201);
+  assert.equal(posted.response.headers["x-seen"], "ü");
+  assert.deepEqual(posted.response.headers["set-cookie"], ["a=1", "b=2"]);
+  assert.equal((await send("/", { method: "GET" })).text, "GET /  HTTP/1.1");
+  assert.equal((await send("/", { method: "HEAD" })).text, "");
+  assert.equal((await send("/fail", {})).response.statusCode, 500);
+  assert.deepEqual(
+    errors.map((error) => error.message),
+    ["no"],
+  );
+});
+
+test("a response that comes after the client left is cancelled", async (t) => {
+  const started = Promise.withResolvers();
+  const left = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const { tcpPort, server } = await serve(
+    t,
+    {},
+    {
+      http: true,
+      async fetch({ signal }) {
+        signal.addEventListener("abort", left.resolve);
+        started.resolve();
+        await left.promise;
+        return new Response(new ReadableStream({ cancel: () => cancelled.resolve() }));
+      },
+    },
+  );
+  const https = await import("node:https");
+  const { pem } = server.developmentCertificate;
+  const target = { host: "127.0.0.1", port: tcpPort, servername: "localhost", ca: pem };
+  const request = https.request(target);
+  request.on("error", () => {});
+  request.end();
+  await started.promise;
+  request.destroy();
+  await cancelled.promise;
+});
+
+test("a channel that reconnects keeps the process running only for who waits for it", async (t) => {
+  const { cert, key } = await certificate();
+  const start = async (listen) => {
+    const server = createServer({ tls: { cert, key } });
+    server.addService(Echo, handlers);
+    const address = await server.listen({ host: "127.0.0.1", ...listen });
+    t.after(() => server.close());
+    return { server, address };
+  };
+  const script = (port, wait) => `
+    import { connect } from "@trevrpc/trevrpc-js";
+    const lost = Promise.withResolvers();
+    const channel = await connect("https://127.0.0.1:${port}", {
+      tls: { rejectUnauthorized: false },
+      onStateChange: ({ state }) => state === "reconnecting" && lost.resolve(),
+    });
+    // Only the test's own timer keeps the process running until then.
+    const timer = setInterval(() => {}, 1000);
+    process.stdout.write("connected ");
+    await lost.promise;
+    clearInterval(timer);
+    process.on("exit", () => console.log(channel.state));
+    ${wait ? "await channel.waitUntilReady();" : ""}
+  `;
+  for (const wait of [false, true]) {
+    const { server, address } = await start();
+    const connected = Promise.withResolvers();
+    const exited = run(script(address.port, wait), {}, [], connected.resolve);
+    await connected.promise;
+    await server.close();
+    if (wait) {
+      await start({ port: address.port, tcpPort: address.tcpPort });
+    }
+    const { code, output } = await exited;
+    assert.deepEqual([code, output.trim()], [0, `connected ${wait ? "ready" : "reconnecting"}`]);
+  }
+});
+
+test("an idle channel does not keep the process running, and a call does", async (t) => {
+  const { url } = await serve(t, {
+    async unary() {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return { message: "late" };
+    },
+  });
+  const { code, output } = await run(`
+    import { connect, createClient } from "@trevrpc/trevrpc-js";
+    import { Echo } from "./build/interop/gen/interop_pb.js";
+    const channel = await connect("${url}", { tls: { rejectUnauthorized: false } });
+    createClient(Echo, channel).unary({}).then(({ message }) => console.log(message));
+  `);
+  assert.deepEqual([code, output.trim()], [0, "late"]);
+});
+
+test("a worker that ends takes its calls with it", async (t) => {
+  const contexts = [];
+  const { url } = await serve(t, {
+    unary: (_request, context) => {
+      contexts.push(context);
+      return new Promise(() => {});
+    },
+  });
+  const script = `
+    const { parentPort } = require("node:worker_threads");
+    (async () => {
+      const { connect, createClient } = await import("${new URL("../../src/node/index.js", import.meta.url)}");
+      const { createServer } = await import("${new URL("../../src/node/server.js", import.meta.url)}");
+      const { Echo } = await import("${new URL("../../build/interop/gen/interop_pb.js", import.meta.url)}");
+      const server = createServer({ developmentCertificate: true });
+      await server.listen({ host: "127.0.0.1" });
+      const channel = await connect("${url}", { tls: { rejectUnauthorized: false } });
+      createClient(Echo, channel).unary({});
+      parentPort.postMessage("ready");
+    })();
+  `;
+  for (let round = 0; round < 3; round += 1) {
+    const worker = new Worker(script, { eval: true });
+    await once(worker, "message");
+    await until(() => contexts.length === round + 1);
+    await worker.terminate();
+    await until(() => contexts[round].signal.aborted, "the end of the worker's call");
+  }
+});
+
+test("the package says what is missing without the addon, and works until it is needed", async () => {
+  const { code, output } = await run(
+    `
+    import { connect, createClient } from "@trevrpc/trevrpc-js";
+    import { createServer } from "@trevrpc/trevrpc-js/server";
+    for (const start of [() => connect("https://localhost"), async () => createServer({ developmentCertificate: true })]) {
+      await start().catch((error) => console.log(\`\${error.name} \${error.code} \${error.message}\`));
+    }
+  `,
+    { TREVRPC_NATIVE: "/nonexistent.node" },
+  );
+  assert.equal(code, 0);
+  assert.equal(output.match(/TrevRpcError 9 .*cannot load @trevrpc\/native.*/g)?.length, 2, output);
+});
+
+test("the server cannot be imported in a browser, and the client is the browser's there", async (t) => {
+  const importing = (specifier) => `export * from "${specifier}";`;
+  const bundle = async (specifier) => {
+    const build = await rolldown({
+      cwd: root,
+      input: "entry",
+      platform: "browser",
+      logLevel: "silent",
+      plugins: [
+        {
+          name: "entry",
+          resolveId: (id) => (id === "entry" ? `${root}/entry.js` : null),
+          load: (id) => (id === `${root}/entry.js` ? importing(specifier) : null),
+        },
+      ],
+    });
+    t.after(() => build.close());
+    const { output } = await build.generate({ format: "esm" });
+    return output[0].code;
+  };
+  await assert.rejects(bundle("@trevrpc/trevrpc-js/server"), /trevrpc-js\/server/);
+  const client = await bundle("@trevrpc/trevrpc-js");
+  assert.match(client, /WebTransport/);
+  assert.doesNotMatch(client, /@trevrpc\/native|node:/);
+
+  const browser = await run(`import "@trevrpc/trevrpc-js/server";`, {}, ["--conditions=browser"]);
+  assert.notEqual(browser.code, 0);
+  assert.match(browser.output, /ERR_PACKAGE_PATH_NOT_EXPORTED/);
+});
+
+/** A certificate for localhost and its key, in PEM. */
+async function certificate() {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const { stdout } = await promisify(execFile)("openssl", [
+    ..."req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 10".split(" "),
+    ..."-subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout - -out -".split(" "),
+    ..."-addext basicConstraints=critical,CA:FALSE".split(" "),
+  ]);
+  const [, key, cert] = stdout.match(/^(-+BEGIN PRIVATE.*?END PRIVATE KEY-+\n)(.*)$/s);
+  return { key, cert };
+}

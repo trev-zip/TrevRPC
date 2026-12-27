@@ -10,8 +10,8 @@ import { createClient } from "../src/client.js";
 import { FrameType, unmarshalMessage } from "../src/framing.js";
 import { sendOrder } from "../src/priority.js";
 import { CancelledStreamErrorCode, Code } from "../src/status.js";
+import { RpcPriority } from "../src/wire-server.js";
 import { deferred, fakeTransport, isPending, isStatus } from "./support.js";
-import { RpcPriority } from "./wire-server.js";
 
 const Band = 2 ** 24;
 

@@ -70,14 +70,15 @@ messages as QUIC datagrams.
 
 ## support
 
-Servers are written in Go, Rust, or Erlang. Clients prefer QUIC and fall back to TCP for networks that block UDP
+Servers are written in Go, Rust, Erlang, or JavaScript for Node.js. Clients prefer QUIC and fall back to TCP for networks that block UDP
 and browsers without WebTransport.
 
 | runtime                                         | server                                                    | client       | client fallback                     |
 | ----------------------------------------------- | --------------------------------------------------------- | ------------ | ----------------------------------- |
 | [Go](trevrpc-go)                                | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
 | [Rust](trevrpc-rust)                            | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [JavaScript](trevrpc-js) (browser)              | —                                                         | WebTransport | QMux over WebSocket                 |
+| [JavaScript](trevrpc-js) (browsers)             | —                                                         | WebTransport | QMux over WebSocket                 |
+| [JavaScript](trevrpc-js) (Node.js)              | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
 | [Kotlin](trevrpc-kotlin) (Android)              | —                                                         | HTTP/3       | HTTP/2 (Cronet's built-in fallback) |
 | [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
 | [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS                       |
@@ -170,7 +171,7 @@ let addr = "[::]:50051".parse()?;
 let endpoint = trevrpc::udp::QuicEndpoint::server(server.quic_config(tls.clone())?, addr, [])?;
 // TCP is opt-in in Rust.
 let tcp = trevrpc::tcp::TcpFallback::new(
-    tokio::net::TcpListener::bind(addr).await?,
+    trevrpc::tcp::bind(addr)?,
     server.tcp_tls_config(tls),
 );
 let shutdown = async {

@@ -555,6 +555,21 @@
             trevrpc-js-interop = pkgs.callPackage ./trevrpc-js/interop-browser {
               inherit (self.packages.${system}) trevrpc-js;
             };
+            # The addon that trevrpc-js runs on in Node.js, on trevrpc-rust, whose cross builds, such as
+            # trevrpc-js-addon.x86_64-w64-mingw32, are in the npm packages: @trevrpc/native, and
+            # trevrpc-js-native.platforms.<platform> for each platform.
+            trevrpc-js-addon = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-napi {
+              inherit licenseFile;
+            };
+            trevrpc-js-native = pkgs.callPackage ./trevrpc-js/native {
+              inherit licenseFile;
+              inherit (self.packages.${system}) trevrpc-js-addon;
+            };
+            # The Node.js interop executable, a package of its own so that trevrpc-js does not wait
+            # for the addon.
+            trevrpc-js-interop-node = pkgs.callPackage ./trevrpc-js/interop-node {
+              inherit (self.packages.${system}) trevrpc-js trevrpc-js-native;
+            };
             trevrpc-js-qmux = pkgs.callPackage ./trevrpc-js/qmux {
               inherit qmuxGolden;
             };
@@ -636,6 +651,7 @@
                 trevrpc-erlang-interop
                 trevrpc-go-interop
                 trevrpc-js-interop
+                trevrpc-js-interop-node
                 trevrpc-py-interop
                 trevrpc-rust
                 trevrpc-swift

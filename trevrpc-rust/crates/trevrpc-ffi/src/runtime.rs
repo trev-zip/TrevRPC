@@ -19,9 +19,9 @@ use tokio::task::AbortHandle;
 use trevrpc::client::{
     CallOptions, Channel, ChannelConfig, RequestSender, bidirectional_streaming, unary,
 };
+use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{Error, MessageOptions, Metadata, Status, SupersedeFilter};
 
-use crate::codec::{Outgoing, Raw};
 use crate::events::{Event, EventQueue};
 use crate::{TrevrpcEventKind, TrevrpcResult};
 
@@ -267,7 +267,7 @@ impl Runtime {
                 let Some(sender) = &side.sender else {
                     return TrevrpcResult::Finished;
                 };
-                let send = || sender.send_with(Outgoing::new(body.to_vec()), options);
+                let send = || sender.send_with(RawMessage::new(body.to_vec()), options);
                 // A send that has to wait may start a timer.
                 let _entered = self.handle.enter();
                 // The queue usually has room, so the send is first tried without a box for it.
@@ -430,7 +430,7 @@ struct Call {
 struct SendSide {
     phase: SendPhase,
     /// The call's sender, from when it opened until its requests finish.
-    sender: Option<RequestSender<Outgoing, Raw>>,
+    sender: Option<RequestSender<RawMessage, Raw>>,
     /// A message sent before the call opened.
     early: Option<(Vec<u8>, MessageOptions)>,
     /// Whether the requests finish once the accepted messages are sent.
@@ -518,13 +518,13 @@ impl Call {
     }
 
     /// Hands the opened call its sender, after sending the message that was sent before.
-    async fn opened(&self, shared: &Shared, sender: RequestSender<Outgoing, Raw>) {
+    async fn opened(&self, shared: &Shared, sender: RequestSender<RawMessage, Raw>) {
         let sending = {
             let mut side = lock(&self.send);
             side.phase = SendPhase::Busy;
             let early = side.early.take();
             let sending =
-                early.map(|(body, options)| sender.send_with(Outgoing::new(body), options));
+                early.map(|(body, options)| sender.send_with(RawMessage::new(body), options));
             side.sender = Some(sender);
             sending
         };
@@ -579,7 +579,8 @@ async fn run_unary(
     options: CallOptions,
     mut end: CallEnd,
 ) {
-    let request = unary::<_, _, Bytes, _>(&channel, &method, &Outgoing::new(request), options, Raw);
+    let request =
+        unary::<_, _, Bytes, _>(&channel, &method, &RawMessage::new(request), options, Raw);
     end.status = Some(match request.with_response().await {
         Ok(response) => {
             let (body, headers, trailers) = response.into_parts();
@@ -592,7 +593,7 @@ async fn run_unary(
 }
 
 async fn run_bidi(channel: Channel, method: String, options: CallOptions, mut end: CallEnd) {
-    let call = bidirectional_streaming::<_, Outgoing, Bytes, _>(&channel, &method, options, Raw);
+    let call = bidirectional_streaming::<_, RawMessage, Bytes, _>(&channel, &method, options, Raw);
     let (sender, mut response) = match call.await {
         Ok(call) => call.split(),
         Err(error) => {

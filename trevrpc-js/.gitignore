@@ -1,2 +1,4 @@
 node_modules/
 build/
+# the addon of @trevrpc/native, built for the checkout (trevrpc-rust/crates/trevrpc-napi)
+/native/trevrpc.node

@@ -47,6 +47,7 @@ export async function createCompression({ dictionaries = [], level = DefaultLeve
   return new Compression(
     parsed.map((dictionary, index) => codec.dictionary(dictionary, fingerprints[index])),
     codec,
+    { level, dictionaries: parsed.map(({ data, messages }) => ({ data, messages })) },
   );
 }
 
@@ -83,8 +84,10 @@ class Compression {
   #byType = new Map();
   #codec;
 
-  constructor(dictionaries, codec) {
+  constructor(dictionaries, codec, source) {
     this.#codec = codec;
+    /** What the settings were made from, for Node.js, where trevrpc-rust compresses instead. */
+    this.source = source;
     for (const dictionary of dictionaries) {
       this.#byId.set(dictionary.id, dictionary);
       for (const name of dictionary.messages) {

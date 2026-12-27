@@ -12,7 +12,7 @@
     not(feature = "buffa"),
     doc = "`Buffa` for `buffa` messages, behind the `buffa` feature, whose `BuffaView` decodes"
 )]
-//! them as zero-copy views. One server can host services of both side by side, since each route
+//! them as zero-copy views, and [`Raw`] for messages that are encoded already. One server can host services of both side by side, since each route
 //! picks its own codec.
 //!
 //! The codec traits are generic over the message, so a codec implements them for every message
@@ -20,6 +20,7 @@
 //! library implements [`Encode`] and [`Decode`] (and [`Name`], for status details) for its
 //! messages in the same way.
 
+use std::cell::Cell;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
@@ -186,6 +187,51 @@ impl<M: prost::Name> Name<M> for Prost {
     }
 }
 
+/// The codec of messages that are encoded already, for the bindings of other languages and other
+/// code that encodes and decodes messages itself: it takes request messages as [`RawMessage`]s
+/// and returns received messages as the [`Bytes`] they came in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Raw;
+
+/// An encoded message for [`Raw`] to send. Encoding takes the bytes out of it, since [`Encode`]
+/// borrows the message and would otherwise have to copy them, so a message is sent only once.
+#[derive(Default)]
+pub struct RawMessage(Cell<Vec<u8>>);
+
+impl RawMessage {
+    /// Wraps the encoding of a message.
+    #[must_use]
+    pub const fn new(body: Vec<u8>) -> Self {
+        Self(Cell::new(body))
+    }
+}
+
+impl fmt::Debug for RawMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("RawMessage(..)")
+    }
+}
+
+impl From<Vec<u8>> for RawMessage {
+    fn from(body: Vec<u8>) -> Self {
+        Self::new(body)
+    }
+}
+
+impl Encode<RawMessage> for Raw {
+    #[inline]
+    fn encode(&self, message: &RawMessage) -> Result<Vec<u8>, EncodeError> {
+        Ok(message.0.take())
+    }
+}
+
+impl Decode<Bytes> for Raw {
+    #[inline]
+    fn decode(&self, body: Bytes) -> Result<Bytes, DecodeError> {
+        Ok(body)
+    }
+}
+
 /// The codec of `buffa` messages.
 ///
 /// It decodes owned messages. A decoded message copies strings out of the body; fields that
@@ -311,6 +357,14 @@ mod tests {
         let decoded: Note = Prost.decode(Bytes::from(body)).unwrap();
         assert_eq!(decoded, note);
         assert_eq!(Name::<Note>::full_name(&Prost), "test.v1.Note");
+    }
+
+    #[test]
+    fn raw_passes_encoded_messages_through() {
+        let message = RawMessage::new(b"encoded".to_vec());
+        assert_eq!(Raw.encode(&message).unwrap(), b"encoded");
+        let body = Bytes::from_static(b"received");
+        assert_eq!(Raw.decode(body.clone()).unwrap(), body);
     }
 
     #[test]

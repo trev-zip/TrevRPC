@@ -1,5 +1,7 @@
 import { deferred } from "./async.js";
+import { CallEngine } from "./call-engine.js";
 import { Call, EarlyOk, defaultCallOptions, mergeCallOptions } from "./call.js";
+import { codecsBySchema } from "./codecs.js";
 import { DatagramCountWaitMs } from "./datagram.js";
 import {
   FrameType,
@@ -12,8 +14,9 @@ import {
 import { interceptCall, interceptorList } from "./interceptor.js";
 import { checkMessageOptions } from "./message-options.js";
 import { validateMetadata } from "./metadata.js";
-import { methodSettings } from "./method-options.js";
+import { methodPath, methodSettings } from "./method-options.js";
 import { Code, cancelled, internal, invalidArgument, statusError } from "./status.js";
+import { iterateCall, sendEach } from "./streaming.js";
 import { requestValidation } from "./validator.js";
 import { RpcAnswer, RpcHeaders, RpcStatus } from "./wire.js";
 
@@ -29,7 +32,7 @@ export function createClient(service, transport, options = {}) {
   }
   const { interceptors: clientInterceptors, validator, codecs, ...callOptions } = options;
   const codecOf = codecsBySchema(codecs);
-  const defaults = mergeCallOptions(defaultCallOptions(), callOptions);
+  const defaults = mergeCallOptions(defaultCallOptions(transport.maxFrameSize), callOptions);
   const interceptors = [
     ...interceptorList(transport.interceptors, "transport interceptors"),
     ...interceptorList(clientInterceptors, "interceptors"),
@@ -39,7 +42,7 @@ export function createClient(service, transport, options = {}) {
   for (const method of service.methods) {
     const settings = methodSettings(method);
     // The wire method path, computed once per method rather than per call.
-    const path = `/${service.typeName}/${method.name}`;
+    const path = methodPath(service, method);
     const rpc = {
       requestType: method.input,
       responseType: method.output,
@@ -52,6 +55,7 @@ export function createClient(service, transport, options = {}) {
       types: { request: method.input.typeName, response: method.output.typeName },
       // The REQUEST fields of every call: the method path and kind.
       requestFields: { method: path, kind: settings.rpcKind },
+      settings,
       streamsRequest: settings.streamsRequest,
       streamsResponse: settings.streamsResponse,
       datagrams: settings.datagrams,
@@ -90,36 +94,6 @@ export function createClient(service, transport, options = {}) {
 }
 
 /**
- * The codecs of the `codecs` client option, by message type. A codec is used only for the very
- * schema it was generated with: the one its `_trevrpc.js` imports from the `_pb.js` the service
- * comes from. Of several codecs of one type, the first is used.
- */
-function codecsBySchema(codecs) {
-  const bySchema = new Map();
-  if (codecs == null) {
-    return bySchema;
-  }
-  if (typeof codecs[Symbol.iterator] !== "function" || typeof codecs === "string") {
-    throw invalidArgument("codecs must be an array of message codecs");
-  }
-  for (const codec of codecs) {
-    if (
-      codec?.schema?.kind !== "message" ||
-      typeof codec.encode !== "function" ||
-      typeof codec.decode !== "function"
-    ) {
-      throw invalidArgument(
-        "codecs must hold the message codecs that protoc-gen-trevrpc-js generates",
-      );
-    }
-    if (!bySchema.has(codec.schema)) {
-      bySchema.set(codec.schema, codec);
-    }
-  }
-  return bySchema;
-}
-
-/**
  * What each kind of RPC returns once its call is open, given the call: the response, the response
  * stream, or the call for sending requests; for streaming calls, what settles when the call ends
  * after it started; and whether the `priorityUpdates` option applies, which only a server-streaming
@@ -151,7 +125,8 @@ const MethodShapes = Object.freeze({
  * Starts a call of the method `rpc` describes, of the kind `shape` describes. A method whose
  * request does not stream takes `request`, which goes out with the REQUEST, and closes its request
  * side in the background, as the response decides the outcome; a server-streaming call with the
- * `priorityUpdates` option holds it open for priority changes until the response ends instead.
+ * `priorityUpdates` option holds it open for priority changes until the response ends instead. A
+ * transport with a call engine of its own runs the call in it (see call-engine.js).
  */
 async function openCall(transport, rpc, shape, request, options) {
   const body = rpc.streamsRequest
@@ -160,6 +135,20 @@ async function openCall(transport, rpc, shape, request, options) {
   // Only streaming responses have a timed receive; the option does nothing for the other calls.
   const timed = shape.timed === true && Boolean(options.messageTiming);
   const holdsEnd = shape.priorityUpdates === true && Boolean(options.priorityUpdates);
+  let engine = transport[CallEngine]?.(options);
+  if (engine instanceof Promise) {
+    const { timeoutMs } = options;
+    const startedAt = performance.now();
+    engine = await engine;
+    if (timeoutMs != null) {
+      options = { ...options, timeoutMs: Math.max(0, timeoutMs - performance.now() + startedAt) };
+    }
+  }
+  if (engine !== undefined) {
+    return shape === MethodShapes.unary
+      ? engine.unary(rpc, body, options)
+      : await shape.open(engine.stream(rpc, body, options, timed, holdsEnd));
+  }
   const opened = await Call.open(transport, rpc.requestFields, body, options, rpc, timed);
   if (holdsEnd) {
     opened.holdRequestEnd();
@@ -457,27 +446,8 @@ class BidirectionalStreamingCall {
    * response side reports the outcome. A send that fails otherwise rejects as send() does, and
    * requests that throw cancel the call with that error and reject with it.
    */
-  async sendAll(requests) {
-    let sendFailure;
-    try {
-      for await (const request of requests) {
-        try {
-          await this.send(request);
-        } catch (error) {
-          if (this.#terminal?.status !== undefined) {
-            return; // the server ended the call; the response side reports how
-          }
-          sendFailure = error;
-          throw error;
-        }
-      }
-    } catch (error) {
-      if (error !== sendFailure) {
-        await this.close(error);
-      }
-      throw error;
-    }
-    await this.closeSend();
+  sendAll(requests) {
+    return sendEach(this, requests, () => this.#terminal?.status !== undefined);
   }
 
   /** Receives the next response message, or undefined after the final OK status. */
@@ -534,7 +504,7 @@ class BidirectionalStreamingCall {
   }
 
   [Symbol.asyncIterator]() {
-    return this.#iterator(() => this.recv());
+    return iterateCall(this, () => this.recv());
   }
 
   /**
@@ -542,24 +512,7 @@ class BidirectionalStreamingCall {
    * loop early cancels the call.
    */
   batches() {
-    return this.#iterator(() => this.recvAvailable());
-  }
-
-  /** An async iterator over what `receive` returns until it returns undefined. */
-  #iterator(receive) {
-    return {
-      next: async () => {
-        const value = await receive();
-        return value === undefined ? { done: true, value: undefined } : { done: false, value };
-      },
-      return: async () => {
-        await this.close();
-        return { done: true, value: undefined };
-      },
-      [Symbol.asyncIterator]() {
-        return this;
-      },
-    };
+    return iterateCall(this, () => this.recvAvailable());
   }
 
   async #recv(timed = false) {

@@ -8,7 +8,6 @@
               and the lint also takes a reference to the runtime for something with a drop"
 )]
 
-mod codec;
 mod events;
 mod runtime;
 

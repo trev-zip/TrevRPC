@@ -1,7 +1,7 @@
 {
   "name": "@trevrpc/trevrpc-js",
   "version": "1.14.1",
-  "description": "Browser WebTransport client for TrevRPC, on protobuf-es",
+  "description": "Client and Node.js server for TrevRPC, on protobuf-es: WebTransport in browsers, native QUIC in Node.js",
   "homepage": "https://trev.zip/llc/TrevRPC",
   "bugs": {
     "url": "https://trev.zip/llc/TrevRPC/issues"
@@ -12,6 +12,7 @@
     "url": "https://trev.zip/llc/TrevRPC.git"
   },
   "workspaces": [
+    "native",
     "qmux",
     "zstd"
   ],
@@ -26,7 +27,14 @@
   "exports": {
     ".": {
       "types": "./src/index.d.ts",
-      "import": "./src/index.js"
+      "browser": "./src/index.js",
+      "node": "./src/node/index.js",
+      "default": "./src/index.js"
+    },
+    "./server": {
+      "types": "./src/server.d.ts",
+      "browser": null,
+      "node": "./src/node/server.js"
     },
     "./codec": {
       "types": "./src/codec.d.ts",
@@ -48,8 +56,10 @@
     "lint": "oxlint --deny-warnings",
     "typecheck": "npm run build && tsc -p tsconfig.json",
     "test": "node --test test/*.test.js",
+    "test:node": "node --test --test-timeout=60000 test/node/*.test.js",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm test",
-    "interop": "node interop-browser/cli.js"
+    "interop": "node interop-browser/cli.js",
+    "interop:node": "node interop-node/cli.js"
   },
   "dependencies": {
     "@trevrpc/qmux": "^1.13.0",
@@ -68,6 +78,9 @@
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^2.17.0"
+  },
+  "optionalDependencies": {
+    "@trevrpc/native": "1.14.1"
   },
   "engines": {
     "node": ">=24"

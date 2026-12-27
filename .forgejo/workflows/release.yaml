@@ -125,8 +125,17 @@ jobs:
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           NPMJS_TOKEN: ${{ secrets.NPM_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          # @trevrpc/qmux and @trevrpc/zstd go first: @trevrpc/trevrpc-js depends on them.
+          # What a package depends on goes first: the addon of each platform, all cross-compiled
+          # here, and then @trevrpc/native, @trevrpc/qmux and @trevrpc/zstd, on which
+          # @trevrpc/trevrpc-js depends.
           PACKAGES: |
+            packages.x86_64-linux.trevrpc-js-native.platforms.linux-x64-gnu
+            packages.x86_64-linux.trevrpc-js-native.platforms.linux-x64-musl
+            packages.x86_64-linux.trevrpc-js-native.platforms.linux-arm64-gnu
+            packages.x86_64-linux.trevrpc-js-native.platforms.linux-arm64-musl
+            packages.x86_64-linux.trevrpc-js-native.platforms.win32-x64
+            packages.x86_64-linux.trevrpc-js-native.platforms.darwin-arm64
+            packages.x86_64-linux.trevrpc-js-native
             packages.x86_64-linux.trevrpc-js-qmux
             packages.x86_64-linux.trevrpc-js-zstd
             packages.x86_64-linux.trevrpc-js

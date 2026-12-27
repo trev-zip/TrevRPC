@@ -5,6 +5,7 @@
   trevrpc-erlang-interop,
   trevrpc-go-interop,
   trevrpc-js-interop,
+  trevrpc-js-interop-node,
   trevrpc-py-interop,
   trevrpc-rust,
   trevrpc-swift,
@@ -22,11 +23,13 @@ callPackage ./runner.nix {
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
       "rust=${lib.getExe' trevrpc-rust "trevrpc-interop-rust"}"
       "erlang=${lib.getExe trevrpc-erlang-interop}"
+      "node=${lib.getExe trevrpc-js-interop-node}"
     ];
     client = [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
       "rust=${lib.getExe' trevrpc-rust "trevrpc-interop-rust"}"
       "erlang=${lib.getExe trevrpc-erlang-interop}"
+      "node=${lib.getExe trevrpc-js-interop-node}"
       "python=${lib.getExe trevrpc-py-interop}"
       "swift=${lib.getExe' trevrpc-swift "trevrpc-interop-swift"}"
     ];

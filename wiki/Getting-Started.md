@@ -34,13 +34,13 @@ message HelloReply {
 
 ## 2. Generate Bindings
 
-Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python and Swift have a TrevRPC `protoc` plugin; JavaScript uses the service descriptors protobuf-es generates, and TrevRPC's optional JavaScript plugin adds faster message codecs. With Vite, TypeScript can also [import `.proto` files](JavaScript-Guide.md#import-proto-files) without generating any. Servers need the Go, Rust, Erlang, Gleam or Elixir plugin; clients can use any of them.
+Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python and Swift have a TrevRPC `protoc` plugin; JavaScript uses the service descriptors protobuf-es generates, and TrevRPC's optional JavaScript plugin adds faster message codecs. With Vite, TypeScript can also [import `.proto` files](JavaScript-Guide.md#import-proto-files) without generating any. Servers need the Go, Rust, Erlang, Gleam or Elixir plugin, or, in [Node.js](JavaScript-Guide.md#server), protobuf-es; clients can use any of them.
 
 | Plugin                             | Generates                                                                      | Message types come from                                  |
 | ---------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------- |
 | `protoc-gen-trevrpc-go`            | Server interface, `Register...Server`, typed client                            | `protoc-gen-go`                                          |
 | `protoc-gen-trevrpc-rust`          | Service trait, `register_*`, typed client                                      | `prost`, or `buffa` with `codec=buffa`                   |
-| `protoc-gen-es` (protobuf-es)      | Messages and service descriptors for `createClient()` (no server code)         | `protoc-gen-es`                                          |
+| `protoc-gen-es` (protobuf-es)      | Messages and service descriptors for `createClient()` and `createServer()`     | `protoc-gen-es`                                          |
 | `protoc-gen-trevrpc-js` (optional) | Message codecs for `createClient()`'s `codecs` option, faster than protobuf-es | `protoc-gen-es`                                          |
 | `protoc-gen-trevrpc-kotlin`        | Typed client with `suspend` and `Flow` (no server code)                        | `protoc --java_out` (protobuf-javalite or protobuf-java) |
 | `protoc-gen-trevrpc-py`            | Method descriptors and a typed asyncio client per service (no server code)     | `protoc-gen-py` (protobuf-py)                            |

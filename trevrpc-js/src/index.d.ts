@@ -837,11 +837,14 @@ export interface WebTransportSessionLike extends Transport {
   close(closeInfo?: { closeCode?: number; reason?: string }): void;
 }
 
-/** How a channel reaches the server: WebTransport, or QMux over WebSocket as the fallback. */
-export type TransportKind = "webtransport" | "websocket";
+/**
+ * How a channel reaches the server: in browsers WebTransport, or QMux over WebSocket as the
+ * fallback, and in Node.js native QUIC, or QMux over TLS as the fallback.
+ */
+export type TransportKind = "webtransport" | "websocket" | "quic" | "qmux";
 
 /**
- * A snapshot of what the browser knows about a channel's connection, as the client sees it, which
+ * A snapshot of what the client knows about a channel's connection, as it sees it, which
  * `Channel.connectionStats()` reads. Every TrevRPC runtime reports the same fields (see the wiki's
  * Connection Stats section), here in camelCase. RTTs are in milliseconds, and a field the
  * transport does not know is absent.
@@ -850,7 +853,8 @@ export type TransportKind = "webtransport" | "websocket";
  * RTT sample or congestion window, and whose fields vary by browser: Chromium has them, Firefox
  * and Safari may not. Its `bytesSent` counts payload bytes, without retransmissions, unlike the
  * other runtimes' QUIC packet bytes. QMux over WebSocket, and a browser without `getStats()`,
- * report only the transport.
+ * report only the transport. In Node.js they come from the QUIC connection, or on Linux from the
+ * kernel's TCP connection.
  */
 export interface ConnectionStats {
   /** The transport of the connection, the same as `Channel.transport`. */
@@ -877,9 +881,11 @@ export interface ConnectionStats {
 
 export interface ConnectOptions {
   /**
-   * Transports to use, in order of preference. The default, `["webtransport", "websocket"]`,
-   * starts QMux over WebSocket once WebTransport fails or has not connected within
-   * `fallbackDelayMs`, and uses whichever is ready first.
+   * Transports to use, in order of preference: one, or two of which the second starts once the
+   * first fails or has not connected within `fallbackDelayMs`, and whichever is ready first is
+   * used. The default is `["webtransport", "websocket"]` in browsers and `["quic", "qmux"]` in
+   * Node.js, which has "webtransport" and "websocket" too if they are named, as far as it has the
+   * APIs. A browser throws for "quic" and "qmux".
    */
   transports?: readonly TransportKind[];
   /** The `wss://` URL of the server's TCP listener. Defaults to `url` with a `wss:` scheme. */
@@ -894,8 +900,10 @@ export interface ConnectOptions {
   congestionControl?: "default" | "low-latency" | "throughput";
   requireUnreliable?: boolean;
   /**
-   * Trusts a self-signed ECDSA certificate (at most 14 days old) by its SHA-256 hash. WebTransport
-   * only: the WebSocket fallback needs a certificate the browser trusts.
+   * Trusts a self-signed ECDSA certificate (at most 14 days old) by its SHA-256 hash. In browsers
+   * it is for WebTransport only: the WebSocket fallback needs a certificate the browser trusts. In
+   * Node.js it is for both transports, whatever kind of certificate it is, and nothing else is
+   * trusted then.
    */
   serverCertificateHashes?: readonly WebTransportCertificateHash[];
   /**
@@ -970,6 +978,47 @@ export interface ConnectOptions {
   signal?: AbortSignal;
   /** Receives channel state transitions. */
   onStateChange?(change: ChannelStateChange): void;
+  /** How the "quic" and "qmux" transports of Node.js verify the server; browsers ignore it. */
+  tls?: ClientTlsOptions;
+  /**
+   * The IP address and port of the server's TCP listener, such as `"192.0.2.1:4434"`, for the
+   * "qmux" transport of Node.js where they are not those of the URL. Browsers ignore it, as
+   * `webSocketUrl` is theirs.
+   */
+  tcpAddress?: string;
+  /**
+   * The largest message the "quic" and "qmux" transports of Node.js take, in bytes, 4 MiB by
+   * default, which is also what calls without a `maxFrameSize` of their own take. A call can lower
+   * it, but not raise it. Browsers ignore it.
+   */
+  maxFrameSize?: number;
+  /**
+   * Lets the "quic" transport of Node.js send calls as 0-RTT early data when it resumes a TLS
+   * session, a round trip before the handshake completes, if the server takes it. Anyone on the
+   * path can replay early data, so only calls of methods with the `early_data` option go early;
+   * see "TLS Resumption and 0-RTT" in the wiki. False by default. Browsers ignore it.
+   */
+  earlyData?: boolean;
+}
+
+/** Whom a channel over "quic" or "qmux" trusts, and what it presents; see `ConnectOptions.tls`. */
+export interface ClientTlsOptions {
+  /**
+   * The certificates of the authorities to trust, in PEM or DER, instead of Mozilla's and those of
+   * `NODE_EXTRA_CA_CERTS`, which are the default.
+   */
+  ca?: string | Uint8Array | readonly (string | Uint8Array)[];
+  /** The name the server's certificate must have, the URL's host by default. */
+  serverName?: string;
+  /**
+   * False trusts every server, whatever its certificate, so that anyone on the path can pose as
+   * it. For tests only; `ConnectOptions.serverCertificateHashes` trusts one certificate instead.
+   */
+  rejectUnauthorized?: boolean;
+  /** The client's certificate chain, in PEM, for a server that asks for one. Needs `key`. */
+  cert?: string | Uint8Array;
+  /** The private key of `cert`, in PEM or DER, not encrypted. */
+  key?: string | Uint8Array;
 }
 
 export type ChannelState = "connecting" | "ready" | "reconnecting" | "closed";
@@ -1009,9 +1058,15 @@ export function createChannel(url: string | URL, options?: ConnectOptions): Chan
 
 /**
  * A session that reconnects in the background after it is lost: WebTransport, or QMux over
- * WebSocket when WebTransport is unavailable or blocked. Calls started while it first connects wait
+ * WebSocket when WebTransport is unavailable or blocked, and in Node.js native QUIC, or QMux over
+ * TLS when UDP is blocked. Calls started while it first connects wait
  * for that attempt; afterwards they fail fast with Unavailable while it reconnects and are never
  * replayed.
+ *
+ * In Node.js a channel over QUIC or QMux over TLS runs its calls itself, in trevrpc-rust: it opens
+ * no streams for others, so clients must be created on the Channel, not on a Transport that wraps
+ * it. An idle one does not keep the process running, not even while it reconnects; calls in flight
+ * do, and so do `connect()` and `waitUntilReady()` until they settle.
  */
 export class Channel implements Transport {
   private constructor();

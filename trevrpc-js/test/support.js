@@ -20,13 +20,13 @@ import {
 import { MessageStreamReader } from "../src/message-stream.js";
 import { Code, TrevRpcError, invalidArgument } from "../src/status.js";
 import { readVarint, varintLength, writeVarint } from "../src/varint.js";
-import { StreamCompression } from "../src/wire.js";
 import {
   RpcRequest,
   encodeAnswerFrame,
   encodeHeadersFrame,
   encodeStatusFrame,
-} from "./wire-server.js";
+} from "../src/wire-server.js";
+import { StreamCompression } from "../src/wire.js";
 
 /**
  * Splits a wire method path into `{ service, method }`, or returns null unless it is exactly

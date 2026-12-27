@@ -21,6 +21,7 @@
   nodejs_26,
   trevrpc-js,
   trevrpc-js-effect,
+  trevrpc-js-native,
   trevrpc-js-proto-import,
   trevrpc-js-protovalidate,
   trevrpc-js-qmux,
@@ -30,6 +31,7 @@ let
   packages = [
     trevrpc-js
     trevrpc-js-effect
+    trevrpc-js-native
     trevrpc-js-proto-import
     trevrpc-js-protovalidate
     trevrpc-js-qmux
@@ -37,11 +39,13 @@ let
     trevrpc-js.protocGen
   ];
   # The directory flake-release enters: the package's sourceRoot within its source.
-  directory = package: lib.removePrefix "${package.src.name}/" package.sourceRoot;
+  # A generated source is the package itself.
+  directory = package: lib.removePrefix "${package.src.name}/" (package.sourceRoot or ".");
   # The tarball npm names after the package: its name without the scope's @, with - for /.
   tarballs = {
     trevrpc-js = "trevrpc-trevrpc-js";
     trevrpc-js-effect = "trevrpc-effect";
+    trevrpc-js-native = "trevrpc-native";
     trevrpc-js-proto-import = "trevrpc-proto-import";
     trevrpc-js-protovalidate = "trevrpc-protovalidate";
     trevrpc-js-qmux = "trevrpc-qmux";
@@ -115,6 +119,10 @@ runCommand "trevrpc-js-release-check"
       grep -qx "package/src/$entry.js" "$out/trevrpc-js.list"
       grep -qx "package/src/$entry.d.ts" "$out/trevrpc-js.list"
     done
+    # What Node.js has of its own, with the server, which has no declarations by its side.
+    for file in node/index.js node/server.js server.d.ts; do
+      grep -qx "package/src/$file" "$out/trevrpc-js.list"
+    done
     ! grep -E 'interop|test/|build/|bin/|tools/|native|node_modules|qmux/|zstd/|libzstd|\.rs$|Cargo' "$out/trevrpc-js.list"
 
     # The plugin and the adapters ship exactly these files: the adapters generate nothing and
@@ -125,6 +133,20 @@ runCommand "trevrpc-js-release-check"
       printf '%s\n' package/LICENSE package/README.md package/package.json \
         package/src/index.d.ts package/src/index.js | diff -u - "$out/$adapter.list"
     done
+
+    # @trevrpc/native ships what loads the addon, and names the package of each platform, at its
+    # own version, that has it.
+    printf '%s\n' package/LICENSE package/README.md package/index.js package/package.json \
+      | diff -u - "$out/trevrpc-js-native.list"
+    node -e '
+      const { version, optionalDependencies } = require(process.argv[1]);
+      const { optionalDependencies: { "@trevrpc/native": range } } = require(process.argv[2]);
+      const versions = Object.values(optionalDependencies);
+      require("node:assert").ok(versions.length > 0 && versions.every((other) => other === version));
+      // Exactly, as the addon loads only with the package of its own version.
+      require("node:assert").equal(range, version);
+    ' "$TMPDIR/unpacked-trevrpc-js-native/package/package.json" \
+      "$TMPDIR/unpacked-trevrpc-js/package/package.json"
 
     # @trevrpc/proto-import ships its plugin, the content mapper that TypeScript starts, and what
     # they share.
@@ -167,6 +189,7 @@ runCommand "trevrpc-js-release-check"
       node --input-type=module -e '
         import assert from "node:assert/strict";
         await import("@trevrpc/trevrpc-js");
+        await import("@trevrpc/trevrpc-js/server");
         const qmux = await import("@trevrpc/qmux");
         assert.equal(typeof qmux.QMuxSession, "function");
         // The runtime that generated codecs import.

@@ -1,0 +1,164 @@
+// The HTTP requests that reach a server and are no calls, which its `fetch` option answers as the
+// handlers of other servers do: with a Response for a Request.
+import { deferred } from "../async.js";
+import { cancelled } from "../status.js";
+import { Sent } from "./bridge.js";
+import { Incoming } from "./incoming.js";
+import { Turns } from "./turns.js";
+
+/** Header values are bytes, which JavaScript has as code points up to 255. */
+const latin1 = new TextDecoder("latin1");
+
+/** The strings of a request's head; see `encode_head` in the addon. */
+function decodeHead(head) {
+  const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  const strings = [];
+  for (let at = 0; at < head.byteLength;) {
+    const end = at + 4 + view.getUint32(at, true);
+    strings.push(latin1.decode(head.subarray(at + 4, end)));
+    at = end;
+  }
+  const [method, authority, path, protocol, ...pairs] = strings;
+  const headers = [];
+  for (let index = 0; index < pairs.length; index += 2) {
+    headers.push([pairs[index], pairs[index + 1]]);
+  }
+  return { method, authority, path, protocol, headers };
+}
+
+export class HttpExchange {
+  #bridge;
+  #native;
+  #id;
+  #head;
+  #report;
+  #incoming;
+  #controller = new AbortController();
+  #ended = false;
+  #isTouched = false;
+  #room;
+  /** The reader of the response body, which stops once the client is gone. */
+  #reader;
+
+  constructor(bridge, id, head, report) {
+    this.#bridge = bridge;
+    this.#native = bridge.native;
+    this.#id = id;
+    this.#head = decodeHead(head);
+    this.#report = report;
+    this.#incoming = new Incoming(bridge.native, id, (body) => body);
+  }
+
+  async run(fetch) {
+    try {
+      const response = await fetch(this.#request(), { protocol: this.#head.protocol });
+      if (!(response instanceof Response)) {
+        throw new TypeError("fetch must return a Response");
+      }
+      await this.#respond(response);
+      this.#end(false);
+    } catch (error) {
+      if (!this.#ended) {
+        this.#report(error);
+        this.#end(true);
+      }
+    }
+  }
+
+  #request() {
+    const { method, authority, path, headers } = this.#head;
+    const init = { method, headers, signal: this.#controller.signal };
+    if (method !== "GET" && method !== "HEAD") {
+      init.duplex = "half";
+      init.body = new ReadableStream(
+        {
+          pull: async (controller) => {
+            const part = await this.#incoming.recv();
+            if (part === undefined) {
+              controller.close();
+            } else {
+              controller.enqueue(part);
+            }
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    }
+    return new Request(`https://${authority || "localhost"}${path}`, init);
+  }
+
+  async #respond(response) {
+    if (this.#ended) {
+      // The client gave up while `fetch` ran, which may hold a file or connection open for the body.
+      await response.body?.cancel();
+      return;
+    }
+    this.#native.respondHead(this.#id, response.status, [...response.headers].flat());
+    if (response.body === null || this.#head.method === "HEAD") {
+      await response.body?.cancel();
+      return;
+    }
+    this.#reader = response.body.getReader();
+    const turns = new Turns();
+    while (!this.#ended) {
+      const { done, value } = await this.#reader.read();
+      if (done) {
+        return;
+      }
+      if (this.#native.respondPart(this.#id, value) === Sent.Done) {
+        await turns.taken(value.byteLength);
+      } else {
+        turns.waited();
+        this.#room ??= deferred();
+        await this.#room.promise;
+      }
+    }
+  }
+
+  #end(failed) {
+    if (!this.#ended) {
+      this.#ended = true;
+      this.#bridge.forget(this.#id);
+      this.#native.respondEnd(this.#id, failed);
+    }
+  }
+
+  // Events.
+
+  message(body) {
+    this.#incoming.push(body, undefined);
+    this.#touch();
+  }
+
+  ended({ error }) {
+    this.#incoming.end(error);
+    this.#touch();
+  }
+
+  #touch() {
+    if (!this.#isTouched) {
+      this.#isTouched = true;
+      this.#bridge.touch(this);
+    }
+  }
+
+  flush() {
+    this.#isTouched = false;
+    this.#incoming.flush();
+  }
+
+  room() {
+    this.#room?.resolve();
+    this.#room = undefined;
+  }
+
+  /** The client gave the request up. */
+  cancelled() {
+    const error = cancelled("the client cancelled the request");
+    this.#end(true);
+    this.#controller.abort(error);
+    this.#incoming.fail(error);
+    this.#reader?.cancel(error).catch(() => {});
+    this.room();
+  }
+}

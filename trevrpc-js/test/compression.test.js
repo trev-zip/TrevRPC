@@ -23,6 +23,7 @@ import {
   unmarshalMessage,
 } from "../src/framing.js";
 import { Code } from "../src/status.js";
+import { RpcAnswer, RpcRequest, encodeAnswerFrame } from "../src/wire-server.js";
 import { createCompression } from "../src/zstd.js";
 import {
   compressible,
@@ -35,7 +36,6 @@ import {
   readGoldenVectors,
   turn,
 } from "./support.js";
-import { RpcAnswer, RpcRequest, encodeAnswerFrame } from "./wire-server.js";
 
 const EchoTypes = ["trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.EchoResponse"];
 

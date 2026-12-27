@@ -21,6 +21,7 @@ import {
 } from "../src/framing.js";
 import { encodeOutgoingMessageStream } from "../src/message-stream.js";
 import { Code, TrevRpcError } from "../src/status.js";
+import { encodeStatusFrame } from "../src/wire-server.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
 import {
@@ -31,7 +32,6 @@ import {
   fakeUnidirectionalStreams,
   turn,
 } from "./support.js";
-import { encodeStatusFrame } from "./wire-server.js";
 
 /** Replaces performance.now() with a clock the test sets; it is restored after the test. */
 function fakeClock(t) {

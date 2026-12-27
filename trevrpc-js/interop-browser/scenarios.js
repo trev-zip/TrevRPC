@@ -1,8 +1,8 @@
 import { isFieldSet } from "@bufbuild/protobuf";
 
 import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.js";
-// The interop scenarios of interop/README.md, run against a WebTransport Echo server. This module
-// only needs the web platform, so it runs unchanged in a browser bundle and under Node tests.
+// The interop scenarios of interop/README.md. This module only needs the web platform, so it runs
+// unchanged in a browser bundle, in the Node.js client and under Node tests.
 import { CompressedEcho, RefusingEcho } from "../build/interop/gen/compressed_pb.js";
 import {
   CompressedEchoCodecs,
@@ -90,9 +90,12 @@ function incompressible(n) {
 
 /**
  * Scenarios take the Echo client and a context: `unreliable` is the UnreliableEcho client,
- * `droppable` the DroppableEcho client, `compressed` the CompressedEcho client, `validated` the ValidatedEcho client, `editions` the EditionsEcho client, `earlyData` the EarlyDataEcho client, `transport` the transport ("webtransport" or
- * "websocket") the channel connected over, and `open(options)` connects another channel to the
- * same server, which the scenario closes.
+ * `droppable` the DroppableEcho client, `compressed` the CompressedEcho client, `validated` the
+ * ValidatedEcho client, `editions` the EditionsEcho client, `earlyData` the EarlyDataEcho client,
+ * `transport` the transport the channel connected over, `quic` whether that is QUIC, which has
+ * datagrams and message streams, `open(options)` connects another channel to the same server, which
+ * the scenario closes, and `openEarly(options)`, where the client can send 0-RTT early data, one
+ * that resumes the scenarios' session through a relay that holds the handshake back.
  */
 const Scenarios = {
   async unary(echo) {
@@ -241,7 +244,7 @@ const Scenarios = {
     expectMetadata(status.metadata, { "interop-trailer": "h" }, "trailing metadata");
   },
 
-  async unreliable(_echo, { unreliable, transport }) {
+  async unreliable(_echo, { unreliable, quic }) {
     const call = await unreliable.bidi();
     const requests = Array.from({ length: UnreliableShortRequests }, (_, index) => String(index));
     requests.push(incompressible(UnreliableLargeSize));
@@ -289,7 +292,7 @@ const Scenarios = {
       "interop-datagrams-received",
     ]);
     const total = requests.length;
-    if (transport === "webtransport") {
+    if (quic) {
       expect(
         metadata["interop-received"] >= 1 && metadata["interop-received"] <= total,
         `interop-received ${metadata["interop-received"]}, want 1 to ${total}`,
@@ -552,23 +555,40 @@ const Scenarios = {
     });
   },
 
-  // The call goes out on the scenarios' channel, after its handshake: browsers manage their own
-  // TLS state and never send 0-RTT early data (see the TLS Resumption and 0-RTT section of
-  // wiki/Connection-Lifecycle.md), so the server must report that it did not run from it.
-  async "early-data"(_echo, { earlyData }) {
-    let metadata;
-    const response = await earlyData.unary(
-      { message: "late" },
-      {
-        onResponseMetadata: (received) => {
-          metadata = received;
-        },
-      },
-    );
-    expectEcho(response, "late", 0);
-    expectMetadata(metadata, { "interop-early-data": "0" }, "trailing metadata");
+  // The call goes out on the scenarios' channel, after its handshake, so the server must report that
+  // it did not run from early data: browsers manage their own TLS state and never send any (see the
+  // TLS Resumption and 0-RTT section of wiki/Connection-Lifecycle.md). A client that can send it
+  // then makes another on a channel that resumes the session of this one.
+  async "early-data"(_echo, { earlyData, openEarly }) {
+    if (openEarly === undefined) {
+      await earlyDataCall(earlyData, "late", "0");
+      return;
+    }
+    await earlyDataCall(earlyData, "prime", "0");
+    const channel = await openEarly({ earlyData: true });
+    try {
+      const options = { timeoutMs: DeadlineMs, codecs: EarlyDataEchoCodecs };
+      await earlyDataCall(createClient(EarlyDataEcho, channel, options), "early", "1");
+    } finally {
+      channel.close();
+    }
   },
 };
+
+/** One EarlyDataEcho call, whose trailing metadata must say `early`: "1" for early data. */
+async function earlyDataCall(client, message, early) {
+  let metadata;
+  const response = await client.unary(
+    { message },
+    {
+      onResponseMetadata: (received) => {
+        metadata = received;
+      },
+    },
+  );
+  expectEcho(response, message, 0);
+  expectMetadata(metadata, { "interop-early-data": early }, "trailing metadata");
+}
 
 /**
  * Checks every field of an EditionsEcho response, and whether the ones with explicit presence are
@@ -704,7 +724,8 @@ async function compressedUpload(compressed) {
  * or "auto" (WebTransport with the WebSocket fallback). expectTransport fails every scenario
  * unless the channel connected over that transport. The channel always has compression settings,
  * so it stream-compresses where methods allow it; dictionary, the interop dictionary in base64,
- * adds that dictionary for Echo messages.
+ * adds that dictionary for Echo messages. `connect` opens the channels, with these options, over
+ * the browser's lanes unless it is given, and `openEarly` is passed on to the scenarios.
  */
 export async function runScenarios({
   url,
@@ -715,6 +736,8 @@ export async function runScenarios({
   dictionary,
   scenarios = ScenarioNames,
   onResult = () => {},
+  connect = connectLane,
+  openEarly,
 }) {
   const names = ScenarioNames.filter((name) => scenarios.includes(name));
   const results = [];
@@ -730,7 +753,7 @@ export async function runScenarios({
   try {
     const compression = await interopCompression(dictionary);
     open = (options) =>
-      connectLane({
+      connect({
         url,
         certHash,
         transport,
@@ -766,8 +789,12 @@ export async function runScenarios({
       editions: client(EditionsEcho, EditionsEchoCodecs),
       earlyData: client(EarlyDataEcho, EarlyDataEchoCodecs),
       open,
+      openEarly,
       get transport() {
         return channel.transport;
+      },
+      get quic() {
+        return channel.transport === "webtransport" || channel.transport === "quic";
       },
     };
     for (const name of names) {
@@ -797,7 +824,7 @@ for (const name of ScenarioNames) {
  * group 1, sent after the client's supersede, is dropped by it where it would go on a message
  * stream, and arrives where everything stays on the call's stream.
  */
-async function droppableScenario({ droppable, transport }, tagged) {
+async function droppableScenario({ droppable, quic }, tagged) {
   const call = await droppable.bidi();
 
   // Twenty distinct messages that zstd cannot shrink: the index as two decimal digits, then the
@@ -913,7 +940,7 @@ async function droppableScenario({ droppable, transport }, tagged) {
   // and last. The ones it must receive are the first, the key and the last.
   const requests = large.length + 2 + (tagged ? 2 : 0);
   const least = 2 + (tagged ? 1 : 0);
-  if (transport === "webtransport") {
+  if (quic) {
     expect(streams >= 1, `interop-message-streams-received ${streams}, want at least 1`);
     // The late request never leaves the client.
     const most = requests - (tagged ? 1 : 0);

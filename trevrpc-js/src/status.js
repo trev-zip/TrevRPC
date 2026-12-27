@@ -156,8 +156,8 @@ export function invalidArgument(message, cause) {
 }
 
 /** Creates a failed-precondition status. */
-export function failedPrecondition(message) {
-  return statusError(Code.FailedPrecondition, message);
+export function failedPrecondition(message, cause) {
+  return statusError(Code.FailedPrecondition, message, {}, cause);
 }
 
 /**

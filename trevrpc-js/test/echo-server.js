@@ -27,10 +27,10 @@ import {
 } from "../src/framing.js";
 import { validateMetadata } from "../src/metadata.js";
 import { Code, TrevRpcError, invalidArgument } from "../src/status.js";
+import { RpcPriority, encodeStatusFrame } from "../src/wire-server.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
 import { ServerStreams, parseMethodPath, readMessageStream, readerOf } from "./support.js";
-import { RpcPriority, encodeStatusFrame } from "./wire-server.js";
 
 const EchoService = Echo.typeName;
 const UnreliableEchoService = UnreliableEcho.typeName;

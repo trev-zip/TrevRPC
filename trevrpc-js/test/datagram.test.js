@@ -17,6 +17,7 @@ import {
   unmarshalMessage,
 } from "../src/framing.js";
 import { Code } from "../src/status.js";
+import { encodeAnswerFrame, encodeHeadersFrame, encodeStatusFrame } from "../src/wire-server.js";
 import { RpcKind } from "../src/wire.js";
 import {
   concatBytes,
@@ -28,7 +29,6 @@ import {
   serving,
   turn,
 } from "./support.js";
-import { encodeAnswerFrame, encodeHeadersFrame, encodeStatusFrame } from "./wire-server.js";
 
 const ownFlow = (request) => Number(request.datagramFlow);
 

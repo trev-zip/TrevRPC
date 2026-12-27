@@ -12,7 +12,6 @@
 )]
 
 mod client;
-mod codec;
 mod convert;
 mod reactor;
 mod runtime;

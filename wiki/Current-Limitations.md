@@ -4,10 +4,10 @@ TrevRPC is early-stage and has no external users yet. This page lists the curren
 
 ## Scope
 
-- **Servers:** Go, Rust, and Erlang, with Gleam and Elixir on top of Erlang.
-- **Clients:** Go, Rust, Erlang, Python, and [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) for iOS (native QUIC, with QMux over TLS as the TCP fallback), browser JavaScript (WebTransport, with QMux over WebSocket as the fallback), and Android Kotlin (HTTP/3 through Cronet, with Cronet's HTTP/2 fallback). Each client speaks one primary transport and its own fallback; none speaks all of them.
+- **Servers:** Go, Rust, Erlang, with Gleam and Elixir on top of it, and JavaScript in [Node.js](JavaScript-Guide.md#server), on top of Rust. The Node.js server has no authorizer, metrics, rate limiting or ACME yet.
+- **Clients:** Go, Rust, Erlang, Python, and [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) for iOS (native QUIC, with QMux over TLS as the TCP fallback), JavaScript in browsers (WebTransport, with QMux over WebSocket as the fallback) and in Node.js (native QUIC, with QMux over TLS), and Android Kotlin (HTTP/3 through Cronet, with Cronet's HTTP/2 fallback). Each client speaks one primary transport and its own fallback; none speaks all of them.
 - **Not provided:** servers in other languages, and client transports beyond those listed (for example, the native QUIC clients have no HTTP/3, HTTP/2, or WebTransport transport).
-- **Generators:** Go, Rust, Erlang, Gleam, and Elixir have plugins that generate both servers and clients (the Erlang, Gleam, and Elixir ones generate messages through gpb as well); the Kotlin, Python, and Swift plugins generate clients only, Python's for the messages protobuf-py generates and Swift's for swift-protobuf's. JavaScript's client takes the service descriptors protobuf-es generates; its TrevRPC plugin generates only message codecs, which make messages encode and decode faster. Its generated code covers proto3, proto2 and editions messages; messages with wrapper or `Struct` fields are left to protobuf-es.
+- **Generators:** Go, Rust, Erlang, Gleam, and Elixir have plugins that generate both servers and clients (the Erlang, Gleam, and Elixir ones generate messages through gpb as well); the Kotlin, Python, and Swift plugins generate clients only, Python's for the messages protobuf-py generates and Swift's for swift-protobuf's. JavaScript's client and server take the service descriptors protobuf-es generates; its TrevRPC plugin generates only message codecs, which make messages encode and decode faster. Its generated code covers proto3, proto2 and editions messages; messages with wrapper or `Struct` fields are left to protobuf-es.
 
 ## Protocol Compatibility
 
@@ -18,7 +18,7 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 ## Channels and Retries
 
 - Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)) or rejected the 0-RTT early data that carried it. See [Connection Lifecycle](Connection-Lifecycle.md).
-- 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust and Erlang servers and the Go, Rust, Erlang and Python clients. The Swift, JavaScript and Kotlin clients never send it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
+- 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust, Erlang and Node.js servers and the Go, Rust, Erlang, Python and Node.js clients. The Swift, browser and Kotlin clients never send it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
 - Kotlin relies on Cronet for connection reuse and recovery, and Cronet decides when to use QUIC or fall back to HTTP/2.
 - The Swift channel opens a new connection when a call needs one, not in the background, and the Python and Swift channels have no readiness events.
 

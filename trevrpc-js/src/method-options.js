@@ -60,6 +60,11 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
   return Object.freeze({ name, rpcKind, streamsRequest, streamsResponse });
 }
 
+/** The path of a method on the wire, `/<service>/<method>`. */
+export function methodPath(service, method) {
+  return `/${service.typeName}/${method.name}`;
+}
+
 /**
  * The call settings of `method`, a protobuf-es DescMethod, as calls read them:
  *
@@ -81,6 +86,8 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
  * - `compress`, `{ requests, responses }`, the directions whose messages it may compress without a
  *   dictionary, else undefined.
  * - `priority`, `{ urgency, incremental }`, the default priority of its calls, else undefined.
+ * - `earlyData`, whether its calls may go as 0-RTT early data, which only native QUIC sends:
+ *   browsers send none for WebTransport.
  *
  * An option the method's kind cannot use throws InvalidArgument, as do an urgency above 7 and
  * `early_data` on a method whose requests stream.
@@ -103,7 +110,6 @@ export function methodSettings(method) {
       `${name}: priority urgency ${options.priority.urgency} is above ${MaxUrgency}`,
     );
   }
-  // Browsers send no 0-RTT early data for WebTransport, so the option is only checked.
   if (options.earlyData !== 0 && shape.streamsRequest) {
     throw invalidArgument(`${name}: early_data requires a unary or server-streaming method`);
   }
@@ -129,6 +135,7 @@ export function methodSettings(method) {
     ),
     compress: directions(compression.requests, compression.responses),
     priority: options.priority,
+    earlyData: options.earlyData !== 0,
   };
 }
 

@@ -4,11 +4,11 @@ QUIC runs over UDP. Some networks block or throttle UDP, and some browsers have 
 
 ## The Three Fallbacks
 
-| Client                          | Primary                   | Fallback                                    | Server side                                                    |
-| ------------------------------- | ------------------------- | ------------------------------------------- | -------------------------------------------------------------- |
-| Go, Rust, Erlang, Python, Swift | Native QUIC (`trevrpc/1`) | QMux over TLS (ALPN `qmux-02.trevrpc-1`)    | TLS on the TCP listener, always served                         |
-| Browser (JS)                    | WebTransport (`h3`)       | QMux over WebSocket (`qmux-02.trevrpc-1`)   | WebSocket upgrade on the HTTP path, needs WebTransport enabled |
-| Android (Kotlin)                | HTTP/3 through Cronet     | HTTP/2 through Cronet (Cronet's own choice) | HTTP/2 on the TCP listener, needs HTTP enabled                 |
+| Client                                   | Primary                   | Fallback                                    | Server side                                                    |
+| ---------------------------------------- | ------------------------- | ------------------------------------------- | -------------------------------------------------------------- |
+| Go, Rust, Erlang, Python, Swift, Node.js | Native QUIC (`trevrpc/1`) | QMux over TLS (ALPN `qmux-02.trevrpc-1`)    | TLS on the TCP listener, always served                         |
+| Browser (JS)                             | WebTransport (`h3`)       | QMux over WebSocket (`qmux-02.trevrpc-1`)   | WebSocket upgrade on the HTTP path, needs WebTransport enabled |
+| Android (Kotlin)                         | HTTP/3 through Cronet     | HTTP/2 through Cronet (Cronet's own choice) | HTTP/2 on the TCP listener, needs HTTP enabled                 |
 
 The TrevRPC wire format is identical on every transport: the same frames, one RPC per bidirectional stream, the same FIN and reset semantics, and cancel code `1`. See [Protocol and Wire Format](Protocol-and-Wire-Format.md). Only the transport underneath changes, so services, call options, statuses, and limits behave the same.
 

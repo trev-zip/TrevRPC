@@ -22,6 +22,7 @@ use crate::proxy_protocol::{self, Rewound};
 use crate::qmux_conn::{QmuxConnection, server_config};
 use crate::serve::{ConnectionLog, unless_shutting_down};
 use crate::server::{Server, canonical_addr};
+use crate::udp::dual_stack;
 use crate::{TransportKind, http1, http2, native};
 
 /// Bounds the PROXY header and TLS handshake of a TCP connection, and the `QMux` handshake or
@@ -41,6 +42,36 @@ pub(crate) const NOT_SENT_LOWAT: u32 = 16 * 1024;
 /// server's default connection idle timeout, so that a server that vanishes is noticed as soon as
 /// one that stopped answering QUIC would be.
 pub(crate) const DEFAULT_CLIENT_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The connections that wait to be accepted, as many as [`TcpListener::bind`] asks for.
+const BACKLOG: i32 = 1024;
+
+/// Binds the listener of a server's [`TcpFallback`] on `addr`, as [`TcpListener::bind`] does, except
+/// that an IPv6 address such as `[::]` also takes IPv4 where the system allows it, on Windows too, as
+/// [`QuicEndpoint::server`](crate::udp::QuicEndpoint::server) does.
+///
+/// # Errors
+///
+/// When the socket cannot be bound.
+///
+/// # Panics
+///
+/// Outside of a tokio runtime with I/O enabled.
+pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    dual_stack(&socket, addr);
+    // On Windows this would let another process take the port.
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(BACKLOG)?;
+    TcpListener::from_std(socket.into())
+}
 
 /// Accepts the next connection of a server's TCP listener, with [`configure_stream`]'s options.
 pub(crate) async fn accept(
@@ -468,6 +499,22 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// A listener on every IPv6 address accepts IPv4 clients too.
+    #[tokio::test]
+    async fn listeners_on_ipv6_take_ipv4_too() {
+        let Ok(listener) = super::bind("[::]:0".parse().unwrap()) else {
+            return; // No IPv6 here.
+        };
+        assert!(!socket2::SockRef::from(&listener).only_v6().unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let (client, accepted) = tokio::join!(
+            super::connect(([127, 0, 0, 1], port).into(), None),
+            super::accept(&listener, None)
+        );
+        client.unwrap();
+        accepted.unwrap();
     }
 
     #[test]

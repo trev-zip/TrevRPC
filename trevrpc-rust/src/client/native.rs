@@ -20,7 +20,7 @@ use crate::message_flow::Accepted;
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::priority::{PriorityOrder, RequestPriority, StreamPriority};
 use crate::response_state::UnaryResponse;
-use crate::{BoxStream, Error, ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest};
+use crate::{BoxStream, Code, Error, ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest};
 
 use super::replay::{Optimism, Replay};
 use super::upload::{Finish, UploadWriter};
@@ -366,15 +366,22 @@ impl<C: MuxConnection> RpcTransport for NativeTransport<C> {
             complete: false,
         };
 
-        framed::write_unary_request(
+        let mut written = framed::write_unary_request(
             &mut call.send,
             &request,
             Bytes::from(body),
             self.max_frame_size,
             negotiated.requests.get().as_ref(),
         )
-        .await?;
-        call.send.finish_stream()?;
+        .await;
+        if written.is_ok() {
+            written = call.send.finish_stream();
+        }
+        // A server that answers before it read the whole request stops it, and its STATUS says why.
+        let mut stopped = match written {
+            Err(error) if error.transport_code().is_none() => return Err(error),
+            written => written.err(),
+        };
 
         let mut reading = ResponseReading {
             accept: negotiated.accept,
@@ -383,9 +390,18 @@ impl<C: MuxConnection> RpcTransport for NativeTransport<C> {
             ..ResponseReading::default()
         };
         let mut response = UnaryResponse::default();
-        while let Some(frame) =
-            framed::read_response_frame(&mut call.recv, self.max_frame_size, &mut reading).await?
-        {
+        loop {
+            let frame =
+                framed::read_response_frame(&mut call.recv, self.max_frame_size, &mut reading)
+                    .await;
+            let frame = match (frame, stopped) {
+                (Err(_) | Ok(None), Some(error)) => return Err(error),
+                (frame, none) => {
+                    stopped = none;
+                    frame?
+                }
+            };
+            let Some(frame) = frame else { break };
             if response.accept(frame).map_err(Error::from)? {
                 framed::drain_fin_after_terminal_status(&mut call.recv, self.max_frame_size)
                     .await?;
@@ -690,7 +706,12 @@ async fn next_response<R: MuxRecvStream>(
             if let Err(error) = drain_result {
                 Err(error)
             } else if status.is_ok() {
-                upload_result.map(|()| ResponseFrame::Status(status))
+                match upload_result {
+                    // A server that completes the call before it read every request stops the
+                    // request side, which is no failure of the call.
+                    Err(error) if error.transport_code() != Some(Code::Cancelled) => Err(error),
+                    _ => Ok(ResponseFrame::Status(status)),
+                }
             } else {
                 Ok(ResponseFrame::Status(status))
             }
@@ -717,7 +738,9 @@ mod tests {
     use futures_util::StreamExt as _;
 
     use super::NativeTransport;
-    use crate::client::{CallInfo, CallOptions, StreamingRpcTransport as _, server_streaming};
+    use crate::client::{
+        CallInfo, CallOptions, RpcTransport as _, StreamingRpcTransport as _, server_streaming,
+    };
     use crate::codec::Prost;
     use crate::compression::Accept;
     use crate::framed::{self, Chunked, RequestFrame};
@@ -858,6 +881,81 @@ mod tests {
             .expect("the request side ends in time")
             .expect("the reading task");
         assert!(end.is_err(), "the request side is reset, not finished");
+    }
+
+    /// A server that refuses a unary call before it read the whole request stops the request side,
+    /// and the call fails with the server's STATUS, not with the stopped write.
+    #[tokio::test]
+    async fn a_unary_call_whose_request_is_stopped_returns_the_status() {
+        let (_client, _server, connection, server_connection) = crate::test_io::quic_pair().await;
+        let refuse = async {
+            let (mut send, mut recv) = server_connection
+                .accept_bi()
+                .await
+                .expect("the call's stream");
+            recv.stop(1_u32.into()).expect("the request side stops");
+            let status = framing::encode_protobuf_frame(
+                frame_type::STATUS,
+                &RpcStatus::from(Status::resource_exhausted("too large")),
+                DEFAULT_MAX_FRAME_SIZE,
+            )
+            .expect("a STATUS");
+            send.write_all(&status).await.expect("the STATUS is sent");
+            send.finish().expect("the response finishes");
+        };
+        let transport = NativeTransport::new(connection, DEFAULT_MAX_FRAME_SIZE);
+        // More than the stream's window, so that the write waits for the server.
+        let request = vec![0; DEFAULT_MAX_FRAME_SIZE];
+        let call = transport.call(RpcRequest::new("/svc/m"), request);
+        let (error, ()) = tokio::time::timeout(WAIT, async { tokio::join!(call, refuse) })
+            .await
+            .expect("the call ends in time");
+        let status = error.expect_err("the call is refused").into_status();
+        assert_eq!(status.code(), crate::Code::ResourceExhausted);
+        assert_eq!(status.message(), "too large");
+    }
+
+    /// A server that completes a call with OK before it read every request stops the request side,
+    /// and the call ends with that OK, even if the upload finds the stream stopped first.
+    #[tokio::test]
+    async fn a_call_whose_requests_are_stopped_ends_with_the_ok_status() {
+        let (_client, _server, connection, server_connection) = crate::test_io::quic_pair().await;
+        // Dropped with the requests, once the upload failed.
+        let (uploading, upload_failed) = tokio::sync::oneshot::channel::<()>();
+        let complete = async {
+            let (mut send, mut recv) = server_connection
+                .accept_bi()
+                .await
+                .expect("the call's stream");
+            recv.stop(1_u32.into()).expect("the request side stops");
+            upload_failed.await.expect_err("the upload fails");
+            let status = framing::encode_protobuf_frame(
+                frame_type::STATUS,
+                &RpcStatus::from(Status::ok()),
+                DEFAULT_MAX_FRAME_SIZE,
+            )
+            .expect("a STATUS");
+            send.write_all(&status).await.expect("the STATUS is sent");
+            send.finish().expect("the response finishes");
+        };
+        let transport = NativeTransport::new(connection, DEFAULT_MAX_FRAME_SIZE);
+        let request = RpcRequest::new("/svc/m").with_kind(RpcKind::BidirectionalStreaming);
+        let requests: BoxStream<Vec<u8>> = Box::pin(futures_util::stream::repeat_with(move || {
+            let _ = &uploading;
+            Ok(vec![0; 1024])
+        }));
+        let call = async {
+            let frames = transport.streaming_call(request, requests).await?;
+            frames.collect::<Vec<_>>().await.into_iter().collect()
+        };
+        let (frames, ()): (Result<Vec<_>>, ()) =
+            tokio::time::timeout(WAIT, async { tokio::join!(call, complete) })
+                .await
+                .expect("the call ends in time");
+        assert!(matches!(
+            frames.expect("the call succeeds").as_slice(),
+            [ResponseFrame::Status(status)] if status.is_ok()
+        ));
     }
 
     /// A server-streaming call that cannot change its priority sends its FIN with its message.

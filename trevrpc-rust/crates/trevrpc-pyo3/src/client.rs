@@ -15,12 +15,12 @@ use trevrpc::client::{
     Call, CallOptions, Channel, ChannelConfig, TransportPolicy, server_streaming, unary,
 };
 use trevrpc::client::{bidirectional_streaming, client_streaming};
+use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{
     Code, CompressMessages, CompressStream, Compression, Delivery, Detail, Dictionary, Error,
     Metadata, MethodDelivery, Priority, Status,
 };
 
-use crate::codec::{Outgoing, Raw};
 use crate::reactor::{Queue, Reactor, Ready};
 use crate::runtime::{lock, runtime};
 use crate::stream::{Kind, Stream, epoch};
@@ -497,7 +497,7 @@ impl Client {
     ) -> PyResult<Cancel> {
         let channel = self.channel()?;
         let options = call_options(timeout, metadata, priority, max_frame_size)?;
-        let request = Outgoing::new(body);
+        let request = RawMessage::new(body.to_vec());
         let method = Arc::clone(&method.0);
         let queue = Arc::clone(&self.queue);
         let closed = self.closed.clone();
@@ -537,7 +537,7 @@ impl Client {
         if priority_updates {
             options = options.with_priority_updates();
         }
-        let request = Outgoing::new(body.unwrap_or_default());
+        let request = RawMessage::new(body.unwrap_or_default().to_vec());
         let method = Arc::clone(&method.0);
         let kind = method.kind;
         let queue = Arc::clone(&self.queue);
@@ -563,7 +563,7 @@ impl Client {
                         call.read(response).await
                     }
                     Kind::ClientStreaming => {
-                        let opening = client_streaming::<_, Outgoing, Bytes, _>(
+                        let opening = client_streaming::<_, RawMessage, Bytes, _>(
                             &channel,
                             &method.path,
                             options,
@@ -574,7 +574,7 @@ impl Client {
                         call.read(response).await
                     }
                     Kind::Bidirectional => {
-                        let opening = bidirectional_streaming::<_, Outgoing, Bytes, _>(
+                        let opening = bidirectional_streaming::<_, RawMessage, Bytes, _>(
                             &channel,
                             &method.path,
                             options,

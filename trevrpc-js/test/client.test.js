@@ -13,10 +13,10 @@ import {
   marshalMessage,
 } from "../src/framing.js";
 import { CancelledStreamErrorCode, Code, TrevRpcError } from "../src/status.js";
+import { encodeAnswerFrame, encodeHeadersFrame, encodeStatusFrame } from "../src/wire-server.js";
 import { RpcKind } from "../src/wire.js";
 import { echoHandler } from "./echo-server.js";
 import { concatBytes, deferred, fakeTransport, isStatus, turn } from "./support.js";
-import { encodeAnswerFrame, encodeHeadersFrame, encodeStatusFrame } from "./wire-server.js";
 
 const text = new TextDecoder();
 

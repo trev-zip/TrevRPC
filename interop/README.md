@@ -4,18 +4,24 @@ Cross-runtime interoperability tests. Every server is exercised by every client
 over every transport that client speaks. QUIC is the primary transport; each
 client also has a TCP fallback for networks that block UDP.
 
-| Client                   | Primary transport | TCP fallback        | Servers          |
-| ------------------------ | ----------------- | ------------------- | ---------------- |
-| Go                       | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
-| Rust                     | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
-| Erlang                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
-| JavaScript (Chromium)    | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
-| JavaScript (Firefox)     | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
-| Python                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
-| Swift                    | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
-| Swift (iOS Simulator)    | native QUIC       | QMux over TLS       | Go, Rust, Erlang |
-| Kotlin (Cronet, Android) | HTTP/3            | HTTP/2              | Go, Rust, Erlang |
-| JavaScript (Safari)      | WebTransport      | QMux over WebSocket | Go, Rust, Erlang |
+| Client                   | Primary transport | TCP fallback        | Servers                   |
+| ------------------------ | ----------------- | ------------------- | ------------------------- |
+| Go                       | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
+| Rust                     | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
+| Erlang                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
+| JavaScript (Chromium)    | WebTransport      | QMux over WebSocket | Go, Rust, Erlang, Node.js |
+| JavaScript (Firefox)     | WebTransport      | QMux over WebSocket | Go, Rust, Erlang, Node.js |
+| JavaScript (Node.js)     | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
+| Python                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
+| Swift                    | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
+| Swift (iOS Simulator)    | native QUIC       | QMux over TLS       | Go, Rust, Erlang          |
+| Kotlin (Cronet, Android) | HTTP/3            | HTTP/2              | Go, Rust, Erlang          |
+| JavaScript (Safari)      | WebTransport      | QMux over WebSocket | Go, Rust, Erlang          |
+
+The Node.js server and client, `trevrpc-js` on `trevrpc-rust`, run every scenario over every lane that
+the Rust ones do. Its client runs the scenarios that the browsers do
+(`trevrpc-js/interop-browser/scenarios.js`). The `safari`, `ios` and `android` workflows leave its
+server out.
 
 The Erlang runtime serves native QUIC, QMux over TLS, WebTransport, QMux over WebSocket and the
 HTTP mapping over HTTP/3 and HTTP/2, and calls native QUIC and QMux over TLS, as the Go and Rust
@@ -371,7 +377,7 @@ datagrams to each new connection until the client has sent its first 0-RTT packe
 client cannot complete the handshake before its call goes out, however long a busy machine stalls
 it, and then for another 500 ms, so that the server gets to the call before the handshake
 completes. It gives up on a client that sends no 0-RTT packet within 3 s, whose call then reports
-`0`. The Go, Rust, Erlang and Python clients get a session ticket from a first connection to
+`0`. The Go, Rust, Erlang, Python and Node.js clients get a session ticket from a first connection to
 `--addr`, whose call reports `0`, and resume its session through the relay; the QMux and fallback lanes, which get no `--early-addr`, and the Swift,
 browser and Android clients, which never send 0-RTT (see
 [TLS Resumption and 0-RTT](../wiki/Connection-Lifecycle.md#tls-resumption-and-0-rtt)), make the

@@ -44,14 +44,14 @@ import {
 import { openWhenAvailable } from "./stream-open.js";
 
 /** Longest delay setTimeout can represent; it fires immediately beyond this. */
-const MaxTimerDelayMs = 2_147_483_647;
+export const MaxTimerDelayMs = 2_147_483_647;
 const MaxUint64 = 0xffffffffffffffffn;
 
-/** Returns the default call options. */
-export function defaultCallOptions() {
+/** Returns the default call options, with the largest frame of a transport that has one. */
+export function defaultCallOptions(maxFrameSize = DefaultMaxFrameSize) {
   return {
     timeoutMs: undefined,
-    maxFrameSize: DefaultMaxFrameSize,
+    maxFrameSize,
     metadata: {},
     signal: undefined,
   };
@@ -1286,12 +1286,17 @@ function timeoutField({ timeoutMs }) {
   if (timeoutMs == null) {
     return {};
   }
-  if (!(timeoutMs >= 0 && Number.isFinite(timeoutMs))) {
-    throw invalidArgument("RPC timeout must be a non-negative finite number of milliseconds");
-  }
+  checkTimeout(timeoutMs);
   const nanos = BigInt(Math.ceil(timeoutMs)) * 1_000_000n;
   if (nanos > MaxUint64) {
     throw invalidArgument("RPC timeout does not fit in 64-bit nanoseconds");
   }
   return { timeoutNanos: nanos === 0n ? 1n : nanos };
+}
+
+/** Throws InvalidArgument unless `timeoutMs` is a timeout. */
+export function checkTimeout(timeoutMs) {
+  if (!(timeoutMs >= 0 && Number.isFinite(timeoutMs))) {
+    throw invalidArgument("RPC timeout must be a non-negative finite number of milliseconds");
+  }
 }

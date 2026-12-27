@@ -12,9 +12,9 @@ import {
   encodeRequestFrame,
 } from "../src/framing.js";
 import { Code } from "../src/status.js";
+import { RpcStatus, encodeAnswerFrame } from "../src/wire-server.js";
 import { echoHandler } from "./echo-server.js";
 import { fakeTransport } from "./support.js";
-import { RpcStatus, encodeAnswerFrame } from "./wire-server.js";
 
 const url = "https://example.test/trevrpc";
 const decoder = new TextDecoder();

@@ -32,8 +32,8 @@ const MaxGroupDepth = 64;
 const SharedWriterMax = 64 * 1024;
 
 // Each payload has the codec of the direction the client needs: it encodes REQUEST and
-// PRIORITY_UPDATE and decodes HEADERS, ANSWER and STATUS. The server direction lives with the tests (test/wire-server.js), which
-// play the server, so that pages do not ship it.
+// PRIORITY_UPDATE and decodes HEADERS, ANSWER and STATUS. The server direction is in wire-server.js,
+// which only Node.js and the tests load, so that pages do not ship it.
 
 /**
  * Encodes the REQUEST payload: `{ method, metadata, kind, timeoutNanos, datagramFlow,
@@ -207,7 +207,7 @@ let sharedWriterBusy = false;
 
 /**
  * Encodes `value` with `write(writer, value)` on the shared writer, and returns a copy. Exported,
- * like the field writers and WireReader, for the server direction in test/wire-server.js.
+ * like the field writers and WireReader, for the server direction in wire-server.js.
  */
 export function encodeWith(write, value) {
   if (sharedWriterBusy) {

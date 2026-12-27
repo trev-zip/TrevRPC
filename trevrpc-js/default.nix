@@ -24,21 +24,27 @@ let
     "@trevrpc/qmux" = "${trevrpc-js-qmux}/lib/node_modules/@trevrpc/qmux";
     "@trevrpc/zstd" = "${trevrpc-js-zstd}/lib/node_modules/@trevrpc/zstd";
   };
-  withoutWorkspaces = attrs: removeAttrs attrs (builtins.attrNames workspaceModules);
-  installedPackage = removeAttrs jsPackage [ "workspaces" ] // {
-    dependencies = withoutWorkspaces jsPackage.dependencies;
-  };
+  # @trevrpc/native in native/, on which it runs in Node.js, is a workspace too. It is optional, and
+  # this package goes without it, so that a web app's build does not wait for its Rust: a program
+  # for Node.js adds trevrpc-js-native next to this one.
+  workspaceNames = [ "@trevrpc/native" ] ++ builtins.attrNames workspaceModules;
+  withoutWorkspaces =
+    package:
+    removeAttrs package [
+      "optionalDependencies"
+      "workspaces"
+    ]
+    // {
+      dependencies = removeAttrs package.dependencies (builtins.attrNames workspaceModules);
+    };
+  installedPackage = withoutWorkspaces jsPackage;
   installedLock = packageLock // {
     packages =
       removeAttrs packageLock.packages (
-        [ "" ]
-        ++ jsPackage.workspaces
-        ++ map (name: "node_modules/${name}") (builtins.attrNames workspaceModules)
+        [ "" ] ++ jsPackage.workspaces ++ map (name: "node_modules/${name}") workspaceNames
       )
       // {
-        "" = removeAttrs packageLock.packages."" [ "workspaces" ] // {
-          dependencies = withoutWorkspaces packageLock.packages."".dependencies;
-        };
+        "" = withoutWorkspaces packageLock.packages."";
       };
   };
   # Shell commands that link the workspace packages into a node_modules directory.
@@ -59,7 +65,8 @@ let
   # schema options, and the wire and compression tests read the shared golden vectors; all of them
   # live outside this directory, as does the root oxlint config that ours extends. The Effect adapter
   # in effect/, the protovalidate adapter in protovalidate/ and @trevrpc/proto-import in
-  # proto-import/ are packages of their own, which adapter.nix builds, and so are @trevrpc/qmux in qmux/ and @trevrpc/zstd in zstd/; of the
+  # proto-import/ are packages of their own, which adapter.nix builds, and so are @trevrpc/native in
+  # native/, @trevrpc/qmux in qmux/ and @trevrpc/zstd in zstd/; of the
   # protovalidate adapter only src/ is kept, which the bench page bundles. The source of
   # protoc-gen-trevrpc-js/ is kept: the build runs it to generate the codecs it tests.
   sourceTree = lib.fileset.toSource {
@@ -74,6 +81,8 @@ let
       (lib.fileset.difference ./. (
         lib.fileset.unions [
           ./effect
+          ./interop-node/default.nix
+          ./native
           ./proto-import
           ./protovalidate
           ./qmux
@@ -167,6 +176,7 @@ buildNpmPackage (final: {
     mkdir -p "$interopRoot/interop-browser" "$interopRoot/build/interop"
     cp interop-browser/cli.js interop-browser/arguments.js interop-browser/interop-cli.js \
       interop-browser/driver.js interop-browser/names.js interop-browser/safari.js \
+      interop-browser/scenario-list.js \
       interop-browser/bench-cli.js interop-browser/bench-lanes.js \
       "$interopRoot/interop-browser/"
     cp build/interop/page.js build/interop/bench.js "$interopRoot/build/interop/"
@@ -199,6 +209,7 @@ buildNpmPackage (final: {
           "Channel", "Code", "TrevRpcError", "bearerMetadata", "codeName", "connect", "createChannel",
           "createClient", "fetchServerCertificateHashes",
         ]);
+        await import("@trevrpc/trevrpc-js/server");
         const codec = await import("@trevrpc/trevrpc-js/codec");
         assert.deepEqual(Object.keys(codec).sort(), [
           "EmptyBytes", "Int64Zero", "Reader", "RecursionLimit", "Writer", "boolKey", "defineCodec",
@@ -216,11 +227,11 @@ buildNpmPackage (final: {
     runHook postInstallCheck
   '';
 
-  passthru = { inherit protocGen; };
+  passthru = { inherit protocGen linkWorkspaces; };
 
   meta = {
     mainProgram = "protoc-gen-trevrpc-js";
-    description = "Browser WebTransport client and code generator for TrevRPC, on protobuf-es";
+    description = "Client, Node.js server and code generator for TrevRPC, on protobuf-es";
     license = lib.licenses.mit;
     platforms = [
       "x86_64-linux"

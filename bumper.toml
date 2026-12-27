@@ -49,6 +49,7 @@ packages = [
   "trevrpc-go",
   "trevrpc-go/cmd/trevrpc-interop",
   "trevrpc-js",
+  "trevrpc-js/native",
   "trevrpc-js/protoc-gen-trevrpc-js",
   "trevrpc-kotlin",
   "trevrpc-py",
@@ -57,6 +58,7 @@ packages = [
   "trevrpc-rust/crates/protoc-gen-trevrpc-rust",
   "trevrpc-rust/crates/trevrpc-build",
   "trevrpc-rust/crates/trevrpc-interop",
+  "trevrpc-rust/crates/trevrpc-napi",
   "trevrpc-rust/crates/trevrpc-pyo3",
   "trevrpc-swift",
 ]

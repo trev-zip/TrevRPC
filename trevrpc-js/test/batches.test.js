@@ -17,6 +17,7 @@ import {
   marshalMessage,
 } from "../src/framing.js";
 import { Code } from "../src/status.js";
+import { encodeStatusFrame } from "../src/wire-server.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
 import {
@@ -28,7 +29,6 @@ import {
   isStatus,
   turn,
 } from "./support.js";
-import { encodeStatusFrame } from "./wire-server.js";
 
 /** The MESSAGE frame of a response whose message is `message`. */
 const messageFrame = (message, index = 0) =>

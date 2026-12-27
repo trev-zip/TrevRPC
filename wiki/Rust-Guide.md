@@ -243,7 +243,7 @@ TCP is opt-in. Bind a `tokio::net::TcpListener` (its port may differ from the UD
 
 ```rust
 let tcp = trevrpc::tcp::TcpFallback::new(
-    tokio::net::TcpListener::bind("[::]:50051").await?,
+    trevrpc::tcp::bind("[::]:50051".parse()?)?, // IPv4 too, on Windows as well
     server.tcp_tls_config(tls), // the same rustls config (clone it for `quic_config`)
 );
 server.serve_with_tcp(endpoint, tcp, shutdown_signal()).await?;
@@ -284,7 +284,7 @@ tokio::spawn(async move {
 let endpoint = trevrpc::udp::QuicEndpoint::server(server.quic_config(tls.clone())?, "[::]:443".parse()?, [])?;
 // The certificate authority validates over TCP on port 443.
 let tcp = trevrpc::tcp::TcpFallback::new(
-    tokio::net::TcpListener::bind("[::]:443").await?,
+    trevrpc::tcp::bind("[::]:443".parse()?)?,
     server.tcp_tls_config(tls),
 );
 server.serve_with_tcp(endpoint, tcp, shutdown_signal()).await?;

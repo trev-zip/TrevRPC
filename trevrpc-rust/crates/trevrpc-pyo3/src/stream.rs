@@ -16,10 +16,10 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use trevrpc::client::{RequestSender, ResponseStream};
+use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{Error, MessageOptions, MessageTiming, Metadata, Priority, Status, SupersedeFilter};
 
 use crate::client::Closed;
-use crate::codec::{Outgoing, Raw};
 use crate::convert;
 use crate::reactor::{Queue, Ready, forget};
 use crate::runtime::lock;
@@ -77,7 +77,7 @@ impl Responses {
     }
 }
 
-type Sender = RequestSender<Outgoing, Raw>;
+type Sender = RequestSender<RawMessage, Raw>;
 
 enum Phase {
     /// The call has not opened yet.
@@ -556,7 +556,8 @@ impl Stream {
             }
         };
         let runtime = self.runtime;
-        let mut sending: Sending = Box::pin(sender.send_with(Outgoing::new(body), options));
+        let mut sending: Sending =
+            Box::pin(sender.send_with(RawMessage::new(body.to_vec()), options));
         // A send that has to wait may start a timer.
         let tried = {
             let _entered = runtime.enter();

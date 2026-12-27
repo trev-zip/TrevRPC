@@ -34,6 +34,10 @@ const WebTransportOptionKeys = [
 
 const Backoff = Object.freeze({ initialDelayMs: 100, maxDelayMs: 30_000, jitter: 0.2 });
 
+/** What the channels of other platforms override or use; see Channel. */
+export const Transports = Symbol("trevrpc.transports");
+export const WithSession = Symbol("trevrpc.withSession");
+
 const DefaultTransports = Object.freeze(["webtransport", "websocket"]);
 const DefaultFallbackDelayMs = 300;
 const DefaultReprobeIntervalMs = 5 * 60_000;
@@ -78,7 +82,7 @@ export class Channel {
     if (signal?.aborted) {
       throw abortError(signal);
     }
-    const channel = new Channel(url, options, { retry: false });
+    const channel = new this(url, options, { retry: false });
     const abandon = () => channel.close();
     signal?.addEventListener("abort", abandon, { once: true });
     try {
@@ -100,8 +104,6 @@ export class Channel {
    * attempt that fails is retried like a reconnect; otherwise it closes the channel.
    */
   constructor(url, options = {}, { retry = true } = {}) {
-    // Checked before dialing, so an invalid option never leaves a session behind.
-    this.#dial = sessionDialer(url, options);
     this.#interceptors = interceptorList(options.interceptors, "interceptors");
     this.#streamCompressionBudget = new StreamBudget(
       options.streamCompressionMemory,
@@ -109,8 +111,32 @@ export class Channel {
     );
     this.#connectionMetadata = new ConnectionMetadataSource(options.connectionMetadata);
     this.#onStateChange = options.onStateChange;
+    // Checked before dialing, so an invalid option never leaves a session behind.
+    this.#dial = sessionDialer(this[Transports](url, options), options);
     this.#setCompression(options.compression);
     this.#connecting = this.#connect(retry);
+  }
+
+  /**
+   * The transports the channel may use, `candidates` by name, each `{ transport, dial(signal) }`,
+   * and the names of the `preferred` ones, best first, without the `transports` option.
+   */
+  [Transports](url, options) {
+    const webSocketUrl = options.webSocketUrl ?? defaultWebSocketUrl(url);
+    const hashesUrl = certificateHashesUrl(url, options);
+    return {
+      candidates: {
+        webtransport: {
+          transport: "webtransport",
+          dial: (signal) => dialWebTransport(url, hashesUrl, options, signal),
+        },
+        websocket: {
+          transport: "websocket",
+          dial: (signal) => dialWebSocket(webSocketUrl, options, signal),
+        },
+      },
+      preferred: DefaultTransports,
+    };
   }
 
   /**
@@ -183,7 +209,7 @@ export class Channel {
    * `createBidirectionalStream` options, such as `sendOrder`, which QMux over WebSocket takes too.
    */
   createBidirectionalStream(options) {
-    return this.#withSession((session) => session.createBidirectionalStream(options));
+    return this[WithSession]((session) => session.createBidirectionalStream(options));
   }
 
   /**
@@ -194,7 +220,7 @@ export class Channel {
    * meanwhile.
    */
   createBidirectionalStreamWithSession(options) {
-    return this.#withSession((session) =>
+    return this[WithSession]((session) =>
       session.createBidirectionalStream(options).then((stream) => ({ stream, session })),
     );
   }
@@ -204,7 +230,7 @@ export class Channel {
    * attempt, and a failed attempt fails the call with its error; otherwise a channel without a
    * session fails it with Unavailable.
    */
-  #withSession(open) {
+  [WithSession](open) {
     if (this.#state === "ready") {
       return open(this.#session);
     }
@@ -212,7 +238,7 @@ export class Channel {
       // The state has moved on once the attempt settled, so this does not wait again.
       return this.#connecting.then((failure) =>
         failure === undefined || this.#state === "closed"
-          ? this.#withSession(open)
+          ? this[WithSession](open)
           : Promise.reject(failure),
       );
     }
@@ -359,7 +385,8 @@ export class Channel {
     for (let attempt = 1; !signal.aborted; attempt += 1) {
       const delayMs = backoffDelay(attempt);
       this.#transition("reconnecting", { attempt, delayMs, error });
-      await sleep(delayMs, signal);
+      // Nothing waits for a channel that reconnects, but waitUntilReady().
+      await sleep(delayMs, signal, { background: true });
       if (signal.aborted) {
         return;
       }
@@ -410,25 +437,14 @@ export function createChannel(url, options = {}) {
 /**
  * Returns `dial(signal)`, which establishes the next session as `{ session, transport }`.
  *
- * WebTransport is preferred. QMux over WebSocket starts in parallel once WebTransport fails or has
- * not connected within `fallbackDelayMs`, and the first ready session wins. After WebSocket wins,
- * reconnects use it directly until `reprobeIntervalMs` has passed.
+ * The first transport is preferred, WebTransport in browsers. The second, QMux over WebSocket,
+ * starts in parallel once the first fails or has not connected within `fallbackDelayMs`, and the
+ * first ready session wins. After the second wins, reconnects use it directly until
+ * `reprobeIntervalMs` has passed.
  */
-function sessionDialer(url, options) {
-  const webSocketUrl = options.webSocketUrl ?? defaultWebSocketUrl(url);
-  const hashesUrl = certificateHashesUrl(url, options);
-  const candidates = {
-    webtransport: {
-      transport: "webtransport",
-      dial: (signal) => dialWebTransport(url, hashesUrl, options, signal),
-    },
-    websocket: {
-      transport: "websocket",
-      dial: (signal) => dialWebSocket(webSocketUrl, options, signal),
-    },
-  };
-  const [primary, fallback, ...rest] = (options.transports ?? DefaultTransports).map((name) => {
-    const candidate = candidates[name];
+function sessionDialer({ candidates, preferred }, options) {
+  const [primary, fallback, ...rest] = (options.transports ?? preferred).map((name) => {
+    const candidate = Object.hasOwn(candidates, name) ? candidates[name] : undefined;
     if (candidate === undefined) {
       throw new TypeError(`unknown transport "${name}"`);
     }

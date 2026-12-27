@@ -77,7 +77,7 @@ class InterceptedCall {
  * Calls each finish function, innermost first, with how the call ended. A finish function that
  * throws does not stop the others; its error is reported as uncaught.
  */
-function runFinishes(finishes, error) {
+export function runFinishes(finishes, error) {
   if (finishes.length === 0) {
     return;
   }

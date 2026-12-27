@@ -39,6 +39,16 @@ import {
 } from "../src/metadata.js";
 import { Code, TrevRpcError } from "../src/status.js";
 import { readVarint, varintLength, writeVarint } from "../src/varint.js";
+import {
+  RpcAnswer,
+  RpcHeaders,
+  RpcPriority,
+  RpcRequest,
+  RpcStatus,
+  encodeAnswerFrame,
+  encodeHeadersFrame,
+  encodeStatusFrame,
+} from "../src/wire-server.js";
 import { RpcKind, sharedWriterKept } from "../src/wire.js";
 import {
   chunked,
@@ -49,16 +59,6 @@ import {
   readMessageStream,
   readerOf,
 } from "./support.js";
-import {
-  RpcAnswer,
-  RpcHeaders,
-  RpcPriority,
-  RpcRequest,
-  RpcStatus,
-  encodeAnswerFrame,
-  encodeHeadersFrame,
-  encodeStatusFrame,
-} from "./wire-server.js";
 
 const bytes = (text) => new TextEncoder().encode(text);
 

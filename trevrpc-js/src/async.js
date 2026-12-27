@@ -40,11 +40,18 @@ export function settledOrAborted(promise, signal) {
   return abortable(promise, signal).then(ignore, ignore);
 }
 
-/** Resolves after `delayMs`, or as soon as `signal` aborts, which stops the timer. */
-export function sleep(delayMs, signal) {
+/**
+ * Resolves after `delayMs`, or as soon as `signal` aborts, which stops the timer. In the
+ * `background`, that alone does not keep a Node.js process running.
+ */
+export function sleep(delayMs, signal, { background = false } = {}) {
   let timer;
   const elapsed = new Promise((resolve) => {
     timer = setTimeout(resolve, delayMs);
+    if (background) {
+      // A browser's timer is a number.
+      timer.unref?.();
+    }
   });
   return settledOrAborted(elapsed, signal).then(() => clearTimeout(timer));
 }

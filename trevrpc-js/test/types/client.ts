@@ -39,7 +39,7 @@ const channel = await connect("https://localhost:4433/trevrpc", {
   reprobeIntervalMs: 300_000,
   onStateChange(change: ChannelStateChange) {
     change.state satisfies "connecting" | "ready" | "reconnecting" | "closed";
-    change.transport satisfies "webtransport" | "websocket" | undefined;
+    change.transport satisfies "webtransport" | "websocket" | "quic" | "qmux" | undefined;
   },
 });
 channel satisfies Channel satisfies Transport;
@@ -53,10 +53,10 @@ createChannel("https://localhost:4433/trevrpc", {
   })
 )[0]?.value satisfies ArrayBuffer | ArrayBufferView | undefined;
 channel.state satisfies "connecting" | "ready" | "reconnecting" | "closed";
-channel.transport satisfies "webtransport" | "websocket" | undefined;
+channel.transport satisfies "webtransport" | "websocket" | "quic" | "qmux" | undefined;
 const stats: ConnectionStats | undefined = await channel.connectionStats();
 if (stats !== undefined) {
-  stats.transport satisfies "webtransport" | "websocket";
+  stats.transport satisfies "webtransport" | "websocket" | "quic" | "qmux";
   stats.smoothedRtt satisfies number | undefined;
   stats.packetsLost satisfies number | undefined;
 }

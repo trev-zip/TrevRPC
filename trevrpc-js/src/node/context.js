@@ -1,0 +1,216 @@
+// What a server's handler and interceptors know about their call, and do to it besides answering.
+import { checkMessageOptions, supersedeSelection } from "../message-options.js";
+import { normalizeMetadata } from "../metadata.js";
+import { checkPriority } from "../priority.js";
+import { cancelled, deadlineExceeded, failedPrecondition, unavailable } from "../status.js";
+import { invalidArgument } from "../status.js";
+import { CancelReason, checked } from "./bridge.js";
+import { marshalMetadata, priorityCode, priorityOf, unmarshalMetadata } from "./wire.js";
+
+/** What ends a call whose client or server gives it up, by the reason. */
+function cancellation(reason) {
+  switch (reason) {
+    case CancelReason.Deadline:
+      return deadlineExceeded("RPC deadline exceeded");
+    case CancelReason.ConnectionLost:
+      return unavailable("the client's connection was lost");
+    case CancelReason.Shutdown:
+      return unavailable("the server is shutting down");
+    default:
+      return cancelled("the client cancelled the call");
+  }
+}
+
+/** The context of one call. ServerCall in server.js drives it; index.d.ts documents it. */
+export class CallContext {
+  #native;
+  #id;
+  #method;
+  #transport;
+  #earlyData;
+  #encodedMetadata;
+  #metadata;
+  #deadline;
+  #controller;
+  #cancelled;
+  #headers;
+  #headersSent = false;
+  #trailers;
+  #messageOptions;
+  #values;
+  #address;
+  /** What the addon knew about the call when it was cancelled. */
+  #lastInfo;
+
+  constructor(native, method, { id, metadata, timeoutMs, transport, earlyData }) {
+    this.#native = native;
+    this.#id = id;
+    this.#method = method;
+    this.#transport = transport;
+    this.#earlyData = earlyData;
+    this.#encodedMetadata = metadata;
+    this.#deadline = timeoutMs < 0 ? undefined : performance.now() + timeoutMs;
+  }
+
+  get method() {
+    return this.#method.path;
+  }
+
+  get service() {
+    return this.#method.service;
+  }
+
+  get name() {
+    return this.#method.name;
+  }
+
+  get kind() {
+    return this.#method.kind;
+  }
+
+  get descriptor() {
+    return this.#method.descriptor;
+  }
+
+  get metadata() {
+    return (this.#metadata ??= unmarshalMetadata(this.#encodedMetadata));
+  }
+
+  get transport() {
+    return this.#transport;
+  }
+
+  get earlyData() {
+    return this.#earlyData;
+  }
+
+  get remoteAddress() {
+    return (this.#address ??= addressOf(this.#info));
+  }
+
+  get signal() {
+    if (this.#controller === undefined) {
+      this.#controller = new AbortController();
+      if (this.#cancelled !== undefined) {
+        this.#controller.abort(this.#cancelled);
+      }
+    }
+    return this.#controller.signal;
+  }
+
+  get timeRemainingMs() {
+    return this.#deadline === undefined
+      ? undefined
+      : Math.max(0, this.#deadline - performance.now());
+  }
+
+  get values() {
+    return (this.#values ??= new Map());
+  }
+
+  get priority() {
+    const code = this.#info?.priority;
+    return code == null ? undefined : priorityOf(code);
+  }
+
+  connectionStats() {
+    const stats = this.#info?.stats ?? { transport: this.#transport };
+    return Object.fromEntries(Object.entries(stats).filter(([, value]) => value != null));
+  }
+
+  requestsReceived() {
+    const [
+      datagrams = 0,
+      messageStreams = 0,
+      streamCompressed = 0,
+      fieldCompressed = 0,
+      compressed = 0,
+    ] = this.#info?.received ?? [];
+    return { datagrams, messageStreams, streamCompressed, fieldCompressed, compressed };
+  }
+
+  setResponseHeader(key, value) {
+    if (this.#headersSent) {
+      throw failedPrecondition("the response headers were sent");
+    }
+    this.#headers = { ...this.#headers, ...normalizeMetadata({ [key]: value }) };
+  }
+
+  setResponseMetadata(key, value) {
+    this.#trailers = { ...this.#trailers, ...normalizeMetadata({ [key]: value }) };
+  }
+
+  sendHeaders() {
+    if (!this.#headersSent) {
+      const headers = this.takeHeaders();
+      checked(() => this.#native.sendHeaders(this.#id, headers));
+    }
+  }
+
+  setPriority(priority) {
+    const checkedPriority = checkPriority(priority);
+    if (checkedPriority === undefined) {
+      throw invalidArgument("setPriority needs a priority");
+    }
+    this.#native.setPriority(this.#id, priorityCode(checkedPriority));
+  }
+
+  setMessageOptions(options) {
+    this.#messageOptions = checkMessageOptions(options);
+  }
+
+  supersedeResponses(...filters) {
+    const { beforeGroup, fromLayer } = supersedeSelection(filters);
+    this.#native.supersede(this.#id, filters.length === 0, beforeGroup, fromLayer);
+  }
+
+  /** What the addon knows about the call now, or knew at its end if that came before its handler's. */
+  get #info() {
+    return this.#lastInfo ?? this.#native.callInfo(this.#id) ?? undefined;
+  }
+
+  // For ServerCall. index.d.ts leaves these out.
+
+  /** The headers to send now, encoded, or undefined for none. They are then sent. */
+  takeHeaders() {
+    if (this.#headersSent) {
+      return undefined;
+    }
+    this.#headersSent = true;
+    return marshalMetadata(this.#headers);
+  }
+
+  /** Sends the headers that are set. The addon sends none with the response that follows. */
+  startResponse() {
+    if (this.#headers !== undefined) {
+      this.sendHeaders();
+    }
+    this.#headersSent = true;
+  }
+
+  get trailers() {
+    return marshalMetadata(this.#trailers);
+  }
+
+  get messageOptions() {
+    return this.#messageOptions;
+  }
+
+  /** What ended the call before its handler did, if anything. */
+  get cancelled() {
+    return this.#cancelled;
+  }
+
+  /** Ends the call before its handler does, for a reason of CancelReason, and returns the error. */
+  cancel(reason) {
+    // The addon forgets the call next, though its handler may go on for a while.
+    this.#lastInfo = this.#info;
+    this.#cancelled = cancellation(reason);
+    this.#controller?.abort(this.#cancelled);
+    return this.#cancelled;
+  }
+}
+
+function addressOf(info) {
+  return info?.address == null ? undefined : { address: info.address, port: info.port };
+}

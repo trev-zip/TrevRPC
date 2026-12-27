@@ -27,6 +27,7 @@ import {
   StreamBudget,
 } from "../src/stream-compression.js";
 import { readVarint, varintLength, writeVarint } from "../src/varint.js";
+import { RpcAnswer, RpcPriority, RpcRequest, RpcStatus } from "../src/wire-server.js";
 import { StreamCompression } from "../src/wire.js";
 import { createCompression } from "../src/zstd.js";
 import {
@@ -42,7 +43,6 @@ import {
   readGoldenVectors,
   turn,
 } from "./support.js";
-import { RpcAnswer, RpcPriority, RpcRequest, RpcStatus } from "./wire-server.js";
 
 const vectors = await readGoldenVectors("zstd-golden-vectors.txt");
 const withDictionary = await createCompression({

@@ -1,0 +1,352 @@
+// The server for Node.js, the `@trevrpc/trevrpc-js/server` entry point. No browser can import it.
+import type {
+  DescMessage,
+  DescMethod,
+  DescService,
+  MessageInitShape,
+  MessageShape,
+} from "@bufbuild/protobuf";
+
+import type { MessageCodec } from "./codec.js";
+import type {
+  CallFinish,
+  CallKind,
+  Compression,
+  ConnectionStats,
+  MessageOptions,
+  Metadata,
+  MetadataValue,
+  Priority,
+  RequestValidator,
+  SupersedeFilter,
+  WebTransportCertificateHash,
+} from "./index.js";
+
+/** The transports a server's calls arrive over. */
+export type ServerTransportKind =
+  | "quic"
+  | "qmux"
+  | "http3"
+  | "http2"
+  | "webtransport"
+  | "websocket";
+
+/** What a handler or interceptor knows about its call, and does to it besides answering. */
+export interface ServerContext {
+  /** The method's full path, such as `/example.greeter.Greeter/SayHello`. */
+  readonly method: string;
+  /** The service's full name, such as `example.greeter.Greeter`. */
+  readonly service: string;
+  /** The method's name, such as `SayHello`. */
+  readonly name: string;
+  readonly kind: CallKind;
+  /** The method's protobuf-es descriptor, to read its options with `getOption()`. */
+  readonly descriptor: DescMethod;
+  /** The request metadata, the client's connection metadata included. */
+  readonly metadata: Metadata;
+  /** The transport the call arrived over. */
+  readonly transport: ServerTransportKind;
+  /** The client's address, that of the PROXY header behind a trusted proxy. */
+  readonly remoteAddress: { address: string; port: number } | undefined;
+  /**
+   * Whether the call runs from 0-RTT early data, which anyone on the path may have replayed. Only
+   * calls of methods with the `early_data` option can.
+   */
+  readonly earlyData: boolean;
+  /**
+   * Aborts when the call ends before its handler does, with a TrevRpcError that says why: the
+   * client cancelled it (`Cancelled`), its deadline passed (`DeadlineExceeded`), or its connection
+   * was lost or the server stops (`Unavailable`). Pass it to what the handler waits for.
+   */
+  readonly signal: AbortSignal;
+  /** How long the client still waits, in milliseconds, or undefined for a call without timeout. */
+  readonly timeRemainingMs: number | undefined;
+  /** What interceptors pass on to the handler, such as the user they authenticated. */
+  readonly values: Map<unknown, unknown>;
+  /** The priority the client gave the call last, or undefined if it gave none. */
+  readonly priority: Priority | undefined;
+  /** What the server knows about the call's connection now. */
+  connectionStats(): Omit<ConnectionStats, "transport"> & { transport: ServerTransportKind };
+  /**
+   * How many of the call's requests arrived so far in each way that is not plainly on its stream:
+   * as datagrams, on message streams, and compressed with the call's stream compression, with
+   * field compression (which counts as stream compression too), or alone, without a dictionary.
+   */
+  requestsReceived(): {
+    datagrams: number;
+    messageStreams: number;
+    streamCompressed: number;
+    fieldCompressed: number;
+    compressed: number;
+  };
+  /**
+   * Sets a response header. They go out with the first response, or before with `sendHeaders()`,
+   * and this throws after either. A call that fails first sends none.
+   */
+  setResponseHeader(key: string, value: MetadataValue): void;
+  /**
+   * Sets trailing metadata, which goes out with the final OK status. A call that fails sends the
+   * metadata of its TrevRpcError instead.
+   */
+  setResponseMetadata(key: string, value: MetadataValue): void;
+  /** Sends the headers of a streaming response now, ahead of its first message. */
+  sendHeaders(): void;
+  /** Changes the priority of the responses that were not sent yet. */
+  setPriority(priority: Priority): void;
+  /**
+   * Gives the responses that the handler yields from now on, until the next call, these options:
+   * the tag that `supersedeResponses()` selects them by, and an urgency of their own. They matter
+   * only to messages of a droppable or unreliable response that travel on message streams.
+   */
+  setMessageOptions(options?: MessageOptions): void;
+  /**
+   * Abandons the responses that newer ones made stale, of a method whose `response_delivery` is
+   * `DELIVERY_DROPPABLE` or `DELIVERY_UNRELIABLE`: those on message streams that were not written in
+   * full, or of these only the ones that a filter selects. Call it before yielding the newer one.
+   * It does nothing where the responses travel on the call's stream.
+   */
+  supersedeResponses(...filters: SupersedeFilter[]): void;
+}
+
+/**
+ * The requests of a call that streams them. Iterating ends after the last one, and throws the
+ * TrevRpcError that ends the call for a request that is not valid, or once the call is cancelled.
+ * Leaving the loop leaves the other requests to further loops and receives.
+ */
+export interface RequestStream<TRequest> extends AsyncIterable<TRequest> {
+  /** The next request, or undefined after the last. */
+  recv(): Promise<TRequest | undefined>;
+  /** Every request that is there without waiting, once there is one, or undefined after the last. */
+  recvAvailable(): Promise<TRequest[] | undefined>;
+  /** Iterates over what `recvAvailable()` returns. */
+  batches(): AsyncIterableIterator<TRequest[]>;
+}
+
+type Awaitable<T> = T | PromiseLike<T>;
+type Responses<O extends DescMessage> =
+  | AsyncIterable<MessageInitShape<O>>
+  | Iterable<MessageInitShape<O>>;
+
+/** Handles a unary call: returns the response. */
+export type UnaryHandler<I extends DescMessage, O extends DescMessage> = (
+  request: MessageShape<I>,
+  context: ServerContext,
+) => Awaitable<MessageInitShape<O>>;
+
+/**
+ * Handles a server-streaming call: returns the responses, usually as an async generator. The
+ * runtime asks for the next one only when the client keeps up, and has the generator run its
+ * `finally` blocks if the call ends early.
+ */
+export type ServerStreamingHandler<I extends DescMessage, O extends DescMessage> = (
+  request: MessageShape<I>,
+  context: ServerContext,
+) => Awaitable<Responses<O>>;
+
+/** Handles a client-streaming call: returns the response to the requests. */
+export type ClientStreamingHandler<I extends DescMessage, O extends DescMessage> = (
+  requests: RequestStream<MessageShape<I>>,
+  context: ServerContext,
+) => Awaitable<MessageInitShape<O>>;
+
+/** Handles a bidirectional-streaming call: returns the responses, as a server-streaming one. */
+export type BidirectionalStreamingHandler<I extends DescMessage, O extends DescMessage> = (
+  requests: RequestStream<MessageShape<I>>,
+  context: ServerContext,
+) => Awaitable<Responses<O>>;
+
+/**
+ * The handlers of a service, by the `localName` of their methods. A method without one is
+ * Unimplemented. They are called as methods of the object they are in.
+ *
+ * A TrevRpcError that a handler throws fails the call with its status, metadata and details. Any
+ * other error goes to `ServerOptions.onError`, and the client learns only that it was `Internal`.
+ */
+export type ServiceImplementation<S extends DescService> = {
+  [K in keyof S["method"]]?: S["method"][K] extends {
+    methodKind: infer Kind;
+    input: infer I extends DescMessage;
+    output: infer O extends DescMessage;
+  }
+    ? Kind extends "unary"
+      ? UnaryHandler<I, O>
+      : Kind extends "server_streaming"
+        ? ServerStreamingHandler<I, O>
+        : Kind extends "client_streaming"
+          ? ClientStreamingHandler<I, O>
+          : Kind extends "bidi_streaming"
+            ? BidirectionalStreamingHandler<I, O>
+            : never
+    : never;
+};
+
+/**
+ * Runs before the handler of each call, in order with the others. It may add to `context.values`,
+ * wait, throw a TrevRpcError to refuse the call, and return a function that is called once when the
+ * call ends, with how it ended. Finish functions run innermost first. It does not see calls of
+ * methods that the server does not have.
+ */
+export type ServerInterceptor = (
+  context: ServerContext,
+) => void | CallFinish | Promise<void | CallFinish>;
+
+/** What applies to the methods of one service, in place of or on top of the server's. */
+export interface ServiceOptions {
+  /** Interceptors that run after the server's. */
+  interceptors?: readonly ServerInterceptor[];
+  /**
+   * Checks each request before its handler sees it, such as `createRequestValidator()` of
+   * `@trevrpc/protovalidate`. A request it throws for fails the call as a client's would.
+   */
+  validator?: RequestValidator;
+  /** Generated codecs of the service's messages, as in the client's `codecs`. */
+  codecs?: Iterable<MessageCodec>;
+}
+
+/** A certificate chain, in PEM, and its private key, in PEM or DER and not encrypted. */
+export interface ServerIdentity {
+  cert: string | Uint8Array;
+  key: string | Uint8Array;
+}
+
+/**
+ * Options of a server, which needs `tls` or `developmentCertificate`. Native QUIC, and QMux over TLS
+ * on the TCP port, are always served. A limit or timeout of 0 turns it off.
+ */
+export interface ServerOptions extends ServiceOptions {
+  /** The server's certificate. `Server.setCertificate()` replaces it. */
+  tls?: ServerIdentity;
+  /**
+   * Presents a self-signed certificate that rotates, for local development, for these hosts, or
+   * for `localhost`, `127.0.0.1` and `::1` if true. Clients trust it by its hash or its PEM (see
+   * `Server.developmentCertificate`); one in a browser fetches the hashes from the server with
+   * `fetchServerCertificateHashes: true`.
+   */
+  developmentCertificate?: true | readonly string[];
+  /** Serves the HTTP mapping, `POST` to `path` over HTTP/3 and HTTP/2, as for Android. */
+  http?: boolean;
+  /**
+   * Serves browsers, over WebTransport and QMux over WebSocket. `true` admits pages of the
+   * server's own origin, `allowedOrigins` pages of others too, such as
+   * `["http://localhost:5173"]`, and `"*"` every page.
+   */
+  webTransport?: boolean | { allowedOrigins?: readonly string[] | "*" };
+  /** The path of the HTTP mapping and of browser sessions, `/trevrpc` by default. */
+  path?: string;
+  /**
+   * Answers the HTTP requests that are for no call, over HTTP/3, HTTP/2 and HTTP/1.1, such as those
+   * for a web app's files. `info.protocol` is the version, such as `"HTTP/3"`.
+   */
+  fetch?: (request: Request, info: { protocol: string }) => Awaitable<Response>;
+  /**
+   * Called with each error that a handler, an interceptor or `fetch` threw and that is no
+   * TrevRpcError, and with the call's context unless it was an HTTP request. Logs it with
+   * `console.error` by default.
+   */
+  onError?: (error: unknown, context?: ServerContext) => void;
+  /** Settings of compressed messages, from `createCompression()`: dictionaries and the level. */
+  compression?: Compression;
+  /** The memory, in bytes, that the compression state of streaming calls may hold. */
+  streamCompressionMemory?: number;
+  /** Whether streaming calls may use field compression; true by default. */
+  fieldCompression?: boolean;
+  /**
+   * Accepts calls in 0-RTT early data, of the methods with the `early_data` option only; false by
+   * default.
+   */
+  earlyData?: boolean;
+  /** The largest message accepted and sent, in bytes; 4 MiB by default. */
+  maxFrameSize?: number;
+  /** 256 by default. */
+  maxConnections?: number;
+  /** The calls of one connection that run at a time, 64 by default. Others are refused. */
+  maxStreamsPerConnection?: number;
+  /**
+   * The calls that run at a time, 1024 by default. Others are refused. One that was cancelled counts
+   * until its handler is done, so have handlers heed `context.signal`.
+   */
+  maxConcurrentRequests?: number;
+  /** The most messages of one stream; unlimited by default. */
+  maxStreamMessages?: number;
+  /** The most bytes of all messages of one stream; unlimited by default. */
+  maxStreamBodySize?: number;
+  /** How long a client may take to send the start of a request; 10 seconds by default. */
+  initialRequestTimeoutMs?: number;
+  /** How long a stream may be idle; unlimited by default. */
+  streamIdleTimeoutMs?: number;
+  /** How long a client may be silent before its connection is closed; 30 seconds by default. */
+  connectionIdleTimeoutMs?: number;
+  /** How long `close()` waits for the calls it cancelled; 30 seconds by default. */
+  shutdownTimeoutMs?: number;
+  /** Answers HTTP requests for another host than the connection's with 421; true by default. */
+  misdirectedRequestCheck?: boolean;
+  /**
+   * When clients prove their address before the server keeps state for them, which costs them a
+   * round trip: `"always"`, or once more than `aboveRate` connect per second. Never by default.
+   */
+  addressValidation?: "always" | { aboveRate: number };
+  /** The networks of UDP load balancers that send PROXY headers, such as `["10.0.0.0/8"]`. */
+  trustedUdpProxies?: readonly string[];
+  /** The networks of TCP load balancers that send PROXY headers. */
+  trustedTcpProxies?: readonly string[];
+}
+
+export interface ListenOptions {
+  /** An IP address or a name of this host; `"::"`, every address, by default. */
+  host?: string;
+  /** The UDP port; a free one by default. */
+  port?: number;
+  /** The TCP port; the number of the UDP port by default. */
+  tcpPort?: number;
+  /** False leaves out the TCP port, and with it clients on networks that block UDP. */
+  tcp?: boolean;
+}
+
+export interface ServerAddress {
+  host: string;
+  /** The UDP port. */
+  port: number;
+  /** The TCP port, or undefined without one. */
+  tcpPort: number | undefined;
+}
+
+/** A TrevRPC server, on trevrpc-rust. */
+export class Server {
+  private constructor();
+
+  /**
+   * Serves `service`, a service descriptor that protoc-gen-es generates, with `implementation`. The
+   * server must not listen yet. Returns the server.
+   */
+  addService<S extends DescService>(
+    service: S,
+    implementation: ServiceImplementation<S>,
+    options?: ServiceOptions,
+  ): this;
+  /**
+   * Starts serving, and resolves once clients can connect. The server then keeps the process
+   * running until it is closed, which also makes a `listen()` that is not done reject. It can listen
+   * once.
+   */
+  listen(options?: ListenOptions): Promise<ServerAddress>;
+  /** Presents another certificate to clients that connect from now on, such as a renewed one. */
+  setCertificate(tls: ServerIdentity): void;
+  /**
+   * The development certificate now, or undefined without one: the hashes of it and of the one
+   * that replaces it, for `ConnectOptions.serverCertificateHashes`, and both in PEM, for
+   * `ClientTlsOptions.ca`.
+   */
+  readonly developmentCertificate:
+    | { readonly hashes: WebTransportCertificateHash[]; readonly pem: string }
+    | undefined;
+  /**
+   * Stops the server: cancels the calls that run, whose contexts' signals abort, and resolves once
+   * they ended or `shutdownTimeoutMs` passed.
+   */
+  close(): Promise<void>;
+  /** Resolves once the server stopped, and rejects if it stopped because it failed. */
+  readonly closed: Promise<void>;
+}
+
+/** Returns a server without services that does not listen yet. Throws for invalid options. */
+export function createServer(options: ServerOptions): Server;
