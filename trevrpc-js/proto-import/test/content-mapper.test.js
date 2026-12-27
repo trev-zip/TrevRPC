@@ -10,7 +10,9 @@ import { connect } from "./json-rpc.js";
 import { compilers, createProject, createTrevrpcProject, needsTrevrpc, protos } from "./project.js";
 
 const tsc = fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url));
-const server = fileURLToPath(new URL("../src/content-mapper.js", import.meta.url));
+const server = fileURLToPath(new URL("../src/content-mapper-server.js", import.meta.url));
+
+const compilerModule = fileURLToPath(new URL("../src/compiler.js", import.meta.url));
 
 const uriOf = (path) => pathToFileURL(path).href;
 
@@ -174,6 +176,34 @@ function openProject(request, project, options = { roots }) {
     options,
   });
 }
+
+/** A module for `node --import`, which sends the URL of every module loaded after it to the test. */
+const reportLoads = `data:text/javascript,${encodeURIComponent(`
+  import { registerHooks } from "node:module";
+  registerHooks({
+    load(url, context, nextLoad) {
+      if (!url.startsWith("node:")) {
+        const body = JSON.stringify({ method: "loaded", params: url });
+        process.stdout.write("Content-Length: " + Buffer.byteLength(body) + "\\r\\n\\r\\n" + body);
+      }
+      return nextLoad(url, context);
+    },
+  });
+`)}`;
+
+// TypeScript waits 5 seconds for the answer to initialize, which loading the compiler and the
+// generators can take on a busy machine.
+test("answers initialize before it loads the compiler", async (t) => {
+  const project = await createProject(t);
+  const loaded = [];
+  const { request } = connect(t, ["--import", reportLoads, server], {
+    loaded: (url) => loaded.push(url),
+  });
+  await request("initialize", { positionEncodings: ["utf-16"] });
+  assert.deepEqual(loaded, [uriOf(server)]);
+  await openProject(request, project);
+  assert.ok(loaded.includes(uriOf(compilerModule)), "openProject loads the compiler");
+});
 
 test("reads requests that come in parts and together", async (t) => {
   const { prepare, write } = connect(t, [server]);

@@ -3,8 +3,8 @@
 import { spawn } from "node:child_process";
 
 /**
- * Starts Node.js with `args` until the end of the test `t`. `handlers` answers the server's own
- * requests by their methods; the others get null.
+ * Starts Node.js with `args` until the end of the test `t`. `handlers` gets the server's
+ * notifications and requests by their methods, and answers the requests; the others get null.
  */
 export function connect(t, args, handlers = {}) {
   const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
@@ -16,8 +16,9 @@ export function connect(t, args, handlers = {}) {
   };
   const receive = ({ id, method, params, result, error }) => {
     if (method !== undefined) {
+      const result = handlers[method]?.(params);
       if (id !== undefined) {
-        write(encode({ id, result: handlers[method]?.(params) ?? null }));
+        write(encode({ id, result: result ?? null }));
       }
     } else if (error === undefined) {
       waiting.get(id).resolve(result);

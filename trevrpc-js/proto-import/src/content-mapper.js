@@ -1,6 +1,5 @@
-// TypeScript's content mapper for .proto files. TypeScript starts it, as the typescript field of
-// package.json says, and sends JSON-RPC requests over standard input:
-// https://www.typescriptlang.org/docs/handbook/content-mappers/implementation.html
+// What the content mapper's requests do, but for initialize, which its server answers itself:
+// content-mapper-server.js loads this file, and the compiler with it, at the first of the others.
 //
 // A .proto file maps to the declarations of protoc-gen-es followed by those of
 // protoc-gen-trevrpc-js. They only type the import; index.js provides the code.
@@ -37,9 +36,7 @@ const NameFeatures = 1 | 8 | 16 | 32 | 64 | 128;
 
 const projects = new Map();
 
-const handlers = {
-  initialize: () => ({ positionEncoding: "utf-16", diagnosticSource: "proto" }),
-
+export const handlers = {
   async openProject({ projectHandle, configFileName, options = {} }) {
     const base = configFileName === "" ? process.cwd() : dirname(configFileName);
     const optionDiagnostics = [];
@@ -372,39 +369,4 @@ function nameSpans(proto, source) {
     each(service.method, path, 2, (method, at) => add(`rpc ${typeName}.${method.name}`, at));
   });
   return spans;
-}
-
-// JSON-RPC messages, each after a Content-Length header, as in the language server protocol.
-let buffered = Buffer.alloc(0);
-process.stdin.on("data", (chunk) => {
-  buffered = Buffer.concat([buffered, chunk]);
-  for (;;) {
-    const headerEnd = buffered.indexOf("\r\n\r\n");
-    if (headerEnd < 0) {
-      return;
-    }
-    const start = headerEnd + 4;
-    const [, length] = /content-length: *(\d+)/i.exec(buffered.toString("latin1", 0, headerEnd));
-    const end = start + Number(length);
-    if (buffered.length < end) {
-      return;
-    }
-    void respond(JSON.parse(buffered.toString("utf8", start, end)));
-    buffered = buffered.subarray(end);
-  }
-});
-
-async function respond({ id, method, params }) {
-  let outcome;
-  try {
-    if (!Object.hasOwn(handlers, method)) {
-      outcome = { error: { code: -32601, message: `unknown method ${method}` } };
-    } else {
-      outcome = { result: await handlers[method](params) };
-    }
-  } catch (error) {
-    outcome = { error: { code: -32603, message: String(error?.stack ?? error) } };
-  }
-  const message = JSON.stringify({ jsonrpc: "2.0", id, ...outcome });
-  process.stdout.write(`Content-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`);
 }

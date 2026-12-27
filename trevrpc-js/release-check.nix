@@ -129,8 +129,8 @@ runCommand "trevrpc-js-release-check"
     # @trevrpc/proto-import ships its plugin, the content mapper that TypeScript starts, and what
     # they share.
     printf '%s\n' package/LICENSE package/README.md package/package.json package/src/compiler.js \
-      package/src/content-mapper.js package/src/index.d.ts package/src/index.js \
-      package/src/missing-files.js \
+      package/src/content-mapper-server.js package/src/content-mapper.js \
+      package/src/index.d.ts package/src/index.js package/src/missing-files.js \
       | diff -u - "$out/trevrpc-js-proto-import.list"
 
     # @trevrpc/qmux ships its modules and declarations, nothing of its tests or the golden vectors.

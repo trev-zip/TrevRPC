@@ -65,7 +65,7 @@
       "dynamicConfig": true,
       "exec": [
         "node",
-        "src/content-mapper.js"
+        "src/content-mapper-server.js"
       ],
       "extensions": [
         ".proto"
