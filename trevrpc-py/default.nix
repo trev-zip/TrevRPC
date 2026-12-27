@@ -1,20 +1,17 @@
-# The Python client, which pytest checks against the wire, QMux and zstd golden vectors and a test
-# server over loopback QUIC and QMux over TLS.
+# The Python client, with its runtime from trevrpc-rust (trevrpc-py-native), which pytest checks
+# against a test server over loopback QUIC and QMux over TLS.
 {
   callPackage,
   lib,
   trev,
   protobuf,
   python314,
-  qmuxGolden,
-  wireGolden,
-  zstdGolden,
-  fieldsGolden,
+  trevrpc-py-native,
 }:
 let
   # protoc-gen-trevrpc-py, which this package provides like the other runtimes' packages provide
-  # their plugins. It is a PyPI package of its own, and flake-release publishes one pyproject.toml
-  # per flake attribute, so the release publishes it from `.#trevrpc-py.protocGen`.
+  # their plugins. It is a PyPI package of its own, which the release publishes from
+  # `.#trevrpc-py.protocGen`, and this one from its wheels, `.#trevrpc-py-wheels`.
   protocGen = callPackage ./protoc-gen-trevrpc-py { };
 in
 trev.libs.mkUvPackage {
@@ -35,12 +32,11 @@ trev.libs.mkUvPackage {
   # the client with --client-validation on, as an application with the extra does.
   extras = [ "protovalidate" ];
 
-  env = {
-    TREVRPC_WIRE_GOLDEN = "${wireGolden}";
-    TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
-    TREVRPC_ZSTD_GOLDEN = "${zstdGolden}";
-    TREVRPC_FIELDS_GOLDEN = "${fieldsGolden}";
-  };
+  postPatch = ''
+    install -m644 ${trevrpc-py-native}/lib/_native.abi3.so src/trevrpc/_native.abi3.so
+  '';
+
+  env.TREVRPC_TEST_SERVER = "${trevrpc-py-native}/libexec/test_server";
 
   postInstall = ''
     ln -s ${protocGen}/bin/protoc-gen-trevrpc-py "$out/bin/protoc-gen-trevrpc-py"

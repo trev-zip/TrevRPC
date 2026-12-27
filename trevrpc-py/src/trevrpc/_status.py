@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Protocol, Self
 
+from . import _native
+
 if TYPE_CHECKING:
     from ._metadata import Metadata
 
@@ -92,7 +94,7 @@ class TrevRpcError(Exception):
         decode, or holds a negative or invalid `google.protobuf.Duration`, is ignored."""
         for detail in self.details:
             if detail.type == RETRY_INFO:
-                delay = _retry_delay(detail.value)
+                delay = _native.retry_delay(detail.value)
                 if delay is not None:
                     return delay
         return None
@@ -109,43 +111,3 @@ class TrevRpcError(Exception):
         if isinstance(error, TrevRpcError):
             return error
         return TrevRpcError(Code.INTERNAL, str(error) or type(error).__name__)
-
-
-_MAX_DURATION_SECONDS = 315_576_000_000
-
-
-def _retry_delay(data: bytes) -> float | None:
-    """The `retry_delay` of an encoded `google.rpc.RetryInfo`, in seconds."""
-    from ._wire import WireError, read_fields
-
-    try:
-        duration = b""
-        for number, _, value in read_fields(data):
-            if number == 1 and isinstance(value, bytes):
-                duration = value
-        seconds = nanos = 0
-        for number, wire_type, value in read_fields(duration):
-            if wire_type != 0 or not isinstance(value, int):
-                continue
-            if number == 1:
-                seconds = _int64(value)
-            elif number == 2:
-                nanos = _int32(value)
-    except WireError:
-        return None
-    if not -_MAX_DURATION_SECONDS <= seconds <= _MAX_DURATION_SECONDS:
-        return None
-    if not -999_999_999 <= nanos <= 999_999_999 or (seconds > 0 > nanos) or (seconds < 0 < nanos):
-        return None
-    if seconds < 0 or nanos < 0:
-        return None
-    return seconds + nanos / 1e9
-
-
-def _int64(value: int) -> int:
-    return value - (1 << 64) if value >= 1 << 63 else value
-
-
-def _int32(value: int) -> int:
-    value = _int64(value)
-    return value if -(1 << 31) <= value < 1 << 31 else 1 << 40

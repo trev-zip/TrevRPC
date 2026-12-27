@@ -20,7 +20,7 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 - Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)) or rejected the 0-RTT early data that carried it. See [Connection Lifecycle](Connection-Lifecycle.md).
 - 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust and Erlang servers and the Go, Rust, Erlang and Python clients. The Swift, JavaScript and Kotlin clients never send it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
 - Kotlin relies on Cronet for connection reuse and recovery, and Cronet decides when to use QUIC or fall back to HTTP/2.
-- The Python and Swift channels open a new connection when a call needs one, not in the background, and have no readiness events.
+- The Swift channel opens a new connection when a call needs one, not in the background, and the Python and Swift channels have no readiness events.
 
 ## Transport Notes
 
@@ -45,8 +45,8 @@ See [TCP Fallback](TCP-Fallback.md) for the design.
 
 The Python client ([Python Guide](Python-Guide.md)) is a client only, for asyncio, on Python 3.14 or newer:
 
-- **Throughput:** aioquic processes every packet in Python, so the Python client trails the other native clients in throughput and latency on a fast network ([Benchmarks](Benchmarks.md#python)).
-- **aioquic internals:** the receive backpressure that holds a slow reader's peer at its stream window relies on aioquic 1.10's private flow-control state, and the client ranks its streams by priority in a packet builder of its own that replaces aioquic's, which has no stream priorities, so the client requires `aioquic>=1.10,<1.11` until aioquic offers an API for them ([aiortc/aioquic#875](https://github.com/aiortc/aioquic/issues/875), [aiortc/aioquic#897](https://github.com/aiortc/aioquic/issues/897)).
+- **Throughput:** one event loop encodes, decodes and handles every message, so the Python client carries fewer small messages than the Rust client whose transport it runs on ([Benchmarks](Benchmarks.md#python)).
+- **Platforms:** there are wheels for Linux (x86-64 and ARM64, on glibc 2.34 or newer and on musl), macOS 14 or newer on Apple silicon, and Windows on x86-64, and no source distribution, so it does not install elsewhere. The free-threaded build of Python cannot load them.
 - **Leaving a stream early:** breaking out of an `async for` over responses does not cancel the call, since Python gives the iterator no signal; use the call as an `async with` block or call `aclose()`. A call that is dropped is cancelled when it is garbage-collected.
 
 ## Message Delivery
@@ -60,11 +60,10 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 [Datagram messages](Protocol-and-Wire-Format.md#datagram-messages) for unreliable directions are used only on native QUIC and WebTransport. Everywhere else the same calls work, reliably, over the stream:
 
 - **Kotlin:** Cronet exposes no datagram API, so Android clients never open a datagram flow.
-- **Python** sends one message per datagram, and a message that finds the connection's queue of unsent datagrams full (32) goes on the stream instead of waiting, since aioquic's queue cannot be waited on.
 - **HTTP/3 request streams:** RFC 9297 HTTP datagrams are not used, because no TrevRPC client speaks HTTP/3 with datagram support.
 - **Extension number:** `trevrpc.method` uses extension field `58247` from the in-house range and is not yet in protobuf's global extension registry.
 - **[Arrival timing](Connection-Lifecycle.md#message-arrival-timing):** JavaScript's Effect adapter, Kotlin's response flows (and so its generated clients), and the batch receives (`recvAvailable()` and `batches()` in JavaScript) return messages without their timing; only the timed receives of call objects and streams have it.
-- Runtimes expose how many request messages arrived as datagrams per call. Handlers and channels can also read the [stats of their connection](Connection-Lifecycle.md#connection-stats), but Kotlin's Cronet channel has only its transport (Cronet keeps no per-connection stats), Python's and Swift's QUIC channels have no counts of what they sent or lost (aioquic keeps none, and swift-nio-quic exposes none), browsers have no congestion window, and no runtime counts the datagrams it dropped.
+- Runtimes expose how many request messages arrived as datagrams per call. Handlers and channels can also read the [stats of their connection](Connection-Lifecycle.md#connection-stats), but Kotlin's Cronet channel has only its transport (Cronet keeps no per-connection stats), Swift's QUIC channels have no counts of what they sent or lost (swift-nio-quic exposes none), browsers have no congestion window, and no runtime counts the datagrams it dropped.
 
 ## Call Priority
 
@@ -88,7 +87,6 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 - **Go** without cgo compresses with the pure-Go `klauspost/compress`, which on 64 B to 4 KiB records is 3-6x slower than libzstd to compress with a dictionary, 2-4x slower to decompress with one from 256 B up, and 1.5-3.7x slower for stream compression, with dictionary frames up to 20% larger. Build with cgo where compression matters.
 - **Kotlin** queries the server on every call, because Cronet hides connections, and never compresses unary or server-streaming request messages, whose call has no answer yet when they go out. The application supplies zstd-jni, whose AAR needs `compileSdk` 37.
-- **Python** compresses with the standard library's `compression.zstd`; on a Python built without it, the client neither compresses with zstd nor offers to take it, and still offers [field compression](Compression.md#field-compression), which needs none.
 - **Swift** learns which message types contain a field marked `debug_redact` from the generated method descriptors, since SwiftProtobuf keeps no field options at run time: a hand-written `MethodDescriptor` compresses such types unless it sets `requestRedacted` or `responseRedacted`.
 - **JavaScript** ships libzstd as WebAssembly, `@trevrpc/zstd`, with only the strategies of levels 1 to 4, which only the separate `@trevrpc/trevrpc-js/zstd` entry point loads (about 130 KB gzipped).
 - Messages without a protobuf type name (Go messages that are not generated protobuf-go types, Rust routes and calls without message types, Kotlin codecs without `messageType`) are sent uncompressed. Erlang routes and calls without message types get no dictionary, but still compress without one where the method allows it.

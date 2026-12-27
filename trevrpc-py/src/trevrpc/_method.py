@@ -7,10 +7,14 @@ from enum import IntEnum
 
 from protobuf import Message
 
-from ._wire import RpcKind
 
-MethodKind = RpcKind
-"""How many messages a method takes and returns: unary, client, server or bidi streaming."""
+class MethodKind(IntEnum):
+    """How many messages a method takes and returns: unary, client, server or bidi streaming."""
+
+    UNARY = 0
+    CLIENT_STREAMING = 1
+    SERVER_STREAMING = 2
+    BIDI_STREAMING = 3
 
 
 class MethodCompression(IntEnum):

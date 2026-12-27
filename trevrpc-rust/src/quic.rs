@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::FutureExt as _;
 
 use crate::connection_stats::StatsSource;
 use crate::datagram::{DatagramTransport, Unsent};
@@ -354,8 +355,17 @@ impl MuxSendStream for QuicSendStream {
         let _ = self.stream.reset(code.into());
     }
 
+    /// Unlike its other operations, Quinn's `finish` reports a stream that a rejection of 0-RTT
+    /// discarded as closed, so that the call would not be sent again; `stopped` tells.
     fn finish_stream(&mut self) -> Result<()> {
-        self.stream.finish().map_err(Error::transport)
+        self.stream
+            .finish()
+            .map_err(|error| match self.stream.stopped().now_or_never() {
+                Some(Err(quinn::StoppedError::ZeroRttRejected)) => {
+                    Error::transport(quinn::WriteError::ZeroRttRejected)
+                }
+                _ => Error::transport(error),
+            })
     }
 
     fn set_priority(&mut self, priority: i32) {
@@ -410,7 +420,75 @@ impl MuxRecvStream for Chunked<quinn::RecvStream> {
 
 #[cfg(test)]
 mod tests {
-    use super::{client_receive_windows, quarter_stream_id};
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    use super::{QuicSendStream, client_receive_windows, quarter_stream_id};
+    use crate::early_data::rejected_early;
+    use crate::mux::MuxSendStream as _;
+
+    #[tokio::test]
+    async fn finishing_a_stream_that_a_rejection_of_early_data_discarded_says_so() {
+        let certified =
+            rcgen::generate_simple_self_signed(["localhost".to_owned()]).expect("a certificate");
+        let cert = CertificateDer::from(certified.cert.clone());
+        let local = SocketAddr::from(([127, 0, 0, 1], 0));
+        // Two servers with one certificate, of which neither knows the other's sessions. Each
+        // opens a stream once it has sent its tickets.
+        let server = || {
+            let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+            let mut tls = crate::crypto::server_config_builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .expect("a server certificate");
+            tls.max_early_data_size = u32::MAX;
+            let crypto =
+                quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("a QUIC config");
+            let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+            let endpoint = quinn::Endpoint::server(config, local).expect("a server endpoint");
+            let accepting = endpoint.clone();
+            tokio::spawn(async move {
+                while let Some(incoming) = accepting.accept().await {
+                    let connection = incoming.await.expect("a handshake");
+                    let mut stream = connection.open_uni().await.expect("a stream");
+                    stream.write_all(b"x").await.expect("a write");
+                    connection.closed().await;
+                }
+            });
+            endpoint
+        };
+        let (first, second) = (server(), server());
+
+        let mut roots = quinn::rustls::RootCertStore::empty();
+        roots.add(cert.clone()).expect("the certificate is a root");
+        let mut tls = crate::crypto::client_config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.enable_early_data = true;
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("a QUIC config");
+        let mut client = quinn::Endpoint::client(local).expect("a client endpoint");
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+
+        let connect = |server: &quinn::Endpoint| {
+            let addr = server.local_addr().expect("the server's address");
+            client.connect(addr, "localhost").expect("a connection")
+        };
+        let connection = connect(&first).await.expect("a handshake");
+        let mut opened = connection.accept_uni().await.expect("the server's stream");
+        opened.read_exact(&mut [0]).await.expect("its data");
+
+        let Ok((connection, accepted)) = connect(&second).into_0rtt() else {
+            panic!("no session to resume");
+        };
+        let (send, _recv) = connection.open_bi().await.expect("an early stream");
+        let mut send = QuicSendStream::new(send);
+        send.stream.write_all(b"x").await.expect("an early write");
+        assert!(!accepted.await, "the second server knows no session");
+        let error = send.finish_stream().expect_err("the stream is gone");
+        assert!(rejected_early(&error), "{error}");
+    }
 
     #[test]
     fn a_client_connection_window_holds_many_frames_up_to_16_mib() {

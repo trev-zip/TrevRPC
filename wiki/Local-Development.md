@@ -12,18 +12,18 @@ nix develop
 
 Layout:
 
-| Directory         | Contents                                                                                                                                                                |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `trevrpc-go/`     | Go runtime, `protoc-gen-trevrpc-go`, `qmux`, `oteltrevrpc`, `protovalidatetrevrpc`, examples                                                                            |
-| `trevrpc-rust/`   | Rust crate, `protoc-gen-trevrpc-rust`, `trevrpc-build`, `trevrpc-opentelemetry`, `trevrpc-protovalidate`, the unpublished `trevrpc-ffi` prototype, examples             |
-| `trevrpc-js/`     | Browser client, `protoc-gen-trevrpc-js`, `@trevrpc/effect`, `@trevrpc/proto-import`, `@trevrpc/protovalidate`, `@trevrpc/qmux`, browser interop runner                  |
-| `trevrpc-kotlin/` | Android client, Cronet transport, `protoc-gen-trevrpc-kotlin`                                                                                                           |
-| `trevrpc-erlang/` | Erlang runtime and Gleam binding, `qmux`, `trevrpc_opentelemetry`, `trevrpc_protovalidate`, the Erlang, Gleam, and Elixir protoc plugins, the Erlang interop executable |
-| `trevrpc-py/`     | Python client, `protoc-gen-trevrpc-py`, the Python interop client                                                                                                       |
-| `trevrpc-swift/`  | Swift client for iOS, its QUIC and QMux transports, `protoc-gen-trevrpc-swift`, the Swift interop client                                                                |
-| `interop/`        | Cross-runtime test suite                                                                                                                                                |
-| `bench/`          | Load benchmarks and the gRPC and Connect baselines; see [Benchmarks](Benchmarks.md)                                                                                     |
-| `testdata/`       | `wire-`, `qmux-`, and `zstd-golden-vectors.txt`, shared by runtime tests                                                                                                |
+| Directory         | Contents                                                                                                                                                                                                  |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `trevrpc-go/`     | Go runtime, `protoc-gen-trevrpc-go`, `qmux`, `oteltrevrpc`, `protovalidatetrevrpc`, examples                                                                                                              |
+| `trevrpc-rust/`   | Rust crate, `protoc-gen-trevrpc-rust`, `trevrpc-build`, `trevrpc-opentelemetry`, `trevrpc-protovalidate`, `trevrpc-pyo3` (the Python client's runtime), the unpublished `trevrpc-ffi` prototype, examples |
+| `trevrpc-js/`     | Browser client, `protoc-gen-trevrpc-js`, `@trevrpc/effect`, `@trevrpc/proto-import`, `@trevrpc/protovalidate`, `@trevrpc/qmux`, browser interop runner                                                    |
+| `trevrpc-kotlin/` | Android client, Cronet transport, `protoc-gen-trevrpc-kotlin`                                                                                                                                             |
+| `trevrpc-erlang/` | Erlang runtime and Gleam binding, `qmux`, `trevrpc_opentelemetry`, `trevrpc_protovalidate`, the Erlang, Gleam, and Elixir protoc plugins, the Erlang interop executable                                   |
+| `trevrpc-py/`     | Python client, `protoc-gen-trevrpc-py`, the Python interop client                                                                                                                                         |
+| `trevrpc-swift/`  | Swift client for iOS, its QUIC and QMux transports, `protoc-gen-trevrpc-swift`, the Swift interop client                                                                                                  |
+| `interop/`        | Cross-runtime test suite                                                                                                                                                                                  |
+| `bench/`          | Load benchmarks and the gRPC and Connect baselines; see [Benchmarks](Benchmarks.md)                                                                                                                       |
+| `testdata/`       | `wire-`, `qmux-`, and `zstd-golden-vectors.txt`, shared by runtime tests                                                                                                                                  |
 
 ## Run the Examples
 

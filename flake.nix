@@ -586,13 +586,18 @@
             };
 
             # python
+            # The runtime of trevrpc-py, on trevrpc-rust. The wheels have its cross builds, such as
+            # trevrpc-py-native.x86_64-w64-mingw32.
+            trevrpc-py-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-pyo3 {
+              inherit licenseFile;
+            };
             trevrpc-py = pkgs.callPackage ./trevrpc-py {
-              inherit
-                wireGolden
-                qmuxGolden
-                zstdGolden
-                fieldsGolden
-                ;
+              inherit (self.packages.${system}) trevrpc-py-native;
+            };
+            # The wheels the release publishes, one for each platform.
+            trevrpc-py-wheels = pkgs.callPackage ./trevrpc-py/wheels {
+              inherit licenseFile;
+              inherit (self.packages.${system}) trevrpc-py trevrpc-py-native;
             };
             trevrpc-py-interop = pkgs.callPackage ./trevrpc-py/interop {
               inherit (self.packages.${system}) trevrpc-py;

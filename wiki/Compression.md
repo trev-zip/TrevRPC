@@ -103,7 +103,7 @@ compression = trevrpc.Compression(
 channel = trevrpc.Channel("rpc.example.com:443", compression=compression)
 ```
 
-The codec is the standard library's `compression.zstd` (Python 3.14), so compression needs no extra dependency; on a Python built without zstd support, the channel neither compresses with zstd nor offers to take it, and still offers [field compression](#field-compression), which needs none. Generated method descriptors carry each method's message types, which pick the dictionaries. `trevrpc.Compression` raises `ValueError` for an invalid dictionary, a dictionary ID used twice, and a message type in two dictionaries. A channel without the `compression` option still compresses without a dictionary and stream-compresses, at level 1.
+The codec is the runtime's own, the Rust client's, so compression needs no extra dependency and works on any build of Python. Generated method descriptors carry each method's message types, which pick the dictionaries. `trevrpc.Compression` raises `ValueError` for an invalid dictionary, a dictionary ID used twice, and a message type in two dictionaries. A channel without the `compression` option still compresses without a dictionary and stream-compresses, at level 1.
 
 ## Swift
 

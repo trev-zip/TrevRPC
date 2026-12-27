@@ -182,9 +182,10 @@ jobs:
           fetch_depth: 0
           shell: release
 
-      # flake-release builds each package's sdist and wheel with uv from the package's source, as
-      # the trevrpc-py-release check does, and publishes them. Without PYPI_TOKEN it publishes to the
-      # Forgejo registry only. The interop client is not released.
+      # trevrpc's wheels, one for each platform, all cross-compiled here (see trevrpc-py/wheels), and
+      # the plugin, whose sdist and wheel flake-release builds with uv from its source, as the
+      # trevrpc-py-release check does. Without PYPI_TOKEN it publishes to the Forgejo registry only.
+      # The interop client is not released.
       - name: Release to Forgejo and pypi.org
         run: flake-release
         env:
@@ -194,7 +195,7 @@ jobs:
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
           PACKAGES: |
-            packages.x86_64-linux.trevrpc-py
+            packages.x86_64-linux.trevrpc-py-wheels
             packages.x86_64-linux.trevrpc-py.protocGen
 
   rust:

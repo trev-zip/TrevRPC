@@ -11,11 +11,11 @@
                              [--validation none|standard|cel] [--client-validation off|on]
                              [--slow-us MICROSECONDS] [--timeline-ms MILLISECONDS]
 
-Every worker is a task on one event loop, and the channels' connections run on it too, so the
-numbers measure one Python thread. It prints one JSON line and exits 0, or prints why it failed as
-the last line of stderr and exits 1: `could not connect: ...` when a channel did not connect, and
-`no operation completed in the ...` when no operation finished inside the window and no message
-moved there.
+Every worker is a task on one event loop, and the channels' connections run on the runtime's own
+threads (TREVRPC_WORKER_THREADS, 2 by default), so the numbers measure one Python thread. It prints
+one JSON line and exits 0, or prints why it failed as the last line of stderr and exits 1: `could
+not connect: ...` when a channel did not connect, and `no operation completed in the ...` when no
+operation finished inside the window and no message moved there.
 
 The first-call scenarios make a new channel for every operation (see `FirstCallOperation`), so they
 connect no channel up front, and run over QUIC only.
@@ -38,7 +38,6 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import trevrpc
-from aioquic import tls
 from gen.compressed_trevrpc import CompressedEchoClient
 from gen.early_data_trevrpc import EarlyDataEchoClient
 from gen.interop_pb import EchoRequest, EchoResponse, LogRecord
@@ -483,27 +482,37 @@ class WireSampler:
 
 
 class WireCounter:
-    """The UDP payload bytes the channels' QUIC connections sent and received. A channel replaces
-    its connection when it reconnects, starting the new one's counters at zero, so the counter
-    keeps every connection it has seen, by identity, and adds up the bytes of them all."""
+    """The UDP payload bytes the channels' QUIC connections sent and received. A connection takes
+    its counters with it when it ends, so the counter keeps the most it saw of each channel, and
+    adds what a channel counts after it started again from less.
 
-    def __init__(self, channels: list[Any]) -> None:
+    Reading the counters takes the lock of every connection, which would slow down the calls being
+    measured if every operation did it, so `track` reads them once per `interval` seconds."""
+
+    def __init__(self, channels: list[Any], interval: float = 0.05) -> None:
         self._channels = channels
-        self._connections: dict[int, object] = {}
+        self._interval = interval
+        self._next = -math.inf
+        self._ended = 0
+        self._last = [0] * len(channels)
 
     def track(self) -> None:
-        """Notes the channels' current connections."""
-        for channel in self._channels:
-            connection = channel._connection
-            if connection is not None:
-                self._connections.setdefault(id(connection), connection)
+        """Notes what the channels' connections have counted, unless it did just now."""
+        now = time.monotonic()
+        if now >= self._next:
+            self._next = now + self._interval
+            self._read()
+
+    def _read(self) -> None:
+        for index, channel in enumerate(self._channels):
+            count = channel.wire_bytes()
+            if count < self._last[index]:
+                self._ended += self._last[index]
+            self._last[index] = count
 
     def total(self) -> int:
-        self.track()
-        return sum(
-            getattr(connection, "bytes_sent", 0) + getattr(connection, "bytes_received", 0)
-            for connection in self._connections.values()
-        )
+        self._read()
+        return self._ended + sum(self._last)
 
 
 @dataclass(frozen=True)
@@ -788,9 +797,9 @@ class SessionStore:
     `session` option."""
 
     def __init__(self) -> None:
-        self.ticket: tls.SessionTicket | None = None
+        self.ticket: trevrpc.Session | None = None
 
-    def take(self) -> tls.SessionTicket | None:
+    def take(self) -> trevrpc.Session | None:
         """The stored session, for the next channel's `session` option. One connection uses a
         session once, so the store forgets it."""
         ticket, self.ticket = self.ticket, None
@@ -817,7 +826,7 @@ class FirstCallOperation:
     resume. With `early_data` the channel sends early data and the call is EarlyDataEcho's, and
     `was_early` tells whether the server ran it from early data."""
 
-    new_channel: Callable[[tls.SessionTicket | None], trevrpc.Channel]
+    new_channel: Callable[[trevrpc.Session | None], trevrpc.Channel]
     options: dict[str, Any]
     payload: Payload
     store: SessionStore | None = None
@@ -1535,7 +1544,7 @@ def workload(
 
 def first_call_workload(
     config: Config,
-    new_channel: Callable[[tls.SessionTicket | None], trevrpc.Channel],
+    new_channel: Callable[[trevrpc.Session | None], trevrpc.Channel],
     payload: Payload,
 ) -> Workload:
     """A worker of the first-call scenarios, which resumes sessions of its own."""
@@ -1701,7 +1710,7 @@ async def run(args: argparse.Namespace) -> int:
             Timeline.of(start, config.duration, config.timeline_ms) if config.timeline_ms else None
         )
         workers = [Worker(timeline=timeline) for _ in range(config.concurrency)]
-        # Only the QUIC connection counts its bytes; QMux runs on asyncio's TLS streams. The bulk
+        # Only QUIC connections count their UDP bytes, and QMux has none. The bulk
         # calls' bytes would count against the paced messages, and the live scenarios report none.
         bulk = config.scenario in BULK_PRIORITIES
         sampler = (
@@ -1725,7 +1734,7 @@ async def run(args: argparse.Namespace) -> int:
                 loop.create_task(run_bulk(c.echo, bulk_options, bulk_count)) for c in clients
             ]
 
-        def new_first_call_channel(session: tls.SessionTicket | None) -> trevrpc.Channel:
+        def new_first_call_channel(session: trevrpc.Session | None) -> trevrpc.Channel:
             return trevrpc.Channel(args.addr, session=session, **options)
 
         def worker_workload(index: int) -> Workload:

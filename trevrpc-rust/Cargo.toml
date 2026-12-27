@@ -21,6 +21,7 @@ members = [
   "crates/trevrpc-interop",
   "crates/trevrpc-opentelemetry",
   "crates/trevrpc-protovalidate",
+  "crates/trevrpc-pyo3",
 ]
 resolver = "3"
 

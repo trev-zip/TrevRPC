@@ -1,37 +1,50 @@
-"""Channels: a connection to one server, which generated clients make calls on."""
+"""Channels: a connection to one server that generated clients make calls on."""
 
 from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable
+import socket
+import ssl
+from pathlib import Path
 from types import TracebackType
-from typing import Any, Literal, Protocol, Self, TypedDict, Unpack
+from typing import Any, Literal, Self, TypedDict, Unpack, cast
 
-from aioquic import tls
 from protobuf import Message
 
+from . import _native
 from ._call import (
     BidiStreamingCall,
     CallOptions,
     ClientStreamingCall,
     ResponseStream,
-    _retrieve,
     _StreamingCall,
-    unary_call,
+    call_settings,
+    connected_by,
+    decode,
+    frame_limit,
+    native_error,
+    retrieve,
+    serialize,
+    wait,
 )
-from ._compression import DEFAULT_STREAM_COMPRESSION_MEMORY, Compression, StreamBudget
-from ._connection_metadata import ConnectionMetadataSource
+from ._compression import DEFAULT_STREAM_COMPRESSION_MEMORY, Compression, redacted
 from ._connection_stats import ConnectionStats
-from ._frames import DEFAULT_MAX_FRAME_SIZE
-from ._metadata import MetadataInput
-from ._method import Method, MethodKind
-from ._qmux import QMuxSession
-from ._quic import QuicTransport
+from ._loop import reactor
+from ._metadata import Metadata, MetadataInput, normalize_metadata
+from ._method import Method, MethodCompression, MethodKind
+from ._native import Session
 from ._status import Code, TrevRpcError
-from ._stream import Stream
 from ._validator import MessageValidator, Validator
-from ._wire import RpcPriority
+
+ALPN = "trevrpc/1"
+"""The ALPN protocol of TrevRPC over native QUIC."""
+
+QMUX_ALPN = "qmux-02.trevrpc-1"
+"""The ALPN protocol of TrevRPC over QMux over TLS."""
+
+DEFAULT_MAX_FRAME_SIZE = 4 * 1024 * 1024
+"""The default size limit of a frame's payload."""
 
 type Transport = Literal["quic", "qmux"]
 """The transport a channel's connection uses: native QUIC, or QMux over TLS."""
@@ -45,34 +58,14 @@ DEFAULT_FALLBACK_DELAY = 0.3
 DEFAULT_REPROBE_INTERVAL = 300.0
 
 
-class _Connection(Protocol):
-    """A connection a channel makes calls on: a QUIC connection or a QMux session."""
-
-    @property
-    def kind(self) -> Transport: ...
-
-    @property
-    def is_open(self) -> bool: ...
-
-    def connection_stats(self) -> ConnectionStats: ...
-
-    @property
-    def closed(self) -> asyncio.Future[None]: ...
-
-    def close(self) -> None: ...
-
-    async def open_stream(
-        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
-    ) -> Stream: ...
-
-
 class ChannelOptions(TypedDict, total=False):
     """How a channel connects, passed to `Channel` and `connect` as keyword arguments."""
 
     server_name: str
     """The name to verify the server's certificate against; the host by default."""
     ca: str
-    """A PEM file of the certificates to trust instead of the system's."""
+    """A PEM file of the certificates to trust instead of the system's; one that cannot be read
+    raises its `OSError` at the first call."""
     cadata: bytes
     """PEM or DER certificates to trust instead of the system's."""
     verify: bool
@@ -82,18 +75,22 @@ class ChannelOptions(TypedDict, total=False):
     connect_timeout: float
     """How long a connection attempt may take, in seconds; 10 by default."""
     idle_timeout: float
-    """How long the connection may stay silent before it closes, in seconds; 30 by default."""
+    """How long the server may stay silent before the client gives the connection up, in seconds,
+    unless the server closes it sooner; 30 by default. The client sends keep-alives at a third of
+    it, and at least every 10 seconds, so a connection to a server that is there stays open. 0
+    leaves it to the server."""
     tcp_user_timeout: float
     """How long data sent on the QMux over TLS connection may stay unacknowledged before the kernel
-    drops it, in seconds (`TCP_USER_TIMEOUT` on Linux, `TCP_RXT_CONNDROPTIME` on macOS; elsewhere
-    it is not set), so that a server that vanishes is noticed: QMux restarts its idle timeout on
-    every record sent. `idle_timeout` by default; 0 leaves it to the kernel."""
+    drops it, in seconds (`TCP_USER_TIMEOUT` on Linux; elsewhere it is not set), so that a server
+    that vanishes is noticed: QMux restarts its idle timeout on every record sent. `idle_timeout`
+    by default; 0 leaves it to the kernel."""
     transport: TransportPolicy
     """`auto` (the default) connects over QUIC and falls back to QMux over TLS on the server's
     TCP listener when QUIC does not connect within `fallback_delay`; `quic` and `tcp` use one
     transport only."""
     tcp_address: str
-    """The `host:port` of the server's TCP listener; the channel's address by default."""
+    """The `host:port` of the server's TCP listener; the channel's address by default. Another one
+    is resolved once, when the channel first connects."""
     fallback_delay: float
     """How long QUIC may take to connect, in seconds, before QMux over TLS races it; 0.3 by
     default. A QUIC attempt that fails starts the race at once."""
@@ -126,19 +123,21 @@ class ChannelOptions(TypedDict, total=False):
     option go early, and only unary and server-streaming ones without datagram messages, message
     streams or priority updates; the others wait for the handshake. A resumed connection counts
     as ready once it can send early, so it skips the race with QMux over TLS; when its handshake
-    does not complete within `connect_timeout`, it fails with its calls, and the next connection
-    starts afresh, without the session, racing QMux. When the server rejects early data, aioquic
-    sends it again as soon as the handshake completes: the server never saw it. Early data is not
+    does not complete, it fails with its calls, and the next connection starts afresh, without the
+    session, racing QMux. When the server rejects early data, the calls go again as soon as the
+    handshake completes: the server never saw them. Early data is not
     forward secret, and
     that includes the connection metadata. QMux over TLS never sends early data."""
-    session: tls.SessionTicket | None
-    """A TLS session for the channel's first QUIC connection to resume, an opaque ticket from
-    another channel's `Channel.session`; `None` by default. It saves a round trip of the handshake,
+    session: Session | None
+    """A TLS session for the channel's first QUIC connection to resume, from another channel's
+    `Channel.session`; `None` by default. It saves a round trip of the handshake,
     and with `early_data` the calls that may go early go as 0-RTT; it does not need `early_data`.
-    A ticket names the server name it was issued for, and a channel for another server name
-    rejects it with `INVALID_ARGUMENT`. Give it to one channel only, as a server may accept each
-    ticket once. One connection uses it, whether it resumes or not; the tickets the server sends
-    on that connection are what the next one resumes. QMux over TLS does not resume sessions."""
+    A session names the server name it was issued for, and a channel for another server name
+    rejects it with `INVALID_ARGUMENT`. It resumes only on a channel that verifies the server as
+    the one it comes from does, with the same `ca`, `cadata` and `verify`; another one makes a full
+    handshake. Give it to one channel only, as a server may accept each session once. One
+    connection uses it, whether it resumes or not; the sessions the server sends on that
+    connection are what the next one resumes. QMux over TLS does not resume sessions."""
     validator: Validator
     """Checks every request message before it is sent, such as
     `trevrpc.protovalidate.RequestValidator()` for `buf.validate` rules. A request it rejects is not
@@ -161,9 +160,13 @@ def parse_address(address: str) -> tuple[str, int]:
 
 
 class Channel:
-    """A connection to one server, opened when first needed and again after it fails: native QUIC,
-    with QMux over TLS as the fallback for networks that block UDP. A call never moves between
-    connections: one that was running when its connection failed fails too.
+    """A connection to one server, opened when first needed, and again by itself after it fails:
+    native QUIC, with QMux over TLS as the fallback for networks that block UDP. A busy channel
+    spreads its calls over a few QUIC connections. A call never moves between connections: one that
+    was running when its connection failed fails too. A call made while the channel reconnects has
+    it dial at once, and fails if that dial does.
+
+    It belongs to the event loop of its first call.
 
     Generated clients take a channel; its `unary`, `server_stream`, `client_stream` and
     `bidi_stream` methods are what they call. Use it as an `async with` block, or call `close()`.
@@ -174,116 +177,109 @@ class Channel:
         call. See `ChannelOptions` for the options."""
         self._host, self._port = parse_address(address)
         self._server_name = options.get("server_name") or self._host
-        self._ca = options.get("ca")
-        self._cadata = options.get("cadata")
-        self._verify = options.get("verify", True)
-        self.max_frame_size = options.get("max_frame_size", DEFAULT_MAX_FRAME_SIZE)
-        self._connect_timeout = options.get("connect_timeout", DEFAULT_CONNECT_TIMEOUT)
-        self._idle_timeout = options.get("idle_timeout", DEFAULT_IDLE_TIMEOUT)
-        tcp_user_timeout = options.get("tcp_user_timeout")
-        if tcp_user_timeout is not None and not (
-            math.isfinite(tcp_user_timeout) and tcp_user_timeout >= 0
-        ):
+        self._options = options
+        if options.get("transport", "auto") not in ("auto", "quic", "tcp"):
             raise TrevRpcError(
                 Code.INVALID_ARGUMENT,
-                f"tcp_user_timeout {tcp_user_timeout!r} is not a number of seconds",
+                f"transport {options.get('transport')!r} is not auto, quic or tcp",
             )
-        self._tcp_user_timeout = (
-            self._idle_timeout if tcp_user_timeout is None else tcp_user_timeout
-        )
-        self._policy = options.get("transport", "auto")
-        if self._policy not in ("auto", "quic", "tcp"):
-            raise TrevRpcError(
-                Code.INVALID_ARGUMENT, f"transport {self._policy!r} is not auto, quic or tcp"
-            )
-        tcp_address = options.get("tcp_address")
-        self._tcp_host, self._tcp_port = (
-            parse_address(tcp_address) if tcp_address else (self._host, self._port)
-        )
-        self._fallback_delay = options.get("fallback_delay", DEFAULT_FALLBACK_DELAY)
-        self._reprobe_interval = options.get("reprobe_interval", DEFAULT_REPROBE_INTERVAL)
-        self.compression = options.get("compression") or Compression()
-        memory = options.get("stream_compression_memory", DEFAULT_STREAM_COMPRESSION_MEMORY)
-        self.stream_budget = (
-            StreamBudget(memory, fields=options.get("field_compression", True))
-            if memory > 0
-            else None
-        )
-        self.connection_metadata = ConnectionMetadataSource(options.get("connection_metadata"))
-        validator = options.get("validator")
-        self.validator = MessageValidator(validator) if validator is not None else None
-        self._early_data = options.get("early_data", False)
+        for name in ("connect_timeout", "idle_timeout", "tcp_user_timeout", "fallback_delay",
+                     "reprobe_interval"):  # fmt: skip
+            seconds = options.get(name)
+            if seconds is not None and not (
+                isinstance(seconds, int | float) and math.isfinite(seconds) and seconds >= 0
+            ):
+                raise TrevRpcError(
+                    Code.INVALID_ARGUMENT, f"{name} {seconds!r} is not a number of seconds"
+                )
         session = options.get("session")
-        if session is not None and not isinstance(session, tls.SessionTicket):
+        if session is not None and not isinstance(session, Session):
             raise TrevRpcError(
-                Code.INVALID_ARGUMENT,
-                f"session {session!r} is not a session ticket from Channel.session",
+                Code.INVALID_ARGUMENT, f"session {session!r} is not a session from Channel.session"
             )
         if session is not None and session.server_name != self._server_name:
-            # aioquic would offer it anyway; TLS 1.3 resumes only with the same server name.
+            # TLS 1.3 resumes only with the same server name.
             raise TrevRpcError(
                 Code.INVALID_ARGUMENT,
                 f"session is for server name {session.server_name!r}, not {self._server_name!r}",
             )
-        self._session_ticket: tls.SessionTicket | None = session
-        """The newest session ticket a QUIC connection got, or the `session` option, which the
-        next QUIC connection resumes, once."""
-        self._session_ready = asyncio.Event()
-        """Set while there is a session ticket, or once the channel closed: what wakes
-        `wait_for_session`. An event binds to the loop of its first wait, not of its creation, so a
-        channel made outside a running loop has one too."""
-        if session is not None:
-            self._session_ready.set()
-        self._quic_failed_at: float | None = None
-        """When QMux last won a race, while reconnects skip QUIC."""
-        self._connection: _Connection | None = None
-        self._dialing: asyncio.Task[_Connection] | None = None
-        self._dialed: asyncio.Future[_Connection] | None = None
-        """What the calls waiting for the dial get: its connection or its error, or `CANCELLED` as
-        soon as the channel closes. They wait for this rather than for the task, whose cancellation
-        by `close()` would look like one of their own."""
+        self._session: Session | None = session
+        """The `session` option, or what a closed channel would resume."""
+        tcp_address = options.get("tcp_address")
+        self._tcp = parse_address(tcp_address) if tcp_address else None
+        self.max_frame_size = options.get("max_frame_size", DEFAULT_MAX_FRAME_SIZE)
+        self.compression = options.get("compression") or Compression()
+        validator = options.get("validator")
+        self.validator = MessageValidator(validator) if validator is not None else None
+        self._metadata = normalize_metadata(options.get("connection_metadata"))
+        self._methods: dict[int, tuple[Method[Any, Any], _native.Method]] = {}
+        self._client: _native.Client | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        """The event loop the client completes futures on."""
+        self._connecting: asyncio.Task[_native.Client] | None = None
         self._closed = False
+        self._ready = asyncio.Event()
+        """Set once the channel connected or closed, for `wait_for_session`. An event binds to the
+        loop of its first wait, not of its creation, so a channel made outside a running loop has
+        one too."""
 
     @property
     def transport(self) -> Transport | None:
         """The transport of the current connection, or `None` while there is none."""
-        connection = self._connection
-        return connection.kind if connection is not None and connection.is_open else None
+        client = self._client
+        return cast("Transport | None", client.transport()) if client is not None else None
 
     @property
-    def session(self) -> tls.SessionTicket | None:
-        """The TLS session the channel's next QUIC connection would resume: the newest session
-        ticket its QUIC connections received, or the `session` option before the first connection
-        uses it. `None` before a ticket arrives, and after a new connection used it. The server
-        sends tickets after the handshake, so one may arrive a little after the first call's
+    def session(self) -> Session | None:
+        """The TLS session the channel's next QUIC connection would resume: the newest
+        session its QUIC connections received, or the `session` option before the first connection
+        uses it. `None` before one arrives, and after a new connection used it. The server
+        sends sessions after the handshake, so one may arrive a little after the first call's
         response: `wait_for_session()` waits for it. Reading it does not use it up: pass it to a
         new channel's `session` option to resume the session there."""
-        return self._session_ticket
+        client = self._client
+        return client.session() if client is not None else self._session
 
-    async def wait_for_session(self) -> tls.SessionTicket:
+    async def wait_for_session(self) -> Session:
         """Returns the TLS session the channel's next QUIC connection would resume, what `session`
         returns, as soon as there is one: at once if there is one already. Like reading `session`,
-        it does not use the session up. It does not connect, and waits for a ticket from a
+        it does not use the session up. It does not connect, and waits for one from a
         connection that a call or `connect()` makes, which a server may never send: bound it with
-        `asyncio.timeout`. A closed channel gets no more tickets, so it raises a `CANCELLED`
+        `asyncio.timeout`. A closed channel gets no more sessions, so it raises a `CANCELLED`
         `TrevRpcError`, as calls do, when the channel is closed or closes while it waits; a
         session the closed channel kept is still returned."""
-        while (session := self._session_ticket) is None:
+        while (session := self.session) is None:
             if self._closed:
-                raise _channel_closed()
-            # A connection dialled after the wake-up may have used the ticket up already.
-            await self._session_ready.wait()
+                raise _closed_error()
+            client = self._client
+            if client is None:
+                # Nothing connected yet: a session comes only after that.
+                await self._ready.wait()
+                continue
+            await wait(client.wait_session, client.forget_session)
         return session
 
     def connection_stats(self) -> ConnectionStats | None:
         """A snapshot of the stats of the current connection, read now: its round-trip time,
         congestion window and loss, as the client sees them (see `ConnectionStats`), or `None`
-        while there is none. It reads a few attributes, or makes one getsockopt call over QMux, so
-        it is cheap enough to call for every message."""
-        connection = self._connection
-        if connection is None or not connection.is_open:
-            return None
-        return connection.connection_stats()
+        while there is none. It reads a few counters, or makes one getsockopt call over QMux, so it
+        is cheap enough to call for every message."""
+        client = self._client
+        transport = self.transport
+        stats = client.stats() if client is not None else None
+        return ConnectionStats(transport, *stats) if transport and stats else None
+
+    def wire_bytes(self) -> int:
+        """The UDP payload bytes the open QUIC connections sent and received, for the bench client;
+        not part of the API."""
+        client = self._client
+        return sum(client.wire()[:2]) if client is not None else 0
+
+    def datagrams_received(self) -> int:
+        """The DATAGRAM frames the open QUIC connections received, for the interop client; not part
+        of the API."""
+        client = self._client
+        return client.wire()[2] if client is not None else 0
 
     def set_connection_metadata(self, metadata: MetadataInput | None) -> None:
         """Replaces the channel's connection metadata, for example when a token is refreshed;
@@ -291,27 +287,28 @@ class Channel:
         connection offers until its server confirms it, and calls in flight keep theirs. Raises an
         `INVALID_ARGUMENT` `TrevRpcError` for metadata that breaks the limits of request
         metadata."""
-        self.connection_metadata.set(metadata)
+        self._metadata = normalize_metadata(metadata)
+        if self._client is not None:
+            self._client.set_connection_metadata(self._metadata)
 
     async def connect(self) -> None:
         """Connects now instead of at the first call; raises an `UNAVAILABLE` `TrevRpcError` if
         the server cannot be reached."""
-        await self._connected()
+        await self.connected()
 
     async def close(self) -> None:
         """Closes the connection; calls still running, or waiting for it to open, fail with
         `CANCELLED`."""
         self._closed = True
-        self._session_ready.set()
-        if self._dialing is not None:
-            self._dialing.cancel()
-            self._dialing = None
-        if self._dialed is not None:
-            self._dialed.set_exception(_channel_closed())
-            self._dialed = None
-        if self._connection is not None:
-            self._connection.close()
-            self._connection = None
+        self._ready.set()
+        if self._connecting is not None:
+            self._connecting.cancel()
+        client, self._client = self._client, None
+        if client is not None:
+            self._session = client.session()
+            closed = asyncio.get_running_loop().create_future()
+            client.close(closed)
+            await closed
 
     async def __aenter__(self) -> Self:
         return self
@@ -324,161 +321,132 @@ class Channel:
     ) -> None:
         await self.close()
 
-    async def _connected(self) -> _Connection:
+    def client_on(self, loop: asyncio.AbstractEventLoop) -> _native.Client | None:
+        """The channel in the runtime, once it connected, for a call on `loop`. It reconnects by
+        itself."""
+        if self._loop is not loop and self._loop is not None:
+            raise RuntimeError("a trevrpc.Channel belongs to the event loop of its first call")
+        return self._client
+
+    async def connected(self) -> _native.Client:
+        """The client, connected first if it is not yet."""
         if self._closed:
-            raise _channel_closed()
-        connection = self._connection
-        if connection is not None and connection.is_open:
-            return connection
-        dialed = self._dialed
-        if dialed is None:
-            loop = asyncio.get_running_loop()
-            dialed = self._dialed = loop.create_future()
-            # Every call may have given up by the time it fails.
-            dialed.add_done_callback(_retrieve)
-            self._dialing = loop.create_task(self._dial())
-            self._dialing.add_done_callback(self._dial_ended)
-        return await asyncio.shield(dialed)
-
-    def _dial_ended(self, dialing: asyncio.Task[_Connection]) -> None:
-        """Hands what a dial ended with to the calls waiting for it, and forgets it whether or not
-        there are any: its connection is the channel's by then, and its error is only for them."""
-        dialed = self._dialed
-        if dialed is None:
-            # The channel closed, which ended the calls' wait.
-            _retrieve(dialing)
-            return
-        self._dialing = self._dialed = None
-        if dialing.cancelled():
-            dialed.cancel()
-        elif (error := dialing.exception()) is not None:
-            dialed.set_exception(error)
-        else:
-            dialed.set_result(dialing.result())
-
-    async def _dial(self) -> _Connection:
+            raise _closed_error()
         loop = asyncio.get_running_loop()
-        if self._policy == "quic":
-            connection = await self._attempt(self._dial_quic, self._host, self._port)
-        elif self._policy == "tcp" or (
-            self._quic_failed_at is not None
-            and loop.time() - self._quic_failed_at < self._reprobe_interval
-        ):
-            connection = await self._attempt(self._dial_qmux, self._tcp_host, self._tcp_port)
-        else:
-            connection = await self._race()
-            self._quic_failed_at = loop.time() if connection.kind == "qmux" else None
-        if self._closed:
-            connection.close()
-            raise _channel_closed()
-        self._connection = connection
-        return connection
-
-    async def _race(self) -> _Connection:
-        """Connects over QUIC and, when it has not connected within the fallback delay or has
-        failed, over QMux over TLS at the same time. The first to connect wins and the other is
-        closed."""
-        loop = asyncio.get_running_loop()
-        quic = loop.create_task(self._attempt(self._dial_quic, self._host, self._port))
-        qmux: asyncio.Task[_Connection] | None = None
-        pending: set[asyncio.Task[_Connection]] = {quic}
-        errors: list[str] = []
+        client = self.client_on(loop)
+        if client is not None:
+            return client
+        connecting = self._connecting
+        if connecting is None:
+            self._loop = loop
+            connecting = loop.create_task(self._connect())
+            connecting.add_done_callback(retrieve)
+            self._connecting = connecting
         try:
-            done, _ = await asyncio.wait(pending, timeout=self._fallback_delay)
-            while True:
-                for task in done:
-                    pending.discard(task)
-                    error = task.exception()
-                    if error is None:
-                        return task.result()
-                    errors.append(str(error))
-                if qmux is None:
-                    qmux = loop.create_task(
-                        self._attempt(self._dial_qmux, self._tcp_host, self._tcp_port)
-                    )
-                    pending.add(qmux)
-                if not pending:
-                    raise TrevRpcError(
-                        Code.UNAVAILABLE, "transport unavailable: " + "; ".join(errors)
-                    )
-                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in pending:
-                task.cancel()
-                task.add_done_callback(_close_abandoned)
-
-    async def _attempt(
-        self, dial: Callable[[str, int], Awaitable[_Connection]], host: str, port: int
-    ) -> _Connection:
-        """One connection attempt, bounded by the connect timeout."""
-        try:
-            async with asyncio.timeout(self._connect_timeout):
-                return await dial(host, port)
-        except TimeoutError:
-            raise TrevRpcError(
-                Code.UNAVAILABLE,
-                f"transport unavailable: no connection to {host}:{port} within "
-                f"{self._connect_timeout:g}s",
-            ) from None
-        except TrevRpcError:
+            return await asyncio.shield(connecting)
+        except asyncio.CancelledError:
+            if connecting.cancelled():
+                raise _closed_error() from None
             raise
-        except OSError as error:
-            raise TrevRpcError(Code.UNAVAILABLE, f"transport unavailable: {error}") from error
 
-    async def _dial_quic(self, host: str, port: int) -> _Connection:
-        # A ticket resumes one connection: the server sends the next ones new tickets.
-        ticket, self._session_ticket = self._session_ticket, None
-        if not self._closed:
-            self._session_ready.clear()
-        return await QuicTransport.connect(
-            host,
-            port,
-            server_name=self._server_name,
-            cafile=self._ca,
-            cadata=self._cadata,
-            verify=self._verify,
-            max_frame_size=self.max_frame_size,
-            idle_timeout=self._idle_timeout,
-            session_ticket=ticket,
-            session_ticket_handler=self._keep_session_ticket,
-            early_data=self._early_data,
-            handshake_timeout=self._connect_timeout,
-        )
+    async def _connect(self) -> _native.Client:
+        try:
+            loop = asyncio.get_running_loop()
+            options = self._options
+            client = _native.Client(reactor(loop), self._session)
+            done = loop.create_future()
+            tcp_address = None
+            if self._tcp is not None and self._tcp != (self._host, self._port):
+                tcp_address = await _resolve(loop, *self._tcp)
+            host = f"[{self._host}]" if ":" in self._host else self._host
+            idle = options.get("idle_timeout", DEFAULT_IDLE_TIMEOUT)
+            verify = options.get("verify", True)
+            metadata = self._metadata
+            cancel = client.connect(
+                done,
+                f"{host}:{self._port}",
+                self._server_name,
+                _roots(options.get("ca"), options.get("cadata")) if verify else None,
+                verify,
+                options.get("transport", "auto"),
+                tcp_address,
+                options.get("connect_timeout", DEFAULT_CONNECT_TIMEOUT),
+                options.get("fallback_delay", DEFAULT_FALLBACK_DELAY),
+                options.get("reprobe_interval", DEFAULT_REPROBE_INTERVAL),
+                idle,
+                options.get("tcp_user_timeout", idle),
+                self.max_frame_size,
+                self.compression.native,
+                max(options.get("stream_compression_memory", DEFAULT_STREAM_COMPRESSION_MEMORY), 0),
+                options.get("field_compression", True),
+                metadata,
+                options.get("early_data", False),
+            )
+            try:
+                failure = await done
+            except asyncio.CancelledError:
+                cancel.cancel()
+                raise
+            if failure is not None:
+                raise native_error(failure)
+            if self._metadata is not metadata:
+                # Replaced while this connected.
+                client.set_connection_metadata(self._metadata)
+            self._client = client
+            self._session = None
+            self._ready.set()
+            return client
+        finally:
+            self._connecting = None
 
-    def _keep_session_ticket(self, ticket: tls.SessionTicket) -> None:
-        self._session_ticket = ticket
-        self._session_ready.set()
-
-    async def _dial_qmux(self, host: str, port: int) -> _Connection:
-        return await QMuxSession.connect(
-            host,
-            port,
-            server_name=self._server_name,
-            cafile=self._ca,
-            cadata=self._cadata,
-            verify=self._verify,
-            max_frame_size=self.max_frame_size,
-            idle_timeout=self._idle_timeout,
-            tcp_user_timeout=self._tcp_user_timeout,
-        )
-
-    async def open_stream(
-        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
-    ) -> Stream:
-        """Opens a stream for a call of `priority` on the current connection. A connection that
-        sends early data opens it before its handshake completes only for a call that may go as
-        early data (`early`)."""
-        connection = await self._connected()
-        return await connection.open_stream(max_frame_size, priority, early=early)
-
-    # Calls, which generated clients make
+    def native_method(self, method: Method[Any, Any]) -> _native.Method:
+        """The runtime's descriptor of `method`, made at its first call."""
+        known = self._methods.get(id(method))
+        if known is None:
+            # The method stays referenced, so that its ID stays its own.
+            known = self._methods[id(method)] = (method, _native_method(method))
+        return known[1]
 
     async def unary[Req: Message, Resp: Message](
         self, method: Method[Req, Resp], request: Req, /, **options: Unpack[CallOptions]
     ) -> Resp:
         """Sends one request and returns the response."""
         _check_kind(method, MethodKind.UNARY)
-        return await unary_call(self, method, request, options)
+        loop = asyncio.get_running_loop()
+        settings = call_settings(loop, method, options)
+        limit = frame_limit(self, options) if options else self.max_frame_size
+        payload = serialize(request, limit, self.validator)
+        client = self.client_on(loop)
+        if client is None:
+            client = await connected_by(self, settings.deadline)
+        future = loop.create_future()
+        call = client.unary(
+            future,
+            self.native_method(method),
+            payload,
+            settings.timeout(loop),
+            settings.metadata,
+            settings.priority,
+            limit,
+        )
+        try:
+            result = await future
+        except asyncio.CancelledError:
+            call.cancel()
+            raise
+        if type(result) is bytes:
+            headers: Metadata = {}
+            trailers: Metadata = {}
+        elif len(result) == 3:
+            result, headers, trailers = result
+        else:
+            raise native_error(result)
+        if options:
+            if (on_headers := options.get("on_response_headers")) is not None:
+                on_headers(headers)
+            if (on_metadata := options.get("on_response_metadata")) is not None:
+                on_metadata(trailers)
+        return decode(method.response, result)
 
     def server_stream[Req: Message, Resp: Message](
         self, method: Method[Req, Resp], request: Req, /, **options: Unpack[CallOptions]
@@ -502,14 +470,72 @@ class Channel:
         return BidiStreamingCall(_StreamingCall(self, method, options, None))
 
 
-def _channel_closed() -> TrevRpcError:
+def _closed_error() -> TrevRpcError:
     return TrevRpcError(Code.CANCELLED, "channel closed")
 
 
-def _close_abandoned(task: asyncio.Task[_Connection]) -> None:
-    """Closes what a losing attempt connected after the race was decided."""
-    if not task.cancelled() and task.exception() is None:
-        task.result().close()
+async def _resolve(loop: asyncio.AbstractEventLoop, host: str, port: int) -> str:
+    """The first address of the server's TCP listener."""
+    try:
+        found = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as error:
+        raise TrevRpcError(Code.UNAVAILABLE, f"cannot resolve {host}: {error}") from error
+    address = str(found[0][4][0])
+    return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+
+
+def _native_method(method: Method[Any, Any]) -> _native.Method:
+    request, response = method.request.desc(), method.response.desc()
+    compress = method.compression >= MethodCompression.MESSAGE
+    directions = (compress and not redacted(request), compress and not redacted(response))
+    streams = method.compression == MethodCompression.STREAM
+    return _native.Method(
+        method.path,
+        method.kind,
+        request.type_name,
+        response.type_name,
+        method.request_delivery,
+        method.response_delivery,
+        directions,
+        (streams and directions[0], streams and directions[1]),
+        method.early_data,
+    )
+
+
+def _roots(ca: str | None, cadata: bytes | None) -> list[bytes] | None:
+    """The certificates to trust instead of the system's, as DER, if any are given."""
+    if ca is None and cadata is None:
+        return None
+    return [
+        *(_certificates(Path(ca).read_bytes()) if ca is not None else ()),
+        *(_certificates(cadata) if cadata is not None else ()),
+    ]
+
+
+def _certificates(data: bytes) -> list[bytes]:
+    """The certificates of `data`, PEM or DER, each as DER."""
+    if b"-----BEGIN" not in data:
+        return _der_certificates(data)
+    begin, end = b"-----BEGIN CERTIFICATE-----", b"-----END CERTIFICATE-----"
+    blocks = [part.split(end)[0] for part in data.split(begin)[1:]]
+    return [
+        ssl.PEM_cert_to_DER_cert((begin + block + end + b"\n").decode("ascii")) for block in blocks
+    ]
+
+
+def _der_certificates(data: bytes) -> list[bytes]:
+    """Splits DER certificates that follow each other, by the length that each starts with. What is
+    none stays whole, for the runtime to refuse."""
+    certificates: list[bytes] = []
+    while data:
+        length, size = data[1] if len(data) > 1 else 0, 2
+        if length >= 0x80:
+            size += length & 0x7F
+            length = int.from_bytes(data[2:size])
+        end = size + length if data[0] == 0x30 else len(data)
+        certificates.append(data[:end])
+        data = data[end:]
+    return certificates
 
 
 def _check_kind(method: Method[Any, Any], kind: MethodKind) -> None:

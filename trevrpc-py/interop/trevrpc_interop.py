@@ -427,8 +427,7 @@ async def unreliable(clients: Clients) -> None:
             f"on QUIC: interop-received = {received}, interop-datagrams-received = {datagrams}; "
             f"want 1..{total} and at least 1"
         )
-    connection = clients.channel._connection
-    if getattr(connection, "datagrams_received", 0) == 0:
+    if clients.channel.datagrams_received() == 0:
         raise ScenarioError(
             "the connection received no DATAGRAM frames, so the server sent no response as a "
             "datagram"

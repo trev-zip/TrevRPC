@@ -440,6 +440,8 @@ Erlang's cells spread more across runs than the others' do, but little: one of i
 
 ### Python
 
+> The Python figures on this page are from before `trevrpc-py` moved from aioquic to the Rust client's transport, and are to be measured again.
+
 The Python client (`trevrpc-py`, on aioquic 1.10 and protobuf-py) runs every worker as a task on one asyncio event loop, which also runs its connections, and has no server, so its cells run against the Go server. aioquic processes every QUIC packet in Python, which caps one event loop at about 30,000 packets per second ([#816](https://trev.zip/llc/TrevRPC/issues/816)): its 4 KiB cells with 64 workers carry 27-33 MB per second, 22,000-28,000 packets of 1,200 bytes. So the Python client runs at 5-37% of Go's client over QUIC: 19-37% with one worker and 5-15% with 64. 4 KiB messages, which take three packets each, suffer most: 3.2-7.8k messages per second with 64 workers. aioquic 1.10 ([#1243](https://trev.zip/llc/TrevRPC/pulls/1243)) runs these cells within 12% below to 3% above what the 2026-12-03 session measured with aioquic before it, so the limit stands.
 
 Over QMux, which runs on asyncio's TLS streams, the kernel and OpenSSL carry the bytes, and the Python client runs 1.4-9.1 times its QUIC throughput: 14.4k unary calls per second with 64 workers against 10.6k, and 38k 4 KiB `server-stream` messages against 7.8k. One call at a time, a unary call takes 224 µs at the median over QMux and 339 µs over QUIC, against 84 µs and 127 µs for Go's client.

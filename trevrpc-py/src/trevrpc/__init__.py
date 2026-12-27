@@ -20,15 +20,22 @@ from ._call import (
     ResponseStream,
     Status,
 )
-from ._channel import Channel, ChannelOptions, Transport, TransportPolicy, connect
+from ._channel import (
+    ALPN,
+    DEFAULT_MAX_FRAME_SIZE,
+    QMUX_ALPN,
+    Channel,
+    ChannelOptions,
+    Transport,
+    TransportPolicy,
+    connect,
+)
 from ._compression import Compression, Dictionary
 from ._connection_stats import ConnectionStats
-from ._frames import DEFAULT_MAX_FRAME_SIZE
 from ._message_options import MessageOptions, SupersedeFilter, before_group, from_layer
 from ._metadata import Metadata, MetadataInput
 from ._method import Delivery, Method, MethodCompression, MethodKind, Priority
-from ._qmux import QMUX_ALPN
-from ._quic import ALPN
+from ._native import Session
 from ._status import Code, StatusDetail, TrevRpcError
 from ._validator import MessageValidator, ValidateFunc, Validator
 
@@ -56,6 +63,7 @@ __all__ = [
     "MethodKind",
     "Priority",
     "ResponseStream",
+    "Session",
     "Status",
     "StatusDetail",
     "SupersedeFilter",

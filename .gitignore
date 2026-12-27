@@ -13,6 +13,8 @@
 .ruff_cache/
 .venv/
 __pycache__/
+# the runtime of trevrpc-py, built for the checkout (trevrpc-rust/crates/trevrpc-pyo3)
+/trevrpc-py/src/trevrpc/_native.abi3.so
 
 # nix
 /result*

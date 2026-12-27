@@ -1,0 +1,5 @@
+# For crates/trevrpc-pyo3, an extension module on the stable ABI: it links no libpython, and needs no
+# Python to build.
+[env]
+PYO3_BUILD_EXTENSION_MODULE = "1"
+PYO3_NO_PYTHON = "1"

@@ -34,7 +34,7 @@ from .gen.rules_pb import (
     SyntaxErrorRequest,
     User,
 )
-from .server import TestServer, start_server
+from .server import ServerTest
 
 VALID = CreateUserRequest(name="ada", email="ada@example.com")
 
@@ -232,30 +232,14 @@ BIDI = _method("Bidi", MethodKind.BIDI_STREAMING)
 INVALID = _method("Invalid", MethodKind.UNARY, StringValue)
 
 
-class ChannelTest(unittest.IsolatedAsyncioTestCase):
+class ChannelTest(ServerTest):
     """A channel with a `RequestValidator`, over native QUIC to the test server."""
-
-    server: TestServer
-    channel: trevrpc.Channel
 
     @override
     async def asyncSetUp(self) -> None:
-        self.server = await start_server()
-        self.channel = self.new_channel(validator=RequestValidator())
-
-    def new_channel(self, **options: object) -> trevrpc.Channel:
-        return trevrpc.Channel(
-            f"127.0.0.1:{self.server.port}",
-            ca=self.server.ca,
-            server_name="localhost",
-            transport="quic",
-            **options,  # pyrefly: ignore[bad-argument-type]
-        )
-
-    @override
-    async def asyncTearDown(self) -> None:
-        await self.channel.close()
-        self.server.close()
+        await super().asyncSetUp()
+        self.channel = self.server.channel(validator=RequestValidator())
+        self.addAsyncCleanup(self.channel.close)
 
     async def test_unary(self) -> None:
         response = await self.channel.unary(UNARY, VALID)
@@ -263,13 +247,13 @@ class ChannelTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TrevRpcError) as caught:
             await self.channel.unary(UNARY, user(""))
         self.assertEqual(paths(caught.exception), [("string.min_len", "name")])
-        self.assertEqual(len(self.server.calls), 1, "the invalid request was sent")
+        self.assertEqual(self.server.stats()["calls"], {"Unary": 1}, "the invalid one was sent")
 
     async def test_server_stream(self) -> None:
         with self.assertRaises(TrevRpcError) as caught:
             self.channel.server_stream(SERVER_STREAM, CreateUserRequest(name="2", email="x"))
         self.assertEqual(paths(caught.exception), [("string.email", "email")])
-        self.assertEqual(self.server.calls, [])
+        self.assertEqual(self.server.stats()["calls"], {})
 
     async def test_a_rejected_send_leaves_the_call_going(self) -> None:
         call = self.channel.client_stream(CLIENT_STREAM)

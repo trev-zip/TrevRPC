@@ -256,7 +256,7 @@ in
     pname = "trevrpc-cli-pypi";
     src = runCommand "trevrpc-cli-pypi" { nativeBuildInputs = [ python3 ]; } ''
       mkdir "$out"
-      python3 -I ${./wheels.py} "$out" ${
+      python3 -I ${../../nix/wheels.py} "$out" ${
         writeText "wheels.json" (
           builtins.toJSON {
             inherit
@@ -264,12 +264,28 @@ in
               license
               licenses
               description
-              homepage
               ;
+            name = "trevrpc-cli";
+            keywords = "rpc,quic,protobuf,protoc,code generation";
+            classifiers = [
+              "Development Status :: 3 - Alpha"
+              "Environment :: Console"
+              "Intended Audience :: Developers"
+              "Programming Language :: Rust"
+              "Topic :: Software Development :: Code Generators"
+            ];
+            urls = {
+              Homepage = homepage;
+              Documentation = "${homepage}/src/branch/main/cli";
+              Repository = homepage;
+              Issues = "${homepage}/issues";
+              Changelog = "${homepage}/releases";
+            };
             readme = ./README.md;
             wheels = map (target: {
-              inherit (target) executable;
-              tags = target.wheelTags;
+              tags = map (tag: "py3-none-${tag}") target.wheelTags;
+              files."trevrpc_cli-${version}.data/scripts/${builtins.unsafeDiscardStringContext (baseNameOf target.executable)}" =
+                target.executable;
             }) targets;
           }
         )

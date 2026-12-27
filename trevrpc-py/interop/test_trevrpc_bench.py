@@ -1532,27 +1532,35 @@ class BulkTest(unittest.IsolatedAsyncioTestCase):
 
 class WireCounterTest(unittest.TestCase):
     def test_bytes_of_a_replaced_connection_still_count(self) -> None:
-        first = SimpleNamespace(bytes_sent=100, bytes_received=50)
-        channel = SimpleNamespace(_connection=first)
+        counts = iter([150, 170, 0, 15])
+        channel = SimpleNamespace(wire_bytes=lambda: next(counts))
         counter = trevrpc_bench.WireCounter([channel])
 
         self.assertEqual(150, counter.total())
-        # The channel reconnects; the new connection starts at zero.
-        first.bytes_sent = 120
-        channel._connection = None
         self.assertEqual(170, counter.total())
-        channel._connection = SimpleNamespace(bytes_sent=10, bytes_received=5)
+        # The channel reconnects; the new connection starts at zero.
+        self.assertEqual(170, counter.total())
         self.assertEqual(185, counter.total())
 
     def test_track_sees_a_connection_that_comes_and_goes_between_totals(self) -> None:
-        channel = SimpleNamespace(_connection=SimpleNamespace(bytes_sent=1, bytes_received=1))
-        counter = trevrpc_bench.WireCounter([channel])
-        self.assertEqual(2, counter.total())
-        channel._connection = SimpleNamespace(bytes_sent=30, bytes_received=0)
+        counts = iter([2, 30, 4])
+        other = SimpleNamespace(wire_bytes=lambda: 100)
+        channel = SimpleNamespace(wire_bytes=lambda: next(counts))
+        counter = trevrpc_bench.WireCounter([channel, other], interval=0)
+        self.assertEqual(102, counter.total())
         counter.track()
-        channel._connection = SimpleNamespace(bytes_sent=4, bytes_received=0)
 
-        self.assertEqual(36, counter.total())
+        self.assertEqual(134, counter.total())
+
+    def test_track_reads_the_counters_once_per_interval(self) -> None:
+        reads: list[None] = []
+        channel = SimpleNamespace(wire_bytes=lambda: reads.append(None) or 0)
+        counter = trevrpc_bench.WireCounter([channel], interval=3600)
+        for _ in range(100):
+            counter.track()
+        self.assertEqual(1, len(reads))
+        counter.total()
+        self.assertEqual(2, len(reads))
 
 
 class CheckTest(unittest.TestCase):
@@ -1773,7 +1781,7 @@ class FakeChannel:
     def __init__(self, address: str, **options: Any) -> None:
         self.options = options
         self.transport = "tcp"
-        self._connection: object = None
+        self.wire_bytes = lambda: 0
         self.requests: list[type] = []
         validator = options.get("validator")
         self.checker = MessageValidator(validator) if validator is not None else None
@@ -1924,7 +1932,7 @@ class FirstCallChannel:
         self.clock = clock
         self.tickets = tickets
         self.transport = "quic"
-        self._connection: object = None
+        self.wire_bytes = lambda: 0
         self._session = session
         self._ticket: object = None
         self._ticket_at = 0.0

@@ -773,8 +773,8 @@ for the whole run.
   calls over several connections (see the Rust guide), and `rest-h1` keeps
   a pool of HTTP/1.1 connections, one for each worker's call in flight.
 - The Python client runs every worker as a task on one asyncio event loop,
-  which also runs its connections: aioquic processes every QUIC packet in
-  Python, so its cells measure what one Python thread carries. Its QUIC
+  while its connections run on the runtime's own two threads, so its cells
+  measure what one Python thread encodes, decodes and handles. Its QUIC
   connections count their UDP payload bytes for `wire_B/msg`; over QMux it
   reports none, like the other QMux clients.
 - The Swift client, `trevrpc-interop-swift bench` from `trevrpc-swift`, runs every

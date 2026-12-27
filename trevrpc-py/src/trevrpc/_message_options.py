@@ -8,7 +8,6 @@ them.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -98,12 +97,6 @@ class SupersedeFilter:
     kind: Literal["before_group", "from_layer"]
     value: int
 
-    def selects(self, options: MessageOptions) -> bool:
-        """Whether the filter selects a message sent with `options`."""
-        if self.kind == "before_group":
-            return options.group < self.value
-        return options.layer >= self.value
-
 
 def before_group(group: int) -> SupersedeFilter:
     """Selects the messages whose group is below `group`. Superseding with it right before the
@@ -125,17 +118,3 @@ def from_layer(layer: int) -> SupersedeFilter:
     layer of a video, decodable. `from_layer(0)` selects every message."""
     _check("layer", layer, MAX_LAYER)
     return SupersedeFilter("from_layer", layer)
-
-
-def supersede_group_floor(filters: Sequence[SupersedeFilter]) -> int:
-    """The highest group below which `filters` abandon every message, which the sender keeps
-    abandoning messages below (see `before_group`), or 0 for filters without a `before_group`."""
-    return max((f.value for f in filters if f.kind == "before_group"), default=0)
-
-
-def supersede_selects(filters: Sequence[SupersedeFilter], options: MessageOptions) -> bool:
-    """Whether a supersede with `filters` abandons a message sent with `options`: any filter that
-    selects it does, and no filter selects every message."""
-    if not filters:
-        return True
-    return any(f.selects(options) for f in filters)

@@ -1,49 +1,26 @@
-"""Calls: the request and response streams of one RPC on one transport stream."""
+"""Calls: their options, and the request and response streams of one RPC."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import math
-from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict, override
+from typing import TYPE_CHECKING, Any, Protocol, Self, TypedDict, cast, override
 
 from protobuf import Message
 
-from ._arrival import Arrival, MessageTiming, timing
-from ._compression import CallCompression, Compression, StreamBudget
-from ._connection_metadata import CallConnectionMetadata, ConnectionMetadataSource
-from ._datagram import DatagramFlow
-from ._frames import FrameType, encode_frame
-from ._message_flow import MessageStreamIntake, MessageStreamSender, PendingMessage
+from ._arrival import MessageTiming
 from ._message_options import UNTAGGED, MessageOptions, SupersedeFilter, message_options
-from ._metadata import Metadata, MetadataInput, normalize_metadata, validate_metadata
-from ._method import Delivery, Method, MethodKind, Priority
-from ._priority_update import PriorityUpdates
-from ._status import Code, TrevRpcError
+from ._metadata import Metadata, MetadataInput, normalize_metadata
+from ._method import Method, MethodKind, Priority
+from ._status import Code, StatusDetail, TrevRpcError
 from ._validator import MessageValidator
-from ._varint import decode_varint
-from ._wire import (
-    RpcAnswer,
-    RpcHeaders,
-    RpcPriority,
-    RpcRequest,
-    RpcStatus,
-    StreamCompression,
-    WireError,
-)
 
 if TYPE_CHECKING:
-    from ._stream import Stream
-
-_MAX_TIMEOUT_NANOS = (1 << 64) - 1
-
-_READ_AHEAD_MESSAGES = 32
-_READ_AHEAD_BYTES = 1024 * 1024
-"""A streaming call reads at most this far ahead of its caller, plus one message."""
+    from . import _native
 
 
 class CallOptions(TypedDict, total=False):
@@ -58,8 +35,9 @@ class CallOptions(TypedDict, total=False):
     is the default (4 MiB). The channel's sizes the connection's receive windows, so a larger value
     raises `INVALID_ARGUMENT`."""
     on_response_headers: Callable[[Metadata], None]
-    """Called with the response headers, empty when the server sent none, as soon as they, the
-    first message or the final status arrive. A callback that raises fails the call."""
+    """Called with the response headers, empty when the server sent none: by a unary call with its
+    response, and by a streaming call as soon as the headers, the first message or the final status
+    arrive. A callback that raises fails the call."""
     on_response_metadata: Callable[[Metadata], None]
     """Called with the trailing metadata of a successful call's final status, before its result is
     returned or its responses end. A failed call reports its metadata on the `TrevRpcError`."""
@@ -76,9 +54,9 @@ class CallOptions(TypedDict, total=False):
     until they close their requests, and unary calls cannot."""
     message_timing: bool
     """Records when each response message arrived, which `recv_timed()` and `timed()` return with
-    it (see `MessageTiming`). It reads the event loop's clock once per read of the transport that
-    brings bytes of the call, which a call that does not use the times need not pay for. It has no
-    effect on unary and client-streaming calls, which have no timed receive."""
+    it (see `MessageTiming`). It reads the clock once per read of the transport that brings bytes
+    of the call, which a call that does not use the times need not pay for. It has no effect on
+    unary and client-streaming calls, which have no timed receive."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,44 +68,25 @@ class Status:
     metadata: Metadata
 
 
-class StreamOpener(Protocol):
-    """What a call needs of a channel."""
+class CallChannel(Protocol):
+    """What a call needs of its channel."""
 
     max_frame_size: int
-    compression: Compression
-    stream_budget: StreamBudget | None
-    connection_metadata: ConnectionMetadataSource
     validator: MessageValidator | None
 
-    async def open_stream(
-        self, max_frame_size: int, priority: RpcPriority | None = None, *, early: bool = False
-    ) -> Stream: ...
+    def client_on(self, loop: asyncio.AbstractEventLoop) -> _native.Client | None:
+        """The channel in the runtime, once it connected, for a call on `loop`."""
+        ...
+
+    async def connected(self) -> _native.Client:
+        """Connects the channel unless it is connected."""
+        ...
+
+    def native_method(self, method: Method[Any, Any]) -> _native.Method: ...
 
 
-def _sends_early(method: Method[Message, Message], held: bool = False) -> bool:
-    """Whether a call of `method` may go as 0-RTT early data, which anyone on the path can replay:
-    its method takes early data, and it is a unary or server-streaming call whose request is
-    complete when it is sent, without datagram messages or message streams, which need the
-    handshake, and without priority updates (`held`)."""
-    return (
-        method.early_data
-        and method.kind in (MethodKind.UNARY, MethodKind.SERVER_STREAMING)
-        and method.request_delivery is Delivery.RELIABLE
-        and method.response_delivery is Delivery.RELIABLE
-        and not held
-    )
-
-
-def _priority(method: Method[Message, Message], options: CallOptions) -> RpcPriority | None:
-    """The priority the call's REQUEST carries: its own, or else its method's."""
-    priority = options.get("priority", method.priority)
-    if priority is None:
-        return None
-    return _wire_priority(priority)
-
-
-def _wire_priority(priority: Priority) -> RpcPriority:
-    """A priority as the wire carries it, its urgency clamped to 7. Raises `INVALID_ARGUMENT` for
+def native_priority(priority: Priority) -> tuple[int, bool]:
+    """A priority as the runtime takes it, its urgency clamped to 7. Raises `INVALID_ARGUMENT` for
     an urgency that is not a non-negative integer, or an incremental that is not a bool."""
     urgency = getattr(priority, "urgency", None)
     incremental = getattr(priority, "incremental", None)
@@ -135,71 +94,72 @@ def _wire_priority(priority: Priority) -> RpcPriority:
         raise TrevRpcError(Code.INVALID_ARGUMENT, "priority urgency must be an integer from 0 to 7")
     if type(incremental) is not bool:
         raise TrevRpcError(Code.INVALID_ARGUMENT, "priority incremental must be a bool")
-    return RpcPriority(min(urgency, 7), incremental)
+    return min(urgency, 7), incremental
 
 
-def _prepare(
-    method: Method[Message, Message], options: CallOptions
-) -> tuple[RpcRequest, float | None]:
-    """The call's REQUEST, before its negotiation fields, and its deadline (on the event loop's
-    clock)."""
-    metadata = normalize_metadata(options.get("metadata"))
+@dataclass(frozen=True, slots=True)
+class CallSettings:
+    """A call's options as the runtime takes them, and its deadline on the loop's clock."""
+
+    deadline: float | None
+    metadata: Metadata | None
+    priority: tuple[int, bool] | None
+
+    def timeout(self, loop: asyncio.AbstractEventLoop) -> float | None:
+        """The time left."""
+        return None if self.deadline is None else max(self.deadline - loop.time(), 0.0)
+
+
+_NO_SETTINGS = CallSettings(None, None, None)
+
+
+def call_settings(
+    loop: asyncio.AbstractEventLoop, method: Method[Any, Any], options: CallOptions
+) -> CallSettings:
+    priority = options.get("priority", method.priority)
+    if not options and priority is None:
+        return _NO_SETTINGS
     timeout = options.get("timeout")
-    timeout_nanos = 0
     deadline = None
     if timeout is not None:
         if not (timeout >= 0 and math.isfinite(timeout)):
             raise TrevRpcError(
                 Code.INVALID_ARGUMENT, "RPC timeout must be a non-negative finite number of seconds"
             )
-        timeout_nanos = max(1, math.ceil(timeout * 1e9))
-        if timeout_nanos > _MAX_TIMEOUT_NANOS:
+        if timeout * 1e9 >= 1 << 64:
             raise TrevRpcError(
                 Code.INVALID_ARGUMENT, "RPC timeout does not fit in 64-bit nanoseconds"
             )
-        deadline = asyncio.get_running_loop().time() + timeout
-    request = RpcRequest(
-        method.path, metadata, method.kind, timeout_nanos, priority=_priority(method, options)
+        deadline = loop.time() + timeout
+    return CallSettings(
+        deadline,
+        normalize_metadata(options.get("metadata")) or None,
+        native_priority(priority) if priority is not None else None,
     )
-    return request, deadline
 
 
-def _negotiate(
-    channel: StreamOpener,
-    stream: Stream,
-    method: Method[Message, Message],
-    request: RpcRequest,
-    metadata: CallConnectionMetadata,
-    flow: DatagramFlow | None = None,
-) -> tuple[CallCompression, RpcRequest]:
-    """The call's compression on the stream's connection, and its REQUEST with the negotiation
-    fields, its connection metadata, its flow and whether the flow takes message streams."""
-    compression = CallCompression(
-        channel.compression,
-        stream.compression,
-        channel.stream_budget,
-        method,
-        datagrams=flow is not None,
-        max_frame_size=channel.max_frame_size,
-    )
-    request = replace(
-        request,
-        accept_dictionaries=compression.accept_dictionaries,
-        dictionary_query=compression.dictionary_query,
-        stream_compression=compression.stream_compression,
-        field_compression=compression.field_compression,
-        datagram_flow=flow.id if flow is not None else 0,
-        message_streams=flow is not None and stream.connection.message_streams,
-        connection_metadata=metadata.prepare(stream.connection.connection_metadata),
-    )
-    return compression, request
+def native_error(status: _native.NativeStatus) -> TrevRpcError:
+    """The error of a call that ended with `status`."""
+    code, message, metadata, details = status
+    return TrevRpcError(code, message, metadata, [StatusDetail(*detail) for detail in details])
 
 
-def _request_frame(request: RpcRequest) -> bytes:
-    return encode_frame(FrameType.REQUEST, request.encode())
+async def wait(
+    register: Callable[[asyncio.Future[None]], bool], forget: Callable[[asyncio.Future[None]], None]
+) -> None:
+    """Waits until the runtime resolves a future that `register` hands it, unless that says there is
+    nothing to wait for. The runtime is told to `forget` it when the wait is cancelled: what it
+    waits for may never happen, however often a caller tries."""
+    future = asyncio.get_running_loop().create_future()
+    if register(future):
+        try:
+            await future
+        except BaseException:
+            forget(future)
+            raise
 
 
-def _frame_limit(channel: StreamOpener, options: CallOptions) -> int:
+def frame_limit(channel: CallChannel, options: CallOptions) -> int:
     """The call's frame size limit. It cannot exceed the channel's, which sizes the connection's
     stream receive windows: a larger frame could never arrive in full."""
     limit = options.get("max_frame_size")
@@ -213,9 +173,8 @@ def _frame_limit(channel: StreamOpener, options: CallOptions) -> int:
     return limit
 
 
-def _serialize(message: Message, max_frame_size: int, validator: MessageValidator | None) -> bytes:
-    """A request message's bytes, which its frame then carries, compressed or not, once
-    `validator`, if any, found it valid."""
+def serialize(message: Message, max_frame_size: int, validator: MessageValidator | None) -> bytes:
+    """A request message's bytes, once `validator`, if any, found it valid."""
     if validator is not None:
         validator.validate(message)
     try:
@@ -232,283 +191,33 @@ def _serialize(message: Message, max_frame_size: int, validator: MessageValidato
     return payload
 
 
-def _deadline_exceeded() -> TrevRpcError:
-    return TrevRpcError(Code.DEADLINE_EXCEEDED, "deadline exceeded")
-
-
-def _cancelled() -> TrevRpcError:
-    return TrevRpcError(Code.CANCELLED, "call cancelled")
-
-
-def _count(payload: bytes, name: str) -> int:
-    """The count a DATAGRAM_COUNT or STREAM_COUNT frame carries: exactly one varint."""
-    count = decode_varint(payload, 0)
-    if count is None or count[1] != len(payload):
-        raise TrevRpcError(Code.INTERNAL, f"malformed {name}")
-    return count[0]
-
-
-class _Response:
-    """The response stream's grammar:
-    `[ANSWER] [HEADERS] MESSAGE* [DATAGRAM_COUNT] [STREAM_COUNT] STATUS`."""
-
-    __slots__ = (
-        "_answered",
-        "_compression",
-        "_counted",
-        "_kind",
-        "_max_size",
-        "_metadata",
-        "_on_headers",
-        "_on_metadata",
-        "_seen",
-        "_stream_counted",
-        "answer",
-        "datagram_count",
-        "headers",
-        "messages",
-        "status",
-        "stream_count",
-    )
-
-    def __init__(
-        self,
-        kind: MethodKind,
-        options: CallOptions,
-        compression: CallCompression,
-        max_size: int,
-        metadata: CallConnectionMetadata,
-    ) -> None:
-        self._kind = kind
-        self._compression = compression
-        self._metadata = metadata
-        self._max_size = max_size
-        self.answer: RpcAnswer | None = None
-        self.datagram_count = 0
-        """The datagrams the server sent, from DATAGRAM_COUNT."""
-        self.stream_count = 0
-        """The message streams the server ended, from STREAM_COUNT."""
-        self._on_headers = options.get("on_response_headers")
-        self._on_metadata = options.get("on_response_metadata")
-        self._seen = False
-        self._answered = False
-        self._counted = False
-        self._stream_counted = False
-        self.headers: Metadata | None = None
-        self.messages = 0
-        self.status: RpcStatus | None = None
-
-    def handle(self, frame_type: int, payload: bytes) -> bytes | None:
-        """Takes one known frame; returns a message's payload, decompressed. Raises an `INTERNAL`
-        `TrevRpcError` for a frame the grammar does not allow."""
-        if self.status is not None:
-            raise TrevRpcError(Code.INTERNAL, f"frame of type {frame_type} after STATUS")
-        try:
-            match frame_type:
-                case (
-                    FrameType.MESSAGE
-                    | FrameType.ZSTD_MESSAGE
-                    | FrameType.ZSTD_STREAM_MESSAGE
-                    | FrameType.FIELD_MESSAGE
-                    | FrameType.ZSTD_FIELD_MESSAGE
-                ):
-                    if self._stream_counted:
-                        raise TrevRpcError(Code.INTERNAL, "MESSAGE after STREAM_COUNT")
-                    if self._counted:
-                        raise TrevRpcError(Code.INTERNAL, "MESSAGE after DATAGRAM_COUNT")
-                    self._set_headers({})
-                    self.messages += 1
-                    if self.messages > 1 and self._kind in (
-                        MethodKind.UNARY,
-                        MethodKind.CLIENT_STREAMING,
-                    ):
-                        raise TrevRpcError(Code.INTERNAL, "more than one response message")
-                    self._seen = True
-                    return self._compression.decode(frame_type, payload, self._max_size)
-                case FrameType.STATUS:
-                    status = RpcStatus.decode(payload)
-                    validate_metadata(status.metadata, Code.INTERNAL)
-                    self._set_headers({})
-                    self.status = status
-                case FrameType.HEADERS:
-                    if self._stream_counted:
-                        raise TrevRpcError(Code.INTERNAL, "HEADERS after STREAM_COUNT")
-                    if self._counted:
-                        raise TrevRpcError(Code.INTERNAL, "HEADERS after DATAGRAM_COUNT")
-                    if self.headers is not None:
-                        raise TrevRpcError(Code.INTERNAL, "HEADERS after a message or HEADERS")
-                    headers = RpcHeaders.decode(payload)
-                    validate_metadata(headers.metadata, Code.INTERNAL)
-                    self._seen = True
-                    self._set_headers(headers.metadata)
-                case FrameType.ANSWER:
-                    if self._seen or self._answered:
-                        raise TrevRpcError(Code.INTERNAL, "ANSWER after another frame")
-                    answer = RpcAnswer.decode(payload)
-                    self._answered = True
-                    self.answer = answer
-                    self._compression.learn(answer)
-                    self._metadata.learn(answer)
-                case FrameType.DATAGRAM_COUNT:
-                    if self._stream_counted:
-                        raise TrevRpcError(Code.INTERNAL, "DATAGRAM_COUNT after STREAM_COUNT")
-                    if self._counted:
-                        raise TrevRpcError(Code.INTERNAL, "second DATAGRAM_COUNT")
-                    self.datagram_count = _count(payload, "DATAGRAM_COUNT")
-                    self._counted = True
-                    self._seen = True
-                case FrameType.STREAM_COUNT:
-                    if self._stream_counted:
-                        raise TrevRpcError(Code.INTERNAL, "second STREAM_COUNT")
-                    self.stream_count = _count(payload, "STREAM_COUNT")
-                    self._stream_counted = True
-                    self._seen = True
-                case _:
-                    raise TrevRpcError(Code.INTERNAL, f"frame of type {frame_type} on a response")
-        except WireError as error:
-            raise TrevRpcError(
-                Code.INTERNAL, f"malformed frame of type {frame_type}: {error}"
-            ) from error
-        return None
-
-    def _set_headers(self, headers: Metadata) -> None:
-        if self.headers is None:
-            self.headers = headers
-            if self._on_headers is not None:
-                self._on_headers(headers)
-
-    def outcome(self) -> Status:
-        """The call's OK status, or raises its error, once STATUS arrived."""
-        status = self.status
-        assert status is not None
-        if status.code != Code.OK:
-            raise TrevRpcError(status.code, status.message, status.metadata, status.details)
-        if self._kind in (MethodKind.UNARY, MethodKind.CLIENT_STREAMING) and self.messages != 1:
-            raise TrevRpcError(Code.INTERNAL, "OK status without a response message")
-        if self._on_metadata is not None:
-            self._on_metadata(status.metadata)
-        return Status(Code.OK, status.message, status.metadata)
-
-
-def _call_error(error: BaseException) -> TrevRpcError:
-    """The call's error for an exception that ended a step of it."""
-    if isinstance(error, TrevRpcError):
-        return error
-    if isinstance(error, asyncio.CancelledError):
-        return _cancelled()
-    return TrevRpcError.wrap(error)
-
-
-def _refused(frame_type: int, payload: bytes) -> bool:
-    """Whether the first frame of an optimistic call's response refuses it."""
-    if frame_type != FrameType.STATUS:
-        return False
-    try:
-        return RpcStatus.decode(payload).refused_stream_compression
-    except WireError:
-        return False
-
-
-def _check_optimistic_answer(frame_type: int, payload: bytes) -> None:
-    """An optimistic call's response starts with a STATUS, or an ANSWER accepting it."""
-    if frame_type == FrameType.STATUS:
-        return
-    if frame_type == FrameType.ANSWER:
-        try:
-            if RpcAnswer.decode(payload).stream_compression:
-                return
-        except WireError:
-            pass
-    raise TrevRpcError(
-        Code.INTERNAL,
-        f"response to an optimistic call started with a frame of type {frame_type}, "
-        "not an ANSWER accepting it",
-    )
-
-
-def _decode[T: Message](message_type: type[T], payload: bytes) -> T:
+def decode[T: Message](message_type: type[T], payload: bytes) -> T:
     try:
         return message_type.from_binary(payload)
     except Exception as error:
         raise TrevRpcError(Code.INTERNAL, f"failed to decode response message: {error}") from error
 
 
-async def unary_call[Req: Message, Resp: Message](
-    channel: StreamOpener, method: Method[Req, Resp], request: Req, options: CallOptions
-) -> Resp:
-    """Sends one request and returns the response."""
-    base, deadline = _prepare(method, options)
-    max_frame_size = _frame_limit(channel, options)
-    payload = _serialize(request, max_frame_size, channel.validator)
-    metadata = CallConnectionMetadata(channel.connection_metadata)
-    stream: Stream | None = None
-    compression: CallCompression | None = None
+async def connected_by(channel: CallChannel, deadline: float | None) -> _native.Client:
+    """`channel.connected()`, with a call's deadline."""
     try:
         async with asyncio.timeout_at(deadline):
-            stream = await channel.open_stream(
-                max_frame_size, base.priority, early=_sends_early(method)
-            )
-            compression, full = _negotiate(channel, stream, method, base, metadata)
-            frame = _request_frame(full) + compression.encode(payload)
-            try:
-                await stream.write(frame, end=True)
-            except TrevRpcError:
-                # A server that ends the call early stops the request after its STATUS, which
-                # the response then reports.
-                if not stream.stopped_by_peer:
-                    raise
-            response = _Response(method.kind, options, compression, max_frame_size, metadata)
-            payload = b""
-            while response.status is None:
-                received = await stream.read_frame()
-                if received is None:
-                    raise TrevRpcError(Code.INTERNAL, "response stream ended before STATUS")
-                message = response.handle(*received)
-                if message is not None:
-                    payload = message
-            stream.detach()
-            response.outcome()
-            return _decode(method.response, payload)
+            return await channel.connected()
     except TimeoutError:
-        error = _deadline_exceeded()
-        if stream is not None:
-            stream.fail(error)
-        raise error from None
-    except asyncio.CancelledError:
-        if stream is not None:
-            stream.fail(_cancelled())
-        raise
-    except TrevRpcError as error:
-        if stream is not None:
-            stream.fail(error)
-        raise
-    except BaseException as error:
-        wrapped = TrevRpcError.wrap(error)
-        if stream is not None:
-            stream.fail(wrapped)
-        raise
-    finally:
-        if compression is not None:
-            compression.close()
+        raise TrevRpcError(Code.DEADLINE_EXCEEDED, "deadline exceeded") from None
 
 
 class _StreamingCall[Req: Message, Resp: Message]:
     """The shared state of a streaming call, whatever its kind.
 
-    Opening the stream and writing the REQUEST start at once. While the call runs, its responses
-    are read ahead into a bounded queue, so that the final status is seen even while nobody calls
-    `recv()`; the queue pauses reading once it holds `_READ_AHEAD_MESSAGES` messages or
-    `_READ_AHEAD_BYTES` bytes, which holds back the server through flow control.
-
-    An optimistic call (see `CallCompression`) keeps its requests until the server answers. If the
-    server refuses it, the call is replayed once on a new stream without optimism: the REQUEST,
-    with the time left of the deadline, then the kept requests. Sends made meanwhile succeed, since
-    the replay carries them.
-    """
+    The runtime runs the call on threads of its own, from when it starts: it reads the responses
+    ahead, up to 128 messages or 1 MiB, so that the final status is seen even while nobody calls
+    `recv()`, and takes requests until its queue is full. This takes the responses it read, all of
+    them at once, and decodes each when the caller receives it."""
 
     def __init__(
         self,
-        channel: StreamOpener,
+        channel: CallChannel,
         method: Method[Req, Resp],
         options: CallOptions,
         first: Req | None,
@@ -518,802 +227,290 @@ class _StreamingCall[Req: Message, Resp: Message]:
         self._channel = channel
         self._method = method
         self._options = options
-        self._max_frame_size = _frame_limit(channel, options)
-        self._request, self._deadline = _prepare(method, options)
-        self._connection_metadata = CallConnectionMetadata(channel.connection_metadata)
-        """The set current when the call started, which it keeps, through a replay too."""
-        first_payload = (
-            _serialize(first, self._max_frame_size, channel.validator)
-            if first is not None
-            else None
+        self._settings = call_settings(loop, method, options)
+        self._limit = frame_limit(channel, options)
+        self._payload = (
+            serialize(first, self._limit, channel.validator) if first is not None else None
         )
-        self._compression: CallCompression | None = None
-        self._response: _Response | None = None
-        self._stream: Stream | None = None
-        self._error: TrevRpcError | None = None
         self._timed = bool(options.get("message_timing")) and method.kind in (
             MethodKind.SERVER_STREAMING,
             MethodKind.BIDI_STREAMING,
         )
-        """Whether the call records when its response messages arrive."""
-        self._queue: deque[tuple[Resp, int, bool, Arrival | None]] = deque()
-        """Responses read ahead: each message, its size, whether it came in a datagram, and when it
-        arrived if the call is timed."""
-        self._queued_bytes = 0
-        self._flow: DatagramFlow | None = None
-        self._end: TrevRpcError | Status | None = None
-        """What follows the queued messages: the OK status or the call's error."""
-        self._outcome: asyncio.Future[Status] = loop.create_future()
-        self._outcome.add_done_callback(_retrieve)
-        self._headers: asyncio.Future[Metadata] = loop.create_future()
-        self._headers.add_done_callback(_retrieve)
-        self._readable: asyncio.Future[None] | None = None
-        self._room: asyncio.Future[None] | None = None
-        self._stall_waiters: list[asyncio.Future[None]] = []
-        self._settled = asyncio.Event()
-        """Set once an optimistic call was accepted or refused, or the call ended."""
-        self._replaying: asyncio.Future[None] | None = None
-        self._replay_task: asyncio.Task[None] | None = None
-        self._generation = 0
-        """Counts replays: a write to an older generation's stream was replayed."""
-        self._deadline_timer = (
-            loop.call_at(self._deadline, self._fail, _deadline_exceeded())
-            if self._deadline
-            else None
-        )
-        self._upload_ended = first is not None
+        self._priority: tuple[int, bool] | None = None
+        """The latest priority `set_priority` was given, for a call that is yet to start."""
+        self._queue: list[Any] = []
+        """The responses taken from the runtime, the next one last."""
+        self._failure: TrevRpcError | None = None
+        """An error on this side, which ended the call and dropped its responses."""
+        self._succeeded = False
+        self._refused = False
+        """Whether a send failed because the call had ended, which the responses report."""
         self._send_lock = asyncio.Lock()
-        kind = method.kind
-        updating = kind in (MethodKind.CLIENT_STREAMING, MethodKind.BIDI_STREAMING) or (
-            kind is MethodKind.SERVER_STREAMING and bool(options.get("priority_updates"))
-        )
-        self._updates = PriorityUpdates(updating)
-        """The call's priority updates: always for streamed requests, until the caller closes
-        them, and for a server-streaming call with the `priority_updates` option."""
-        self._held = updating and kind is MethodKind.SERVER_STREAMING
-        """Whether the call holds its request FIN back for priority updates until the response
-        ends."""
-        self._priority = self._request.priority
-        """The call's latest priority, which the streams it opens from now on send by."""
-        self._write_lock = asyncio.Lock()
-        """Held by whoever writes the request stream: the REQUEST, a send, the end of the requests,
-        a replay or a priority update. Each takes the pending update first, so updates go out in
-        order with the requests."""
-        self._flush_task: asyncio.Task[None] | None = None
-        """Writes a pending priority update while nobody else writes the request stream."""
-        self._pump_task: asyncio.Task[None] | None = None
-        self._started = loop.create_task(self._start(first_payload))
-        # Its failure is the call's, which every operation reports.
-        self._started.add_done_callback(_retrieve)
+        self._upload_ended = first is not None
+        self._stream: _native.Stream | None = None
+        self._opening: asyncio.Task[_native.Stream] | None = None
+        client = channel.client_on(loop)
+        if client is not None:
+            self._stream = self._open(client)
+        else:
+            self._opening = loop.create_task(self._connect())
+            self._opening.add_done_callback(retrieve)
+        self._callback: asyncio.Task[None] | None = None
+        if (on_headers := options.get("on_response_headers")) is not None:
+            self._callback = loop.create_task(self._report_headers(on_headers))
+            self._callback.add_done_callback(retrieve)
 
-    async def _start(self, first: bytes | None) -> Stream:
-        opened = self._priority
-        try:
-            stream = await self._channel.open_stream(
-                self._max_frame_size, opened, early=_sends_early(self._method, self._held)
-            )
-        except BaseException as error:
-            # Whatever it is, nothing else would end the call.
-            self._fail(_call_error(error))
-            raise
-        if self._error is not None:
-            stream.fail(self._error)
-            raise self._error
-        self._take_stream(stream, opened)
-        if self._timed:
-            stream.record_arrivals()
-        flow = self._open_flow(stream)
-        compression, self._request = _negotiate(
-            self._channel,
-            stream,
-            self._method,
-            self._request,
-            self._connection_metadata,
-            flow,
+    def _open(self, client: _native.Client) -> _native.Stream:
+        settings = self._settings
+        stream = client.stream(
+            self._channel.native_method(self._method),
+            self._payload,
+            settings.timeout(self._loop),
+            settings.metadata,
+            settings.priority,
+            self._limit,
+            self._loop.time if self._timed else None,
+            bool(self._options.get("priority_updates"))
+            and self._method.kind is MethodKind.SERVER_STREAMING,
         )
-        self._compression = compression
-        if compression.settled:
-            self._settled.set()
-        self._response = _Response(
-            self._method.kind,
-            self._options,
-            compression,
-            self._max_frame_size,
-            self._connection_metadata,
-        )
-        frame = _request_frame(self._request)
-        if first is not None:
-            # Only server-streaming calls have a first request, and they are never optimistic.
-            frame += compression.encode(first)
-        try:
-            async with self._write_lock:
-                # A priority change made before goes right after the REQUEST and its message.
-                self._updates.opened()
-                frame += self._updates.take()
-                await stream.write(frame, end=first is not None and not self._held)
-        except TrevRpcError as error:
-            self._fail(self._upload_error(error))
-            raise
-        self._pump_task = self._loop.create_task(self._pump(stream))
+        if self._priority is not None:
+            stream.set_priority(*self._priority)
         return stream
 
-    def _open_flow(self, stream: Stream) -> DatagramFlow | None:
-        """A flow, when the schema marks a streamed direction droppable or unreliable and the
-        connection has datagrams or message streams. Responses are accepted as datagrams and on
-        message streams whenever they stream, and requests are sent on message streams once the
-        server's ANSWER accepts them (see `MessageStreamSender`)."""
-        method = self._method
-        requests = method.kind in (MethodKind.CLIENT_STREAMING, MethodKind.BIDI_STREAMING)
-        responses = method.kind in (MethodKind.SERVER_STREAMING, MethodKind.BIDI_STREAMING)
-        streamed = (Delivery.DROPPABLE, Delivery.UNRELIABLE)
-        send_streams = requests and method.request_delivery in streamed
-        if not (send_streams or (responses and method.response_delivery in streamed)):
-            return None
-        connection = stream.connection
-        flow = DatagramFlow(
-            connection,
-            send=requests and method.request_delivery is Delivery.UNRELIABLE,
-            receive=responses,
-            max_size=self._max_frame_size,
-            size=self._message_size,
-            decode=self._decode_message,
-            deliver=self._deliver_datagrams,
-            timed=self._timed,
-        )
-        flow_id = connection.open_flow(flow)
-        if flow_id is None:
-            return None
-        flow.id = flow_id
-        if connection.message_streams:
-            if send_streams:
-                flow.messages = MessageStreamSender(connection, self._priority)
-            if responses:
-                flow.streams = MessageStreamIntake(
-                    connection,
-                    max_frame_size=self._max_frame_size,
-                    deliver=self._deliver_stream_message,
-                    has_room=self._has_room,
-                    fail=self._fail,
-                    timed=self._timed,
-                )
-        self._flow = flow
-        return flow
-
-    def _message_size(self, payload: bytes) -> int:
-        compression = self._compression
-        assert compression is not None
-        return compression.size(payload, self._max_frame_size)
-
-    def _decode_message(self, frame_type: int, payload: bytes) -> bytes:
-        compression = self._compression
-        assert compression is not None
-        return compression.decode(frame_type, payload, self._max_frame_size)
-
-    def _has_room(self) -> bool:
-        """Whether the read-ahead queue takes another message."""
-        return len(self._queue) < _READ_AHEAD_MESSAGES and self._queued_bytes < _READ_AHEAD_BYTES
-
-    def _deliver_stream_message(
-        self, frame_type: int, payload: bytes, arrival: Arrival | None
-    ) -> None:
-        """Queues the message of a message stream, behind the messages that arrived before it.
-        Raises a `TrevRpcError` for one the call cannot accept."""
-        if self._end is not None or self._error is not None:
-            return
-        data = self._decode_message(frame_type, payload)
-        message = _decode(self._method.response, data)
-        self._queue.append((message, len(data), False, arrival))
-        self._queued_bytes += len(data)
-        self._wake_reader()
-
-    def _deliver_datagrams(self, payloads: list[bytes], arrivals: list[Arrival] | None) -> None:
-        """Queues datagram messages with the stream's, in arrival order. The flow dropped those
-        the call has no room for; the caller's `recv()` gives the room of these back."""
-        if self._end is not None or self._error is not None:
-            return
-        for index, payload in enumerate(payloads):
-            try:
-                message = _decode(self._method.response, payload)
-            except TrevRpcError as error:
-                self._fail(error)
-                return
-            size = len(payload)
-            self._queue.append((message, size, True, arrivals[index] if arrivals else None))
-            self._queued_bytes += size
-        self._wake_reader()
-
-    async def _stream_ready(self) -> Stream:
+    async def _connect(self) -> _native.Stream:
         try:
-            await asyncio.shield(self._started)
-        except Exception:
-            raise self._error or _cancelled() from None
-        replaying = self._replaying
-        if replaying is not None:
-            await asyncio.shield(replaying)
-        stream = self._stream
-        assert stream is not None
-        return stream
-
-    async def _pump(self, stream: Stream) -> None:
-        compression = self._compression
-        assert compression is not None
-        try:
-            while True:
-                received = await stream.read_frame()
-                if received is None:
-                    raise TrevRpcError(Code.INTERNAL, "response stream ended before STATUS")
-                if not compression.settled:
-                    if _refused(*received):
-                        stream = await self._replay(stream)
-                        continue
-                    self._settle()
-                    _check_optimistic_answer(*received)
-                response = self._response
-                assert response is not None
-                payload = response.handle(*received)
-                # Before anything reads the stream again.
-                arrival = stream.frame_arrival() if self._timed and payload is not None else None
-                if self._headers.done() is False and response.headers is not None:
-                    self._headers.set_result(response.headers)
-                flow = self._flow
-                if flow is not None:
-                    if received[0] == FrameType.ANSWER:
-                        answer = response.answer
-                        if (
-                            flow.messages is not None
-                            and answer is not None
-                            and answer.message_streams
-                        ):
-                            flow.messages.enable()
-                    else:
-                        # Datagram messages and message streams are delivered once the response's
-                        # HEADERS were read.
-                        flow.open()
-                if payload is not None:
-                    message = _decode(self._method.response, payload)
-                    while (
-                        self._queue
-                        and (
-                            len(self._queue) >= _READ_AHEAD_MESSAGES
-                            or self._queued_bytes >= _READ_AHEAD_BYTES
-                        )
-                        and self._error is None
-                    ):
-                        for waiter in self._stall_waiters:
-                            if not waiter.done():
-                                waiter.set_result(None)
-                        self._room = self._loop.create_future()
-                        try:
-                            await self._room
-                        finally:
-                            self._room = None
-                    if self._error is not None:
-                        return
-                    self._queue.append((message, len(payload), False, arrival))
-                    self._queued_bytes += len(payload)
-                    self._wake_reader()
-                if response.status is not None:
-                    if self._held:
-                        # The response ended, and with it the priority updates. The server stops
-                        # the request side after its STATUS, so the FIN may find it stopped, which
-                        # is no error.
-                        self._updates.end()
-                        stream.end_send()
-                    break
-            if self._flow is not None:
-                # The responses end once the datagrams DATAGRAM_COUNT announced arrived, or after
-                # a short wait for them, and the message streams STREAM_COUNT announced were
-                # counted, however long that takes; later ones are dropped.
-                await self._flow.await_count(response.datagram_count)
-                if self._flow.streams is not None:
-                    await self._flow.streams.await_streams(response.stream_count)
-                self._flow.close()
-                if self._error is not None:
-                    return
-            stream.detach()
-            try:
-                status = response.outcome()
-            except TrevRpcError as error:
-                self._finish(error)
-            else:
-                self._finish(status)
+            client = await connected_by(self._channel, self._settings.deadline)
         except TrevRpcError as error:
-            self._fail(error)
+            self._failure = self._failure or error
+            raise
+        if self._failure is not None:
+            raise self._failure
+        self._stream = self._open(client)
+        return self._stream
+
+    async def _ready(self) -> _native.Stream:
+        if self._stream is not None:
+            return self._stream
+        if self._failure is not None:
+            raise self._failure
+        assert self._opening is not None
+        try:
+            return await asyncio.shield(self._opening)
+        except asyncio.CancelledError:
+            if self._failure is not None and self._opening.cancelled():
+                # The call was cancelled, not the caller.
+                raise self._failure from None
+            raise
+
+    async def _report_headers(self, on_headers: Callable[[Metadata], None]) -> None:
+        headers: Metadata = {}
+        with contextlib.suppress(TrevRpcError):
+            headers = await self.headers()
+        if self._failure is not None:
+            # The call ended on this side, before anything arrived.
+            return
+        try:
+            on_headers(headers)
         except Exception as error:
             self._fail(TrevRpcError.wrap(error))
 
-    def _settle(self) -> None:
-        compression = self._compression
-        if compression is not None:
-            compression.settle()
-        self._settled.set()
-
-    async def _replay(self, refused: Stream) -> Stream:
-        """Replays a refused optimistic call on a new stream of the same connection, once: the
-        REQUEST without optimism, with the time left of the deadline, then the kept requests and
-        the end of the request stream if it ended. Writes waiting on the refused stream fail, and
-        their sends succeed once the replay is written.
-
-        The replay is written beside the response reader, which returns the new stream at once: a
-        server that echoes, and stops reading requests while its responses are not read, would
-        otherwise stall the write until the deadline. A call never moves between connections, so
-        one whose connection ended meanwhile fails with `UNAVAILABLE`."""
-        compression = self._compression
-        assert compression is not None
-        replaying = self._loop.create_future()
-        replaying.add_done_callback(_retrieve)
-        self._replaying = replaying
-        self._generation += 1
-        kept = compression.refused()
-        self._settled.set()
-        refused.fail(_cancelled())
-        opened = self._priority
-        try:
-            stream = await self._channel.open_stream(self._max_frame_size, opened)
-            if self._error is not None:
-                stream.fail(self._error)
-                raise self._error
-            if stream.compression is not compression.connection:
-                error = TrevRpcError(
-                    Code.UNAVAILABLE,
-                    "transport unavailable: "
-                    "the connection ended before a refused call was replayed",
-                )
-                stream.fail(error)
-                raise error
-            self._take_stream(stream, opened)
-            # The call's set again: a reference only while it is still the channel's current
-            # one, since the server may have dropped a set replaced since the first REQUEST.
-            # The replay's REQUEST carries the latest priority, so a change still pending, or lost
-            # with the refused stream, needs no update of its own.
-            request = replace(
-                self._request,
-                stream_compression=StreamCompression.ENABLED,
-                connection_metadata=self._connection_metadata.prepare(
-                    stream.connection.connection_metadata
-                ),
-                priority=self._priority,
-            )
-            self._updates.drop()
-            if self._deadline is not None:
-                remaining = self._deadline - self._loop.time()
-                request = replace(request, timeout_nanos=max(1, math.ceil(remaining * 1e9)))
-            if self._timed:
-                stream.record_arrivals()
-            self._request = request
-            self._response = _Response(
-                self._method.kind,
-                self._options,
-                compression,
-                self._max_frame_size,
-                self._connection_metadata,
-            )
-            frame = _request_frame(request) + b"".join(compression.encode_message(p) for p in kept)
-        except BaseException as error:
-            self._replayed(replaying, self._error or _call_error(error))
-            raise
-        self._replay_task = self._loop.create_task(self._write_replay(stream, frame, replaying))
-        return stream
-
-    def _take_stream(self, stream: Stream, opened: RpcPriority | None) -> None:
-        """Makes `stream`, opened with priority `opened`, the call's. A priority change made
-        while it opened found no stream to reschedule, so the stream takes it now."""
-        self._stream = stream
-        if self._priority is not None and self._priority != opened:
-            stream.prioritize(self._priority)
-
-    async def _write_replay(
-        self, stream: Stream, frame: bytes, replaying: asyncio.Future[None]
-    ) -> None:
-        try:
-            async with self._write_lock:
-                # A priority change made since the REQUEST was built goes right after it and
-                # the kept requests; if the requests ended meanwhile, the updates end with them.
-                frame += self._updates.take()
-                if self._upload_ended:
-                    self._updates.end()
-                await stream.write(frame, end=self._upload_ended)
-        except BaseException as error:
-            if isinstance(error, asyncio.CancelledError):
-                failure = self._error or _cancelled()
-                self._replayed(replaying, failure)
-                self._fail(failure)
-                raise
-            if self._error is None and self._end is None and stream.stopped_by_peer:
-                # The server stops reading requests after writing its status.
-                await self._outcome_or_stall()
-            if self._error is None and (self._end is not None or stream.stopped_by_peer):
-                # The server ended the call, or stopped reading its requests: the responses
-                # report how the call ended, after the ones already queued.
-                self._replayed(replaying, self._upload_error(_call_error(error)))
-                return
-            failure = self._error or _call_error(error)
-            self._replayed(replaying, failure)
-            self._fail(failure)
-            return
-        self._replayed(replaying, None)
-
-    def _replayed(self, replaying: asyncio.Future[None], error: TrevRpcError | None) -> None:
-        """Ends a replay, waking the sends that wait for it."""
-        if self._replaying is replaying:
-            self._replaying = None
-        if replaying.done():
-            return
-        if error is None:
-            replaying.set_result(None)
-        else:
-            replaying.set_exception(error)
-
-    def _finish(self, end: TrevRpcError | Status) -> None:
-        """Ends the call with its final status, after the queued messages."""
-        if self._error is not None or self._end is not None:
-            return
-        self._end = end
-        self._updates.end()
-        self._cancel_timer()
-        self._release()
-        if isinstance(end, Status):
-            self._outcome.set_result(end)
-            upload_error = _upload_after_ok()
-        else:
-            self._outcome.set_exception(end)
-            upload_error = end
-        if not self._headers.done():
-            self._headers.set_exception(upload_error)
-        stream = self._stream
-        if stream is not None and (not stream.send_done or self._replaying is not None):
-            # A replay still being written is abandoned too: nobody needs its requests now.
-            stream.reset_send(upload_error, abandon=True)
-        self._wake_reader()
-
     def _fail(self, error: TrevRpcError) -> None:
-        """Ends the call with `error`: the queued messages are dropped, and the stream is reset and
-        stopped."""
-        if self._error is not None:
-            return
-        self._error = error
-        self._updates.end()
-        self._cancel_timer()
-        self._release()
-        if self._replaying is not None:
-            self._replayed(self._replaying, error)
-        self._queue.clear()
-        self._queued_bytes = 0
-        if self._end is None:
-            self._end = error
-            self._outcome.set_exception(error)
-        if not self._headers.done():
-            self._headers.set_exception(error)
-        if self._stream is not None:
-            self._stream.fail(error)
-        self._wake_reader()
-        if self._room is not None and not self._room.done():
-            self._room.set_result(None)
+        if self._failure is None and not self._succeeded:
+            self._failure = error
+            self._queue.clear()
+            if self._stream is not None:
+                self._stream.cancel(error.message)
+            elif self._opening is not None:
+                self._opening.cancel()
 
-    def _release(self) -> None:
-        """Gives back what the call holds of the stream compression budget, and wakes sends
-        waiting for room."""
-        if self._compression is not None:
-            self._compression.close()
-        if self._flow is not None:
-            self._flow.close()
-        self._settled.set()
-
-    def _cancel_timer(self) -> None:
-        if self._deadline_timer is not None:
-            self._deadline_timer.cancel()
-            self._deadline_timer = None
-
-    def _wake_reader(self) -> None:
-        if self._readable is not None and not self._readable.done():
-            self._readable.set_result(None)
-
-    async def _outcome_or_stall(self) -> None:
-        """Waits for the call's outcome after the server stopped the request stream, which it does
-        after writing its STATUS. Reading ahead may be paused behind messages nobody received, and
-        waiting for them would never end when the caller is the one to receive them, so the wait
-        ends there too and `send()` raises `CANCELLED`; `send_all()` returns instead, leaving the
-        status to the responses. The deadline ends the wait at the latest."""
-        if self._end is not None or self._error is not None or self._room is not None:
-            return
-        stall = self._loop.create_future()
-        self._stall_waiters.append(stall)
-        try:
-            await asyncio.wait((self._outcome, stall), return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            self._stall_waiters.remove(stall)
-            stall.cancel()
-
-    def _upload_error(self, error: TrevRpcError) -> TrevRpcError:
-        """What a failed write reports: the call's outcome once it has one."""
-        if self._error is not None:
-            return self._error
-        if isinstance(self._end, TrevRpcError):
-            return self._end
-        if isinstance(self._end, Status):
-            return _upload_after_ok()
-        return error
+    def _outcome(self, status: _native.NativeStatus) -> Status:
+        """The call's OK status, or raises its error."""
+        if self._failure is not None:
+            raise self._failure
+        if status[0] != Code.OK:
+            raise native_error(status)
+        result = Status(Code.OK, status[1], status[2])
+        if not self._succeeded:
+            on_metadata = self._options.get("on_response_metadata")
+            if on_metadata is not None:
+                try:
+                    on_metadata(result.metadata)
+                except Exception as error:
+                    self._failure = TrevRpcError.wrap(error)
+                    raise self._failure from error
+            self._succeeded = True
+        return result
 
     # Responses
 
+    async def _take(self) -> Any:
+        """The next response, as the runtime gave it, or `None` after the OK status."""
+        stream = self._stream or await self._ready()
+        while True:
+            if self._callback is not None and not self._callback.done():
+                # The headers are reported before the first response, and a callback that raises
+                # fails the call.
+                await wait(stream.wait_headers, stream.forget)
+                await asyncio.shield(self._callback)
+            if self._queue:
+                return self._queue.pop()
+            if self._failure is not None:
+                raise self._failure
+            taken = stream.take()
+            if type(taken) is list:
+                taken.reverse()
+                self._queue = taken
+            elif taken is not None:
+                self._outcome(cast("_native.NativeStatus", taken))
+                return None
+            else:
+                await wait(stream.wait, stream.forget)
+
+    def _decoded(self, body: bytes) -> Resp:
+        try:
+            return self._method.response.from_binary(body)
+        except Exception as error:
+            failure = TrevRpcError(Code.INTERNAL, f"failed to decode response message: {error}")
+            self._fail(failure)
+            raise failure from error
+
     async def recv(self) -> Resp | None:
-        """The next response message, or `None` after the final OK status."""
-        received = await self._take()
-        return None if received is None else received[0]
+        queue = self._queue
+        body = queue.pop() if queue and self._callback is None else await self._take()
+        if body is None:
+            return None
+        return self._decoded(body[0] if self._timed else body)
 
     async def recv_timed(self) -> tuple[Resp, MessageTiming | None] | None:
-        """The next response message and when it arrived, or `None` after the final OK status. The
-        timing is `None` unless the call has the `message_timing` option."""
-        received = await self._take()
-        return None if received is None else (received[0], timing(received[3]))
-
-    async def _take(self) -> tuple[Resp, int, bool, Arrival | None] | None:
-        """The next queued response, or `None` after the final OK status."""
-        while True:
-            if self._queue:
-                received = self._queue.popleft()
-                size = received[1]
-                self._queued_bytes -= size
-                if received[2] and self._flow is not None:
-                    room = self._flow.room
-                    room.messages -= 1
-                    room.bytes -= size
-                self._take_room()
-                return received
-            end = self._end
-            if end is not None:
-                if isinstance(end, TrevRpcError):
-                    raise end
-                return None
-            self._readable = self._loop.create_future()
-            try:
-                await self._readable
-            finally:
-                self._readable = None
-
-    def _take_room(self) -> None:
-        if self._room is not None and not self._room.done():
-            self._room.set_result(None)
-        flow = self._flow
-        if flow is not None and flow.streams is not None:
-            # Streams whose messages waited for room.
-            flow.streams.drain()
+        taken = await self._take()
+        if taken is None:
+            return None
+        if not self._timed:
+            return self._decoded(taken), None
+        body, timing = taken
+        return self._decoded(body), MessageTiming(*timing) if timing is not None else None
 
     async def headers(self) -> Metadata:
-        """The response headers, empty when the server sent none, once they, the first message or
-        the final status arrived."""
-        return await asyncio.shield(self._headers)
+        stream = await self._ready()
+        while (headers := stream.headers()) is None:
+            if (status := stream.status()) is not None:
+                self._outcome(status)
+                return {}
+            await wait(stream.wait_headers, stream.forget)
+        return headers
 
     async def status(self) -> Status:
-        """The final OK status, once it arrived; raises the call's error otherwise."""
-        return await asyncio.shield(self._outcome)
+        stream = await self._ready()
+        while (status := stream.status()) is None:
+            await wait(stream.wait_status, stream.forget)
+        return self._outcome(status)
 
     # Requests
 
+    def _ended(self, status: _native.NativeStatus) -> TrevRpcError:
+        """What a send fails with once the call ended."""
+        if self._failure is not None:
+            return self._failure
+        self._refused = True
+        if status[0] == Code.OK:
+            return TrevRpcError(Code.CANCELLED, "the call ended before the request stream did")
+        return native_error(status)
+
     async def send(self, request: Req, options: MessageOptions = UNTAGGED) -> None:
-        """Sends one request message, waiting while the transport is not ready for more. `options`
-        tag it for `supersede_requests` and may give it an urgency of its own, and matter only if
-        it goes on a message stream."""
-        flow = self._flow
-        messages = flow.messages if flow is not None else None
-        if messages is None:
-            await self._send(request, options, None)
+        stream = self._stream
+        if stream is None or self._send_lock.locked():
+            async with self._send_lock:
+                # The connection, or the senders before this one.
+                stream = await self._ready()
+        payload = self._sendable(request)
+        # A send that finds room never suspends, so it needs no lock.
+        sent = stream.send(payload, options.group, options.layer, options.urgency)
+        if sent is None:
             return
-        # From here on a supersede can drop the message, also while it waits for the send lock.
-        pending = messages.register(options)
-        try:
-            await self._send(request, options, pending)
-        finally:
-            messages.release(pending)
-
-    async def _send(
-        self, request: Req, options: MessageOptions, pending: PendingMessage | None
-    ) -> None:
         async with self._send_lock:
-            if self._upload_ended:
-                raise self._upload_error(
-                    TrevRpcError(Code.FAILED_PRECONDITION, "the request stream is closed")
-                )
-            payload = _serialize(request, self._max_frame_size, self._channel.validator)
-            while True:
-                stream = await self._stream_ready()
-                if self._end is not None or self._error is not None:
-                    raise self._upload_error(_cancelled())
-                compression = self._compression
-                assert compression is not None
-                if not compression.settled and not compression.keep(payload):
-                    # No room to keep it for a replay: wait for the server's answer.
-                    await self._settled.wait()
-                    continue
-                generation = self._generation
-                kept = not compression.settled
-                frame = compression.encode(payload)
-                flow = self._flow
-                if flow is not None:
-                    if flow.send(frame):
-                        return
-                    messages = flow.messages
-                    if messages is not None and messages.enabled:
-                        # A call that had no flow when `send()` began has nothing to supersede
-                        # this message yet, and its flow has no pending messages to mark.
-                        pending = pending or PendingMessage(options)
-                        await self._send_message_stream(messages, flow.id, frame, pending)
-                        return
-                try:
-                    async with self._write_lock:
-                        # A priority change made before goes out ahead of this request, unless
-                        # the call was replayed since the stream was fetched: the write fails
-                        # then, and the change stays pending for the replay's stream.
-                        update = self._updates.take() if self._generation == generation else b""
-                        await stream.write(update + frame)
-                except TrevRpcError as error:
-                    if kept and stream.stopped_by_peer:
-                        # A server that refuses the call may also stop its request stream, and
-                        # the STOP_SENDING can arrive before the refusal: whether the replay
-                        # carries this request is known once the call is accepted or refused.
-                        await self._settled.wait()
-                    if self._generation != generation:
-                        # The refused call's stream: the replay carries this request.
-                        await self._stream_ready()
-                        return
-                    if stream.stopped_by_peer:
-                        await self._outcome_or_stall()
-                    raise self._upload_error(error) from None
-                return
+            while sent == 2:
+                # The one before it still waits for room, or the call has not opened.
+                await wait(stream.wait_send, stream.forget)
+                if (status := stream.status()) is not None:
+                    raise self._ended(status)
+                sent = stream.send(payload, options.group, options.layer, options.urgency)
+            if sent == 1:
+                # It was taken, and is yet to be queued, or to fail with the call.
+                await wait(stream.wait_sent, stream.forget)
+                sent = stream.send_failure()
+                if self._failure is not None:
+                    raise self._failure
+        if sent is not None:
+            raise self._ended(cast("_native.NativeStatus", sent))
 
-    async def _send_message_stream(
-        self, messages: MessageStreamSender, flow_id: int, frame: bytes, pending: PendingMessage
-    ) -> None:
-        """Sends a request on a message stream of its own, waiting while the call has as many
-        open as it may or the server has granted no stream credit; never falls back to the call's
-        stream. The wait ends with the call, and a `supersede_requests` that selects the message
-        meanwhile drops it, as does a `before_group` that raised the group floor past it before
-        (`try_send` checks it on every try)."""
-        while True:
-            if self._end is not None or self._error is not None:
-                raise self._upload_error(_cancelled())
-            if pending.dropped:
-                return
-            if messages.try_send(flow_id, frame, pending.options):
-                return
-            await messages.wait()
+    def _sendable(self, request: Req) -> bytes:
+        if self._upload_ended:
+            raise self._failure or TrevRpcError(
+                Code.FAILED_PRECONDITION, "the request stream is closed"
+            )
+        return serialize(request, self._limit, self._channel.validator)
 
     def supersede_requests(self, filters: tuple[SupersedeFilter, ...] = ()) -> None:
-        """Abandons the request messages sent on message streams that are still being written,
-        those `filters` select; see `ClientStreamingCall.supersede_requests`."""
-        flow = self._flow
-        if flow is not None and flow.messages is not None:
-            flow.messages.supersede(filters)
+        if self._stream is not None:
+            self._stream.supersede([(int(f.kind == "from_layer"), f.value) for f in filters])
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
-        """Sends every message of `requests`, then closes the request stream. If the server ended
-        the call first, the rest is not sent and this returns; the responses report how it
-        ended."""
+        # Whether an error is that of a send, not of `requests`.
+        sending = False
         try:
             if isinstance(requests, AsyncIterable):
                 async for request in requests:
-                    if self._end is not None:
-                        return
+                    sending = True
                     await self.send(request)
+                    sending = False
             else:
                 for request in requests:
-                    if self._end is not None:
-                        return
+                    sending = True
                     await self.send(request)
-        except TrevRpcError:
-            # The server ended the call, or stopped reading the requests, which it does after
-            # writing its status: the responses report how the call ended, even when that status
-            # is still queued behind responses nobody has received.
-            stream = self._stream
-            if self._error is None and (
-                self._end is not None or (stream is not None and stream.stopped_by_peer)
-            ):
-                return
-            raise
+                    sending = False
         except BaseException as error:
-            if not isinstance(error, asyncio.CancelledError):
+            # With a status that arrived, or one still behind responses that nobody has received,
+            # which a send learns of. The responses report it.
+            ended = self._refused or (
+                self._stream is not None and self._stream.status() is not None
+            )
+            if sending and isinstance(error, TrevRpcError):
+                if ended and self._failure is None:
+                    return
+            elif not ended and not isinstance(error, asyncio.CancelledError):
                 self._fail(TrevRpcError.wrap(error))
             raise
         await self.close_send()
 
     async def close_send(self) -> None:
-        """Closes the request stream while the responses stay readable."""
-        # Later priority changes do nothing; one made before still goes out ahead of the end.
-        self._updates.close()
         async with self._send_lock:
             if self._upload_ended:
                 return
             self._upload_ended = True
-            try:
-                stream = await self._stream_ready()
-            except TrevRpcError:
-                return
-            if self._end is not None or self._error is not None or stream.send_done:
-                return
-            generation = self._generation
-            count = self._flow.end_send() if self._flow is not None else b""
-            try:
-                async with self._write_lock:
-                    if self._generation == generation:
-                        # The updates end before the DATAGRAM_COUNT and STREAM_COUNT.
-                        frame = self._updates.take() + count
-                        self._updates.end()
-                        await stream.write(frame, end=True)
-            except TrevRpcError:
-                pass
-            if self._generation != generation:
-                # The call was replayed since the stream was fetched: the replay ends the new
-                # stream's requests, with the change still pending, if any.
-                with contextlib.suppress(TrevRpcError):
-                    await self._stream_ready()
-
-    # Priority updates
+            with contextlib.suppress(TrevRpcError):
+                (await self._ready()).finish()
 
     def set_priority(self, priority: Priority) -> None:
-        """Changes the call's priority while it runs; see `ResponseStream.set_priority`."""
-        wire = _wire_priority(priority)
-        if self._end is not None or self._error is not None or not self._updates.set(wire):
-            return
-        self._priority = wire
-        stream = self._stream
-        if stream is not None:
-            stream.prioritize(wire)
-        flow = self._flow
-        if flow is not None and flow.messages is not None:
-            flow.messages.prioritize(wire)
-        if self._flush_task is None and self._updates.writable:
-            self._flush_task = self._loop.create_task(self._flush())
-            self._flush_task.add_done_callback(_retrieve)
-
-    async def _flush(self) -> None:
-        """Writes the pending priority update once nobody else writes the request stream, unless
-        whoever does took it first, and again for changes made while it wrote."""
-        try:
-            while self._updates.writable:
-                stream = await self._stream_ready()
-                generation = self._generation
-                try:
-                    async with self._write_lock:
-                        # A change is taken only for the current stream: on a replayed call's,
-                        # it stays pending for the replay's stream.
-                        frame = self._updates.take() if self._generation == generation else b""
-                        if frame:
-                            await stream.write(frame)
-                except TrevRpcError:
-                    if self._generation != generation:
-                        # A refused call's stream: the replay's REQUEST carries the latest
-                        # priority, and later changes go after it.
-                        continue
-                    # The call failed, or the server stopped the request side as it ended the
-                    # call, which the call reports: nothing more can be written.
-                    self._updates.end()
-                    return
-        except TrevRpcError:
-            # The call failed before its stream was ready.
-            pass
-        finally:
-            self._flush_task = None
+        self._priority = native_priority(priority)
+        if self._stream is not None:
+            self._stream.set_priority(*self._priority)
 
     # Cancellation
 
     async def aclose(self) -> None:
-        """Cancels the call unless it already finished."""
         self.cancel()
 
     def cancel(self) -> None:
-        """Cancels the call unless it already finished."""
-        if self._end is None:
-            self._fail(_cancelled())
-        elif self._stream is not None and not self._stream.send_done:
-            self._stream.reset_send(_cancelled())
-
-
-def _upload_after_ok() -> TrevRpcError:
-    return TrevRpcError(Code.CANCELLED, "the call ended before the request stream did")
+        stream = self._stream
+        if stream is not None and stream.status() is not None:
+            # It ended, and its responses stay readable; what is left of its requests goes.
+            stream.cancel("call cancelled")
+            return
+        self._fail(TrevRpcError(Code.CANCELLED, "call cancelled"))
 
 
 def _cancel_dropped(call: _StreamingCall[Any, Any] | None) -> None:
-    """Cancels a call whose wrapper was garbage-collected: its tasks keep the call itself alive,
+    """Cancels a call whose wrapper was garbage-collected: the runtime goes on with it otherwise,
     and nobody can read its responses or end its requests any more."""
     if call is not None:
         # The event loop may already be closed.
@@ -1321,7 +518,7 @@ def _cancel_dropped(call: _StreamingCall[Any, Any] | None) -> None:
             call.cancel()
 
 
-def _retrieve[T](future: asyncio.Future[T]) -> None:
+def retrieve[T](future: asyncio.Future[T]) -> None:
     if not future.cancelled():
         future.exception()
 
@@ -1360,7 +557,9 @@ class ResponseStream[Resp: Message]:
         return await self._call.headers()
 
     async def status(self) -> Status:
-        """The final OK status; raises the call's error otherwise."""
+        """The final OK status; raises the call's error otherwise. It follows the responses, of
+        which 128 or 1 MiB are read ahead: when more are left unread, it waits for them to be
+        received, or for the call's deadline, its cancellation or the channel's `close()`."""
         return await self._call.status()
 
     def set_priority(self, priority: Priority) -> None:
@@ -1429,7 +628,9 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         await self._call.send(request, message_options(group, layer, urgency))
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
-        """Sends every message of `requests`, then closes the request stream."""
+        """Sends every message of `requests`, then closes the request stream. If the server ended
+        the call first, the rest is not sent and this returns; the responses report how it ended.
+        An error that `requests` raises is raised here, and cancels the call unless it ended."""
         await self._call.send_all(requests)
 
     def supersede_requests(self, *filters: SupersedeFilter) -> None:
@@ -1437,12 +638,12 @@ class ClientStreamingCall[Req: Message, Resp: Message]:
         because newer ones make them worthless, such as a fresh snapshot of state or a newer video
         frame. Call it before sending the newer message.
 
-        It resets (code 1) every message stream of the requests whose end has not gone out in a
-        packet yet, which the server then drops, and drops the messages `send()` still holds back
-        for a stream, which wait for the server's stream credit or for one of the call's 16 open
-        streams. The streams it resets are left out of the STREAM_COUNT that ends the requests,
-        so the server never waits for them. A stream whose end has gone out is never reset: the
-        server may have read it, and QUIC keeps retransmitting what of it is lost.
+        It abandons the messages that the runtime took from the call's queue and has not finished a
+        message stream for: it resets the streams being written (code 1), which the server then
+        drops, and drops the messages it holds back. Neither counts in the STREAM_COUNT that ends
+        the requests, so the server never waits for them. A message whose stream was finished
+        arrives, however long it takes, since the server may have read it, and so does one still in
+        the queue, unless `before_group` selects it.
 
         With no filter it abandons every such message. Given `before_group(g)` and `from_layer(l)`
         filters, which select the messages sent with a `group` below `g` and with a `layer` of
@@ -1529,7 +730,9 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         await self._bidi.send(request, message_options(group, layer, urgency))
 
     async def send_all(self, requests: Iterable[Req] | AsyncIterable[Req]) -> None:
-        """Sends every message of `requests`, then closes the request stream."""
+        """Sends every message of `requests`, then closes the request stream. If the server ended
+        the call first, the rest is not sent and this returns; the responses report how it ended.
+        An error that `requests` raises is raised here, and cancels the call unless it ended."""
         await self._bidi.send_all(requests)
 
     def supersede_requests(self, *filters: SupersedeFilter) -> None:
@@ -1537,12 +740,12 @@ class BidiStreamingCall[Req: Message, Resp: Message](ResponseStream[Resp]):
         because newer ones make them worthless, such as a fresh snapshot of state or a newer video
         frame. Call it before sending the newer message.
 
-        It resets (code 1) every message stream of the requests whose end has not gone out in a
-        packet yet, which the server then drops, and drops the messages `send()` still holds back
-        for a stream, which wait for the server's stream credit or for one of the call's 16 open
-        streams. The streams it resets are left out of the STREAM_COUNT that ends the requests,
-        so the server never waits for them. A stream whose end has gone out is never reset: the
-        server may have read it, and QUIC keeps retransmitting what of it is lost.
+        It abandons the messages that the runtime took from the call's queue and has not finished a
+        message stream for: it resets the streams being written (code 1), which the server then
+        drops, and drops the messages it holds back. Neither counts in the STREAM_COUNT that ends
+        the requests, so the server never waits for them. A message whose stream was finished
+        arrives, however long it takes, since the server may have read it, and so does one still in
+        the queue, unless `before_group` selects it.
 
         With no filter it abandons every such message. Given `before_group(g)` and `from_layer(l)`
         filters, which select the messages sent with a `group` below `g` and with a `layer` of
