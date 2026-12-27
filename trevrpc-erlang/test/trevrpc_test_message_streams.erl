@@ -1,5 +1,6 @@
 %% What the message stream tests share: the signal that a sender waits for the
-%% peer's stream credit, a reader of the streams a raw peer sends, which
+%% peer's stream credit, and that it, or its connection, waits for credit that
+%% the peer holds back, a reader of the streams a raw peer sends, which
 %% returns their credit, and a stand-in for the erlang_quic connection of the
 %% receiving side, which tells the test what the router and the reader do to
 %% the streams, and a raw QUIC server for a channel to call, which sends what
@@ -7,8 +8,9 @@
 -module(trevrpc_test_message_streams).
 
 -export([trace_credit_requests/0, await_credit_request/0, stop_credit_requests/1]).
+-export([tracing_credit/1, await_streams_held/1, await_bytes_held/1]).
 -export([read_streams/3, with_peer/3, request_and_rest/2]).
--export([conn/0, consumed/1, stopped/1, nothing_else/0]).
+-export([conn/0, consumed/1, stopped/1, credit_returned/0, held/0, nothing_else/0]).
 
 %% Tells the calling process, as the senders of message streams the processes
 %% it starts, and the processes they start, ask for stream credit that the
@@ -35,6 +37,113 @@ stop_credit_requests(Ask) ->
     _ = erlang:trace(new_processes, false, [call]),
     _ = erlang:trace_pattern(Ask, false, [local]),
     ok.
+
+%% Runs `Fun()` with the calling process told of what `await_streams_held/1`
+%% and `await_bytes_held/1` wait for, in every process: the writers that a
+%% router has wait for stream credit, the connections that are to hold back
+%% credit, and the MAX_DATA frames that connections send.
+-spec tracing_credit(fun(() -> Result)) -> Result when Result :: term().
+tracing_credit(Fun) ->
+    Patterns = [
+        {
+            {trevrpc_message_streams, await_credit, 5},
+            ['_', '_', '$1', '$2', '_'],
+            {{waits, '$1', '$2'}}
+        },
+        {{quic, hold_credit, 2}, ['$1', '_'], {{holds, '$1'}}},
+        {{quic_connection, send_frame, 2}, [{max_data, '$1'}, '_'], {{max_data, '$1'}}}
+    ],
+    _ = [
+        begin
+            {module, _} = code:ensure_loaded(Module),
+            1 = erlang:trace_pattern(Function, [{Args, [], [{message, Told}]}], [local])
+        end
+     || {{Module, _, _} = Function, Args, Told} <- Patterns
+    ],
+    %% The arguments, a connection's state among them, stay out of the messages.
+    _ = erlang:trace(all, true, [call, arity, {tracer, self()}]),
+    try
+        Fun()
+    after
+        _ = erlang:trace(all, false, [call, arity]),
+        _ = [erlang:trace_pattern(Function, false, [local]) || {Function, _, _} <- Patterns],
+        flush_traces()
+    end.
+
+flush_traces() ->
+    ok = traces_delivered(all),
+    drop_traces().
+
+drop_traces() ->
+    receive
+        {trace, _, call, _, _} -> drop_traces()
+    after 0 -> ok
+    end.
+
+%% Every trace message `Tracee` caused so far is in the mailbox once this
+%% returns.
+traces_delivered(Tracee) ->
+    Delivered = erlang:trace_delivered(Tracee),
+    receive
+        {trace_delivered, Tracee, Delivered} -> ok
+    end.
+
+%% Waits until a sender of message streams is out of stream credit and its peer
+%% holds back more. A refusal alone does not say so: a sender that is faster
+%% than its peer is refused too, and the credit is on its way. But what the
+%% peer granted for the streams it received comes before the answer of a call
+%% that `RoundTrip()` makes after them on the same connection, and raises the
+%% epoch of the sender's flow. Credit that keeps coming, as it does if nothing is
+%% held back, ends in an error once the sender has sent everything.
+-spec await_streams_held(fun(() -> term())) -> ok.
+await_streams_held(RoundTrip) ->
+    receive
+        {trace, _Router, call, _, {waits, Credit, Epoch}} ->
+            Granted = fun() -> trevrpc_datagram_flows:uni_epoch(Credit) > Epoch end,
+            case Granted() orelse granted_after(RoundTrip, Granted) of
+                true -> await_streams_held(RoundTrip);
+                false -> ok
+            end
+    after 10000 ->
+        erlang:error(no_streams_held)
+    end.
+
+granted_after(RoundTrip, Granted) ->
+    _ = RoundTrip(),
+    Granted().
+
+%% Waits until the first connection that held back credit since
+%% `tracing_credit/1`, whose window is `Window` bytes and which is new since then
+%% too, received all the bytes it granted its peer and grants no more. It
+%% decides that as it receives the bytes: if nothing is held back, it grants
+%% more once less than half the window is left, long before the last of them.
+-spec await_bytes_held(pos_integer()) -> ok.
+await_bytes_held(Window) ->
+    receive
+        {trace, _Router, call, _, {holds, Conn}} -> await_bytes_held(Conn, Window, 1000)
+    after 10000 ->
+        erlang:error(no_bytes_held)
+    end.
+
+await_bytes_held(_Conn, _Limit, 0) ->
+    erlang:error(no_bytes_held);
+await_bytes_held(Conn, Limit, Tries) ->
+    {ok, #{data_received := Received}} = quic:get_stats(Conn),
+    ok = traces_delivered(Conn),
+    case granted_bytes(Conn, Limit) of
+        Granted when Received >= Granted ->
+            ok;
+        Granted ->
+            timer:sleep(10),
+            await_bytes_held(Conn, Granted, Tries - 1)
+    end.
+
+%% The limit of the last MAX_DATA that `Conn` sent, if any since `Limit`.
+granted_bytes(Conn, Limit) ->
+    receive
+        {trace, Conn, call, _, {max_data, More}} -> granted_bytes(Conn, max(Limit, More))
+    after 0 -> Limit
+    end.
 
 %% Reads the message streams that come on connection `Conn`, returning each
 %% one's credit as it comes, until `Count` ended: what each carried, decoded
@@ -134,13 +243,16 @@ request_and_rest(Conn, MaxFrame) ->
 
 %% A stand-in for a connection that answers the calls the receiving side
 %% makes, telling the calling process of each: `{consume, Id, Bytes}`,
-%% `{stop_sending, Id, Code}` and `{flow_control, Id}` (a stream in manual
-%% flow control).
+%% `{stop_sending, Id, Code}`, `{flow_control, Id}` (a stream in manual
+%% flow control), `credit_returned`, `{hold_credit, Unread}` and
+%% `{release_credit, Unread}`.
 -spec conn() -> pid().
 conn() ->
     trevrpc_test_support:flush(),
     Test = self(),
-    spawn_link(fun() -> conn_loop(Test) end).
+    Conn = spawn_link(fun() -> conn_loop(Test) end),
+    _ = put(?MODULE, Conn),
+    Conn.
 
 conn_loop(Test) ->
     receive
@@ -151,9 +263,52 @@ conn_loop(Test) ->
             Test ! {stop_sending, Id, Code},
             gen:reply(From, ok);
         {'$gen_cast', {set_stream_flow_control, Id, {manual, 0}}} ->
-            Test ! {flow_control, Id}
+            Test ! {flow_control, Id};
+        {'$gen_cast', credit_returned} ->
+            Test ! credit_returned;
+        {'$gen_cast', {Held, Unread}} when Held =:= hold_credit; Held =:= release_credit ->
+            Test ! {Held, Unread};
+        {sync, From, Tag} ->
+            From ! Tag
     end,
     conn_loop(Test).
+
+%% Waits until the last connection `conn/0` started has told of what was asked
+%% of it without waiting.
+sync() ->
+    Tag = make_ref(),
+    get(?MODULE) ! {sync, self(), Tag},
+    receive
+        Tag -> ok
+    after 5000 -> erlang:error(no_sync)
+    end.
+
+%% How often the connection was told that credit of streams that ended was
+%% returned.
+-spec credit_returned() -> non_neg_integer().
+credit_returned() ->
+    ok = sync(),
+    count_returned(0).
+
+count_returned(Count) ->
+    receive
+        credit_returned -> count_returned(Count + 1)
+    after 0 -> Count
+    end.
+
+%% The counters the connection was asked to hold credit back for, or no
+%% longer to, in order.
+-spec held() -> [{hold_credit | release_credit, counters:counters_ref()}].
+held() ->
+    ok = sync(),
+    take_held().
+
+take_held() ->
+    receive
+        {Held, Unread} when Held =:= hold_credit; Held =:= release_credit ->
+            [{Held, Unread} | take_held()]
+    after 0 -> []
+    end.
 
 %% The bytes of stream `Id` that were returned as credit so far.
 -spec consumed(non_neg_integer()) -> non_neg_integer().

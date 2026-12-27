@@ -729,6 +729,9 @@ terminate(_Reason, #state{streams = Streams, sessions = Sessions} = State) ->
         trevrpc_budget:release(Budget, Reserved)
      || #entry{reserved = Reserved} <- maps:values(Streams)
     ],
+    %% What the calls had not read holds back nothing of the QUIC connection
+    %% under a WebTransport session, which outlives it.
+    _ = trevrpc_message_streams:release_all(State#state.transport, State#state.uni),
     ok.
 
 %%% Connection events
@@ -763,7 +766,9 @@ quic_event({stream_reset, Id, _Code}, #state{transport = Transport} = State) ->
         true ->
             %% A message stream the client reset: its call drops it.
             {noreply, State#state{
-                uni = trevrpc_message_streams:reset(Id, State#state.flows, State#state.uni)
+                uni = trevrpc_message_streams:reset(
+                    Transport, Id, State#state.flows, State#state.uni
+                )
             }};
         false ->
             %% The STATUS a stopping connection waited on may have gone with it.
@@ -1772,24 +1777,31 @@ release(Id, #entry{admitted = Admitted} = Entry, #state{active = Active, config 
     }.
 
 %% Forgets the stream, giving back the stream compression memory its call
-%% held, and its datagram flow.
-remove(Id, #state{streams = Streams, config = Config, flows = Flows} = State) ->
+%% held, its datagram flow, and the credit its unread message streams held
+%% back.
+remove(Id, #state{streams = Streams, config = Config, flows = Flows, uni = Uni} = State) ->
     ok = forget(Id, State),
-    Released =
+    {Released, Router} =
         case Streams of
             #{Id := #entry{reserved = Reserved, flow = Flow}} ->
                 trevrpc_budget:release(maps:get(stream_budget, Config), Reserved),
                 case Flow of
-                    undefined -> Flows;
-                    _ -> trevrpc_datagram_flows:release(Flow, Flows)
+                    undefined ->
+                        {Flows, Uni};
+                    _ ->
+                        {
+                            trevrpc_datagram_flows:release(Flow, Flows),
+                            trevrpc_message_streams:release(State#state.transport, Flow, Uni)
+                        }
                 end;
             #{} ->
-                Flows
+                {Flows, Uni}
         end,
     State#state{
         streams = maps:remove(Id, Streams),
         active_at = erlang:monotonic_time(millisecond),
-        flows = Released
+        flows = Released,
+        uni = Router
     }.
 
 %% Over WebTransport, what the call left unread no longer holds the session

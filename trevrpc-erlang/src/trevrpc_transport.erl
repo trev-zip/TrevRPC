@@ -32,6 +32,10 @@
     manual_flow_control/2,
     hold_streams/1,
     track_flow_control/3,
+    hold_credit/2,
+    release_credit/2,
+    message_stream_ended/3,
+    message_stream_read/3,
     forget/2,
     notify_send_ready/1,
     open_stream/1,
@@ -326,6 +330,61 @@ track_flow_control({quic, Conn}, Id, Consumed) ->
     quic_connection:set_stream_flow_control(Conn, Id, {manual, Consumed});
 track_flow_control(_Transport, _Id, _Consumed) ->
     ok.
+
+-doc """
+Has the connection hold back the peer's credit, of bytes and of
+unidirectional streams, for the message streams that ended and were not read
+yet, which `Unread` counts (see `trevrpc_datagram_flows:unread/1`), until
+`release_credit/2`. erlang_quic forgets a unidirectional stream once its
+end was delivered, whether or not its call read it, and flow control on the
+stream ends with it: a call that did not read held back nothing of a peer
+whose messages each end their stream. A WebTransport session's streams
+are streams of its QUIC connection, and only some of WebTransport's drafts
+have a limit of the session's own.
+""".
+-spec hold_credit(t(), counters:counters_ref()) -> ok.
+hold_credit({quic, Conn}, Unread) ->
+    quic:hold_credit(Conn, Unread);
+hold_credit({wt, _Session, Quic, _Prefix}, Unread) ->
+    quic:hold_credit(Quic, Unread).
+
+-doc """
+Stops counting `Unread`, whose reader is gone, whatever it still counts. A
+WebTransport session gives back the credit of the streams that were not
+read, too.
+""".
+-spec release_credit(t(), counters:counters_ref()) -> ok.
+release_credit({quic, Conn}, Unread) ->
+    quic:release_credit(Conn, Unread);
+release_credit({wt, Session, Quic, _Prefix}, Unread) ->
+    ok = trevrpc_webtransport:release_unread(Session, Unread),
+    quic:release_credit(Quic, Unread).
+
+-doc """
+Message stream `Id` ended, which `Unread` counts from now on, until
+`message_stream_read/3`. Only a WebTransport session has to know which stream
+it is: it keeps the stream, and its place among those the client may open,
+until its bytes are consumed.
+""".
+-spec message_stream_ended(t(), non_neg_integer(), counters:counters_ref()) -> ok.
+message_stream_ended({quic, _Conn}, _Id, _Unread) ->
+    ok;
+message_stream_ended({wt, Session, _Quic, _Prefix}, Id, Unread) ->
+    trevrpc_webtransport:unread(Session, Id, Unread).
+
+-doc """
+Message stream `Id`, which ended, was read, its last `Bytes` just now, and
+what `hold_credit/2` counts went down: the connection grants the credit that
+is free. It never waits. Native QUIC no longer knows the stream, so there
+are no bytes to return there, but a WebTransport session keeps it until all of
+its bytes are.
+""".
+-spec message_stream_read(t(), non_neg_integer(), non_neg_integer()) -> ok.
+message_stream_read({quic, Conn}, _Id, _Bytes) ->
+    quic:credit_returned(Conn);
+message_stream_read({wt, Session, Quic, _Prefix}, Id, Bytes) ->
+    ok = trevrpc_webtransport:read(Session, Id, Bytes),
+    quic:credit_returned(Quic).
 
 -doc """
 Tells the connection that nothing reads stream `Id` any more, as

@@ -19,7 +19,10 @@
 %% Message streams ride the flows too: `m:trevrpc_message_streams` routes
 %% the unidirectional streams of a flow to its call as
 %% `{trevrpc_uni, Ref, Event}` messages, while the call reads message
-%% streams, which the reader ends with `close_streams/1`.
+%% streams, which the reader ends with `close_streams/1`. The credit also
+%% counts the message streams that ended and that the reader has not read yet,
+%% with their bytes: erlang_quic holds back the peer's credit for them (see
+%% `trevrpc_transport:hold_credit/2`), as it no longer knows the streams.
 %%
 %% The owner alone counts the datagrams each flow received, those it
 %% dropped too: the reader of a direction whose DATAGRAM_COUNT announced
@@ -48,6 +51,7 @@
 ]).
 -export([dispatch/3, await/5, expire/2, message_streams/2]).
 -export([take/3, close/1, close_streams/1, uni_epoch/1, raise_uni_epoch/1]).
+-export([stream_ended/2, stream_read/2, unread/1]).
 
 -export_type([flows/0, credit/0]).
 
@@ -57,16 +61,20 @@
 -define(HOLD_BYTES, 65536).
 -define(HOLD_TIME, 500).
 
-%% The credit slots.
--define(QUEUED, 1).
--define(QUEUED_BYTES, 2).
--define(CLOSED, 3).
+%% The credit slots. erlang_quic reads the first two (`quic:hold_credit/2`): the
+%% bytes and the number of the message streams that ended and were not read
+%% yet.
+-define(UNREAD_BYTES, 1).
+-define(UNREAD_STREAMS, 2).
+-define(QUEUED, 3).
+-define(QUEUED_BYTES, 4).
+-define(CLOSED, 5).
 %% Whether the reader's direction ended for message streams, which end apart
 %% from the datagrams: they wait for their own count.
--define(STREAMS_CLOSED, 4).
+-define(STREAMS_CLOSED, 6).
 %% How many times the peer granted stream credit since the flow started, as
 %% the connection's owner heard of it (see trevrpc_message_streams).
--define(UNI_EPOCH, 5).
+-define(UNI_EPOCH, 7).
 
 -opaque credit() :: counters:counters_ref().
 
@@ -129,7 +137,7 @@ new(Role, EndedCapacity) ->
 -doc "A new flow's credit.".
 -spec credit() -> credit().
 credit() ->
-    counters:new(5, []).
+    counters:new(7, []).
 
 -doc """
 Allocates a client's next flow for the call read by `Pid` with
@@ -213,15 +221,16 @@ register(Flow, Pid, Ref, Credit, Receives, Streams, Timed, #flows{flows = Live} 
 
 -doc """
 The process reading the call of `Flow`, the reference its events carry,
-and whether it reads when its streams' bytes arrived, if the call reads the
-message streams of its flow.
+whether it reads when its streams' bytes arrived, and the flow's credit, if
+the call reads the message streams of its flow.
 """.
--spec message_streams(pos_integer(), flows()) -> {ok, pid(), reference(), boolean()} | error.
+-spec message_streams(pos_integer(), flows()) ->
+    {ok, pid(), reference(), boolean(), credit()} | error.
 message_streams(Flow, #flows{flows = Live}) ->
     case Live of
         #{Flow := #flow{pid = Pid, ref = Ref, streams = true, timed = Timed, credit = Credit}} ->
             case counters:get(Credit, ?STREAMS_CLOSED) of
-                0 -> {ok, Pid, Ref, Timed};
+                0 -> {ok, Pid, Ref, Timed, Credit};
                 _ -> error
             end;
         #{} ->
@@ -478,6 +487,30 @@ the streams that arrive from now on instead of routing them.
 -spec close_streams(credit()) -> ok.
 close_streams(Credit) ->
     counters:put(Credit, ?STREAMS_CLOSED, 1).
+
+-doc """
+A message stream of `Size` bytes ended, by FIN or by a reset, and the owner
+is about to tell the reader: it is unread until `stream_read/2`.
+""".
+-spec stream_ended(credit(), non_neg_integer()) -> ok.
+stream_ended(Credit, Size) ->
+    counters:add(Credit, ?UNREAD_BYTES, Size),
+    counters:add(Credit, ?UNREAD_STREAMS, 1).
+
+-doc "The reader read, or dropped, a message stream of `Size` bytes that ended.".
+-spec stream_read(credit(), non_neg_integer()) -> ok.
+stream_read(Credit, Size) ->
+    counters:sub(Credit, ?UNREAD_BYTES, Size),
+    counters:sub(Credit, ?UNREAD_STREAMS, 1).
+
+-doc """
+The counters `trevrpc_transport:hold_credit/2` takes: the bytes and the
+number of the message streams that ended and were not read yet are the first
+two.
+""".
+-spec unread(credit()) -> counters:counters_ref().
+unread(Credit) ->
+    Credit.
 
 -doc """
 How many times the peer granted stream credit since the flow was

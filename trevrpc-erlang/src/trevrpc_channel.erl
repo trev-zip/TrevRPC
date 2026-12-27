@@ -1987,10 +1987,16 @@ connection_event(Conn, {stream_data, Id, Bin, Fin}, State) ->
         false -> route(Conn, Id, {data, Bin, Fin}, State)
     end;
 connection_event(Conn, {stream_reset, Id, Code}, #state{flows = Flows, uni = Uni} = State) ->
-    case {trevrpc_message_streams:handles(Id, conn_transport(Conn, State)), own(Conn, State)} of
-        {true, true} -> {noreply, State#state{uni = trevrpc_message_streams:reset(Id, Flows, Uni)}};
-        {true, false} -> {noreply, State};
-        {false, _} -> route(Conn, Id, {reset, Code}, State)
+    Transport = conn_transport(Conn, State),
+    case {trevrpc_message_streams:handles(Id, Transport), own(Conn, State)} of
+        {true, true} ->
+            {noreply, State#state{
+                uni = trevrpc_message_streams:reset(Transport, Id, Flows, Uni)
+            }};
+        {true, false} ->
+            {noreply, State};
+        {false, _} ->
+            route(Conn, Id, {reset, Code}, State)
     end;
 connection_event(Conn, {stop_sending, Id, Code}, #state{uni = Uni} = State) ->
     case {trevrpc_message_streams:handles(Id, conn_transport(Conn, State)), own(Conn, State)} of
@@ -2398,14 +2404,23 @@ pending(Pending, #state{counters = Counters} = State) ->
     State#state{pending_opens = Pending}.
 
 %% Forgets stream Key, giving back what it held of the stream compression
-%% budget, its datagram flow, and its place on its connection.
+%% budget, its datagram flow with the credit its unread message streams held
+%% back, and its place on its connection.
 forget({Conn, _Id} = Key, #state{streams = Streams, reserved = Reserved} = State) ->
     {_Pid, Ref, Monitor, _Timed} = maps:get(Key, Streams),
     trevrpc_budget:release(State#state.stream_budget, maps:get(Key, Reserved, 0)),
-    {Flows, StreamFlows} =
+    #state{transport = Transport, flows = Live, uni = Uni} = State,
+    {Flows, Router, StreamFlows} =
         case maps:take(Key, State#state.stream_flows) of
-            {Flow, Rest} -> {trevrpc_datagram_flows:release(Flow, State#state.flows), Rest};
-            error -> {State#state.flows, State#state.stream_flows}
+            {Flow, Rest} ->
+                %% Calls with flows are on the generation's own connection.
+                {
+                    trevrpc_datagram_flows:release(Flow, Live),
+                    trevrpc_message_streams:release(Transport, Flow, Uni),
+                    Rest
+                };
+            error ->
+                {Live, Uni, State#state.stream_flows}
         end,
     Unstreamed =
         case maps:take(Key, State#state.streaming) of
@@ -2418,6 +2433,7 @@ forget({Conn, _Id} = Key, #state{streams = Streams, reserved = Reserved} = State
         monitors = maps:remove(Monitor, State#state.monitors),
         reserved = maps:remove(Key, Reserved),
         flows = Flows,
+        uni = Router,
         stream_flows = StreamFlows
     }).
 
