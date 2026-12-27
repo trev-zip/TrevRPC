@@ -420,12 +420,27 @@
       "separateMajorMinor": false
     },
 
-    // group the buffa crates, whose generated code fits only the runtime of the same release, with
-    // connect-rust (in the rust bench baseline), which requires the buffa release it was built for
+    // group the buffa crates, whose generated code fits only the runtime of the same release
     {
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["buffa", "buffa-*", "connectrpc", "connectrpc-build"],
+      "matchPackageNames": ["buffa", "buffa-*"],
       "groupName": "buffa",
+      "separateMajorMinor": false
+    },
+
+    // the rust bench baseline carries the messages of connect-rust, which requires the buffa
+    // release it was built for and follows a new one later: raise buffa there by hand, with the
+    // connect-rust update that needs it
+    {
+      "matchManagers": ["cargo"],
+      "matchFileNames": ["bench/baseline/rust/Cargo.toml"],
+      "matchPackageNames": ["buffa"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["connectrpc", "connectrpc-build"],
+      "groupName": "connect-rust",
       "separateMajorMinor": false
     },
 

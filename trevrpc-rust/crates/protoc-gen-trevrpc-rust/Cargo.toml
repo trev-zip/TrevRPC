@@ -15,7 +15,14 @@ exclude = ["default.nix", "tests"]
 [lints]
 workspace = true
 
+[features]
+default = ["buffa"]
+# The option codec=buffa, for services that carry buffa messages.
+buffa = ["dep:buffa-codegen"]
+
 [dependencies]
+# Resolves the Rust paths of buffa messages, behind the "buffa" feature.
+buffa-codegen = { version = "0.10.0", optional = true }
 heck = "0.5.0"
 prost = "0.14.4"
 prost-types = "0.14.4"

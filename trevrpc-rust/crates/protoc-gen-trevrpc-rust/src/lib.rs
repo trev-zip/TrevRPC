@@ -5,6 +5,8 @@
     clippy::module_name_repetitions
 )]
 
+#[cfg(feature = "buffa")]
+mod buffa;
 mod files;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -808,7 +810,7 @@ fn generate_service_files(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let type_index = TypeIndex::from_files(&request.proto_file)?;
+    let type_index = TypeIndex::from_files(&request.proto_file, &options)?;
     let mut services_by_package = BTreeMap::<String, Vec<Service>>::new();
 
     for file in &request.proto_file {
@@ -1025,7 +1027,54 @@ struct Method {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TypeRef {
     package: String,
-    rust_path: String,
+    /// The Rust path of the package's module, empty for the root.
+    package_path: String,
+    rust_path: RustPath,
+}
+
+/// The path of the Rust type of a message or enum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustPath {
+    /// In the module of its package.
+    InPackage(String),
+    /// Outside the generated modules, such as that of a well-known type.
+    Elsewhere(String),
+}
+
+/// The names that the protobuf library of the messages gives their Rust types and modules.
+trait TypeNames {
+    /// The module of one segment of a protobuf package.
+    fn package_module(&self, segment: &str) -> String;
+
+    /// The type `name`, nested in the messages `parents` of `package`.
+    fn type_path(&self, package: &str, parents: &[String], name: &str) -> Result<RustPath, String>;
+}
+
+/// The names of `prost-build`.
+struct ProstNames<'a> {
+    extern_paths: &'a [(String, String)],
+}
+
+impl TypeNames for ProstNames<'_> {
+    fn package_module(&self, segment: &str) -> String {
+        to_rust_module_name(segment)
+    }
+
+    fn type_path(&self, package: &str, parents: &[String], name: &str) -> Result<RustPath, String> {
+        let full_name = full_message_name(package, parents, name);
+        if let Some(path) = resolve_extern_path(&full_name, self.extern_paths)
+            .or_else(|| resolve_prost_well_known_type(&full_name))
+        {
+            return Ok(RustPath::Elsewhere(path));
+        }
+        let modules = parents.iter().map(|parent| to_rust_module_name(parent));
+        Ok(RustPath::InPackage(
+            modules
+                .chain([to_rust_type_name(name)])
+                .collect::<Vec<_>>()
+                .join("::"),
+        ))
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1037,29 +1086,49 @@ struct TypeIndex {
 }
 
 impl TypeIndex {
-    fn from_files(files: &[FileDescriptorProto]) -> Result<Self, String> {
+    fn from_files(files: &[FileDescriptorProto], options: &PluginOptions) -> Result<Self, String> {
+        let extern_paths = &options.extern_paths;
+        match options.codec {
+            Codec::Prost => Self::with_names(files, &ProstNames { extern_paths }),
+            #[cfg(feature = "buffa")]
+            Codec::Buffa => {
+                buffa::with_names(files, extern_paths, |names| Self::with_names(files, names))
+            }
+            #[cfg(not(feature = "buffa"))]
+            Codec::Buffa => {
+                Err("codec=buffa needs protoc-gen-trevrpc-rust's \"buffa\" feature".to_owned())
+            }
+        }
+    }
+
+    fn with_names(files: &[FileDescriptorProto], names: &dyn TypeNames) -> Result<Self, String> {
         let mut index = Self::default();
 
         for file in files {
             let package = file.package.as_deref().unwrap_or_default();
-            index.index_package_path(package)?;
+            let package_path = index.index_package_path(package, names)?;
 
             for message in &file.message_type {
-                index.index_message(package, Vec::new(), Vec::new(), message)?;
+                index.index_message(package, &package_path, &[], message, names)?;
             }
             for proto_enum in &file.enum_type {
-                index.index_top_level_enum(package, proto_enum)?;
+                index.index_enum(package, &[], proto_enum, names)?;
             }
         }
 
         Ok(index)
     }
 
-    fn index_package_path(&mut self, package: &str) -> Result<(), String> {
+    /// Returns the path of the package's module.
+    fn index_package_path(
+        &mut self,
+        package: &str,
+        names: &dyn TypeNames,
+    ) -> Result<String, String> {
         let rust_path = package
             .split('.')
             .filter(|module| !module.is_empty())
-            .map(to_rust_module_name)
+            .map(|module| names.package_module(module))
             .collect::<Vec<_>>()
             .join("::");
         if let Some(existing) = self
@@ -1071,15 +1140,16 @@ impl TypeIndex {
                 "protobuf packages {existing:?} and {package:?} both map to Rust module path {rust_path:?}"
             ));
         }
-        Ok(())
+        Ok(rust_path)
     }
 
     fn index_message(
         &mut self,
         package: &str,
-        mut proto_parents: Vec<String>,
-        mut rust_parent_modules: Vec<String>,
+        package_path: &str,
+        parents: &[String],
         message: &DescriptorProto,
+        names: &dyn TypeNames,
     ) -> Result<(), String> {
         let Some(name) = message.name.as_deref() else {
             return Ok(());
@@ -1092,74 +1162,62 @@ impl TypeIndex {
         {
             return Ok(());
         }
-        let full_name = full_message_name(package, &proto_parents, name);
-        let rust_type_name = to_rust_type_name(name);
-        let rust_path = if rust_parent_modules.is_empty() {
-            self.index_package_declaration(package, &rust_type_name, &full_name)?;
-            rust_type_name
-        } else {
-            format!("{}::{rust_type_name}", rust_parent_modules.join("::"))
-        };
+        let full_name = full_message_name(package, parents, name);
         let type_ref = TypeRef {
             package: package.to_owned(),
-            rust_path,
+            package_path: package_path.to_owned(),
+            rust_path: names.type_path(package, parents, name)?,
         };
+        self.index_declaration(package, parents, &type_ref.rust_path, &full_name)?;
 
         if let Some(existing) = self.messages.insert(full_name.clone(), type_ref.clone()) {
             return Err(format!(
                 "protobuf message type {full_name:?} was described more than once ({existing:?} and {type_ref:?})"
             ));
         }
-        self.index_rust_declaration_path(package, &type_ref.rust_path, &full_name)?;
 
-        proto_parents.push(name.to_owned());
-        rust_parent_modules.push(to_rust_module_name(name));
-
+        let mut nested_parents = parents.to_vec();
+        nested_parents.push(name.to_owned());
         for nested in &message.nested_type {
-            self.index_message(
-                package,
-                proto_parents.clone(),
-                rust_parent_modules.clone(),
-                nested,
-            )?;
+            self.index_message(package, package_path, &nested_parents, nested, names)?;
         }
         for proto_enum in &message.enum_type {
-            self.index_nested_enum(package, &proto_parents, &rust_parent_modules, proto_enum)?;
+            self.index_enum(package, &nested_parents, proto_enum, names)?;
         }
         Ok(())
     }
 
-    fn index_top_level_enum(
+    fn index_enum(
         &mut self,
         package: &str,
+        parents: &[String],
         proto_enum: &EnumDescriptorProto,
+        names: &dyn TypeNames,
     ) -> Result<(), String> {
         let Some(name) = proto_enum.name.as_deref() else {
             return Ok(());
         };
-        let full_name = full_message_name(package, &[], name);
-        let rust_name = to_rust_type_name(name);
-        self.index_package_declaration(package, &rust_name, &full_name)?;
-        self.index_rust_declaration_path(package, &rust_name, &full_name)
+        let rust_path = names.type_path(package, parents, name)?;
+        let full_name = full_message_name(package, parents, name);
+        self.index_declaration(package, parents, &rust_path, &full_name)
     }
 
-    fn index_nested_enum(
+    /// Fails when another type of the package has the same path. A type that is elsewhere takes no
+    /// name in the package's module.
+    fn index_declaration(
         &mut self,
         package: &str,
-        proto_parents: &[String],
-        rust_parent_modules: &[String],
-        proto_enum: &EnumDescriptorProto,
+        parents: &[String],
+        rust_path: &RustPath,
+        full_name: &str,
     ) -> Result<(), String> {
-        let Some(name) = proto_enum.name.as_deref() else {
+        let RustPath::InPackage(path) = rust_path else {
             return Ok(());
         };
-        let full_name = full_message_name(package, proto_parents, name);
-        let rust_path = format!(
-            "{}::{}",
-            rust_parent_modules.join("::"),
-            to_rust_type_name(name)
-        );
-        self.index_rust_declaration_path(package, &rust_path, &full_name)
+        if parents.is_empty() {
+            self.index_package_declaration(package, path, full_name)?;
+        }
+        self.index_rust_declaration_path(package, path, full_name)
     }
 
     fn index_rust_declaration_path(
@@ -1210,30 +1268,19 @@ impl TypeIndex {
             .get(&proto_type)
             .ok_or_else(|| format!("unresolved protobuf message type {proto_type:?}"))?;
 
-        if let Some(rust_path) = resolve_extern_path(&proto_type, &options.extern_paths)
-            .or_else(|| resolve_default_well_known_type(&proto_type, options.codec))
-        {
-            return Ok(rust_path);
-        }
-
-        if type_ref.package == current_package {
-            return Ok(type_ref.rust_path.clone());
-        }
-
-        let mut path = Vec::new();
+        let rust_path = match &type_ref.rust_path {
+            RustPath::Elsewhere(path) => return Ok(path.clone()),
+            RustPath::InPackage(path) if type_ref.package == current_package => {
+                return Ok(path.clone());
+            }
+            RustPath::InPackage(path) => path,
+        };
         let package_root = options.package_root.trim_end_matches("::");
-        if !package_root.is_empty() {
-            path.push(package_root.to_owned());
-        }
-        path.extend(
-            type_ref
-                .package
-                .split('.')
-                .filter(|module| !module.is_empty())
-                .map(to_rust_module_name),
-        );
-        path.push(type_ref.rust_path.clone());
-        Ok(path.join("::"))
+        Ok([package_root, &type_ref.package_path, rust_path]
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .collect::<Vec<_>>()
+            .join("::"))
     }
 
     fn resolve_proto_type(
@@ -1274,8 +1321,13 @@ impl TypeIndex {
     }
 }
 
-fn resolve_extern_path(proto_type: &str, extern_paths: &[(String, String)]) -> Option<String> {
-    let (proto_path, rust_path) = extern_paths
+/// The longest of `extern_paths` that covers `proto_type`: the type itself, or a package or message
+/// it is in.
+fn find_extern_path<'a>(
+    proto_type: &str,
+    extern_paths: &'a [(String, String)],
+) -> Option<&'a (String, String)> {
+    extern_paths
         .iter()
         .filter(|(proto_path, _)| {
             proto_type == proto_path
@@ -1283,7 +1335,11 @@ fn resolve_extern_path(proto_type: &str, extern_paths: &[(String, String)]) -> O
                     .strip_prefix(proto_path)
                     .is_some_and(|suffix| suffix.starts_with('.'))
         })
-        .max_by_key(|(proto_path, _)| proto_path.len())?;
+        .max_by_key(|(proto_path, _)| proto_path.len())
+}
+
+fn resolve_extern_path(proto_type: &str, extern_paths: &[(String, String)]) -> Option<String> {
+    let (proto_path, rust_path) = find_extern_path(proto_type, extern_paths)?;
     if proto_type == proto_path {
         return Some(rust_path.clone());
     }
@@ -1305,17 +1361,9 @@ fn resolve_extern_path(proto_type: &str, extern_paths: &[(String, String)]) -> O
     Some(path)
 }
 
-/// The Rust type of a well-known type, which the protobuf library of `codec` provides: `prost`
-/// maps the wrappers to Rust primitives and `Empty` to `()`, and puts the rest in `prost-types`;
-/// `buffa` keeps every one a message of `buffa-types`.
-fn resolve_default_well_known_type(proto_type: &str, codec: Codec) -> Option<String> {
-    if codec == Codec::Buffa {
-        let name = proto_type.strip_prefix(".google.protobuf.")?;
-        return Some(format!(
-            "::buffa_types::google::protobuf::{}",
-            to_rust_type_name(name)
-        ));
-    }
+/// The Rust type of a well-known type: `prost` maps the wrappers to Rust primitives and `Empty` to
+/// `()`, and puts the rest in `prost-types`.
+fn resolve_prost_well_known_type(proto_type: &str) -> Option<String> {
     let rust_type = match proto_type {
         ".google.protobuf.BoolValue" => "bool",
         ".google.protobuf.BytesValue" => "::prost::alloc::vec::Vec<u8>",
@@ -2546,6 +2594,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "buffa")]
     fn plugin_generates_buffa_services_with_buffa_well_known_types() {
         let mut request = hello_request(Some("codec=buffa".to_owned()));
         request.proto_file.push(FileDescriptorProto {
@@ -2584,6 +2633,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "buffa")]
     fn plugin_decodes_buffa_views_with_views() {
         let response =
             generate_plugin_response(&hello_request(Some("codec=buffa,views=true".to_owned())));
@@ -2673,6 +2723,127 @@ mod tests {
             .as_deref()
             .expect("plugin should generate service content");
         assert!(content.contains("request: crate::hello::ParentRequest"));
+    }
+
+    /// Generates a unary method that takes and returns `message_type`, a type of the packages
+    /// `hello.v1`, `hello.v1.oof`, `fooBar.type` and `google.protobuf` that `buffa` names by rules
+    /// of its own, and checks that the service takes `rust_path`.
+    #[cfg(feature = "buffa")]
+    fn assert_buffa_path(parameter: &str, message_type: &str, rust_path: &str) {
+        let with_nested = |name: &str| DescriptorProto {
+            nested_type: vec![message("Inner")],
+            ..message(name)
+        };
+        let mut request = hello_request(Some(format!("codec=buffa{parameter}")));
+        request.proto_file[0].message_type.extend([
+            with_nested("Oneof"),
+            with_nested("Arbitrary"),
+            with_nested("Oof"),
+            DescriptorProto {
+                nested_type: vec![with_nested("Oneof")],
+                ..message("Outer")
+            },
+            message("bool"),
+            message("HTTPRequest"),
+            message("HttpRequest"),
+            with_nested("V2Request"),
+        ]);
+        for (name, package, message) in [
+            ("oof.proto", "hello.v1.oof", message("Other")),
+            ("foo.proto", "fooBar.type", with_nested("Oneof")),
+            (
+                "google/protobuf/descriptor.proto",
+                "google.protobuf",
+                message("FileDescriptorSet"),
+            ),
+        ] {
+            request.proto_file.push(FileDescriptorProto {
+                name: Some(name.to_owned()),
+                package: Some(package.to_owned()),
+                message_type: vec![message],
+                ..Default::default()
+            });
+        }
+        let method = &mut request.proto_file[0].service[0].method[0];
+        method.input_type = Some(message_type.to_owned());
+        method.output_type = Some(message_type.to_owned());
+
+        let response = generate_plugin_response(&request);
+
+        assert_eq!(response.error, None);
+        let content = response.file[0].content.as_deref().unwrap();
+        assert!(
+            content.contains(&format!("request: {rust_path})")),
+            "{message_type} is not {rust_path}:\n{content}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "buffa")]
+    fn plugin_names_buffa_messages_as_buffa_does() {
+        for (message_type, rust_path) in [
+            // The modules of nested types whose names buffa reserves, or that a package has.
+            (".hello.v1.Oneof.Inner", "oneof_::Inner"),
+            (".hello.v1.Arbitrary.Inner", "arbitrary_::Inner"),
+            (".hello.v1.Oof.Inner", "oof_::Inner"),
+            (".hello.v1.Outer.Oneof.Inner", "outer::oneof::Inner"),
+            (".hello.v1.V2Request.Inner", "v2request::Inner"),
+            // Types keep their protobuf names, but those of Rust's primitives.
+            (".hello.v1.bool", "bool_"),
+            (".hello.v1.HTTPRequest", "HTTPRequest"),
+            (".hello.v1.HttpRequest", "HttpRequest"),
+            // And packages theirs.
+            (".fooBar.type.Oneof", "crate::fooBar::r#type::Oneof"),
+            (
+                ".fooBar.type.Oneof.Inner",
+                "crate::fooBar::r#type::oneof_::Inner",
+            ),
+            (
+                ".google.protobuf.FileDescriptorSet",
+                "::buffa_descriptor::generated::descriptor::FileDescriptorSet",
+            ),
+        ] {
+            assert_buffa_path("", message_type, rust_path);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "buffa")]
+    fn plugin_names_buffa_messages_elsewhere_as_buffa_does() {
+        for (extern_path, rust_path) in [
+            (".fooBar.type=::foo::r#type", "::foo::r#type::oneof_::Inner"),
+            (".fooBar=crate::foo", "crate::foo::r#type::oneof_::Inner"),
+            (".fooBar.type=foo", "foo::oneof_::Inner"),
+            (".fooBar.type=fooBar::type", "fooBar::r#type::oneof_::Inner"),
+            (".fooBar.type.Oneof=::foo::Oneof", "::foo::oneof_::Inner"),
+        ] {
+            assert_buffa_path(
+                &format!(",extern_path={extern_path}"),
+                ".fooBar.type.Oneof.Inner",
+                rust_path,
+            );
+        }
+    }
+
+    /// `prost` has naming rules of its own, which stay as they were.
+    #[test]
+    fn plugin_names_prost_messages_as_prost_does() {
+        let mut request = hello_request(None);
+        request.proto_file[0].message_type.push(DescriptorProto {
+            nested_type: vec![message("HTTPRequest")],
+            ..message("Oneof")
+        });
+        request.proto_file[0].service[0].method[0].input_type =
+            Some(".hello.v1.Oneof.HTTPRequest".to_owned());
+
+        let response = generate_plugin_response(&request);
+
+        assert_eq!(response.error, None);
+        let content = response.file[0].content.as_deref().unwrap();
+        assert!(
+            content.contains("request: oneof::HttpRequest)"),
+            "{content}"
+        );
     }
 
     #[test]
@@ -2835,6 +3006,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "buffa")]
     fn plugin_generates_buffa_services_for_editions_files() {
         for parameter in ["codec=buffa", "codec=buffa,views=true"] {
             let response =

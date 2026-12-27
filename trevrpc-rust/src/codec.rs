@@ -279,6 +279,7 @@ impl<M: 'static, E: buffa::Message + 'static> Encode<E> for BuffaView<M> {
 impl<M> Decode<BuffaViewHandle<M>> for BuffaView<M>
 where
     M: buffa::HasMessageView + 'static,
+    M::View<'static>: buffa::ViewLifetimeParametric,
 {
     #[inline]
     fn decode(&self, body: Bytes) -> Result<BuffaViewHandle<M>, DecodeError> {
