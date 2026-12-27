@@ -812,6 +812,36 @@ let status = validator
 assert_eq!(status.code(), Code::InvalidArgument);
 ```
 
+## Build Profile
+
+A TrevRPC server or client is faster with link-time optimization (LTO), which Cargo's default release profile does not do across crates. If throughput matters more than build time, turn it on in your application:
+
+```toml
+# Cargo.toml of your workspace's root, the only one Cargo reads profiles from
+[profile.release]
+lto = "fat"
+codegen-units = 1
+```
+
+These are messages per second on the [bench host](Benchmarks.md#the-bench-host), from the Rust client to the Rust server, with 64-byte messages and 64 workers (medians of five interleaved runs of `e9346c3f` on 2026-12-27; [#1355](https://trev.zip/llc/TrevRPC/issues/1355) has all the results):
+
+| Scenario, transport   | Default | `lto = "thin"` | `lto = "fat"`, `codegen-units = 1` |
+| --------------------- | ------- | -------------- | ---------------------------------- |
+| `unary`, QUIC         | 125k    | 133k (+7%)     | 144k (+15%)                        |
+| `unary`, QMux         | 170k    | 176k (+4%)     | 190k (+12%)                        |
+| `bidi`, QUIC          | 189k    | 201k (+6%)     | 218k (+15%)                        |
+| `bidi`, QMux          | 252k    | 263k (+4%)     | 282k (+12%)                        |
+| `server-stream`, QUIC | 5.28M   | 5.52M (+5%)    | 5.99M (+13%)                       |
+| `server-stream`, QMux | 6.31M   | 6.52M (+3%)    | 6.89M (+9%)                        |
+| `client-stream`, QUIC | 3.06M   | 3.18M (+4%)    | 3.44M (+12%)                       |
+| `client-stream`, QMux | 4.51M   | 4.59M (+2%)    | 4.82M (+7%)                        |
+
+With one worker, 64-byte unary calls and round trips gained 22% to 25%. With 4 KiB messages, calls and round trips gained 7% to 23% and streams 1% to 10%.
+
+The cost is build time, above all when only your own code changed, since the whole program is optimized again at the end. Rebuilding only TrevRPC's own workspace took 49 seconds on 14 threads with the default profile, 69 with thin LTO and 226 with fat LTO and one codegen unit; from scratch it took 109, 117 and 274. `lto = "thin"` alone is a middle way: about a quarter to a half of the gain on small messages, for a little more time and about twice the CPU time in such a rebuild.
+
+TrevRPC's own builds, [the benchmarks'](Benchmarks.md#load-benchmarks) included, keep the default profile.
+
 ## Development
 
 See [Development](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/README.md#development) in `trevrpc-rust/README.md` and [Local Development](Local-Development.md).

@@ -18,7 +18,7 @@ Where a library's defaults fail under the benchmark's load, a baseline changes a
 
 ## Contract
 
-Every baseline is one executable, `trevrpc-bench-baseline-LANGUAGE`, with two subcommands, which `bench/run.py` runs as `--baseline LANGUAGE=CMD`. Both use each library's defaults, without tuning, and say in the language's README where they could not.
+Every baseline is one executable, `trevrpc-bench-baseline-LANGUAGE`, with two subcommands, which `bench/run.py` runs as `--baseline LANGUAGE=CMD`. Both use each library's defaults, without tuning, and say in the language's README where they could not. The Rust baseline is built with Cargo's default release profile, as TrevRPC's Rust executables are; change one only with the other, since link-time optimization speeds up both, by different amounts.
 
 `server --cert FILE --key FILE` (Go, Rust and Erlang) serves `trevrpc.interop.v1.Echo` from [`interop.proto`](../../interop/proto/interop.proto) with the behavior in [`interop/README.md`](../../interop/README.md#service), over HTTP/2 with TLS (ALPN `h2`) on `127.0.0.1`, each protocol on an ephemeral port of its own, and the [REST API](#rest) on one more, over HTTP/2 or HTTP/1.1 with TLS, as ALPN (`h2`, `http/1.1`) picks. Once every listener accepts, it prints one JSON line of its ports, `{"grpc":<port>,"connect":<port>,"rest":<port>}`, naming only the protocols it serves (the `rest` port serves both REST transports), and it exits when its stdin reaches EOF. It accepts every compression its library has, and answers with the request's.
 
