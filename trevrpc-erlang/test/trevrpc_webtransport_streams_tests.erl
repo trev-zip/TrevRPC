@@ -314,16 +314,18 @@ transport_test_() ->
     [
         ?_assert(trevrpc_transport:reports_acked(Transport)),
         ?_assertEqual(ok, trevrpc_transport:notify_stream_acked(Transport, 7)),
-        ?_assertEqual({ok, 24000}, trevrpc_transport:congestion_window(Transport)),
         ?_assertEqual(
-            error, trevrpc_transport:congestion_window({wt, self(), spawn(fun() -> ok end), 1})
-        )
+            {ok, #{window => 24000, in_flight => 1200, queued => 7}},
+            trevrpc_transport:send_state(Transport)
+        ),
+        ?_assertEqual(error, trevrpc_transport:send_state({wt, self(), spawn(fun() -> ok end), 1}))
     ].
 
-%% Stands in for the QUIC connection: it has the window it was given.
+%% Stands in for the QUIC connection: it has the window it was given, and
+%% something in flight and queued.
 quic_loop(Cwnd) ->
     receive
-        {'$gen_call', From, get_path_stats} ->
-            gen:reply(From, {ok, #{cwnd => Cwnd}}),
+        {'$gen_call', From, get_send_queue_info} ->
+            gen:reply(From, {ok, #{cwnd => Cwnd, in_flight => 1200, bytes => 7}}),
             quic_loop(Cwnd)
     end.

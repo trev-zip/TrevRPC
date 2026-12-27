@@ -165,6 +165,8 @@ tests(Transport) ->
                 {"a supersede drops what waits for acknowledgements", fun client_supersede_test/1},
                 {"an acknowledged stream lets the client's next message go",
                     fun client_acked_test/1},
+                {"a connection that sent everything lets the client's next message go",
+                    fun client_drained_test/1},
                 {"a stream the server stopped lets the client's next message go",
                     fun client_stopped_test/1},
                 {"the server's connection process hears of acknowledged and stopped streams",
@@ -270,7 +272,54 @@ client_stopped_test(Env) ->
 client_released(#{transport := tcp}, _Event) ->
     %% The messages stay on the call's stream.
     ok;
-client_released(#{credentials := Credentials, server := Server}, Event) ->
+client_released(Env, Event) ->
+    with_stopped_server(Env, fun(Channel, Call) ->
+        Stale = binary:copy(<<"s">>, 400000),
+        ok = trevrpc_client:send(Call, Stale),
+        ok = trevrpc_client:send(Call, Stale),
+        {Sender, ClientConn, First} = next_notification(),
+        ok = sync_sender(Sender),
+        %% The second waits for the first, which nothing acknowledged.
+        ?assertEqual(none, next_notification(0)),
+        Channel ! {quic, ClientConn, Event(First)},
+        {Sender, ClientConn, Second} = next_notification(),
+        ?assertNotEqual(First, Second)
+    end).
+
+%% A message far beyond the budget goes although the stream before it is not
+%% acknowledged, once erlang_quic has sent all of that stream, as it reports
+%% itself. The client supersedes and sends again until then, as a live sender
+%% does; without the rule it would only ever drop the message.
+client_drained_test(#{transport := tcp}) ->
+    %% The messages stay on the call's stream.
+    ok;
+client_drained_test(Env) ->
+    with_stopped_server(Env, fun(_Channel, Call) ->
+        ok = trevrpc_client:send(Call, binary:copy(<<"s">>, 3000)),
+        {Sender, ClientConn, First} = next_notification(),
+        {Sender, ClientConn, Second} = supersede_until_sent(Call, Sender, 500),
+        ?assertNotEqual(First, Second)
+    end).
+
+supersede_until_sent(_Call, _Sender, 0) ->
+    erlang:error(never_sent);
+supersede_until_sent(Call, Sender, Tries) ->
+    ok = trevrpc_client:supersede(Call),
+    ok = trevrpc_client:send(Call, binary:copy(<<"n">>, 400000)),
+    ok = sync_sender(Sender),
+    case next_notification(0) of
+        none ->
+            timer:sleep(10),
+            supersede_until_sent(Call, Sender, Tries - 1);
+        Sent ->
+            Sent
+    end.
+
+%% Runs `Test` with a droppable call, on a connection of its own, whose server
+%% is stopped and so acknowledges nothing, and which acknowledged what went
+%% before. The message streams that the call's sender opens show in
+%% `next_notification/0`.
+with_stopped_server(#{credentials := Credentials, server := Server}, Test) ->
     Before = server_connections(),
     Channel = connect(Credentials, Server),
     ok = trace_notifications(),
@@ -289,16 +338,7 @@ client_released(#{credentials := Credentials, server := Server}, Event) ->
         [Conn] = server_connections() -- Before,
         true = erlang:suspend_process(Conn),
         try
-            Stale = binary:copy(<<"s">>, 400000),
-            ok = trevrpc_client:send(Call, Stale),
-            ok = trevrpc_client:send(Call, Stale),
-            {Sender, ClientConn, First} = next_notification(),
-            ok = sync_sender(Sender),
-            %% The second waits for the first, which nothing acknowledged.
-            ?assertEqual(none, next_notification(0)),
-            Channel ! {quic, ClientConn, Event(First)},
-            {Sender, ClientConn, Second} = next_notification(),
-            ?assertNotEqual(First, Second)
+            Test(Channel, Call)
         after
             true = erlang:resume_process(Conn)
         end,

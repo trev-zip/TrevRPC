@@ -20,8 +20,11 @@
 %% with the next of its write script (ok once it runs out), and each request
 %% to be told of an acknowledgement with the next of its notify script (ok
 %% once it runs out), telling the test of every write, reset, priority and
-%% request, and of every read of the congestion window, which is `cwnd`
-%% (large unless a test sets it).
+%% request, and of every read of its send state: the congestion window, which
+%% is `cwnd` (large unless a test sets it), the bytes in flight, `in_flight`
+%% (none unless a test sets them), and the bytes queued, the next of its
+%% `queued` script (one byte once it runs out, so that the connection has not
+%% sent everything unless a test says so).
 conn() ->
     trevrpc_test_support:flush(),
     Test = self(),
@@ -53,11 +56,19 @@ conn_loop(#{test := Test} = State) ->
             Test ! {notify, Id, Result},
             gen:reply(From, Result),
             conn_loop(State#{notifies := Rest});
-        {'$gen_call', From, get_path_stats} ->
+        {'$gen_call', From, get_send_queue_info} ->
             Cwnd = maps:get(cwnd, State, 1 bsl 40),
+            {Queued, Rest} =
+                case maps:get(queued, State, []) of
+                    [] -> {1, []};
+                    [Bytes | Later] -> {Bytes, Later}
+                end,
             Test ! {cwnd, Cwnd},
-            gen:reply(From, {ok, #{cwnd => Cwnd}}),
-            conn_loop(State);
+            gen:reply(
+                From,
+                {ok, #{cwnd => Cwnd, in_flight => maps:get(in_flight, State, 0), bytes => Queued}}
+            ),
+            conn_loop(State#{queued => Rest});
         {set, Changes} ->
             conn_loop(maps:merge(State, Changes))
     end.
@@ -1114,6 +1125,59 @@ a_supersede_drops_the_messages_that_wait_for_the_budget_and_opens_no_stream_test
     ?assertMatch({6, [Newest], ok} when byte_size(Newest) =:= 700, next_write()),
     ?assertEqual(
         iolist_to_binary(trevrpc_frame:encode_stream_count(2)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A connection that has sent everything it was given takes the next message
+%% beyond the budget, though the stream before it is not acknowledged, as when
+%% its last packet was lost: the message that a supersede, which a live sender
+%% makes before each, is followed by. One that has something queued again
+%% takes no other.
+a_message_goes_beyond_the_budget_once_everything_before_it_was_sent_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 10000, in_flight => 1200}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(19000), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    ok = send(big(16000), Sender),
+    ok = sync(Pid),
+    nothing_else(),
+    set(Conn, #{queued => [0]}),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ok = send(big(17000), Sender),
+    ?assertMatch({6, [Newest], ok} when byte_size(Newest) =:= 17000, next_write()),
+    ok = send(big(18000), Sender),
+    ok = sync(Pid),
+    nothing_else(),
+    %% The first stream was neither reset nor taken out of the count.
+    Pid ! {trevrpc_stream, Ref, {released, 2}},
+    Pid ! {trevrpc_stream, Ref, {released, 6}},
+    ?assertMatch({10, [_], ok}, next_write()),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(3)),
+        iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
+    ),
+    nothing_else().
+
+%% A connection that has sent everything but whose window has no room for a
+%% packet would queue the message, so it waits, where a supersede drops it.
+a_message_waits_for_the_budget_while_the_window_is_full_test() ->
+    Conn = conn(),
+    set(Conn, #{cwnd => 10000, in_flight => 9000, queued => [0, 0]}),
+    {Sender, Ref} = sender(Conn),
+    Pid = pid(Sender),
+    ok = send(big(19000), Sender),
+    ?assertMatch({2, [_], ok}, next_write()),
+    ?assertEqual(2, registered(Pid, Ref)),
+    ok = send(big(16000), Sender),
+    ok = sync(Pid),
+    nothing_else(),
+    ok = trevrpc_message_stream_sender:supersede(Sender),
+    ?assertEqual(
+        iolist_to_binary(trevrpc_frame:encode_stream_count(1)),
         iolist_to_binary(trevrpc_message_stream_sender:finish(infinity, Sender))
     ),
     nothing_else().

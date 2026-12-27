@@ -57,8 +57,8 @@ conn_loop(#{test := Test, max := Max, held := Held, pending := Pending} = State)
         {'$gen_call', From, {notify_stream_acked, _Id}} ->
             gen:reply(From, ok),
             conn_loop(State);
-        {'$gen_call', From, get_path_stats} ->
-            gen:reply(From, {ok, #{cwnd => 1 bsl 40}}),
+        {'$gen_call', From, get_send_queue_info} ->
+            gen:reply(From, {ok, #{cwnd => 1 bsl 40, in_flight => 0, bytes => 0}}),
             conn_loop(State);
         {'$gen_call', From, {send_data, Id, Data, true}} when Id =/= ?STREAM ->
             Test ! {message_stream, Id, iolist_to_binary(Data)},

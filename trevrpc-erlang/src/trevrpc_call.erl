@@ -216,7 +216,8 @@ response direction that has not been written to its end yet is reset
 does not count towards the STREAM_COUNT that ends the responses. That is
 the messages the call sent while the connection had no room for another
 stream, or no stream credit, or while the client had not acknowledged the
-streams before them, which are more than two congestion windows; a stream
+streams before them, which are more than two congestion windows, unless the
+connection had sent everything it was given; a stream
 the connection took, its FIN included, is not reset, even before the client
 acknowledged it, so its message still arrives. It affects only the messages `send/2` already
 put on message streams, never those it sends afterwards (but see

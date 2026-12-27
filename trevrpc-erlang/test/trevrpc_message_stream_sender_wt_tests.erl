@@ -232,15 +232,18 @@ a_write_to_a_gone_stream_drops_the_message_test() ->
     ?assertEqual([], trevrpc_message_stream_sender:finish(infinity, Sender)).
 
 %% The QUIC connection under the session, with the congestion window it was
-%% given.
+%% given, and something left to send, or `Queued` bytes.
 quic(Cwnd) ->
-    spawn_link(fun() -> quic_loop(Cwnd) end).
+    quic(Cwnd, 1).
 
-quic_loop(Cwnd) ->
+quic(Cwnd, Queued) ->
+    spawn_link(fun() -> quic_loop(#{cwnd => Cwnd, in_flight => 0, bytes => Queued}) end).
+
+quic_loop(Info) ->
     receive
-        {'$gen_call', From, get_path_stats} ->
-            gen:reply(From, {ok, #{cwnd => Cwnd}}),
-            quic_loop(Cwnd)
+        {'$gen_call', From, get_send_queue_info} ->
+            gen:reply(From, {ok, Info}),
+            quic_loop(Info)
     end.
 
 %% The sender has gone through its messages when it has handled everything
@@ -284,6 +287,18 @@ a_stream_counts_against_the_budget_until_acknowledged_test() ->
     Pid ! {trevrpc_stream, Ref, {released, 3}},
     ?assertMatch({undefined, {ok, 7}}, next_open()),
     ?assertMatch({7, <<Frame:1500/binary, "2">>, ok}, next_write()),
+    ?assertEqual(counted(2), count(Sender)).
+
+%% A message goes beyond the budget when the QUIC connection under the session
+%% has sent everything it was given, as over native QUIC.
+a_message_goes_beyond_the_budget_once_the_connection_sent_everything_test() ->
+    {Sender, _Ref} = sender(session(), quic(2000, 0), #{}),
+    Frame = binary:copy(<<"m">>, 3000),
+    [ok = send(Frame, Sender) || _ <- [1, 2]],
+    ?assertMatch({undefined, {ok, 3}}, next_open()),
+    ?assertMatch({3, Frame, ok}, next_write()),
+    ?assertMatch({undefined, {ok, 7}}, next_open()),
+    ?assertMatch({7, Frame, ok}, next_write()),
     ?assertEqual(counted(2), count(Sender)).
 
 %% A supersede drops the message the budget holds back, with no stream to

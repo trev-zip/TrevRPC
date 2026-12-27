@@ -40,7 +40,7 @@
     sends_uni_streams/1,
     reports_acked/1,
     notify_stream_acked/2,
-    congestion_window/1,
+    send_state/1,
     uni_streams/1,
     peer_uni_streams/1,
     set_priority/3,
@@ -445,23 +445,32 @@ notify_stream_acked(_Transport, _Id) ->
     {error, unsupported}.
 
 -doc """
-The congestion window of the connection's path, in bytes, which bounds how
-much the peer has not acknowledged yet. A WebTransport session's is that of
-the QUIC connection it runs on. `error` where there is none to read: a
-transport that is not QUIC, or a connection that is gone.
+How far the connection got with what it was given to send, in bytes: its
+congestion `window`, which bounds how much the peer has not acknowledged yet,
+what is `in_flight` of it, and what is still `queued`, lost data that waits to
+be sent again included. It is all of the connection's streams', and one call to
+the connection. A WebTransport session's is that of the QUIC connection it
+runs on. `error` where there is none to read: a transport that is not QUIC, or
+a connection that is gone.
 """.
--spec congestion_window(t()) -> {ok, pos_integer()} | error.
-congestion_window({quic, Conn}) ->
-    path_window(Conn);
-congestion_window({wt, _Session, Conn, _Prefix}) ->
-    path_window(Conn);
-congestion_window(_Transport) ->
+-spec send_state(t()) ->
+    {ok, #{
+        window := pos_integer(), in_flight := non_neg_integer(), queued := non_neg_integer()
+    }}
+    | error.
+send_state({quic, Conn}) ->
+    quic_send_state(Conn);
+send_state({wt, _Session, Conn, _Prefix}) ->
+    quic_send_state(Conn);
+send_state(_Transport) ->
     error.
 
-path_window(Conn) ->
-    case ?SAFE(quic:get_path_stats(Conn)) of
-        {ok, #{cwnd := Cwnd}} when is_integer(Cwnd), Cwnd > 0 -> {ok, Cwnd};
-        _ -> error
+quic_send_state(Conn) ->
+    case ?SAFE(quic:get_send_queue_info(Conn)) of
+        {ok, #{cwnd := Window, in_flight := InFlight, bytes := Queued}} when Window > 0 ->
+            {ok, #{window => Window, in_flight => InFlight, queued => Queued}};
+        _ ->
+            error
     end.
 
 -doc """

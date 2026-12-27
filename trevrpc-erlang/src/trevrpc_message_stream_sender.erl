@@ -16,7 +16,13 @@
 %% stream's data with its FIN at once, up to 16 MiB, and a stream it took
 %% can no longer be abandoned, so without the budget the messages that a loss
 %% holds up would all have been taken already, and a newer one would wait
-%% behind them. Those are the streams the application can abandon:
+%% behind them. A message goes beyond the budget when the connection has sent
+%% everything it was given and its window has room: it is on its way at once
+%% then, and a stream that waits only for its last acknowledgement, as after a
+%% loss, does not hold it back. The sender looks when it writes, after an
+%% acknowledgement and after a supersede, which a live sender makes right
+%% before each message, and is not told when the connection gets that far in
+%% between. The streams not written yet are those the application can abandon:
 %% `supersede/1` resets, with code 1, every stream that is still being written,
 %% and drops the messages that have not got a stream yet, those the budget holds
 %% back among them. A message keeps the
@@ -113,6 +119,9 @@
 %% How many congestion windows of the call's streams the peer may not have
 %% acknowledged yet before the next message waits (see within_budget/2).
 -define(BUDGET_WINDOWS, 2).
+%% The most bytes a packet takes of the congestion window: an Ethernet frame's,
+%% less the IPv4 and UDP headers. A larger packet goes only a little later.
+-define(PACKET, 1472).
 
 %% The atomics slots.
 -define(ENABLED, 1).
@@ -556,14 +565,20 @@ open_and_write(Slot, Rest, Slots, Kept, Proc) ->
 %% others: all of them within a few congestion windows (the connection's, and
 %% not the call's share of it, as the connection does not say which share).
 %% The first goes whatever its size, so that a message larger than the budget
-%% still goes, alone. The congestion window is read only when something is in
-%% flight, which is a call to the connection.
+%% still goes, alone. Beyond that, one goes when the connection has nothing
+%% left to send and its window has room for a packet: erlang_quic then sends
+%% it at once, where in its queue it could not be abandoned any more. Its
+%% bytes are queued or in flight when the next one asks. The connection is
+%% asked only when something is in flight.
 within_budget(_Slot, #proc{outstanding = 0}) ->
     true;
 within_budget(#slot{data = Data}, #proc{outstanding = Outstanding, transport = Transport}) ->
-    case trevrpc_transport:congestion_window(Transport) of
-        {ok, Cwnd} -> Outstanding + byte_size(Data) =< ?BUDGET_WINDOWS * Cwnd;
-        error -> true
+    case trevrpc_transport:send_state(Transport) of
+        {ok, #{window := Window, in_flight := InFlight, queued := Queued}} ->
+            Outstanding + byte_size(Data) =< ?BUDGET_WINDOWS * Window orelse
+                (Queued =:= 0 andalso InFlight + ?PACKET =< Window);
+        error ->
+            true
     end.
 
 %% Writes a stream that is open, unless the send queue is known to be full or
