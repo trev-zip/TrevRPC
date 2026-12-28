@@ -19,6 +19,7 @@ nix run .#trevrpc-bench -- --scenarios unreliable-paced --concurrency 64 --rates
 nix run .#trevrpc-bench -- --table browser --repeat 3 --tolerance 3
 nix run .#trevrpc-bench -- --table validation --repeat 3 --tolerance 3
 nix run .#trevrpc-bench -- --table pairs --repeat 3 --tolerance 3
+nix run .#trevrpc-bench -- --table access --congestion-control bbr3 --repeat 3
 bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD...]
              [--baseline-pairs all|home] [--browser NAME...]
              [--table NAME]
@@ -29,6 +30,7 @@ bench/run.py --server NAME=CMD... --client NAME=CMD... [--baseline LANGUAGE=CMD.
              [--client-validations LIST] [--early-hold SECONDS] [--repeat N] [--tolerance PERCENT]
              [--netem PROFILE...]
              [--out DIR]
+             [--congestion-control cubic|bbr3]
 bench/run.py ... --client android=CMD --android-emulator
 bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-trip-ms MS]
              --client NAME=CMD... [--table NAME] [matrix options as above, but --netem]
@@ -553,6 +555,42 @@ one table per profile, and each JSON record carries the profile as `netem`.
   `concurrency × rate × size` well under what one connection carries: at
   roughly 1 MB/s, 64 workers sending 25 messages of 1 KiB a second queue until
   every echo is late, over TCP as well.
+
+### Congestion controllers
+
+`--congestion-control cubic|bbr3` runs only the server and the client named
+`rust`, the runtime that can choose, and gives both ends of their QUIC
+connections that [controller](../wiki/Congestion-Control.md). Their QMux cells
+use the kernel's TCP either way. Each JSON record carries it as
+`congestion_control`, so to compare controllers, run a table once with each.
+
+One flow alone on a link does not show what a controller does to the flows
+next to it, which `fairness.py` measures:
+
+```text
+nix run .#trevrpc-bench-fairness -- --repeat 3
+nix run .#trevrpc-bench-fairness -- --links 50mbit-1bdp --flows bbr3+cubic,cubic+cubic
+bench/fairness.py --binary CMD [--links LIST] [--flows LIST] [--duration SECONDS]
+                  [--warmup SECONDS] [--repeat N] [--out DIR]
+```
+
+Each run starts the flows of one group at once over one emulated link (Linux
+only), each a `server-stream` download of 1 KiB messages from a server of its
+own, so that the servers' controllers fill the same queue. A flow is `cubic`
+or `bbr3`, over QUIC, or `tcp`, over QMux with the kernel's TCP. Next to them
+a probe makes one small unary call after another, whose latency is the 40 ms
+round trip plus the queue. The links are named after the rate downloads share
+and what their queue holds in bandwidth-delay products: `10mbit-10bdp` has room
+for 400 ms. The summary has a row for each link and group: the median rate of
+each flow's payload, the first flow's share of the total with its range over
+the runs, and the probe's latencies. `results.jsonl` has one record per run,
+with every client's own result.
+
+A download is calls of 100 messages, as many at once as fill the link and its
+queue one and a half times. Longer or more calls would take a slow flow more
+than 10 s each, and the client leaves out what a call received if it still runs
+10 s after the window. A run whose calls take that long at p99 fails, and so
+does one whose client or server fails; either ends the session.
 
 ### Android emulator
 

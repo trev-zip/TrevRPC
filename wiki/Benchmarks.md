@@ -1312,6 +1312,83 @@ Go's baselines, `unary` and `server-stream` (REST streams no requests), in the s
 - **Every lane is level.** One unary call at a time takes 724-781 ms at the median, a round trip and about a quarter second for its request's 1 KiB to cross the 38 kbit/s uplink, and four in flight take 966-1,255 ms. A download of ten 1 KiB messages takes 0.89-0.96 s with one worker and 1.2-1.6 s with four, and an upload of ten 2.9-3.1 s with one and 7.7-10.9 s with four, as the uplink's queue fills. Downloads with four workers carry 25-32 messages per second on every lane, the Go baselines over HTTP/2 other than gRPC (Connect and REST, 25.0-25.1) at the low end.
 - **Too few calls to rank.** A 20 s window holds 6-81 calls here, so the runs of a cell spread by up to 28% (Cronet's HTTP/3 uploads with four workers, the most; Go's QMux's, 22%), and the differences between lanes are within that spread.
 
+## Congestion control
+
+The Rust runtime, and every runtime on it, can send with Cubic, its default, or with [BBRv3](Congestion-Control.md), which is experimental. Every other table on this page uses Cubic. These compare the two on the links of [Access networks](#access-networks) and [Lossy links](#lossy-links), Rust client against Rust server over QUIC, with the same controller on both ends:
+
+```sh
+nix run .#trevrpc-bench -- --table access --congestion-control bbr3
+nix run .#trevrpc-bench -- --table lossy --congestion-control bbr3
+```
+
+They come from a session of their own on the [bench host](#the-bench-host) on 2026-12-28, with [#1396](https://trev.zip/llc/TrevRPC/pulls/1396), as medians of three runs, each variant on two cores while the others ran on the rest. Compare the two controllers with each other, not with the other tables. Messages per second, Cubic / BBRv3:
+
+| Link                 | `unary`     | `bidi`       | `server-stream` | `client-stream` |
+| -------------------- | ----------- | ------------ | --------------- | --------------- |
+| Wi-Fi                | 1.8k / 1.7k | 1.8k / 1.8k  | 7.3k / 7.4k     | 4.3k / 4.5k     |
+| Wi-Fi, roaming       | 1.5k / 1.5k | 1.5k / 1.5k  | 6.5k / 6.3k     | 3.9k / 3.9k     |
+| LTE                  | 543 / 531   | 560 / 549    | 1.6k / 2.2k     | 582 / 557       |
+| LTE, driving         | 475 / 475   | 477 / 480    | 665 / 635       | 514 / 486       |
+| 5G                   | 870 / 857   | 870 / 858    | 4.5k / 4.4k     | 1.4k / 1.3k     |
+| 20 ms, no loss       | 3.2k / 3.1k | 3.2k / 3.2k  | 31.7k / 31.5k   | 31.5k / 31.1k   |
+| 20 ms, about 1% loss | 937 / 2.0k  | 1,000 / 2.0k | 1.1k / 17.3k    | 1.1k / 8.8k     |
+| 20 ms, about 3% loss | 633 / 1.2k  | 633 / 1.1k   | 765 / 4.0k      | 646 / 1.3k      |
+
+Latency at p99, in milliseconds, Cubic / BBRv3; for the streams, of a whole call of 10 messages:
+
+| Link                 | `unary`   | `bidi`    | `server-stream` | `client-stream` | `paced`   | `unreliable-paced` |
+| -------------------- | --------- | --------- | --------------- | --------------- | --------- | ------------------ |
+| Wi-Fi                | 284 / 261 | 270 / 269 | 340 / 345       | 574 / 424       | 337 / 316 | 311 / 335          |
+| Wi-Fi, roaming       | 340 / 341 | 373 / 339 | 777 / 759       | 846 / 910       | 466 / 445 | 329 / 316          |
+| LTE                  | 130 / 240 | 155 / 232 | 710 / 466       | 1,748 / 1,383   | 73 / 101  | 72 / 110           |
+| LTE, driving         | 502 / 501 | 491 / 490 | 2,937 / 2,848   | 2,274 / 2,010   | 277 / 275 | 278 / 324          |
+| 5G                   | 225 / 224 | 225 / 223 | 268 / 314       | 807 / 707       | 229 / 229 | 229 / 228          |
+| 20 ms, no loss       | 20 / 24   | 20 / 21   | 20 / 20         | 21 / 24         | 20 / 25   | 20 / 24            |
+| 20 ms, about 1% loss | 195 / 67  | 181 / 69  | 913 / 86        | 1,110 / 217     | 40 / 50   | 27 / 29            |
+| 20 ms, about 3% loss | 345 / 150 | 340 / 152 | 1,511 / 506     | 2,228 / 1,175   | 59 / 79   | 27 / 39            |
+
+- **BBRv3 fills LTE's downlink, where Cubic leaves a third of it unused.** It downloads 45% more, with a third less latency at p99. Uploads there are level in rate.
+- **Bursts of loss that are not congestion cost it far less.** Calls run about twice as fast, uploads 2-8 times and downloads 5-15 times. These two links have no rate limit, so there is always more bandwidth for BBRv3 to find; a real link's rate caps the gain. Its rates also vary more from run to run: 5.0k to 10.7k uploaded messages per second at about 1% loss.
+- **On Wi-Fi, while roaming, and on LTE while driving, the two are close.** Every cell is within 6%, and the ranges of the streams' three runs overlap.
+- **Elsewhere BBRv3 costs a little.** It makes 1-3% fewer small calls on Wi-Fi, LTE and 5G, and carries 1-2% less in streams on 5G and on the link without loss.
+- **Small and paced messages often have a longer tail with it.** On LTE, `unary` calls take 240 ms at p99 against 130 ms, `bidi` round trips 232 against 155 ms, and paced messages 101-110 against 72-73 ms. Paced messages also arrive later under bursts of loss, where the streams gain most: at about 3% loss, 79 against 59 ms on a stream and 39 against 27 ms in datagrams, and at about 1%, 50 against 40 ms on a stream. Without any loss, `unary` and paced messages take 24-25 against 20 ms. Why has not been looked into.
+
+### Sharing a link
+
+[`trevrpc-bench-fairness`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#congestion-controllers) runs downloads with different controllers at once through one link with a 40 ms round trip, next to a probe that makes one small call at a time:
+
+```sh
+nix run .#trevrpc-bench-fairness -- --repeat 5 \
+  --flows cubic,bbr3,tcp,cubic+cubic,bbr3+bbr3,bbr3+cubic,cubic+bbr3,bbr3+tcp,tcp+bbr3,cubic+tcp,tcp+cubic
+```
+
+"TCP" is QMux with the kernel's Cubic. A queue of 1 BDP, one bandwidth-delay product, holds 40 ms. The share of the link that the first of the two got, as the median and range of ten runs of 30 s, five in each order, which made no difference:
+
+| Link               | BBRv3 next to Cubic | BBRv3 next to TCP | Cubic next to TCP |
+| ------------------ | ------------------- | ----------------- | ----------------- |
+| 50 Mbit/s, 0.5 BDP | 67% (59-70)         | 64% (53-70)       | 55% (49-65)       |
+| 50 Mbit/s, 1 BDP   | 64% (59-76)         | 69% (59-79)       | 55% (49-68)       |
+| 10 Mbit/s, 1 BDP   | 60% (57-62)         | 55% (47-62)       | 46% (41-57)       |
+| 50 Mbit/s, 5 BDP   | 42% (34-46)         | 41% (37-55)       | 79% (71-80)       |
+| 10 Mbit/s, 10 BDP  | 29% (25-37)         | 32% (25-38)       | 73% (52-75)       |
+
+The probe's latency in milliseconds, the median of the runs' medians, of which 40 are the round trip and the rest is the queue:
+
+| Link               | Cubic alone | BBRv3 alone | TCP alone | Cubic + Cubic | BBRv3 + BBRv3 | BBRv3 + Cubic |
+| ------------------ | ----------- | ----------- | --------- | ------------- | ------------- | ------------- |
+| 50 Mbit/s, 0.5 BDP | 50          | 41          | 51        | 55            | 51            | 52            |
+| 50 Mbit/s, 1 BDP   | 67          | 41          | 67        | 73            | 56            | 64            |
+| 10 Mbit/s, 1 BDP   | 67          | 42          | 70        | 72            | 59            | 67            |
+| 50 Mbit/s, 5 BDP   | 202         | 41          | 204       | 205           | 82            | 192           |
+| 10 Mbit/s, 10 BDP  | 248         | 42          | 376       | 358           | 92            | 362           |
+
+- **The queue decides who gets more.** With room for one round trip or less, BBRv3 takes more than its half, about 55-70%. A deep queue Cubic keeps full, while BBRv3 bounds what it has in flight by the bandwidth and round trip it measures, and gets about 30-40%.
+- **Alone, BBRv3 leaves the queue almost empty,** where Cubic fills it: 41-42 ms against 202-248 ms in front of the deep ones. Next to a Cubic flow that advantage is gone, since the other flow fills the queue for both. A flow alone carries within 2% of the same either way.
+- **Two flows with the same controller share evenly,** at 50% for BBRv3 and 45-50% for Cubic at the median.
+- **TrevRPC's Cubic takes about three quarters of the link from the kernel's when the queue is deep,** and about half when it is short.
+- **Shares vary from run to run,** by up to 25 points. Compare medians of several runs.
+- **Limits.** Two flows that start together, with the same round trip, on an emulated link. Many flows, late joiners and unequal round trips have not been measured.
+
 ## Metadata cost
 
 `--metadata-sizes` measures what request metadata, such as a bearer token, costs. TrevRPC sends a call's metadata in its REQUEST frame without compression, while gRPC sends it as HTTP/2 headers, which HPACK's dynamic table reduces to a few bytes after the first call on a connection. `--metadata-scopes connection` sends it as TrevRPC's [connection metadata](Protocol-and-Wire-Format.md#connection-metadata) instead, which crosses each connection in its first calls and is referred to by ID after that.

@@ -447,6 +447,23 @@ class BrowserTest(unittest.TestCase):
         ):
             _ = run.parse_args(["--browser", "chromium"])
 
+    def test_a_congestion_controller_runs_rust_alone(self) -> None:
+        control = ["--congestion-control", "bbr3"]
+        args = run.parse_args([
+            "--server", "go=go", "--server", "rust=rust", "--client", "rust=rust",
+            "--client", "python=python", "--baseline", "go=base", "--browser", "chromium", *control,
+        ])  # fmt: skip
+        self.assertEqual(["rust"], [server.name for server in args.server])
+        self.assertEqual(["rust"], [client.name for client in args.client])
+        self.assertEqual(([], []), (args.baseline, args.browser))
+        for argv in (["--server", "go=go", "--client", "go=go"], ["--baseline", "go=base"]):
+            with (
+                self.subTest(argv=argv),
+                self.assertRaises(SystemExit),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                _ = run.parse_args([*argv, *control])
+
 
 class ReportedPorts:
     """The ports a server reported, as run.browser_lanes reads them."""

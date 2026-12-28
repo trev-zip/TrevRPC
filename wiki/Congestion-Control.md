@@ -9,7 +9,15 @@ The runtimes on the Rust runtime (Rust, Node.js, Erlang, Gleam, Elixir, Python, 
 - **Cubic** (RFC 9438), the default, with TrevRPC's [two changes](#trevrpcs-cubic). It grows the window until packets are lost, then cuts it by 30%.
 - **BBRv3** ([draft-ietf-ccwg-bbr-07](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html)), from `trev-quinn`. It measures the path's bandwidth and round-trip time and paces packets to match them. Loss and ECN marks bound that model instead of cutting the window at every loss, and it stops probing for more once a round trip loses more than about 2% of its packets. It is designed to keep its throughput on links that drop packets without being congested, such as Wi-Fi and cellular links, and to keep queues short on links with deep buffers.
 
-BBRv3 is **experimental**: the draft is, and so is its implementation. TrevRPC has not measured it yet, neither its throughput nor how fairly it shares a bottleneck with Cubic flows, and the [benchmarks](Benchmarks.md) use Cubic. Measure it on your own network before you rely on it. TrevRPC's changes to Cubic do not apply to it.
+BBRv3 is **experimental**: the draft is, and so is its implementation. TrevRPC's changes to Cubic do not apply to it. In [TrevRPC's measurements](Benchmarks.md#congestion-control), on emulated links:
+
+- **It helps** downloads over LTE, by 45%, and links that lose packets in bursts without being congested, where it carried 2-15 times as much.
+- **It makes little difference** on Wi-Fi, while roaming, on LTE while driving, and on 5G, where it often carries 1-3% less. LTE uploads don't gain either.
+- **Its tail is longer** for small calls on LTE, and for messages sent at a fixed rate on LTE and on the links with bursts of loss: for real-time traffic there, Cubic delivered the slowest 1% sooner.
+- **Next to a Cubic flow** it takes about 60-67% of a link with a short queue, and 30-40% of one with a deep queue.
+- **Alone on a link,** it keeps a deep queue almost empty, where Cubic fills it.
+
+So Cubic stays the default. Each end's controller only affects what that end sends, so to try BBRv3, set it on the server for downloads to clients on cellular or lossy links, and on the client for uploads over lossy links. Measure it on your own network before you rely on it.
 
 | Runtime                                                             | Server                                                       | Client                                                                                   |
 | ------------------------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |

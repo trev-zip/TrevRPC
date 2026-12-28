@@ -54,6 +54,12 @@ runCommand "trevrpc-bench-check"
     # the relay takes a whole hold.
     trevrpc-bench --baseline-pairs home --out "$out/first-call" --duration 1 --warmup 1 --concurrency 2 \
       --scenarios first-call,first-call-resumed,first-call-early --early-hold 0.25
+    # A congestion controller on both ends of the Rust runtime's connections, the only one with the
+    # flag, over a channel and over the first-call scenarios' own connections.
+    trevrpc-bench --baseline-pairs home --out "$out/congestion-control" --duration 1 --warmup 0 --concurrency 2 \
+      --scenarios unary,first-call --congestion-control bbr3
+    jq -es 'length > 0 and all(.client == "rust" and .congestion_control == "bbr3")' \
+      "$out/congestion-control/results.jsonl"
     # Every compression mode, on a unary and a streaming scenario.
     trevrpc-bench --baseline-pairs home --out "$out/compression" --duration 0.2 --warmup 0 --concurrency 1 --messages 10 \
       --scenarios unary,bidi --payload records \

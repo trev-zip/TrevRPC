@@ -762,6 +762,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     let mut server = Server::new();
     server.set_options(
         ServerOptions::new()
+            .with_congestion_control(connect::congestion_control(flags)?)
             .with_compression(connect::compression(flags)?)
             .with_http_enabled(true)
             .with_webtransport_enabled(true)

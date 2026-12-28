@@ -6,8 +6,8 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::pki_types::pem::PemObject;
-use trevrpc::Code;
 use trevrpc::client::{Channel, ChannelConfig, TransportPolicy};
+use trevrpc::{Code, CongestionControl};
 
 use crate::{BoxError, Flags};
 
@@ -41,6 +41,17 @@ pub async fn channel(flags: &Flags) -> Result<(Channel, quinn::Endpoint), BoxErr
     channel_with(flags, |config| config).await
 }
 
+/// The congestion controller that `--congestion-control` names, or the default.
+///
+/// # Errors
+///
+/// Returns an error when there is no controller of that name.
+pub fn congestion_control(flags: &Flags) -> Result<CongestionControl, BoxError> {
+    flags
+        .get("congestion-control")
+        .map_or(Ok(CongestionControl::default()), |name| Ok(name.parse()?))
+}
+
 /// Connects a channel like [`channel`], with the configuration `configure` makes of the flags'.
 pub async fn channel_with(
     flags: &Flags,
@@ -56,6 +67,7 @@ pub async fn channel_with(
         other => return Err(format!("unknown --transport {other:?}").into()),
     };
     let mut config = ChannelConfig::new()
+        .with_congestion_control(congestion_control(flags)?)
         .with_compression(compression(flags)?)
         .with_transport_policy(policy)
         .with_tcp_fallback(tls.clone());

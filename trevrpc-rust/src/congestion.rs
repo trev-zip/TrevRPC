@@ -77,8 +77,11 @@ pub enum CongestionControl {
     /// without being congested, such as Wi-Fi and cellular, and to keep queues short on links
     /// with deep buffers.
     ///
-    /// The draft is experimental, and so is the controller (from `trev-quinn`). `TrevRPC` has not
-    /// measured its throughput yet, nor how fairly it shares a bottleneck with Cubic flows.
+    /// The draft is experimental, and so is the controller (from `trev-quinn`). In `TrevRPC`'s
+    /// benchmarks it was faster than Cubic for downloads over LTE and under bursts of loss, and
+    /// about level elsewhere, with longer tails for small messages on some links. Next to a Cubic
+    /// flow it took more than half of a link with a short queue, and less than half of one with a
+    /// deep queue.
     Bbr3,
 }
 

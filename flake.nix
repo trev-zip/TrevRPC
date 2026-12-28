@@ -695,6 +695,11 @@
             };
             # nix run .#trevrpc-bench-micro: the Go and Rust microbenchmarks, from the checkout.
             trevrpc-bench-micro = pkgs.callPackage ./bench/micro.nix { };
+            # nix run .#trevrpc-bench-fairness: how flows with different congestion controllers share
+            # a link.
+            trevrpc-bench-fairness = pkgs.callPackage ./bench/fairness.nix {
+              inherit (self.packages.${system}) trevrpc-rust;
+            };
             # Each runtime's stock gRPC and Connect libraries, which the load benchmarks compare
             # TrevRPC with; see bench/baseline/README.md.
             trevrpc-bench-baseline-go = pkgs.callPackage ./bench/baseline/go {

@@ -1163,6 +1163,11 @@ def native_transports(server: Server, client: str, tls: list[str]) -> list[tuple
     return found
 
 
+# The congestion controllers that --congestion-control names, and the runtime it runs: Rust's, the
+# only one with both a choice and the flag.
+CONGESTION_CONTROLS = ("cubic", "bbr3")
+CONTROLLED = "rust"
+
 # Which baseline servers each baseline's clients run against: every one (all), or only their own
 # language's, or for a language without a server, their home server's (home; see
 # tables.HOME_SERVERS).
@@ -1475,6 +1480,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"compression modes to run, from {', '.join(COMPRESSIONS)}",
     )
     _ = parser.add_argument(
+        "--congestion-control",
+        choices=CONGESTION_CONTROLS,
+        help=f"run only the server and the client named {CONTROLLED}, whose runtime can choose, "
+        "with this congestion controller on both ends of their QUIC connections; QMux uses the "
+        "kernel's",
+    )
+    _ = parser.add_argument(
         "--netem",
         type=netem.profile,
         action="append",
@@ -1491,6 +1503,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     table_netem = cast(list[str], options.pop("netem", []))
     parser.set_defaults(**options)
     args = parse_with_defaults(parser, argv, ("server", "client", "baseline", "browser", "remote"))
+    if args.congestion_control is not None:
+        if args.remote is not None:
+            parser.error("--congestion-control sets both ends, so it does not go with --remote")
+        args.server = [server for server in args.server if server.name == CONTROLLED]
+        args.client = [client for client in args.client if client.name == CONTROLLED]
+        for others in (args.baseline, args.browser):
+            others.clear()
+        if not args.server or not args.client:
+            parser.error(
+                f"--congestion-control needs --server {CONTROLLED}=CMD and "
+                f"--client {CONTROLLED}=CMD"
+            )
     if args.android_emulator and not any(client.name == ANDROID_CLIENT for client in args.client):
         parser.error(f"--android-emulator needs --client {ANDROID_CLIENT}=CMD")
     if args.remote is not None:
@@ -1676,7 +1700,10 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
         else None
     )
     link = netem.Link() if args.netem else None
-    runner = Runner(build_matrix(args, dictionary), out, link)
+    control: str | None = args.congestion_control
+    tags: dict[str, object] = {} if control is None else {"congestion_control": control}
+    control_flags = [] if control is None else ["--congestion-control", control]
+    runner = Runner(build_matrix(args, dictionary), out, link, tags=tags)
     profiles: list[str | None] = [*args.netem] or [None]
     if link is not None:
         link.configure(args.netem)
@@ -1691,7 +1718,10 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
     if emulator is not None:
         runner.client_env[ANDROID_CLIENT] = emulator.env
     try:
-        server_arguments = [] if dictionary is None else ["--dictionary", str(dictionary)]
+        server_arguments = [
+            *([] if dictionary is None else ["--dictionary", str(dictionary)]),
+            *control_flags,
+        ]
         for spec in servers:
             server = Server(spec.name, spec.command, certificate, out, server_arguments)
             runner.server = server
@@ -1710,7 +1740,9 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
                     link.serve(server.ports.values())
                 for profile in profiles:
                     for client in clients:
-                        for transport, flags in native_transports(server, client.name, tls):
+                        for transport, flags in native_transports(
+                            server, client.name, [*tls, *control_flags]
+                        ):
                             runner.run_matrix(
                                 client.name, spec.name, client.command, transport, flags, profile
                             )

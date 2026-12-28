@@ -3,6 +3,7 @@
 //! ```text
 //! trevrpc-interop-rust server --cert <pem> --key <pem> [--host 127.0.0.1] [--port 0]
 //!                             [--web-root <dir>] [--dictionary <file>] [--connection-threads 0]
+//!                             [--congestion-control cubic|bbr3]
 //! trevrpc-interop-rust client --addr <host:port> --ca <pem> [--server-name localhost]
 //!                             [--transport quic|tcp|auto] [--tcp-addr <host:port>]
 //!                             [--expect-transport quic|qmux] [--dictionary <file>]
@@ -25,6 +26,7 @@
 //!                            [--dictionary <file>] [--min-quic-connections 1]
 //!                            [--validation none|standard|cel] [--client-validation off|on]
 //!                            [--slow-us 0] [--timeline-ms 0]
+//!                            [--congestion-control cubic|bbr3]
 //! ```
 //!
 //! The `bench` subcommand follows `bench/README.md`.
@@ -67,6 +69,7 @@ async fn main() -> ExitCode {
                 "web-root",
                 "dictionary",
                 "connection-threads",
+                "congestion-control",
             ],
         )
         .map(Command::Server),
@@ -115,6 +118,7 @@ async fn main() -> ExitCode {
                 "client-validation",
                 "slow-us",
                 "timeline-ms",
+                "congestion-control",
             ],
         )
         .map(Command::Bench),
