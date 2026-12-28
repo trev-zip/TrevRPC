@@ -13,10 +13,10 @@ class ConnectionStats:
     it. Every TrevRPC runtime reports the same fields (see the wiki's Connection Stats section).
     Durations are in seconds, and a field the transport does not know is `None`.
 
-    Over native QUIC they come from the QUIC connection, which has no latest RTT sample or RTT
-    variation. Over QMux over TLS they come from the kernel's `TCP_INFO` on Linux, which has every
-    field but the latest RTT; elsewhere, and once the socket has closed, only the transport is
-    known. A channel that spreads its calls over several QUIC connections reports its first.
+    Over native QUIC they come from the QUIC connection, which has every field. Over QMux over TLS
+    they come from the kernel's `TCP_INFO` on Linux, which has every field but the latest RTT;
+    elsewhere, and once the socket has closed, only the transport is known. A channel that spreads
+    its calls over several QUIC connections reports its first.
     """
 
     transport: Literal["quic", "qmux"]

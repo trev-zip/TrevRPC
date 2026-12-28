@@ -30,7 +30,9 @@ prost = "0.14.4"
 # The well-known types of the generated buf.validate messages.
 prost-types = "0.14.4"
 # Quinn's types only; trevrpc enables its rustls integration.
-quinn = { version = "0.11.8", default-features = false, features = ["runtime-tokio"] }
+quinn = { package = "trev-quinn", version = "0.1.2", default-features = false, features = [
+  "runtime-tokio",
+] }
 tokio = { version = "1.48.0", features = [
   "io-std",
   "io-util",

@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinError, JoinSet};
 
-use crate::early_data::HandshakeGate;
+use crate::early_data::Handshake;
 use crate::quic::{
     MAX_CONNECTION_RECEIVE_WINDOW, ServerConnection, connection_receive_window,
     frame_receive_window, negotiated_protocol, saturating_usize_to_u64, varint,
@@ -435,12 +435,12 @@ pub async fn drain_tasks(tasks: &mut JoinSet<()>, timeout: Option<Duration>) -> 
 }
 
 /// Accepts `incoming`. With `early_data`, the connection is returned as soon as the server has
-/// read the client's `ClientHello`, so that it can serve calls from 0-RTT early data, with the gate
-/// of its handshake; otherwise once the handshake completes.
+/// read the client's `ClientHello`, so that it can serve calls from 0-RTT early data, with its
+/// handshake; otherwise once the handshake completes.
 async fn accept(
     incoming: quinn::Incoming,
     early_data: bool,
-) -> std::result::Result<(quinn::Connection, Option<HandshakeGate>), quinn::ConnectionError> {
+) -> std::result::Result<(quinn::Connection, Option<Handshake>), quinn::ConnectionError> {
     if !early_data {
         return incoming.await.map(|connection| (connection, None));
     }
@@ -449,9 +449,9 @@ async fn accept(
     // than one packet.
     connecting.handshake_data().await?;
     match connecting.into_0rtt() {
-        Ok((connection, handshake)) => {
-            let gate = HandshakeGate::new(&connection, handshake);
-            Ok((connection, Some(gate)))
+        Ok(connection) => {
+            let handshake = Handshake::new(&connection);
+            Ok((connection, Some(handshake)))
         }
         Err(connecting) => connecting.await.map(|connection| (connection, None)),
     }

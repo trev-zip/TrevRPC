@@ -13,7 +13,7 @@ use super::resolve::{Route, Target, happy_eyeballs, resolve_host};
 use super::{CallInfo, QmuxTransport, QuicTransport, RpcTransport, StreamingRpcTransport};
 use crate::compression::{CompressionConfig, StreamBudget};
 use crate::connection_metadata::ConnectionMetadataSource;
-use crate::early_data::EarlyHandshake;
+use crate::early_data::Handshake;
 use crate::sync::MutexExt as _;
 use bytes::Bytes;
 
@@ -358,8 +358,8 @@ impl Dialer {
         // A connection that resumes a session can send early data before its handshake.
         let (connection, early) = if self.early_data {
             match connecting.into_0rtt() {
-                Ok((connection, accepted)) => {
-                    let early = EarlyHandshake::new(&connection, accepted);
+                Ok(connection) => {
+                    let early = Handshake::new(&connection);
                     (connection, Some(early))
                 }
                 Err(connecting) => (connecting.await.map_err(Error::transport)?, None),

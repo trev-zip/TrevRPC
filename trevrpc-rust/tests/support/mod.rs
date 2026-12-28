@@ -489,7 +489,7 @@ pub async fn connect_quic(
     alpn: &[&[u8]],
 ) -> TestResult<(quinn::Endpoint, quinn::Connection)> {
     let config = ChannelConfig::new().quic_config(client_tls(cert, alpn)?)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(config);
     let connection = endpoint.connect(addr, "localhost")?.await?;
     Ok((endpoint, connection))
@@ -505,7 +505,7 @@ pub async fn connect_qmux(
 
 /// Connects a `Channel` to the server's native QUIC endpoint, trusting its certificate.
 pub async fn connect_channel(server: &Serving) -> TestResult<Channel> {
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let config = ChannelConfig::new();
     endpoint.set_default_client_config(
         config.quic_config(client_tls(&server.cert, &[trevrpc::ALPN])?)?,

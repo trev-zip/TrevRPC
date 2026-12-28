@@ -28,7 +28,7 @@ trevrpc = { path = "../.." }
 cbindgen = { version = "0.29.4", default-features = false }
 # The same for the C# declarations, unity/Runtime/NativeMethods.g.cs.
 csbindgen = "1.9.8"
-quinn = { version = "0.11.8", default-features = false }
+quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
 tempfile = "3"
 tokio = { version = "1.48.0", features = ["macros", "process"] }
 trevrpc = { path = "../..", features = ["dev-certificate"] }

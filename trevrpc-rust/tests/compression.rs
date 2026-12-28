@@ -289,7 +289,7 @@ async fn quic_connection(
     let config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
     ));
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(config);
     let connection = endpoint.connect(addr, "localhost")?.await?;
     Ok((endpoint, connection))
@@ -441,7 +441,7 @@ async fn compressed_channel_with(
         .with_tcp_fallback(support::client_tls(&server.cert, &[])?)
         .with_tcp_addr(server.tcp)
         .with_transport_policy(policy);
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint
         .set_default_client_config(config.quic_config(support::client_tls(&server.cert, &[])?)?);
     let channel = trevrpc::client::Channel::connect_with_config(
@@ -1552,7 +1552,7 @@ async fn a_replayed_call_keeps_the_connection_metadata_it_started_with() -> Test
     ])?;
     let set = |value: &str| Metadata::from([("x-set".to_owned(), value.as_bytes().to_vec())]);
     let config = ChannelConfig::new().with_connection_metadata(set("first"));
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(config.quic_config(support::client_tls(&cert, &[])?)?);
     let channel = within!(
         TEST_TIMEOUT,
@@ -1742,7 +1742,7 @@ async fn messages_without_a_dictionary_travel_compressed_on_methods_that_allow_i
             .with_tcp_fallback(support::client_tls(&server.cert, &[])?)
             .with_tcp_addr(server.tcp)
             .with_transport_policy(policy);
-        let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         endpoint.set_default_client_config(
             config.quic_config(support::client_tls(&server.cert, &[])?)?,
         );

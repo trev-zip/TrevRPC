@@ -177,9 +177,10 @@ impl FrameRead for FakeReader {
         }
         self.fail.notified().await;
         match &self.failure {
-            RequestFailure::Reset => Err(Error::transport(quinn::ReadError::Reset(
-                quinn::VarInt::from_u32(1),
-            ))),
+            RequestFailure::Reset => Err(Error::transport(quinn::ReadError::Reset {
+                error_code: quinn::VarInt::from_u32(1),
+                final_size: 0,
+            })),
             RequestFailure::Protocol(status) => Err(Error::from(status.clone())),
             RequestFailure::Truncated => Err(framed::unexpected_eof()),
         }

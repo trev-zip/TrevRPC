@@ -603,6 +603,61 @@ async fn the_server_ends_the_requests_after_the_datagrams_their_count_announced(
     server.stop(TEST_TIMEOUT).await
 }
 
+/// More datagrams than the server takes from its connection at once, and fewer than it holds for a
+/// call whose REQUEST it has not read yet.
+const BURST: u8 = 60;
+
+fn burst() -> Vec<Vec<u8>> {
+    (0..BURST).map(|index| vec![index]).collect()
+}
+
+#[tokio::test]
+async fn a_burst_of_datagrams_all_reaches_its_call() -> TestResult {
+    let server = spawn_server(server_options()).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
+    let mut call = open_raw(&connection, ECHO_ALL_RELIABLE_RESPONSES, 4).await?;
+    for message in burst() {
+        connection.send_datagram(datagram(4, &message))?;
+    }
+    support::write_datagram_count(&mut call.send, BURST.into()).await?;
+    call.send.finish()?;
+
+    let reply = support::read_unary_reply(&mut call.recv).await?;
+    ensure_eq!(reply.status.code(), trevrpc::Code::Ok);
+    let mut echoed = reply.messages;
+    echoed.sort();
+    ensure_eq!(echoed, burst());
+
+    connection.close(0_u32.into(), b"done");
+    endpoint.wait_idle().await;
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn a_burst_of_session_datagrams_all_reaches_its_call() -> TestResult {
+    let server = spawn_server(server_options()).await?;
+    let (_client, session) = support::connect_webtransport(&server).await?;
+    let (mut send, mut recv) = session.open_bi().await?;
+    let request = RpcRequest::new(ECHO_ALL_RELIABLE_RESPONSES)
+        .with_kind(RpcKind::BidirectionalStreaming)
+        .with_datagram_flow(1);
+    support::write_request(&mut send, &request).await?;
+    for message in burst() {
+        session.send_datagram(datagram(1, &message))?;
+    }
+    support::write_datagram_count(&mut send, BURST.into()).await?;
+    send.finish().await?;
+
+    let reply = support::read_unary_reply(&mut recv).await?;
+    ensure_eq!(reply.status.code(), trevrpc::Code::Ok);
+    let mut echoed = reply.messages;
+    echoed.sort();
+    ensure_eq!(echoed, burst());
+
+    session.close(0, "done").await?;
+    server.stop(TEST_TIMEOUT).await
+}
+
 #[tokio::test]
 async fn the_server_gives_up_on_announced_datagrams_that_never_come() -> TestResult {
     let server = spawn_server(server_options()).await?;

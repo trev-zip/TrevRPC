@@ -8,7 +8,7 @@ use tokio::task::JoinSet;
 
 use crate::connection_metadata::ConnectionMetadataStore;
 use crate::datagram::Demux;
-use crate::early_data::HandshakeGate;
+use crate::early_data::Handshake;
 use crate::framed::{self, FrameRead, ResponseCodec};
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
 use crate::priority::{PriorityOrder, StreamPriority};
@@ -131,7 +131,7 @@ pub async fn handle_connection<C: MuxConnection>(
     connection: C,
     request_limit: Option<Arc<Semaphore>>,
     mut shutdown: watch::Receiver<bool>,
-    mut handshake: Option<HandshakeGate>,
+    mut handshake: Option<Handshake>,
 ) {
     let stream_limit = server
         .options()
@@ -159,7 +159,7 @@ pub async fn handle_connection<C: MuxConnection>(
                     break;
                 };
                 // Once the handshake completed, no stream needs the gate.
-                if handshake.as_ref().is_some_and(HandshakeGate::is_completed) {
+                if handshake.as_ref().is_some_and(Handshake::is_completed) {
                     handshake = None;
                 }
 
@@ -225,7 +225,7 @@ async fn read_request<C: MuxConnection>(
     server: &Server,
     stream_permit: &mut Permit,
     connection: C,
-    handshake: Option<HandshakeGate>,
+    handshake: Option<Handshake>,
     demux: Option<&Demux>,
     connection_metadata: &ConnectionMetadataStore,
     order: &Arc<PriorityOrder>,
@@ -307,7 +307,7 @@ async fn read_request<C: MuxConnection>(
 async fn handle_stream<C: MuxConnection>(
     server: Server,
     connection: C,
-    handshake: Option<HandshakeGate>,
+    handshake: Option<Handshake>,
     demux: Option<Arc<Demux>>,
     connection_metadata: Arc<ConnectionMetadataStore>,
     order: Arc<PriorityOrder>,

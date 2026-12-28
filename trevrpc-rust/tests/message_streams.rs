@@ -285,7 +285,7 @@ async fn connect_quic_with(
     server: &Serving,
     config: quinn::ClientConfig,
 ) -> TestResult<(quinn::Endpoint, quinn::Connection)> {
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(config);
     let connection = endpoint.connect(server.udp, "localhost")?.await?;
     Ok((endpoint, connection))

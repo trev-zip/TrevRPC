@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use futures_util::StreamExt as _;
+use futures_util::{FutureExt as _, StreamExt as _};
 use quinn::rustls;
 use rustls::client::{
     ClientSessionMemoryCache, ClientSessionStore, Resumption, Tls12ClientSessionValue,
@@ -229,7 +229,7 @@ fn client(cert: &CertificateDer<'static>) -> TestResult<Client> {
 }
 
 async fn connect(addr: SocketAddr, client: &Client) -> TestResult<Channel> {
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(client.quic.clone());
     Ok(within!(
         TEST_TIMEOUT,
@@ -478,6 +478,74 @@ async fn calls_the_server_rejected_are_sent_again() -> TestResult {
     refusing.stop(TEST_TIMEOUT).await
 }
 
+/// How many connections [`every_rejected_call_gets_its_response`] makes, with how many early calls
+/// each.
+const REJECTED_CONNECTIONS: usize = 30;
+const REJECTED_CALLS: usize = 8;
+/// How long its calls may take. It is shorter than the calls' own timeout, which polls a call once
+/// more when it ends: a call that lost its wakeup would then find its response and pass.
+const REJECTED_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The streams of the calls that are sent again reuse the IDs of those that the rejection discarded.
+/// Dropping a discarded one must not disturb the call that has its ID now (#1348), which takes calls
+/// on several threads to show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_rejected_call_gets_its_response() -> TestResult {
+    let (cert, key) = support::self_signed_key()?;
+    let tls = || -> TestResult<rustls::ServerConfig> {
+        Ok(trevrpc::crypto::server_config_builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.clone_key())?)
+    };
+    let (server, _) = serve_tls(true, (cert.clone(), tls()?)).await?;
+    let (refusing, counts) = serve_tls(false, (cert.clone(), tls()?)).await?;
+    for _ in 0..REJECTED_CONNECTIONS {
+        let client = client(&cert)?;
+        prime(&server, &client).await?;
+        // The relay holds back the server's flight, which carries the rejection, until every call
+        // has gone early.
+        let relay = Relay::start_holding_replies(refusing.udp).await?;
+        let channel = connect(relay.addr, &client).await?;
+        let mut calls = Vec::new();
+        for index in 0..REJECTED_CALLS {
+            let channel = channel.clone();
+            let mut call = Box::pin(async move {
+                if index % 2 == 0 {
+                    call(channel, SAFE, true).await
+                } else {
+                    watch(channel).await
+                }
+            });
+            // The first poll sends the request, and the rest of the call runs on another thread.
+            ensure!(
+                futures_util::poll!(call.as_mut()).is_pending(),
+                "a call ended before the server's flight arrived"
+            );
+            calls.push(tokio::spawn(call));
+        }
+        // The next stream's index is the number of streams the calls opened, all of them with
+        // 0-RTT keys, since the handshake has yet to complete.
+        let connection = channel.quic_connection().ok_or("no QUIC connection")?;
+        let (next, _) = within!(TEST_TIMEOUT, connection.open_bi())??;
+        ensure_eq!(next.id().index(), u64::try_from(REJECTED_CALLS)?);
+        ensure!(
+            connection.authenticated().now_or_never().is_none(),
+            "the handshake completed before the relay let the server's flight through"
+        );
+        relay.release().await;
+        for call in calls {
+            within!(REJECTED_TIMEOUT, call)???;
+        }
+        channel.close();
+    }
+    ensure_eq!(
+        counts.safe().saturating_add(counts.watch()),
+        REJECTED_CONNECTIONS.saturating_mul(REJECTED_CALLS)
+    );
+    server.stop(TEST_TIMEOUT).await?;
+    refusing.stop(TEST_TIMEOUT).await
+}
+
 /// Serves a route that takes early data and one that does not, which count the calls they run.
 async fn serve(early_data: bool) -> TestResult<(Serving, Arc<Counts>)> {
     serve_tls(early_data, support::self_signed()?).await
@@ -546,18 +614,37 @@ fn early_data_cannot_go_on_routes_whose_requests_stream() {
 
 /// Forwards the datagrams of one QUIC client to a server. It holds back the client's datagrams
 /// that carry Handshake or 1-RTT packets, which complete its handshake, until [`Relay::release`],
-/// and records the others, its Initial and 0-RTT packets, which an attacker can replay.
+/// and records the others, its Initial and 0-RTT packets, which an attacker can replay. It can hold
+/// back all of the server's datagrams until then too.
 struct Relay {
     addr: SocketAddr,
+    front: Arc<UdpSocket>,
     back: Arc<UdpSocket>,
+    client: Arc<Mutex<Option<SocketAddr>>>,
     early: Arc<Mutex<Vec<Vec<u8>>>>,
     /// The datagrams held back, `None` once released.
     held: Arc<AsyncMutex<Option<Vec<Vec<u8>>>>>,
+    /// The server's datagrams held back, `None` once released or when they are not held.
+    held_replies: Arc<AsyncMutex<Option<Vec<Vec<u8>>>>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Relay {
+    /// Starts a relay that forwards the server's datagrams at once.
     async fn start(server: SocketAddr) -> TestResult<Self> {
+        Self::start_with(server, None).await
+    }
+
+    /// Starts a relay that holds back the server's datagrams too, so that the client learns nothing
+    /// of the server's answer to its early data until [`Relay::release`].
+    async fn start_holding_replies(server: SocketAddr) -> TestResult<Self> {
+        Self::start_with(server, Some(Vec::new())).await
+    }
+
+    async fn start_with(
+        server: SocketAddr,
+        held_replies: Option<Vec<Vec<u8>>>,
+    ) -> TestResult<Self> {
         let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
         back.connect(server).await?;
@@ -565,6 +652,7 @@ impl Relay {
         let client = Arc::new(Mutex::new(None::<SocketAddr>));
         let early = Arc::new(Mutex::new(Vec::new()));
         let held = Arc::new(AsyncMutex::new(Some(Vec::new())));
+        let held_replies = Arc::new(AsyncMutex::new(held_replies));
         let upstream = {
             let (front, back, client, early, held) = (
                 Arc::clone(&front),
@@ -594,10 +682,19 @@ impl Relay {
             })
         };
         let downstream = {
-            let back = Arc::clone(&back);
+            let (front, back, client, held_replies) = (
+                Arc::clone(&front),
+                Arc::clone(&back),
+                Arc::clone(&client),
+                Arc::clone(&held_replies),
+            );
             tokio::spawn(async move {
                 let mut buffer = vec![0; 65536];
                 while let Ok(n) = back.recv(&mut buffer).await {
+                    if let Some(held) = held_replies.lock().await.as_mut() {
+                        held.push(buffer.get(..n).unwrap_or_default().to_vec());
+                        continue;
+                    }
                     let to = *client.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(to) = to {
                         let _ = front.send_to(buffer.get(..n).unwrap_or_default(), to).await;
@@ -607,9 +704,12 @@ impl Relay {
         };
         Ok(Self {
             addr,
+            front,
             back,
+            client,
             early,
             held,
+            held_replies,
             tasks: vec![upstream, downstream],
         })
     }
@@ -627,6 +727,14 @@ impl Relay {
         let mut held = self.held.lock().await;
         for datagram in held.take().unwrap_or_default() {
             let _ = self.back.send(&datagram).await;
+        }
+        drop(held);
+        let to = *self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        let replies = self.held_replies.lock().await.take();
+        if let Some(to) = to {
+            for datagram in replies.unwrap_or_default() {
+                let _ = self.front.send_to(&datagram, to).await;
+            }
         }
     }
 

@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
+use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::{Bytes, BytesMut};
 use futures_util::task::AtomicWaker;
 use tokio::sync::{Notify, Semaphore};
@@ -2036,7 +2037,7 @@ mod tests {
 
         let read = read_stream_to_end(&mut recv).await;
         assert!(
-            matches!(read, Err(quinn::ReadError::Reset(code)) if code.into_inner() == 1),
+            matches!(read, Err(quinn::ReadError::Reset { error_code, .. }) if error_code.into_inner() == 1),
             "{read:?}"
         );
     }
@@ -2059,7 +2060,7 @@ mod tests {
 
         let read = read_stream_to_end(&mut recv).await;
         assert!(
-            matches!(read, Err(quinn::ReadError::Reset(code)) if code.into_inner() == 1),
+            matches!(read, Err(quinn::ReadError::Reset { error_code, .. }) if error_code.into_inner() == 1),
             "{read:?}"
         );
         control.idle().await;
@@ -2555,7 +2556,7 @@ mod tests {
         assert_eq!(seal(&sender).await, 0);
         let read = read_stream_to_end(&mut recv).await;
         assert!(
-            matches!(read, Err(quinn::ReadError::Reset(code)) if code.into_inner() == 1),
+            matches!(read, Err(quinn::ReadError::Reset { error_code, .. }) if error_code.into_inner() == 1),
             "{read:?}"
         );
     }

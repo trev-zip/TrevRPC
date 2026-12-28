@@ -215,7 +215,7 @@ impl Fixture {
         let client_tls = serving::client_tls(&server.cert, &[]).unwrap();
         let link = match transport {
             Transport::Quic => {
-                let mut endpoint = trevrpc::udp::client_endpoint(loopback).unwrap();
+                let endpoint = trevrpc::udp::client_endpoint(loopback).unwrap();
                 endpoint.set_default_client_config(
                     ChannelConfig::new().quic_config(client_tls).unwrap(),
                 );
@@ -265,7 +265,7 @@ impl Dialer {
                 .unwrap();
             let mut tls = serving::client_tls(&server.cert, &[]).unwrap();
             tls.resumption = quinn::rustls::client::Resumption::disabled();
-            let mut endpoint =
+            let endpoint =
                 trevrpc::udp::client_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
             endpoint
                 .set_default_client_config(ChannelConfig::new().quic_config(tls.clone()).unwrap());

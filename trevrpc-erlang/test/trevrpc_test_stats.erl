@@ -32,8 +32,7 @@ check(Stats, Transport) ->
     ],
     Stats.
 
-%% QUIC knows neither the latest RTT nor its variation, TCP_INFO no latest RTT,
-%% and only Linux has it.
+%% QUIC knows every field, TCP_INFO no latest RTT, and only Linux has it.
 known(Transport) ->
     Counters = [
         smoothed_rtt,
@@ -45,7 +44,7 @@ known(Transport) ->
         packets_lost
     ],
     case {lists:member(Transport, [quic, http3, webtransport]), os:type()} of
-        {true, _} -> Counters;
+        {true, _} -> [latest_rtt, rtt_variation | Counters];
         {false, {unix, linux}} -> [rtt_variation | Counters];
         {false, _} -> []
     end.

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::greeter;
 use crate::support::{self, Serving, TestResult};
+use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use prost::Message;
@@ -588,7 +589,7 @@ async fn tcp_keeps_acme_tls_alpn_from_the_tls_config() -> TestResult {
     );
 
     // Certificate authorities validate TLS-ALPN-01 over TCP only.
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(support::client_tls(
             &server.cert,
@@ -627,7 +628,7 @@ pub(crate) async fn channel(
     let config = config
         .with_tcp_fallback(support::client_tls(&server.cert, &[trevrpc::QMUX_ALPN])?)
         .with_tcp_addr(server.tcp);
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(config.quic_config(quic_tls)?);
     Ok(within!(
         TEST_TIMEOUT,
@@ -1427,7 +1428,7 @@ async fn http3_sender_with_sni(
 ) -> TestResult<(quinn::Endpoint, Http3Sender)> {
     let mut tls = support::client_tls(&server.cert, &[trevrpc::HTTP3_ALPN])?;
     tls.enable_sni = sni;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
     )));
@@ -1963,7 +1964,7 @@ async fn servers_confirm_connection_metadata_on_connections_only() -> TestResult
 
     // A native QUIC connection stores and confirms an offer, then resolves references to it.
     let tls = support::client_tls(&server.cert, &[trevrpc::ALPN])?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
     )));

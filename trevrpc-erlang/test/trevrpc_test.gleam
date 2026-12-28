@@ -674,7 +674,7 @@ pub fn connection_stats_test() {
   use transport, ch <- both()
   let known = case transport, has_tcp_info() {
     channel.Quic, _ ->
-      "quic smoothed_rtt min_rtt congestion_window bytes_sent packets_sent bytes_lost packets_lost"
+      "quic smoothed_rtt min_rtt latest_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
     _, True ->
       "qmux smoothed_rtt min_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
     _, False -> "qmux"

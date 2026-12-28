@@ -104,6 +104,9 @@ class ConnectTest(ServerTest):
         if self.transport == "quic" or sys.platform == "linux":
             self.assertGreater(stats.smoothed_rtt or 0, 0)
             self.assertGreater(stats.bytes_sent or 0, 10_000)
+            self.assertIsNotNone(stats.rtt_variation)
+            # TCP_INFO has no latest sample.
+            self.assertEqual(stats.latest_rtt is not None, self.transport == "quic")
 
     async def test_an_untrusted_certificate_is_unavailable(self) -> None:
         with Server() as other:

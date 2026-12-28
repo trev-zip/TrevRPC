@@ -14,12 +14,13 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Once, RwLock, Weak};
+use std::sync::{Arc, Mutex, Once, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, UdpPoller};
+use quinn::{AsyncUdpSocket, UdpSender};
+use tokio::sync::watch;
 
 use crate::proxy_protocol;
 use crate::server::{AddressValidation, canonical_addr};
@@ -132,11 +133,12 @@ pub struct QuicEndpoint {
     /// The clients trusted proxies name, or `None` when none are trusted.
     clients: Option<Arc<ProxiedClients>>,
     /// The socket, unless a bare endpoint came with one of its own.
-    socket: Option<Weak<dyn quinn::AsyncUdpSocket>>,
+    socket: EndpointSocket,
 }
 
 /// Tells when the UDP socket of a [`QuicEndpoint`] is closed (see [`QuicEndpoint::socket`]).
-pub struct EndpointSocket(Option<Weak<dyn quinn::AsyncUdpSocket>>);
+#[derive(Clone)]
+pub struct EndpointSocket(Option<watch::Receiver<()>>);
 
 impl EndpointSocket {
     /// Waits until the socket is closed, so that its port is free to bind again. The endpoint keeps
@@ -144,13 +146,9 @@ impl EndpointSocket {
     /// of it. Returns at once for the socket of an endpoint that was not bound with
     /// [`QuicEndpoint::server`].
     pub async fn closed(self) {
-        // Nothing tells when Quinn drops it.
-        while self
-            .0
-            .as_ref()
-            .is_some_and(|socket| socket.strong_count() > 0)
-        {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        if let Some(mut open) = self.0 {
+            // Nothing is ever sent: it fails once the last sender, a part of the socket, is gone.
+            while open.changed().await.is_ok() {}
         }
     }
 }
@@ -188,15 +186,19 @@ impl QuicEndpoint {
         let mut clients = None;
         if !trusted.is_empty() {
             let trusted_clients = Arc::new(ProxiedClients::default());
-            socket = Arc::new(ProxiedSocket {
+            socket = Box::new(ProxiedSocket {
                 inner: socket,
                 trusted,
                 clients: Arc::clone(&trusted_clients),
-                flows: Mutex::new(Flows::default()),
+                flows: Flows::default(),
             });
             clients = Some(trusted_clients);
         }
-        let open = Arc::downgrade(&socket);
+        let (open, closed) = watch::channel(());
+        let socket = Box::new(TrackedSocket {
+            inner: socket,
+            open,
+        });
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(config),
@@ -206,7 +208,7 @@ impl QuicEndpoint {
         Ok(Self {
             endpoint,
             clients,
-            socket: Some(open),
+            socket: EndpointSocket(Some(closed)),
         })
     }
 
@@ -219,7 +221,7 @@ impl QuicEndpoint {
     /// The endpoint's socket, to wait for its end once a server has served it.
     #[must_use]
     pub fn socket(&self) -> EndpointSocket {
-        EndpointSocket(self.socket.clone())
+        self.socket.clone()
     }
 
     pub(crate) fn into_parts(self) -> (quinn::Endpoint, Option<Arc<ProxiedClients>>) {
@@ -233,7 +235,7 @@ impl From<quinn::Endpoint> for QuicEndpoint {
         Self {
             endpoint,
             clients: None,
-            socket: None,
+            socket: EndpointSocket(None),
         }
     }
 }
@@ -244,6 +246,67 @@ impl fmt::Debug for QuicEndpoint {
             .debug_struct("QuicEndpoint")
             .field("proxied", &self.clients.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// A socket whose end an [`EndpointSocket`] waits for. Quinn owns the receiving half, and every
+/// connection has a sender of its own that keeps the system's socket open too.
+#[derive(Debug)]
+struct TrackedSocket {
+    inner: Box<dyn AsyncUdpSocket>,
+    /// Declared after `inner`, so that it is dropped once `inner` is.
+    open: watch::Sender<()>,
+}
+
+impl AsyncUdpSocket for TrackedSocket {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(TrackedSender {
+            inner: self.inner.create_sender(),
+            _open: self.open.clone(),
+        })
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// A sender of a [`TrackedSocket`].
+#[derive(Debug)]
+struct TrackedSender {
+    inner: Pin<Box<dyn UdpSender>>,
+    /// Declared after `inner`, so that it is dropped once `inner` is.
+    _open: watch::Sender<()>,
+}
+
+impl UdpSender for TrackedSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.inner.as_mut().poll_send(transmit, cx)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
     }
 }
 
@@ -367,11 +430,10 @@ impl ProxiedClients {
 /// datagram from them, and drops the ones without a valid header. Datagrams from anywhere else
 /// are not read for one, and sends go to the socket unchanged.
 struct ProxiedSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
+    inner: Box<dyn AsyncUdpSocket>,
     trusted: Vec<IpPrefix>,
     clients: Arc<ProxiedClients>,
-    /// Quinn receives from one task, so this is not contended.
-    flows: Mutex<Flows>,
+    flows: Flows,
 }
 
 impl fmt::Debug for ProxiedSocket {
@@ -385,42 +447,33 @@ impl fmt::Debug for ProxiedSocket {
 }
 
 impl AsyncUdpSocket for ProxiedSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Arc::clone(&self.inner).create_io_poller()
-    }
-
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        self.inner.try_send(transmit)
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        self.inner.create_sender()
     }
 
     fn poll_recv(
-        &self,
-        context: &mut Context,
+        &mut self,
+        context: &mut Context<'_>,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         let count = ready!(self.inner.poll_recv(context, bufs, meta))?;
-        let mut flows = None;
+        let mut received = None;
         for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
             if !tcp::trusts(&self.trusted, meta.addr.ip()) {
                 continue;
             }
-            let (flows, now) =
-                flows.get_or_insert_with(|| (self.flows.lock_unpoisoned(), Instant::now()));
-            flows.strip(buf, meta, *now);
+            let now = *received.get_or_insert_with(Instant::now);
+            self.flows.strip(buf, meta, now);
         }
-        if let Some((mut flows, now)) = flows {
-            flows.finish(now, &self.clients);
+        if let Some(now) = received {
+            self.flows.finish(now, &self.clients);
         }
         Poll::Ready(Ok(count))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
     }
 
     fn max_receive_segments(&self) -> usize {
@@ -593,18 +646,18 @@ mod tests {
         text.parse().unwrap()
     }
 
-    /// Once the socket of a dropped endpoint is closed, its port can be bound again.
+    /// Once the socket of a dropped endpoint is closed, its port can be bound again. A connection
+    /// keeps it open.
     #[tokio::test]
     async fn a_closed_socket_frees_its_port() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert = quinn::rustls::pki_types::CertificateDer::from(certified.cert);
+        let key = certified.signing_key.serialize_der();
         let bind = |addr| {
-            let certified =
-                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-            let key = quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(
-                certified.signing_key.serialize_der(),
-            );
+            let key = quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(key.clone());
             let tls = crate::crypto::server_config_builder()
                 .with_no_client_auth()
-                .with_single_cert(vec![certified.cert.into()], key.into())
+                .with_single_cert(vec![cert.clone()], key.into())
                 .unwrap();
             let config = crate::server::Server::new().quic_config(tls).unwrap();
             super::QuicEndpoint::server(config, addr, [])
@@ -612,8 +665,28 @@ mod tests {
         let first = bind(addr("127.0.0.1:0")).unwrap();
         let bound = first.endpoint().local_addr().unwrap();
         assert!(bind(bound).is_err(), "the port is taken");
+
+        let mut roots = quinn::rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let tls = crate::crypto::client_config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let config = crate::client::ChannelConfig::new()
+            .quic_config(tls)
+            .unwrap();
+        let client = super::client_endpoint(addr("127.0.0.1:0")).unwrap();
+        let connecting = client.connect_with(config, bound, "localhost").unwrap();
+        let accepting = async { first.endpoint().accept().await.unwrap().await };
+        let (connected, accepted) = tokio::join!(connecting, accepting);
+        let (_connected, accepted) = (connected.unwrap(), accepted.unwrap());
+
         let socket = first.socket();
         drop(first);
+        let early = tokio::time::timeout(Duration::from_millis(50), socket.clone().closed()).await;
+        assert!(early.is_err(), "the connection keeps the socket open");
+        assert!(bind(bound).is_err(), "the port is still taken");
+
+        drop(accepted);
         tokio::time::timeout(Duration::from_secs(5), socket.closed())
             .await
             .expect("the socket closes in time");
@@ -714,12 +787,15 @@ mod tests {
     }
 
     fn meta(len: usize, stride: usize) -> RecvMeta {
-        RecvMeta {
-            addr: addr(PROXY),
-            len,
-            stride,
-            ..RecvMeta::default()
-        }
+        meta_from(addr(PROXY), len, stride)
+    }
+
+    fn meta_from(peer: SocketAddr, len: usize, stride: usize) -> RecvMeta {
+        let mut meta = RecvMeta::default();
+        meta.addr = peer;
+        meta.len = len;
+        meta.stride = stride;
+        meta
     }
 
     /// Strips `buf`, received as one buffer of datagrams `stride` bytes apart, and returns the
@@ -837,12 +913,7 @@ mod tests {
         let busy = addr("127.0.0.1:5001");
         let send = |flows: &mut Flows, peer, client, at| {
             let mut buf = datagram(client, b"q");
-            let mut meta = RecvMeta {
-                addr: peer,
-                len: buf.len(),
-                stride: buf.len(),
-                ..RecvMeta::default()
-            };
+            let mut meta = meta_from(peer, buf.len(), buf.len());
             flows.strip(&mut buf, &mut meta, at);
             flows.finish(at, &clients);
         };

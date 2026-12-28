@@ -74,6 +74,10 @@ pub const DATAGRAM_RECEIVE_BUFFER: usize = 128 * 1024;
 /// message. Quinn's default of 1 MiB is half a minute of it at 256 kbit/s. It only has to hold
 /// what a connection sends between two wake-ups of the calls that wait for room.
 pub const DATAGRAM_SEND_BUFFER: usize = 16 * 1024;
+/// How many datagrams are taken from the transport at once. Quinn takes the connection's lock, which
+/// its driver and every sender want too, once for each time datagrams are taken from it, and drops
+/// the oldest once [`DATAGRAM_RECEIVE_BUFFER`] is full.
+pub const RECEIVE_BATCH: usize = 32;
 /// How long the datagrams of one batch of a call's messages may wait, together, for room in the
 /// transport's send buffer. After that the link is slower than the call, and only the newest is
 /// worth its place; see [`FlowSender::send_batch`].
@@ -122,9 +126,12 @@ pub trait DatagramTransport: Send + Sync + 'static {
     fn send(&self, datagram: Bytes)
     -> impl Future<Output = std::result::Result<(), Unsent>> + Send;
 
-    /// Receives the next datagram, whole and prefix included, or `None` once the connection has
+    /// Waits for datagrams, moves as many as have arrived and fit to the start of `batch`, whole and
+    /// prefix included, and returns how many: at least one, or `None` once the connection has
     /// ended.
-    fn recv(&self) -> impl Future<Output = Option<Bytes>> + Send;
+    ///
+    /// Dropping the future loses no datagram.
+    fn recv(&self, batch: &mut [Bytes]) -> impl Future<Output = Option<usize>> + Send;
 }
 
 /// The datagrams of a transport that has none. It cannot be constructed.
@@ -142,7 +149,7 @@ impl DatagramTransport for NoDatagrams {
         std::future::ready(Err(Unsent))
     }
 
-    fn recv(&self) -> impl Future<Output = Option<Bytes>> + Send {
+    fn recv(&self, _batch: &mut [Bytes]) -> impl Future<Output = Option<usize>> + Send {
         std::future::pending()
     }
 }
@@ -1082,13 +1089,16 @@ pub(crate) struct ResponseLimits {
 /// Reads a connection's datagrams, and accepts its message streams if the demultiplexer does,
 /// until it ends.
 async fn read_flows<T: DatagramTransport>(transport: Arc<T>, shared: Arc<Shared>) {
+    let mut batch = [const { Bytes::new() }; RECEIVE_BATCH];
     loop {
         tokio::select! {
-            datagram = transport.recv() => {
-                let Some(datagram) = datagram else {
+            received = transport.recv(&mut batch) => {
+                let Some(received) = received else {
                     break;
                 };
-                shared.dispatch(datagram);
+                for datagram in batch.iter_mut().take(received) {
+                    shared.dispatch(std::mem::take(datagram));
+                }
             }
             incoming = accept_stream(shared.streams.as_ref()) => {
                 let Some(incoming) = incoming else {
@@ -2006,13 +2016,18 @@ mod tests {
             }
         }
 
-        async fn recv(&self) -> Option<Bytes> {
+        async fn recv(&self, batch: &mut [Bytes]) -> Option<usize> {
             loop {
                 let arrived = self.0.arrived.notified();
                 tokio::pin!(arrived);
                 arrived.as_mut().enable();
-                if let Some(datagram) = self.take() {
-                    return Some(datagram);
+                let mut received = 0_usize;
+                for (slot, datagram) in batch.iter_mut().zip(std::iter::from_fn(|| self.take())) {
+                    *slot = datagram;
+                    received = received.saturating_add(1);
+                }
+                if received > 0 {
+                    return Some(received);
                 }
                 arrived.await;
             }

@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use quinn::RttEstimator;
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics, CubicConfig};
-use quinn_proto::RttEstimator;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
@@ -175,6 +175,10 @@ impl ControllerFactory for HeadroomFactory {
 
 /// Wraps a controller so that a sender that recently used much of its window is not
 /// application-limited.
+///
+/// It passes on what Cubic takes. The other methods of [`Controller`], about single packets and
+/// about pacing, have defaults, so a controller that needs them, such as `BBRv3`, does not work in
+/// here until they are passed on too.
 struct Headroom {
     inner: Box<dyn Controller>,
     /// The bytes in flight as of the last acknowledgements, plus those sent and minus those acked
@@ -286,13 +290,20 @@ impl Controller for Headroom {
         now: Instant,
         sent: Instant,
         is_persistent_congestion: bool,
+        is_ecn: bool,
         lost_bytes: u64,
     ) {
         self.in_flight = self.in_flight.saturating_sub(lost_bytes);
         // What was lost waits to be sent again.
         self.drained &= lost_bytes == 0;
         self.inner
-            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+            .on_congestion_event(now, sent, is_persistent_congestion, is_ecn, lost_bytes);
+        self.publish();
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        // Everything that counted as lost arrived after all: Cubic takes its window back.
+        self.inner.on_spurious_congestion_event();
         self.publish();
     }
 
@@ -352,7 +363,7 @@ mod tests {
             self.app_limited.lock().unwrap().push(app_limited);
         }
 
-        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64) {}
 
         fn on_mtu_update(&mut self, _: u16) {}
 
@@ -437,7 +448,7 @@ mod tests {
         let now = Instant::now();
         let (mut controller, _) = headroom(20 * MTU, now);
         controller.on_sent(now, 12 * MTU, 0);
-        controller.on_congestion_event(now, now, false, 12 * MTU);
+        controller.on_congestion_event(now, now, false, false, 12 * MTU);
         assert_eq!(controller.in_flight, 0);
     }
 
@@ -493,10 +504,31 @@ mod tests {
         let (mut controller, _) = headroom(20 * MTU, now);
         acknowledge(&mut controller, 5 * MTU, true);
         // A mark of congestion on packets that arrived loses nothing.
-        controller.on_congestion_event(now, now, false, 0);
+        controller.on_congestion_event(now, now, false, true, 0);
         assert!(drained(&controller));
-        controller.on_congestion_event(now, now, false, 2 * MTU);
+        controller.on_congestion_event(now, now, false, false, 2 * MTU);
         assert!(!drained(&controller));
+    }
+
+    #[test]
+    fn a_loss_that_turns_out_spurious_gives_the_window_back() {
+        let now = Instant::now();
+        let mut controller = factory(Side::Client).build(now, 1200);
+        let progress = Arc::clone(
+            &controller
+                .clone_box()
+                .into_any()
+                .downcast::<Headroom>()
+                .unwrap()
+                .progress,
+        );
+        let before = controller.window();
+        controller.on_sent(now, 10 * MTU, 9);
+        controller.on_congestion_event(now, now, false, false, MTU);
+        assert!(controller.window() < before);
+        controller.on_spurious_congestion_event();
+        assert_eq!(controller.window(), before);
+        assert_eq!(progress.window(), before);
     }
 
     #[test]

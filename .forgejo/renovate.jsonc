@@ -352,11 +352,12 @@
       "separateMajorMinor": false
     },
 
-    // group h3, whose crates release in lockstep; match the Cargo.toml names
-    // so the rule covers both the trev-h3 fork and upstream
+    // group h3, whose crates release in lockstep, with quinn, whose types
+    // h3-quinn takes, so that both use one version of it; match the Cargo.toml
+    // names so the rule covers both the trev-* forks and upstream
     {
       "matchManagers": ["cargo"],
-      "matchDepNames": ["h3", "h3-*"],
+      "matchDepNames": ["h3", "h3-*", "quinn"],
       "groupName": "h3",
       "separateMajorMinor": false
     },

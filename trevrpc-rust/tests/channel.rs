@@ -123,7 +123,7 @@ async fn run_raw_server(
 
 fn make_client_endpoint(cert: &CertificateDer<'static>) -> TestResult<quinn::Endpoint> {
     let config = ChannelConfig::new().quic_config(support::client_tls(cert, &[])?)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
@@ -300,7 +300,7 @@ async fn connect_with_idle_timeout(server: &RawServer, timeout: Duration) -> Tes
     let config = ChannelConfig::new()
         .with_idle_timeout(timeout)
         .with_reconnect_backoff(FixedBackoff(Duration::from_hours(1)));
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     endpoint
         .set_default_client_config(config.quic_config(support::client_tls(&server.cert, &[])?)?);
     Ok(Channel::connect_with_config(endpoint, server.addr, "localhost", config).await?)

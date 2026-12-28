@@ -1,12 +1,17 @@
 # Rust Guide
 
-The Rust crate is [`trevrpc`](https://crates.io/crates/trevrpc), built on [Quinn](https://github.com/quinn-rs/quinn). For the TCP fallbacks it uses its own QMux implementation, the crate's `qmux` module (see [TCP Fallback](TCP-Fallback.md#qmux)), with `tokio-rustls` under QMux over TLS and `tokio-tungstenite` under QMux over WebSocket, and `h2` for HTTP/2.
+The Rust crate is [`trevrpc`](https://crates.io/crates/trevrpc), built on [`trev-quinn`](https://crates.io/crates/trev-quinn), a [fork](https://trev.zip/forks/quinn) of [Quinn](https://github.com/quinn-rs/quinn) that this guide calls Quinn. For the TCP fallbacks it uses its own QMux implementation, the crate's `qmux` module (see [TCP Fallback](TCP-Fallback.md#qmux)), with `tokio-rustls` under QMux over TLS and `tokio-tungstenite` under QMux over WebSocket, and `h2` for HTTP/2.
 
 - **Client:** `trevrpc::client::Channel` speaks native QUIC (ALPN `trevrpc/1`) and reconnects automatically. It can fall back to QMux over TLS (ALPN `qmux-02.trevrpc-1`) when UDP is blocked. Rust has no HTTP/3 or WebTransport client.
 - **Server:** `trevrpc::server::Server` serves native QUIC, ordinary HTTP/3 (`POST /trevrpc`), and WebTransport (`/trevrpc`) from one Quinn endpoint, dispatching on the negotiated ALPN. With a TCP listener it also serves QMux over TLS, HTTP/2, and QMux over WebSocket; see [TCP fallback](#tcp-fallback).
 - **Codegen:** `trevrpc-build`, in a build script, or the `protoc` plugin `protoc-gen-trevrpc-rust` generates a service trait, a `register_*` function, and a typed client.
 
-No transport needs a Cargo feature: the HTTP/3, WebTransport, and TCP fallback servers are a handful of small crates next to Quinn (`h3`, `h2`, `tokio-rustls` and `tokio-tungstenite`), so a feature matrix would buy almost no compile time. Besides the [crypto provider](#tls-crypto-provider) features (`rind`, the default, `aws-lc-rs` and `ring`), the crate has three optional Cargo features: `webpki-roots`, on by default, gives `Channel::builder` the Mozilla roots (the `webpki-roots` crate) to verify servers with, `dev-certificate` adds `server::DevelopmentCertificate` (and the `rcgen` dependency), and `buffa` adds the codecs of [`buffa` messages](#message-codecs) (and the `buffa` dependency). Code generated with `codec=buffa` also needs the application to depend on `buffa`, and on `buffa-types` when its methods use well-known types. Applications depend on `quinn` (for `Endpoint` and `rustls`) and, for `.next()` on streams, `futures-util`'s `StreamExt`.
+No transport needs a Cargo feature: the HTTP/3, WebTransport, and TCP fallback servers are a handful of small crates next to Quinn (`h3`, `h2`, `tokio-rustls` and `tokio-tungstenite`), so a feature matrix would buy almost no compile time. Besides the [crypto provider](#tls-crypto-provider) features (`rind`, the default, `aws-lc-rs` and `ring`), the crate has three optional Cargo features: `webpki-roots`, on by default, gives `Channel::builder` the Mozilla roots (the `webpki-roots` crate) to verify servers with, `dev-certificate` adds `server::DevelopmentCertificate` (and the `rcgen` dependency), and `buffa` adds the codecs of [`buffa` messages](#message-codecs) (and the `buffa` dependency). Code generated with `codec=buffa` also needs the application to depend on `buffa`, and on `buffa-types` when its methods use well-known types. Applications that use Quinn's types (`Endpoint`, and `rustls` through it) depend on the same fork under Quinn's name, since upstream's `quinn` has different types, and, for `.next()` on streams, on `futures-util`'s `StreamExt`:
+
+```toml
+[dependencies]
+quinn = { package = "trev-quinn", version = "0.1", default-features = false }
+```
 
 The TrevRPC runtimes share one version, and runtimes of the same version are compatible with each other; see [Releases](Current-Limitations.md#releases).
 
@@ -222,18 +227,25 @@ Admission callbacks are `HttpAdmission` and `WebTransportAdmission` values: `::n
 
 #### Connection threads
 
-Every operation on a Quinn stream takes its connection's lock. On the multi-threaded Tokio runtime, the streams of one busy connection run on many threads and spend much of their time handing that lock, and the connection's driver, between them: on the earlier 8-thread bench host (before the [current one](Benchmarks.md#the-bench-host)), a QUIC connection carrying 64 busy `bidi` streams did 146k round trips per second when the server ran on one thread and 110k on eight, where QMux did 145k and 232k ([quinn#1433](https://github.com/quinn-rs/quinn/issues/1433) describes the same).
+Every operation on a Quinn stream takes its connection's lock. On the multi-threaded Tokio runtime, the streams of one busy connection run on many threads, which hand that lock and the connection's driver between them. With Quinn 0.11, that made one busy connection slower on more threads ([quinn#1433](https://github.com/quinn-rs/quinn/issues/1433)). `trev-quinn` holds the lock for less, so more threads now help, up to about four. On the [bench host](Benchmarks.md#the-bench-host), against a Go client, which uses one connection (64 workers, 64-byte messages, calls or round trips per second):
 
-`ServerOptions::with_connection_threads(n)` starts `n` threads, each running a single-threaded runtime, and runs each QUIC connection (native and HTTP/3) wholly on one of them: its driver, its streams, and the handlers of its calls, with whatever they spawn. New connections go to the thread with the fewest. QMux, HTTP/2, and WebSocket connections stay on the serving runtime. Against a Go client, which uses one connection, four threads changed throughput like this (64 workers, 64-byte messages):
+| Server threads | `unary`, Quinn 0.11 | `unary`, `trev-quinn` | `bidi`, Quinn 0.11 | `bidi`, `trev-quinn` |
+| -------------- | ------------------- | --------------------- | ------------------ | -------------------- |
+| 1              | 58k                 | 58k                   | 134k               | 136k                 |
+| 2              | 75k                 | 93k                   | 120k               | 186k                 |
+| 4              | 80k                 | 96k                   | 114k               | 195k                 |
+| 8              | 52k                 | 87k                   | 111k               | 184k                 |
 
-| Scenario        | Off        | 4 threads  |
-| --------------- | ---------- | ---------- |
-| `unary`         | 43k        | 76-78k     |
-| `bidi`          | 115-117k   | 185-188k   |
-| `server-stream` | 2.25-2.27M | 1.90-1.94M |
-| `client-stream` | 1.21-1.22M | 1.04-1.06M |
+`ServerOptions::with_connection_threads(n)` starts `n` threads, each running a single-threaded runtime, and runs each QUIC connection (native and HTTP/3) wholly on one of them: its driver, its streams, and the handlers of its calls, with whatever they spawn. New connections go to the thread with the fewest. QMux, HTTP/2, and WebSocket connections stay on the serving runtime. Against the same Go client, on 14 hardware threads, four connection threads changed throughput and the CPU time per message, client and server together, like this:
 
-Small calls and round trips gain, since nothing hands the lock around. Bulk streaming on one connection loses about 15%: most of the connection's thread goes to Quinn's driver sending packets, the kernel's UDP send path (which over loopback also does the receiving side's work), and the calls' own encoding now shares that thread instead of running beside it. Against the Rust client, which already spreads its calls over several connections, it changed little. So it is off by default; turn it on for servers whose clients make many small calls or round trips over few connections, and give it about as many threads as cores.
+| Scenario        | Off           | 4 threads     |
+| --------------- | ------------- | ------------- |
+| `unary`         | 83k, 75 µs    | 87k, 44 µs    |
+| `bidi`          | 175k, 42 µs   | 191k, 23 µs   |
+| `server-stream` | 2.69M, 3.4 µs | 1.68M, 2.9 µs |
+| `client-stream` | 1.32M, 7.1 µs | 0.87M, 6.5 µs |
+
+Small calls and round trips cost over 40% less CPU, since nothing hands the lock around, but gain only 6-9% in throughput. Bulk streaming on one connection loses over a third: most of the connection's thread goes to Quinn's driver sending packets, the kernel's UDP send path (which over loopback also does the receiving side's work), and the calls' own encoding now shares that thread instead of running beside it. So it is off by default; turn it on for servers short of CPU whose clients make many small calls or round trips over few connections, and give it about as many threads as cores.
 
 A handler then shares its thread with every other connection on it: one that blocks or computes for long stalls them all, and `tokio::task::block_in_place` panics. Move such work to `tokio::task::spawn_blocking` or another runtime. When serving ends, the threads stop and cancel what handlers spawned on them.
 
@@ -308,7 +320,7 @@ With peers that lack the hybrid group, `rind` and `aws-lc-rs` fall back to `X255
 
 Build your own configurations from `trevrpc::crypto::server_config_builder()` and `client_config_builder()`, as the examples here do. They are rustls's builders on that provider with the default protocol versions. `ServerConfig::builder()`, `ClientConfig::builder()` and `WebPkiClientVerifier::builder()` take the process-wide default provider instead, which is rustls's ring or aws-lc-rs provider when the build has exactly one of them and a panic when it has both. Give verifiers the provider too, as in `WebPkiClientVerifier::builder_with_provider(roots, trevrpc::crypto::provider())`. TrevRPC accepts a configuration on any provider that supports QUIC.
 
-Each feature also picks Quinn's rustls integration, which needs ring or aws-lc-rs and keys stateless resets and retry tokens with it; `rind` takes ring's. TrevRPC's own builds, its tests and interop executable, patch ring with `rind-ring` under ring's name, so nothing in them runs ring itself. An application on `rind` can do the same in its root `Cargo.toml`, with a crate named `ring` at version `0.17.999` that re-exports `rind-ring` (TrevRPC's is [`trevrpc-rust/crates/ring-rind`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/ring-rind)):
+Each feature also picks the library that Quinn keys stateless resets and retry tokens with, ring or aws-lc-rs, and turns on rustls's own provider on it; `rind` takes ring's. TrevRPC's own builds, its tests and interop executable, patch ring with `rind-ring` under ring's name, so nothing in them runs ring itself. An application on `rind` can do the same in its root `Cargo.toml`, with a crate named `ring` at version `0.17.999` that re-exports `rind-ring` (TrevRPC's is [`trevrpc-rust/crates/ring-rind`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/ring-rind)):
 
 ```toml
 [patch.crates-io]
@@ -481,7 +493,7 @@ let channel = trevrpc::client::Channel::connect_with_config(endpoint, "127.0.0.1
 
 ### Several QUIC connections
 
-Quinn guards each connection with one lock, which every stream operation takes, so calls sharing a connection from many threads wait for each other. On the earlier bench host's 8 threads, 64 concurrent unary calls over one connection ran at 41k per second, fewer than with 2 threads (86k).
+Quinn guards each connection with one lock, which every stream operation takes, so calls sharing a connection from many threads wait for each other: past about four threads, one connection gains nothing from more ([Connection threads](#connection-threads)).
 
 Large messages hit a second limit: one connection's packet processing runs on one core, which carried about 500 MB/s on the earlier bench host.
 

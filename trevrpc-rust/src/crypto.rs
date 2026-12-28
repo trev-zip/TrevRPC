@@ -24,8 +24,8 @@
 //! rustls's `fips` feature, which needs AWS-LC's FIPS module; that the provider's `fips()` stays
 //! true was checked by hand.
 //!
-//! Each feature also picks Quinn's rustls integration, which needs ring or aws-lc-rs and keys
-//! stateless resets and retry tokens with it. `rind` takes ring's. `TrevRPC`'s own workspace
+//! Each feature also picks the library that Quinn keys stateless resets and retry tokens with, ring
+//! or aws-lc-rs. `rind` takes ring. `TrevRPC`'s own workspace
 //! patches ring with rind under ring's name; an application on `rind` that wants no ring in its
 //! build can do the same in its root `Cargo.toml`, with a `ring` crate at version 0.17.999 that
 //! re-exports [rind-ring](https://docs.rs/rind-ring), as `crates/ring-rind` in `TrevRPC`'s

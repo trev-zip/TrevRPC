@@ -224,12 +224,13 @@ harness = false
 default = ["rind", "webpki-roots"]
 # The TLS crypto provider of crypto::provider (see src/crypto.rs): rind, aws-lc-rs or ring. At least
 # one is required; with several, the first of rind, aws-lc-rs and ring in that order is used. Each
-# also picks Quinn's rustls integration, which keys stateless resets and retry tokens with ring or
-# aws-lc-rs, and rcgen's backend for the development certificate's keys. rind has neither, so it
-# takes ring's, which the workspace patches with rind (crates/ring-rind).
-rind = ["dep:rind-rustls", "quinn/rustls-ring", "rcgen?/ring"]
-aws-lc-rs = ["quinn/rustls-aws-lc-rs", "rcgen?/aws_lc_rs"]
-ring = ["quinn/rustls-ring", "rcgen?/ring"]
+# also picks the library Quinn keys stateless resets and retry tokens with, ring or aws-lc-rs,
+# rustls's own provider on it, which rustls's bare builders in an application take by default, and
+# rcgen's backend for the development certificate's keys. rind has none of these, so it takes ring's,
+# which the workspace patches with rind (crates/ring-rind).
+rind = ["dep:rind-rustls", "quinn/ring", "tokio-rustls/ring", "rcgen?/ring"]
+aws-lc-rs = ["quinn/aws-lc-rs", "tokio-rustls/aws-lc-rs", "rcgen?/aws_lc_rs"]
+ring = ["quinn/ring", "tokio-rustls/ring", "rcgen?/ring"]
 # codec::Buffa, the codec of buffa messages.
 buffa = ["dep:buffa"]
 # DevelopmentCertificate, a rotating self-signed certificate for local development.
@@ -249,25 +250,28 @@ bytes = "1"
 futures-core = "0.3"
 futures-util = "0.3"
 h2 = "0.4"
-h3 = { package = "trev-h3", version = "0.3.3" }
-h3-quinn = { package = "trev-h3-quinn", version = "0.3.3", features = ["datagram"] }
-h3-webtransport = { package = "trev-h3-webtransport", version = "0.3.3" }
+h3 = { package = "trev-h3", version = "0.4.0" }
+h3-quinn = { package = "trev-h3-quinn", version = "0.4.0", default-features = false, features = [
+  "datagram",
+  "trev-quinn",
+] }
+h3-webtransport = { package = "trev-h3-webtransport", version = "0.4.0" }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.14.4"
-# Quinn's defaults without the platform verifier, which nothing uses (client configurations come
-# from crypto::client_config_builder), and without a rustls integration, which the crypto provider
-# features pick.
-quinn = { version = "0.11.8", default-features = false, features = [
+# A fork of Quinn's main branch (https://trev.zip/forks/quinn), with its defaults but for the
+# platform verifier, which nothing uses (client configurations come from
+# crypto::client_config_builder), and for aws-lc-rs: the crypto provider features pick between that
+# and ring.
+quinn = { package = "trev-quinn", version = "0.1.2", default-features = false, features = [
   "bloom",
-  "log",
   "runtime-tokio",
+  "rustls",
+  "tracing-log",
 ] }
-# The congestion controller trait's RTT estimate, which quinn does not re-export.
-quinn-proto = { version = "0.11.19", default-features = false }
 # The development certificate, behind the "dev-certificate" feature, on the backend the crypto
 # provider feature picks.
 rcgen = { version = "0.14", optional = true, default-features = false, features = [

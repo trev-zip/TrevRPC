@@ -6,6 +6,7 @@ use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::Bytes;
 use h3::quic::{BidiStream as _, RecvStream as _, SendStream as _};
 use h3_webtransport::client::Connected;
@@ -54,7 +55,7 @@ pub struct Client {
 impl Client {
     pub fn new(cert: &CertificateDer<'static>) -> TestResult<Self> {
         let tls = super::client_tls(cert, &[trevrpc::HTTP3_ALPN])?;
-        let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(tls)?,
         )));

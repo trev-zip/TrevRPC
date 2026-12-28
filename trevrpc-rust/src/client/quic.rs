@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures_util::StreamExt as _;
 
 use crate::connection_stats::StatsSource;
-use crate::early_data::{EarlyHandshake, EarlyOutcome, rejected_early};
+use crate::early_data::{Handshake, rejected_early};
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::{
     BoxStream, ConnectionStats, ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest,
@@ -27,7 +27,7 @@ pub struct QuicTransport {
     inner: NativeTransport<quinn::Connection>,
     /// The handshake of a connection that holds 0-RTT keys, `None` for one that completed its
     /// handshake before the transport was made.
-    early: Option<EarlyHandshake>,
+    early: Option<Handshake>,
 }
 
 impl QuicTransport {
@@ -80,17 +80,16 @@ impl QuicTransport {
     }
 
     /// Gives the transport the handshake of its connection, which holds 0-RTT keys.
-    pub(crate) fn with_early_handshake(mut self, early: Option<EarlyHandshake>) -> Self {
+    pub(crate) fn with_early_handshake(mut self, early: Option<Handshake>) -> Self {
         self.early = early;
         self
     }
 
-    /// Returns the handshake of the connection while it has yet to settle and a call of `kind`
-    /// may go as early data: a unary or server-streaming call marked for it,
-    /// whose request is complete when it is sent, without a datagram flow or priority changes,
-    /// which the connection could not carry again after a rejection. Any other call waits until
-    /// the handshake settles.
-    async fn sends_early(&self, kind: RpcKind, info: &CallInfo) -> Result<Option<&EarlyHandshake>> {
+    /// Whether a call of `kind` goes as early data: while the handshake has yet to complete, a unary
+    /// or server-streaming call marked for it, whose request is complete when it is sent, without a
+    /// datagram flow or priority changes, which the connection could not carry again after a
+    /// rejection. Any other call waits here until the handshake completes.
+    async fn sends_early(&self, kind: RpcKind, info: &CallInfo) -> Result<bool> {
         match &self.early {
             Some(early) if early.pending() => {
                 let complete = match kind {
@@ -101,12 +100,12 @@ impl QuicTransport {
                     _ => false,
                 };
                 if complete && info.early_data {
-                    return Ok(Some(early));
+                    return Ok(true);
                 }
-                early.wait().await?;
-                Ok(None)
+                early.completed().await?;
+                Ok(false)
             }
-            _ => Ok(None),
+            _ => Ok(false),
         }
     }
 
@@ -123,7 +122,7 @@ impl QuicTransport {
     }
 
     /// Returns a snapshot of the stats of the connection, as the client sees them; see
-    /// [`ConnectionStats`]. quinn has no latest RTT sample or RTT variation.
+    /// [`ConnectionStats`].
     #[must_use]
     pub fn connection_stats(&self) -> ConnectionStats {
         quic_connection_stats(&self.inner.connection)
@@ -135,7 +134,6 @@ impl QuicTransport {
 /// of the call sent again by `resend` instead.
 fn resend_if_rejected<F>(
     mut frames: BoxStream<ResponseFrame>,
-    early: EarlyHandshake,
     resend: F,
 ) -> BoxStream<ResponseFrame>
 where
@@ -144,18 +142,10 @@ where
     Box::pin(
         futures_util::stream::once(async move {
             match frames.next().await {
-                Some(Err(error))
-                    if rejected_early(&error)
-                        && early.settled().await == EarlyOutcome::Rejected =>
-                {
-                    // quinn gives the call sent again the ID of a discarded stream, whose end, if
-                    // it is dropped later, takes the new stream's wakers with it (#1348).
-                    drop(frames);
-                    match resend.await {
-                        Ok(frames) => frames,
-                        Err(error) => Box::pin(futures_util::stream::iter([Err(error)])),
-                    }
-                }
+                Some(Err(error)) if rejected_early(&error) => match resend.await {
+                    Ok(frames) => frames,
+                    Err(error) => Box::pin(futures_util::stream::iter([Err(error)])),
+                },
                 first => Box::pin(futures_util::stream::iter(first).chain(frames)),
             }
         })
@@ -184,16 +174,14 @@ impl RpcTransport for QuicTransport {
         body: Vec<u8>,
         info: CallInfo,
     ) -> Result<ResponseEnvelope<Bytes>> {
-        let Some(early) = self.sends_early(RpcKind::Unary, &info).await? else {
+        if !self.sends_early(RpcKind::Unary, &info).await? {
             return self.inner.call_with_info(request, body, info).await;
-        };
+        }
         // A rejection of 0-RTT discards the call before the server sees it, so the connection
         // carries it again once its handshake completes.
         let (resend, resend_body, resend_info) = (request.clone(), body.clone(), info.clone());
         match self.inner.call_with_info(request, body, info).await {
-            Err(error)
-                if rejected_early(&error) && early.settled().await == EarlyOutcome::Rejected =>
-            {
+            Err(error) if rejected_early(&error) => {
                 self.inner
                     .call_with_info(resend, resend_body, resend_info)
                     .await
@@ -220,12 +208,12 @@ impl StreamingRpcTransport for QuicTransport {
         request_body: BoxStream<Vec<u8>>,
         info: CallInfo,
     ) -> Result<BoxStream<ResponseFrame>> {
-        let Some(early) = self.sends_early(request.rpc_kind(), &info).await?.cloned() else {
+        if !self.sends_early(request.rpc_kind(), &info).await? {
             return self
                 .inner
                 .streaming_call_with_info(request, request_body, info)
                 .await;
-        };
+        }
         // The request of a server-streaming call is its one message, which a resend needs again.
         let mut request_body = request_body;
         let message = request_body.next().await.transpose()?;
@@ -250,13 +238,9 @@ impl StreamingRpcTransport for QuicTransport {
             .streaming_call_with_info(request, body(), info)
             .await
         {
-            Err(error)
-                if rejected_early(&error) && early.settled().await == EarlyOutcome::Rejected =>
-            {
-                resend.await
-            }
+            Err(error) if rejected_early(&error) => resend.await,
             Err(error) => Err(error),
-            Ok(frames) => Ok(resend_if_rejected(frames, early, resend)),
+            Ok(frames) => Ok(resend_if_rejected(frames, resend)),
         }
     }
 }

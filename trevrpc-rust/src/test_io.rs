@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::Bytes;
 
 use crate::Result;
@@ -101,7 +102,7 @@ impl DatagramTransport for Datagrams {
         Ok(())
     }
 
-    async fn recv(&self) -> Option<Bytes> {
+    async fn recv(&self, _batch: &mut [Bytes]) -> Option<usize> {
         std::future::pending().await
     }
 }
@@ -269,7 +270,7 @@ pub async fn quic_pair_with(
         .with_root_certificates(roots)
         .with_no_client_auth();
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("a QUIC config");
-    let mut client = quinn::Endpoint::client(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+    let client = quinn::Endpoint::client(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("a client endpoint");
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));

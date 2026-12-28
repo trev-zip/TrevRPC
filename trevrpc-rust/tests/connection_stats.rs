@@ -141,12 +141,15 @@ fn ensure_fields(stats: &ConnectionStats, transport: TransportKind) -> TestResul
     let known = !transport.is_tcp_fallback() || cfg!(target_os = "linux");
     ensure_eq!(stats.smoothed_rtt.is_some(), known);
     ensure_eq!(stats.min_rtt.is_some(), known);
-    // Neither quinn nor TCP_INFO has a latest sample, and quinn has no variation either.
-    ensure_eq!(stats.latest_rtt, None);
-    ensure_eq!(
-        stats.rtt_variation.is_some(),
-        known && transport.is_tcp_fallback()
-    );
+    ensure_eq!(stats.rtt_variation.is_some(), known);
+    // TCP_INFO has no latest sample.
+    ensure_eq!(stats.latest_rtt.is_some(), !transport.is_tcp_fallback());
+    if let (Some(min), Some(latest)) = (stats.min_rtt, stats.latest_rtt) {
+        ensure!(
+            latest >= min,
+            "the latest RTT {latest:?} is below the smallest {min:?}"
+        );
+    }
     for (name, count) in [
         ("congestion window", stats.congestion_window),
         ("bytes sent", stats.bytes_sent),

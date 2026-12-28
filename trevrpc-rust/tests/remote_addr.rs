@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::greeter;
 use crate::support::{self, Serving, TestResult};
+use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::Bytes;
 use quinn::rustls::pki_types::ServerName;
 use tokio::io::AsyncWriteExt as _;
@@ -183,7 +184,7 @@ async fn qmux_remote_addr(server: &Serving, addr: SocketAddr) -> TestResult<Stri
 #[tokio::test]
 async fn native_quic_calls_see_the_client_address() -> TestResult {
     let (server, authorized) = spawn_server(&[], &[]).await?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let client_addr = endpoint.local_addr()?;
     let config = ChannelConfig::new();
     endpoint.set_default_client_config(
@@ -350,7 +351,7 @@ fn proxy_v2_udp_header(client: SocketAddr) -> Vec<u8> {
 
 /// The client address a native QUIC call through `addr` reports.
 async fn native_remote_addr(server: &Serving, addr: SocketAddr) -> TestResult<String> {
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let config = ChannelConfig::new();
     endpoint.set_default_client_config(
         config.quic_config(support::client_tls(&server.cert, &[trevrpc::ALPN])?)?,
@@ -369,7 +370,7 @@ async fn native_remote_addr(server: &Serving, addr: SocketAddr) -> TestResult<St
 /// Posts a unary `SayHello` over HTTP/3 to `addr` and returns the response status.
 async fn http3_status(server: &Serving, addr: SocketAddr) -> TestResult<http::StatusCode> {
     let tls = support::client_tls(&server.cert, &[trevrpc::HTTP3_ALPN])?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
     )));
@@ -459,7 +460,7 @@ async fn udp_proxy_clients_are_looked_up_at_the_handshake() -> TestResult {
         }
     })
     .await?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     let config = ChannelConfig::new();
     endpoint.set_default_client_config(
         config.quic_config(support::client_tls(&server.cert, &[trevrpc::ALPN])?)?,

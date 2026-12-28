@@ -76,12 +76,12 @@ fn quinn_connection_status(error: &quinn::ConnectionError) -> Status {
 
 fn quinn_read(error: &quinn::ReadError) -> TransportFailure {
     match error {
-        quinn::ReadError::Reset(_) => TransportFailure::new(
+        quinn::ReadError::Reset { .. } => TransportFailure::new(
             Status::cancelled(error.to_string()),
             Some(TransportFailureKind::PeerReset),
         ),
         quinn::ReadError::ZeroRttRejected => TransportFailure::new(
-            Status::unavailable(crate::early_data::EARLY_DATA_REJECTED),
+            transport_unavailable(error),
             Some(TransportFailureKind::ConnectionLost),
         ),
         quinn::ReadError::ConnectionLost(connection_error) => TransportFailure::new(
@@ -104,9 +104,7 @@ fn quinn_write_status(error: &quinn::WriteError) -> Status {
         quinn::WriteError::Stopped(_) | quinn::WriteError::ClosedStream => {
             Status::cancelled(error.to_string())
         }
-        quinn::WriteError::ZeroRttRejected => {
-            Status::unavailable(crate::early_data::EARLY_DATA_REJECTED)
-        }
+        quinn::WriteError::ZeroRttRejected => transport_unavailable(error),
         quinn::WriteError::ConnectionLost(error) => quinn_connection_status(error),
     }
 }

@@ -110,7 +110,7 @@ async fn a_client_over_quic_reads_the_retry_delay() -> TestResult {
     let (server, handled) = spawn_server().await?;
     let config =
         ChannelConfig::new().quic_config(support::client_tls(&server.cert, &[trevrpc::ALPN])?)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(config);
     let connection = within!(TEST_TIMEOUT, endpoint.connect(server.udp, "localhost")?)??;
     let client = greeter::GreeterClient::new(QuicTransport::new(connection.clone()));

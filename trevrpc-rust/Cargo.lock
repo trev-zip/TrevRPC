@@ -1912,65 +1912,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quinn"
-version = "0.11.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
-dependencies = [
- "bytes",
- "cfg_aliases",
- "futures-io",
- "pin-project-lite",
- "quinn-proto",
- "quinn-udp",
- "rustc-hash",
- "rustls",
- "socket2",
- "thiserror",
- "tokio",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn-proto"
-version = "0.11.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
-dependencies = [
- "aws-lc-rs",
- "bytes",
- "fastbloom",
- "getrandom 0.4.4",
- "lru-slab",
- "rand 0.10.5",
- "rand_pcg",
- "ring",
- "rustc-hash",
- "rustls",
- "rustls-pki-types",
- "slab",
- "thiserror",
- "tinyvec",
- "tracing",
- "web-time",
-]
-
-[[package]]
-name = "quinn-udp"
-version = "0.5.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
-dependencies = [
- "cfg_aliases",
- "libc",
- "once_cell",
- "socket2",
- "tracing",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2846,9 +2787,9 @@ dependencies = [
 
 [[package]]
 name = "trev-h3"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24c855f4df6e2fb0cb18de8ec1f734c206cf4c6d1f0dff8c474775379f63aa9b"
+checksum = "ba504cc375f38eae02045121b4adb37324458f1eff46f722f309b802bcb33540"
 dependencies = [
  "bytes",
  "fastrand",
@@ -2860,9 +2801,9 @@ dependencies = [
 
 [[package]]
 name = "trev-h3-datagram"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ca8f38d49381790b4b844a563910fbe806568fa98516f0006b9f514c759ab2e"
+checksum = "fdfbeee0f8ea75365dcc57979aa2aa7b48d48ee95187d391bd25f9e465d5e447"
 dependencies = [
  "bytes",
  "trev-h3",
@@ -2870,22 +2811,22 @@ dependencies = [
 
 [[package]]
 name = "trev-h3-quinn"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97ee37b97c6961cebb9c3efc31979f75648305edc975d9be788ded870651a509"
+checksum = "2acb8a06e153388f4b5872ef6c2e4530c8c7fcb74edc2f93aa23abe5ffe70924"
 dependencies = [
  "bytes",
  "futures-util",
- "quinn",
  "trev-h3",
  "trev-h3-datagram",
+ "trev-quinn",
 ]
 
 [[package]]
 name = "trev-h3-webtransport"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f2991c1cf58a0b415c9b73033f11a8254502f0764ea8bc6a370db30cacc78ca"
+checksum = "671d66766993b87ad03bc6b07bf88a49737d531edf51214980ee997a9d10f623"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2895,6 +2836,63 @@ dependencies = [
  "tracing",
  "trev-h3",
  "trev-h3-datagram",
+]
+
+[[package]]
+name = "trev-quinn"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8814bd8e02e88fedbfa761fc880290575d83d728523dd013d41871ce3ffae03a"
+dependencies = [
+ "bytes",
+ "cfg_aliases",
+ "pin-project-lite",
+ "rustc-hash",
+ "rustls",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "trev-quinn-proto",
+ "trev-quinn-udp",
+ "web-time",
+]
+
+[[package]]
+name = "trev-quinn-proto"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f111ff49f32e38ea803060fb7025890914ee511aba2359b0b14495bd6202aed1"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "fastbloom",
+ "getrandom 0.4.4",
+ "lru-slab",
+ "rand 0.10.5",
+ "rand_pcg",
+ "ring",
+ "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
+ "slab",
+ "thiserror",
+ "tinyvec",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "trev-quinn-udp"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30bd2b1d39d6275223d164706c046e851f978f0585a2388d2f253663367fe6e7"
+dependencies = [
+ "cfg_aliases",
+ "libc",
+ "socket2",
+ "tracing",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2915,8 +2913,6 @@ dependencies = [
  "hyper-util",
  "libc",
  "prost",
- "quinn",
- "quinn-proto",
  "rcgen",
  "rind-rustls",
  "rustls-acme",
@@ -2931,6 +2927,7 @@ dependencies = [
  "trev-h3",
  "trev-h3-quinn",
  "trev-h3-webtransport",
+ "trev-quinn",
  "webpki-roots",
  "zstd-safe",
 ]
@@ -2956,10 +2953,10 @@ dependencies = [
  "cbindgen",
  "csbindgen",
  "futures-util",
- "quinn",
  "rustls-pki-types",
  "tempfile",
  "tokio",
+ "trev-quinn",
  "trevrpc",
 ]
 
@@ -2974,11 +2971,11 @@ dependencies = [
  "prost",
  "prost-reflect",
  "prost-types",
- "quinn",
  "rcgen",
  "tokio",
  "tower-http",
  "tracing-subscriber",
+ "trev-quinn",
  "trevrpc",
  "trevrpc-build",
  "trevrpc-protovalidate",
@@ -2995,9 +2992,9 @@ dependencies = [
  "napi",
  "napi-derive",
  "prost",
- "quinn",
  "tokio",
  "tower-service",
+ "trev-quinn",
  "trevrpc",
  "webpki-roots",
 ]
@@ -3011,11 +3008,11 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "quinn",
  "rustler",
  "tokio",
  "tower-service",
  "tracing",
+ "trev-quinn",
  "trevrpc",
 ]
 
@@ -3053,9 +3050,9 @@ dependencies = [
  "futures-util",
  "prost",
  "pyo3",
- "quinn",
  "rustls-native-certs",
  "tokio",
+ "trev-quinn",
  "trevrpc",
 ]
 

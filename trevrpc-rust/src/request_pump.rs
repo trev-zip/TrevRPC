@@ -116,14 +116,14 @@ impl RequestTransportEvent {
 
 /// How often a reset probe that cannot be woken by a reset, because unread request data is
 /// buffered ahead of it, is retried.
-pub const RESET_PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const RESET_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Waits for the peer to reset a request stream through a `received_reset`-style poll, which
 /// resolves with the reset code, with `None` once the stream can no longer be reset, or with an
 /// error when the connection is lost.
 ///
-/// h3's poll stays pending without registering a wakeup while unread data is buffered, because
-/// Quinn's own `received_reset` leaves a stale waker (see `peer_reset` in `quic.rs`), so it is
+/// h3-quinn's poll stays pending without registering a wakeup while unread data is buffered,
+/// because it also supports upstream's Quinn, whose `received_reset` leaves a stale waker. So it is
 /// retried every [`RESET_PROBE_INTERVAL`]. It is cancel-safe whenever the poll is.
 pub async fn poll_peer_reset<E>(
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<std::result::Result<Option<u64>, E>>,

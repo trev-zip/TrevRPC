@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::greeter;
 use crate::support::{self, TestResult, WireRecv, WireSend};
+use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::{Buf, Bytes};
 use futures_util::StreamExt;
 use prost::Message;
@@ -3962,7 +3963,7 @@ fn make_mtls_server_endpoint() -> TestResult<(quinn::Endpoint, CertificateDer<'s
 
 fn make_client_endpoint(cert_der: &CertificateDer<'static>) -> TestResult<quinn::Endpoint> {
     let config = ChannelConfig::new().quic_config(support::client_tls(cert_der, &[])?)?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
@@ -3973,7 +3974,7 @@ fn make_client_endpoint_with_alpn(
     alpn: &[u8],
 ) -> TestResult<quinn::Endpoint> {
     let tls = support::client_tls(cert_der, &[alpn])?;
-    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+    let endpoint = quinn::Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(tls)?,
     )));

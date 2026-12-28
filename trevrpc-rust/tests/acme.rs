@@ -125,7 +125,7 @@ async fn rustls_acme_answers_tls_alpn_01_on_the_tcp_listener() -> TestResult {
             .with_transport_policy(policy)
             .with_tcp_fallback(client_tls_with_roots(roots.clone(), trevrpc::QMUX_ALPN))
             .with_tcp_addr(tcp);
-        let mut endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         endpoint.set_default_client_config(
             config.quic_config(client_tls_with_roots(roots, trevrpc::ALPN))?,
         );

@@ -182,7 +182,11 @@ mod tests {
 
     #[test]
     fn quinn_remote_reset_maps_to_cancelled() {
-        let status = Error::transport(quinn::ReadError::Reset(1_u32.into())).into_status();
+        let status = Error::transport(quinn::ReadError::Reset {
+            error_code: 1_u32.into(),
+            final_size: 0,
+        })
+        .into_status();
 
         assert_eq!(status.code(), Code::Cancelled);
     }

@@ -1,7 +1,7 @@
 # ring 0.17's name on rind-ring, which offers ring's API backed by rind. The workspace patches ring
-# with it, so that the crates that call ring themselves (quinn-proto for its reset and retry token
-# keys, rustls, rustls-webpki and rcgen) run on rind as the TLS provider does. Only this workspace's
-# builds take the patch; see src/crypto.rs for applications.
+# with it, so that the crates that call ring themselves (trev-quinn-proto for its reset and retry
+# token keys, rustls, rustls-webpki and rcgen) run on rind as the TLS provider does. Only this
+# workspace's builds take the patch; see src/crypto.rs for applications.
 [package]
 name = "ring"
 # Above every ring 0.17 release, so every ^0.17 requirement takes the patch.
@@ -11,7 +11,7 @@ license = "MIT"
 publish = false
 
 # Every feature of ring 0.17, so that any feature a dependency asks for resolves; Cargo resolves
-# them for every target, so quinn-proto's WebAssembly-only one has to exist too. Only alloc and std
+# them for every target, so trev-quinn-proto's WebAssembly-only one has to exist too. Only alloc and std
 # reach rind-ring, which gates RSA and the errors' std::error::Error impls on them as ring does.
 [features]
 default = ["alloc", "dev_urandom_fallback"]

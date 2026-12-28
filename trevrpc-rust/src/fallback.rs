@@ -183,7 +183,8 @@ enum Kind {
         data_done: bool,
     },
     Http3 {
-        body: H3RecvStream,
+        /// Boxed: it is much larger than the others.
+        body: Box<H3RecvStream>,
         data_done: bool,
     },
 }
@@ -200,9 +201,9 @@ impl FallbackBody {
         })
     }
 
-    pub(crate) const fn http3(body: H3RecvStream) -> Self {
+    pub(crate) fn http3(body: H3RecvStream) -> Self {
         Self(Kind::Http3 {
-            body,
+            body: Box::new(body),
             data_done: false,
         })
     }

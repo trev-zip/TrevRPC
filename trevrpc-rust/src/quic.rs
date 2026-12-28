@@ -8,14 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::FutureExt as _;
 
 use crate::connection_stats::StatsSource;
 use crate::datagram::{DatagramTransport, Unsent};
 use crate::framed::Chunked;
 use crate::message_flow::StreamLink;
 use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStream};
-use crate::request_pump::{RESET_PROBE_INTERVAL, RequestTransportEvent};
+use crate::request_pump::RequestTransportEvent;
 use crate::server::canonical_addr;
 use crate::udp::{ProxiedClients, ProxiedPeer};
 use crate::{Error, Result, TransportKind};
@@ -47,10 +46,10 @@ pub fn connection_receive_window(stream_window: u64, streams: u64, bound: u64) -
 ///
 /// One stream must not be able to take all of the connection's credit. A stream that may hold a
 /// whole frame unread otherwise fills the connection window by itself, and then every other
-/// response on the connection waits for credit: Quinn admits a write against the connection's
-/// credit before it applies stream priorities, so a server writing a bulk response keeps winning
-/// the credit each `MAX_DATA` frame brings, and the other calls' responses wait for as long as it
-/// runs.
+/// response on the connection waits for credit: some QUIC stacks, upstream's Quinn among them, admit
+/// a write against the connection's credit before they apply stream priorities, so a server writing
+/// a bulk response keeps winning the credit each `MAX_DATA` frame brings, and the other calls'
+/// responses wait for as long as it runs.
 const CLIENT_RECEIVE_STREAMS: u64 = 64;
 
 /// The stream and connection receive windows of a client connection, QUIC or `QMux`, whose largest
@@ -252,8 +251,8 @@ impl DatagramTransport for quinn::Connection {
         self.send_datagram_wait(datagram).await.map_err(|_| Unsent)
     }
 
-    async fn recv(&self) -> Option<Bytes> {
-        self.read_datagram().await.ok()
+    async fn recv(&self, batch: &mut [Bytes]) -> Option<usize> {
+        self.read_datagrams(batch).await.ok()
     }
 }
 
@@ -264,7 +263,7 @@ impl DatagramTransport for quinn::Connection {
 /// crates' datagram support, so that one [`crate::datagram::Demux`] serves native QUIC and
 /// `WebTransport` alike and no h3 buffer sits between Quinn and a call.
 ///
-/// Quinn's `read_datagram` has a single consumer, so nothing else may read this connection's
+/// Quinn's `read_datagrams` has a single consumer, so nothing else may read this connection's
 /// datagrams: the HTTP/3 and `WebTransport` code must never call the session's
 /// `datagram_reader()` or `datagram_sender()`.
 pub struct SessionDatagrams {
@@ -308,8 +307,8 @@ impl DatagramTransport for SessionDatagrams {
             .map_err(|_| Unsent)
     }
 
-    async fn recv(&self) -> Option<Bytes> {
-        self.connection.read_datagram().await.ok()
+    async fn recv(&self, batch: &mut [Bytes]) -> Option<usize> {
+        self.connection.read_datagrams(batch).await.ok()
     }
 }
 
@@ -355,17 +354,10 @@ impl MuxSendStream for QuicSendStream {
         let _ = self.stream.reset(code.into());
     }
 
-    /// Unlike its other operations, Quinn's `finish` reports a stream that a rejection of 0-RTT
-    /// discarded as closed, so that the call would not be sent again; `stopped` tells.
+    /// Quinn's `finish` does nothing on a stream that a rejection of 0-RTT discarded: the reads of
+    /// the response say so, and have the call sent again.
     fn finish_stream(&mut self) -> Result<()> {
-        self.stream
-            .finish()
-            .map_err(|error| match self.stream.stopped().now_or_never() {
-                Some(Err(quinn::StoppedError::ZeroRttRejected)) => {
-                    Error::transport(quinn::WriteError::ZeroRttRejected)
-                }
-                _ => Error::transport(error),
-            })
+        self.stream.finish().map_err(Error::transport)
     }
 
     fn set_priority(&mut self, priority: i32) {
@@ -380,40 +372,15 @@ impl MuxRecvStream for Chunked<quinn::RecvStream> {
     }
 
     /// Waits for the peer to reset the stream without consuming any of its data.
-    ///
-    /// This deliberately avoids `quinn::RecvStream::received_reset`. Quinn 0.11.12 registers the
-    /// stream's blocked-reader waker from it and clears that waker only on the next stream event,
-    /// a blocked read, or a drop before EOF. When the whole stream has already arrived, nothing
-    /// clears it: reading to EOF then leaves a stale waker, which trips the `debug_assert!` in
-    /// `RecvStream::drop` and, in release builds, keeps the pump task allocated until the
-    /// connection closes. Fixed on quinn's main branch by commit cdd7940 ("cleanup stale wakers
-    /// in `blocked_readers`"), which no release includes yet.
-    ///
-    /// A zero-length chunk read is the one public probe that only registers a waker when the
-    /// stream is genuinely blocked, and such a waker is cleared by the data or FIN that unblocks
-    /// it. It returns a reset at once, and an empty chunk when unread data is buffered. A reset
-    /// discards buffered data, so a buffered stream has not been reset yet, but it cannot wake
-    /// this probe when it is. That case is re-checked on a timer instead.
     async fn peer_reset(&mut self) -> Option<RequestTransportEvent> {
-        loop {
-            match self.source.read_chunk(0, true).await {
-                Ok(Some(_)) => tokio::time::sleep(RESET_PROBE_INTERVAL).await,
-                Err(quinn::ReadError::Reset(code)) => {
-                    return Some(RequestTransportEvent::peer_reset(code.into_inner()));
-                }
-                Err(
-                    error @ (quinn::ReadError::ConnectionLost(_)
-                    | quinn::ReadError::ZeroRttRejected),
-                ) => {
-                    return Some(RequestTransportEvent::connection_lost(error));
-                }
-                // The request ended cleanly, was stopped locally, or cannot be probed: the reads
-                // that follow report whatever remains.
-                Ok(None)
-                | Err(quinn::ReadError::ClosedStream | quinn::ReadError::IllegalOrderedRead) => {
-                    return std::future::pending().await;
-                }
-            }
+        match self.source.received_reset().await {
+            Ok(Some(code)) => Some(RequestTransportEvent::peer_reset(code.into_inner())),
+            // The request ended cleanly or was stopped locally: the reads that follow report
+            // whatever remains.
+            Ok(None) => std::future::pending().await,
+            Err(error) => Some(RequestTransportEvent::connection_lost(
+                quinn::ReadError::from(error),
+            )),
         }
     }
 }
@@ -423,14 +390,17 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    use super::{QuicSendStream, client_receive_windows, quarter_stream_id};
+    use super::{QuicSendStream, SessionDatagrams, client_receive_windows, quarter_stream_id};
+    use crate::datagram::{DatagramTransport, RECEIVE_BATCH};
     use crate::early_data::rejected_early;
+    use crate::framed::{Chunked, FrameRead as _};
     use crate::mux::MuxSendStream as _;
 
     #[tokio::test]
-    async fn finishing_a_stream_that_a_rejection_of_early_data_discarded_says_so() {
+    async fn a_stream_that_a_rejection_of_early_data_discarded_says_so_once_finished() {
         let certified =
             rcgen::generate_simple_self_signed(["localhost".to_owned()]).expect("a certificate");
         let cert = CertificateDer::from(certified.cert.clone());
@@ -468,7 +438,7 @@ mod tests {
             .with_no_client_auth();
         tls.enable_early_data = true;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("a QUIC config");
-        let mut client = quinn::Endpoint::client(local).expect("a client endpoint");
+        let client = quinn::Endpoint::client(local).expect("a client endpoint");
         client.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
 
         let connect = |server: &quinn::Endpoint| {
@@ -479,15 +449,64 @@ mod tests {
         let mut opened = connection.accept_uni().await.expect("the server's stream");
         opened.read_exact(&mut [0]).await.expect("its data");
 
-        let Ok((connection, accepted)) = connect(&second).into_0rtt() else {
+        let Ok(connection) = connect(&second).into_0rtt() else {
             panic!("no session to resume");
         };
-        let (send, _recv) = connection.open_bi().await.expect("an early stream");
+        let (send, recv) = connection.open_bi().await.expect("an early stream");
         let mut send = QuicSendStream::new(send);
         send.stream.write_all(b"x").await.expect("an early write");
-        assert!(!accepted.await, "the second server knows no session");
-        let error = send.finish_stream().expect_err("the stream is gone");
+        connection.authenticated().await.expect("a handshake");
+        send.finish_stream().expect("a finish that does nothing");
+        let error = Chunked::new(recv)
+            .read_frame_bytes(&mut [0])
+            .await
+            .expect_err("the stream is gone");
         assert!(rejected_early(&error), "{error}");
+    }
+
+    /// Sends more datagrams than fit a batch on `client`, waits until all have arrived on `server`,
+    /// and checks that `transport`, which reads them there, takes them in full batches, in order.
+    async fn takes_a_burst_in_batches(
+        client: &quinn::Connection,
+        server: &quinn::Connection,
+        transport: &impl DatagramTransport,
+    ) {
+        let arrived = || server.stats().frame_rx.datagram;
+        let before = arrived();
+        let sent: Vec<Bytes> = (0..=u8::try_from(2 * RECEIVE_BATCH).unwrap())
+            .map(|index| Bytes::from(vec![index]))
+            .collect();
+        for datagram in &sent {
+            client.send_datagram(datagram.clone()).unwrap();
+        }
+        let expected = before.saturating_add(sent.len().try_into().unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while arrived() < expected {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the datagrams arrive");
+
+        let mut batch = [const { Bytes::new() }; RECEIVE_BATCH];
+        let mut received = Vec::new();
+        for expected in [RECEIVE_BATCH, RECEIVE_BATCH, 1] {
+            assert_eq!(transport.recv(&mut batch).await, Some(expected));
+            received.extend(batch.iter_mut().take(expected).map(std::mem::take));
+        }
+        assert_eq!(received, sent);
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_datagrams_is_taken_in_batches() {
+        let (_client, _server, connection, server) = crate::test_io::quic_pair().await;
+        takes_a_burst_in_batches(&connection, &server, &server).await;
+        let session = SessionDatagrams::new(server.clone(), 0).unwrap();
+        takes_a_burst_in_batches(&connection, &server, &session).await;
+
+        connection.close(0_u32.into(), b"done");
+        let mut batch = [const { Bytes::new() }; RECEIVE_BATCH];
+        assert_eq!(session.recv(&mut batch).await, None);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::{Buf, Bytes};
 use h3::quic::BidiStream as _;
 use h3_webtransport::server::{Accepted, AcceptedBi, is_webtransport_request};
@@ -431,7 +432,7 @@ async fn handle_webtransport_session(
     let mut resolving = JoinSet::new();
     // The session's datagrams are framed here, on the raw connection; see `SessionDatagrams`.
     // Nothing may call `session.datagram_reader()` or `session.datagram_sender()`: quinn's
-    // `read_datagram` has a single consumer.
+    // `read_datagrams` has a single consumer.
     // The session's message streams are opened on the raw connection too, after the session's
     // stream header, and its incoming ones come from the session, which HTTP/3 accepts them for.
     let session_stream_id = h3::quic::StreamId::from(session_id).into_inner();
@@ -799,7 +800,7 @@ impl BodySource for WebTransportSource {
 mod tests {
     use http::{HeaderMap, HeaderValue, StatusCode};
 
-    /// Quinn's `read_datagram` has a single consumer, which is this crate's datagram reader
+    /// Quinn's `read_datagrams` has a single consumer, which is this crate's datagram reader
     /// ([`crate::datagram::Demux`]). h3's own datagram handlers would compete with it for the
     /// connection's datagrams, so no code here may ask a session for them.
     #[test]
@@ -926,6 +927,7 @@ mod tests {
 mod priority_tests {
     use std::sync::Arc;
 
+    use ::h3_quinn::trev_quinn as h3_quinn;
     use h3::quic::{BidiStream as _, SendStream as _};
     use h3_webtransport::server::AcceptedBi;
     use tokio::io::AsyncWriteExt as _;

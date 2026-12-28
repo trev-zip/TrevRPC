@@ -22,7 +22,7 @@ const (
 	// One stream must not be able to take all of the connection's credit. A
 	// stream that may hold a whole frame unread otherwise fills the connection
 	// window by itself, and then every other response on the connection waits
-	// for credit: some QUIC stacks, Quinn among them, admit a write against the
+	// for credit: some QUIC stacks, upstream's Quinn among them, admit a write against the
 	// connection's credit before they apply stream priorities, so a server
 	// writing a bulk response keeps winning the credit each MAX_DATA frame
 	// brings, and the other calls' responses wait for as long as it runs.

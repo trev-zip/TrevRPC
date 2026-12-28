@@ -1474,13 +1474,13 @@ impl ServerOptions {
     /// Runs QUIC connections on `threads` threads of their own, each connection wholly on one of
     /// them, instead of on the runtime that serves; 0, the default, turns this off.
     ///
-    /// Every operation on a Quinn stream takes its connection's lock, so one connection whose
-    /// streams run on many threads spends much of its time handing that lock between them: on the
-    /// bench host, a QUIC connection carrying 64 busy streams did 146k round trips per second on
-    /// one thread and 110k on eight. Each of these threads runs a single-threaded Tokio runtime
-    /// that owns whole connections, native and HTTP/3: their drivers, their streams, and the
-    /// handlers of their calls, together with whatever those spawn. New connections go to the
-    /// thread with the fewest.
+    /// Every operation on a Quinn stream takes its connection's lock, so one busy connection whose
+    /// streams run on many threads spends CPU time handing that lock between them. On the bench
+    /// host, connection threads cut the CPU time of small calls and round trips on one connection
+    /// by over 40% and raise their throughput by 6-9%, but cost bulk streams over a third of
+    /// theirs. Each of these threads runs a single-threaded Tokio runtime that owns whole
+    /// connections, native and HTTP/3: their drivers, their streams, and the handlers of their
+    /// calls, together with whatever those spawn. New connections go to the thread with the fewest.
     ///
     /// Handlers then share their connection's thread with every other connection on it: one that
     /// blocks or computes for long stalls them all, and `tokio::task::block_in_place` panics.

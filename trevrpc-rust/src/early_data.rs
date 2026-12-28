@@ -9,101 +9,94 @@
 //! flight never completes the handshake, since the attacker does not hold the keys, so a replayed
 //! call of any other method never runs.
 
+use std::error::Error as StdError;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use futures_util::FutureExt as _;
-use futures_util::future::Shared;
 
 use crate::{Error, Status};
 
-/// The message of the `Unavailable` status of a stream that the server's rejection of 0-RTT
-/// discarded, which the server never saw.
-pub const EARLY_DATA_REJECTED: &str = "transport unavailable: 0-RTT rejected";
-
-/// Whether `error` failed a stream that the server's rejection of 0-RTT discarded.
+/// Whether `error` failed a stream that the server's rejection of 0-RTT discarded, which the
+/// server never saw. Only the connection makes such an error, so a status from the server, whatever
+/// it says, is not one. The handshake has completed by then.
 pub fn rejected_early(error: &Error) -> bool {
-    let status = error.status();
-    status.code() == crate::Code::Unavailable && status.message() == EARLY_DATA_REJECTED
+    fn is<E: StdError + PartialEq + 'static>(
+        error: &(dyn StdError + Send + Sync + 'static),
+        rejected: &E,
+    ) -> bool {
+        error.downcast_ref::<E>() == Some(rejected)
+    }
+    let Error::Transport(error) = error else {
+        return false;
+    };
+    is(error.as_ref(), &quinn::ReadError::ZeroRttRejected)
+        || is(error.as_ref(), &quinn::WriteError::ZeroRttRejected)
+        || is(error.as_ref(), &quinn::StoppedError::ZeroRttRejected)
 }
 
-/// How the handshake of a connection that may carry 0-RTT early data settled.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EarlyOutcome {
-    /// It completed, and the server accepted the early data. On a server, quinn says nothing
-    /// about early data, so this and [`EarlyOutcome::Rejected`] both mean the handshake completed.
-    Accepted,
-    /// It completed, and the server rejected the early data: the client's streams opened before
-    /// are gone, and the server never saw them.
-    Rejected,
-    /// The connection failed first.
-    Failed,
-}
-
-/// The handshake of a QUIC connection that may carry 0-RTT early data, as quinn sees it.
+/// The handshake of a QUIC connection that may carry 0-RTT early data, on either end.
 ///
-/// quinn resolves [`quinn::ZeroRttAccepted`] in the pass of the connection's driver that
-/// completes the handshake, which holds the connection's lock until it has, so polling the future
-/// once is exact: a stream that only the completed handshake let in, such as one a client opened
-/// with 1-RTT keys, is never accepted before the handshake shows as completed. A task that waited
-/// for the future to set a flag could run after such a stream was read (#1203).
+/// On a server, the calls of routes that do not take early data wait for it. On a client that holds
+/// 0-RTT keys, the calls that may not go early do.
+///
+/// quinn's driver takes in the packets that complete the handshake and marks the connection as
+/// authenticated without releasing the connection's lock in between, so asking it is exact: a
+/// stream that only the completed handshake let in, such as one a client opened with 1-RTT keys, is
+/// never accepted before the handshake shows as completed. A task that waited for the handshake to
+/// set a flag could run after such a stream was read (#1203).
 #[derive(Clone)]
-struct Handshake {
+pub struct Handshake {
     connection: quinn::Connection,
-    accepted: Shared<quinn::ZeroRttAccepted>,
-    /// The outcome, once seen, which a later failure of the connection does not change.
-    settled: Arc<OnceLock<EarlyOutcome>>,
+    /// Whether it completed, once it settled, which a later failure of the connection does not
+    /// change. A connection that failed before anything asked counts as one whose handshake failed.
+    settled: Arc<OnceLock<bool>>,
 }
 
 impl Handshake {
-    fn new(connection: &quinn::Connection, accepted: quinn::ZeroRttAccepted) -> Self {
+    /// Watches the handshake of `connection`, which has 0-RTT or 0.5-RTT keys.
+    pub fn new(connection: &quinn::Connection) -> Self {
         Self {
             connection: connection.clone(),
-            accepted: accepted.shared(),
             settled: Arc::new(OnceLock::new()),
         }
     }
 
-    /// How the handshake settled, without waiting; `None` while it runs.
-    fn now(&self) -> Option<EarlyOutcome> {
-        if let Some(&outcome) = self.settled.get() {
-            return Some(outcome);
+    /// Whether the handshake completed, without waiting; `None` while it runs.
+    fn now(&self) -> Option<bool> {
+        if let Some(&completed) = self.settled.get() {
+            return Some(completed);
         }
-        self.accepted
-            .clone()
+        self.connection
+            .authenticated()
             .now_or_never()
-            .map(|accepted| self.settle(accepted))
+            .map(|authenticated| *self.settled.get_or_init(|| authenticated.is_ok()))
     }
 
-    /// Waits until the handshake settles.
-    async fn settled(&self) -> EarlyOutcome {
-        if let Some(&outcome) = self.settled.get() {
-            return outcome;
-        }
-        let accepted = self.accepted.clone().await;
-        self.settle(accepted)
+    /// Whether the handshake has neither completed nor failed yet.
+    pub fn pending(&self) -> bool {
+        self.now().is_none()
     }
 
-    /// Records the outcome of the handshake, whose future resolved to `accepted`.
-    fn settle(&self, accepted: bool) -> EarlyOutcome {
-        *self.settled.get_or_init(|| {
-            // quinn resolves the future to false when the connection failed first, as for a
-            // rejection, after recording why it failed.
-            match (accepted, self.connection.close_reason().is_some()) {
-                (true, _) => EarlyOutcome::Accepted,
-                (false, false) => EarlyOutcome::Rejected,
-                (false, true) => EarlyOutcome::Failed,
-            }
-        })
+    /// Whether the handshake has completed.
+    pub fn is_completed(&self) -> bool {
+        self.now() == Some(true)
     }
 
-    /// Waits until the handshake settles, and fails when the connection failed first.
-    async fn wait(&self) -> crate::Result<EarlyOutcome> {
-        match self.settled().await {
-            EarlyOutcome::Failed => Err(Error::from(Status::unavailable(
+    /// Waits until the handshake completes, and fails when the connection failed first.
+    pub async fn completed(&self) -> crate::Result<()> {
+        let completed = if let Some(&completed) = self.settled.get() {
+            completed
+        } else {
+            let authenticated = self.connection.authenticated().await;
+            *self.settled.get_or_init(|| authenticated.is_ok())
+        };
+        if completed {
+            Ok(())
+        } else {
+            Err(Error::from(Status::unavailable(
                 "transport unavailable: the QUIC handshake failed",
-            ))),
-            outcome => Ok(outcome),
+            )))
         }
     }
 }
@@ -111,59 +104,7 @@ impl Handshake {
 impl fmt::Debug for Handshake {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Handshake")
-            .field("outcome", &self.now())
+            .field("completed", &self.now())
             .finish_non_exhaustive()
-    }
-}
-
-/// The handshake of a server connection that may carry 0-RTT early data: the calls of routes that
-/// do not take early data wait for it.
-#[derive(Clone, Debug)]
-pub struct HandshakeGate(Handshake);
-
-impl HandshakeGate {
-    /// Watches the handshake of `connection`, a 0.5-RTT connection, which `handshake` resolves.
-    pub fn new(connection: &quinn::Connection, handshake: quinn::ZeroRttAccepted) -> Self {
-        Self(Handshake::new(connection, handshake))
-    }
-
-    /// Whether the handshake has completed, without waiting.
-    pub fn is_completed(&self) -> bool {
-        matches!(
-            self.0.now(),
-            Some(EarlyOutcome::Accepted | EarlyOutcome::Rejected)
-        )
-    }
-
-    /// Waits until the handshake completes, and fails when the connection failed first.
-    pub async fn completed(&self) -> crate::Result<()> {
-        self.0.wait().await.map(|_| ())
-    }
-}
-
-/// The handshake of a client connection that holds 0-RTT keys. Calls that may not go early wait
-/// for it to settle; so do the early calls that failed, to learn whether the server rejected 0-RTT.
-#[derive(Clone, Debug)]
-pub struct EarlyHandshake(Handshake);
-
-impl EarlyHandshake {
-    /// Watches the handshake of `connection`, which `accepted` resolves.
-    pub fn new(connection: &quinn::Connection, accepted: quinn::ZeroRttAccepted) -> Self {
-        Self(Handshake::new(connection, accepted))
-    }
-
-    /// Whether the handshake has yet to settle.
-    pub fn pending(&self) -> bool {
-        self.0.now().is_none()
-    }
-
-    /// Waits until the handshake settles.
-    pub async fn settled(&self) -> EarlyOutcome {
-        self.0.settled().await
-    }
-
-    /// Waits until the handshake settles, and fails when the connection failed first.
-    pub async fn wait(&self) -> crate::Result<()> {
-        self.0.wait().await.map(|_| ())
     }
 }

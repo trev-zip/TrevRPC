@@ -25,7 +25,8 @@ use crate::sync::MutexExt;
 /// Each field is `None` when the transport does not know it:
 ///
 /// - Native QUIC, HTTP/3 and `WebTransport` connections read their QUIC connection's stats from
-///   quinn, which has no latest RTT sample or RTT variation.
+///   quinn, which has every field. Before the first round-trip time sample, the round-trip times are
+///   the initial guess of RFC 9002.
 /// - The TCP fallbacks (`QMux` over TLS, HTTP/2 and `QMux` over `WebSocket`) read the kernel's
 ///   `TCP_INFO` on Linux, which has no latest RTT sample. Elsewhere, and once their socket has
 ///   closed, they report only the transport.
@@ -102,6 +103,8 @@ fn read_quic(connection: &quinn::Connection, stats: &mut ConnectionStats) {
     let quic = connection.stats();
     stats.smoothed_rtt = Some(quic.path.rtt);
     stats.min_rtt = Some(quic.path.min_rtt);
+    stats.latest_rtt = Some(quic.path.latest_rtt);
+    stats.rtt_variation = Some(quic.path.rtt_variation);
     stats.congestion_window = Some(quic.path.cwnd);
     stats.bytes_sent = Some(quic.udp_tx.bytes);
     stats.packets_sent = Some(quic.path.sent_packets);
