@@ -13,7 +13,7 @@ use trevrpc::{
     CompressMessages, CompressStream, Compression, Delivery, Detail, Dictionary, Error, Metadata,
     MethodDelivery, Priority, RpcKind, Status,
 };
-use trevrpc_binding::{Closed, Connect, Sessions, connected};
+use trevrpc_binding::{Closed, Connect, Sessions, Wire, connected};
 
 use crate::reactor::{Queue, Reactor, Ready};
 use crate::runtime::runtime;
@@ -337,21 +337,8 @@ impl Client {
     /// The UDP payload bytes the QUIC connections sent and received, and the DATAGRAM frames they
     /// received, for the bench and interop clients.
     fn wire(&self) -> (u64, u64, u64) {
-        let connections = self
-            .channel
-            .get()
-            .map(Channel::quic_connections)
-            .unwrap_or_default();
-        connections.iter().map(quinn::Connection::stats).fold(
-            (0, 0, 0),
-            |(sent, received, datagrams), stats| {
-                (
-                    stats.udp_tx.bytes.saturating_add(sent),
-                    stats.udp_rx.bytes.saturating_add(received),
-                    stats.frame_rx.datagram.saturating_add(datagrams),
-                )
-            },
-        )
+        let wire = self.channel.get().map(Wire::of).unwrap_or_default();
+        (wire.sent, wire.received, wire.datagrams)
     }
 
     /// Starts a unary call, which resolves `future` with the response's bytes, or with

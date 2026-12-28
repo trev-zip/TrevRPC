@@ -107,6 +107,9 @@
           trevrpc-nim = pkgs.callPackage ./trevrpc-nim {
             inherit (packages) trevrpc-ffi;
           };
+          trevrpc-nim-interop = pkgs.callPackage ./trevrpc-nim/interop {
+            inherit (packages) trevrpc-ffi;
+          };
 
           # interop
           # nix run .#trevrpc-interop: the interop matrix; see interop/README.md.
@@ -116,6 +119,7 @@
               trevrpc-go-interop
               trevrpc-js-interop
               trevrpc-js-interop-node
+              trevrpc-nim-interop
               trevrpc-py-interop
               trevrpc-rust
               trevrpc-swift

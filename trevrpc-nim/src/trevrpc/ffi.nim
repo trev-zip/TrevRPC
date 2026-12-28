@@ -28,9 +28,11 @@ type
     evServerStopped = 9
     evCallReceived = 10
     evRequestsEnded = 11
+    evChannelSession = 12
 
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
   FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
+  FfiSession* {.importc: "TrevrpcSession", header: header, incompleteStruct.} = object
   FfiMethod* {.importc: "TrevrpcMethod", header: header, incompleteStruct.} = object
 
   FfiDevelopmentCertificate* {.
@@ -80,6 +82,7 @@ type
     dictionaries*: ptr FfiDictionary
     dictionaries_len*, stream_compression_memory*: csize_t
     early_data*: uint32
+    session*: ptr FfiSession
     metadata*: ptr FfiMetadata
     metadata_len*: csize_t
     user_data*: uint64
@@ -108,6 +111,13 @@ type
     transport*: uint32
     smoothed_rtt*, min_rtt*, latest_rtt*, rtt_variation*, congestion_window*: uint64
     bytes_sent*, packets_sent*, bytes_lost*, packets_lost*: uint64
+
+  FfiWire* {.importc: "TrevrpcWire", header: header.} = object
+    bytes_sent*, bytes_received*, datagrams_received*: uint64
+
+  FfiRequestsReceived* {.importc: "TrevrpcRequestsReceived", header: header.} = object
+    datagrams*, message_streams*, stream_compressed*, field_compressed*: uint64
+    plain_compressed*, dictionary_compressed*: uint64
 
   FfiRoute* {.importc: "TrevrpcRoute", header: header.} = object
     `method`*: ptr FfiMethod
@@ -203,6 +213,15 @@ proc trevrpc_channel_stats*(
   queue: ptr FfiQueue, channel: uint64, stats: ptr FfiStats
 ): FfiResult
 
+proc trevrpc_channel_wire*(
+  queue: ptr FfiQueue, channel: uint64, wire: ptr FfiWire
+): FfiResult
+
+proc trevrpc_channel_session*(
+  queue: ptr FfiQueue, channel: uint64, session: ptr ptr FfiSession
+): FfiResult
+
+proc trevrpc_session_free*(session: ptr FfiSession)
 proc trevrpc_channel_close*(queue: ptr FfiQueue, channel: uint64): FfiResult
 proc trevrpc_method_new*(
   options: ptr FfiMethodOptions, rpcMethod: ptr ptr FfiMethod
@@ -271,6 +290,10 @@ proc trevrpc_call_info*(
 
 proc trevrpc_call_stats*(
   queue: ptr FfiQueue, call: uint64, stats: ptr FfiStats
+): FfiResult
+
+proc trevrpc_call_requests_received*(
+  queue: ptr FfiQueue, call: uint64, received: ptr FfiRequestsReceived
 ): FfiResult
 
 proc trevrpc_call_send_headers*(

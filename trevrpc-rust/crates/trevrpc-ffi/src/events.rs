@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,7 +14,7 @@ use crate::TrevrpcEventKind;
 /// Something that happened, whose details are only looked up once it is polled: what a streaming call
 /// has then, rather than when it was queued.
 pub enum Item {
-    /// A channel has a connection, or lost it, or a server listens.
+    /// A channel has a connection, or lost it, or has a session, or a server listens.
     Changed {
         kind: TrevrpcEventKind,
         handle: u64,
@@ -119,6 +119,17 @@ impl EventQueue {
             return std::mem::take(&mut queued);
         }
         queued.drain(..max).collect()
+    }
+}
+
+/// Queues what somebody waits for, once it happened.
+pub struct Later(pub Arc<EventQueue>);
+
+impl trevrpc_binding::Wake for Later {
+    type Waiter = Item;
+
+    fn wake(&self, waiters: Vec<Item>) {
+        self.0.add(lock(&self.0.items), waiters);
     }
 }
 

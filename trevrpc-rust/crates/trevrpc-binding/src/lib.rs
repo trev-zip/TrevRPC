@@ -13,6 +13,7 @@ mod stream;
 mod tls;
 mod unary;
 mod waiters;
+mod wire;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -28,6 +29,7 @@ pub use stream::{Event, Reading, Sent, Stream};
 pub use tls::{Configs, Identity, Session, Sessions, add_roots, certificates, private_key};
 pub use unary::{Done, UnaryResult};
 pub use waiters::Waiters;
+pub use wire::Wire;
 
 /// How a binding wakes those who wait for something to happen.
 pub trait Wake: Send + Sync + 'static {

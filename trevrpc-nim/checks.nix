@@ -17,4 +17,13 @@
       done
     '';
   };
+
+  # protoc makes modules that nim check needs, which it cannot run, so the package's build compiles it.
+  interop-lint = {
+    src = self.packages.${stdenv.hostPlatform.system}.trevrpc-nim-interop;
+    packages = [ nph ];
+    script = ''
+      nph --check "$src"
+    '';
+  };
 }

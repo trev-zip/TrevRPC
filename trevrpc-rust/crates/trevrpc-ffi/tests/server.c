@@ -298,6 +298,11 @@ static void test_unary(Test *test) {
     TrevrpcStats stats;
     CHECK(trevrpc_call_stats(queue, answer, &stats) == TREVRPC_RESULT_OK);
     CHECK(stats.transport == TREVRPC_TRANSPORT_QUIC && stats.bytes_sent > 0);
+    TrevrpcRequestsReceived counts;
+    CHECK(trevrpc_call_requests_received(queue, answer, NULL) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_requests_received(queue, 99, &counts) == TREVRPC_RESULT_ENDED);
+    CHECK(trevrpc_call_requests_received(queue, answer, &counts) == TREVRPC_RESULT_OK);
+    CHECK(counts.datagrams == 0 && counts.message_streams == 0);
 
     /* It has its only messages in its events. */
     TrevrpcMessages messages;

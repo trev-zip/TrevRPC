@@ -1,11 +1,13 @@
 ## What the options of methods in a schema give, and which ones are refused.
 
-import std/strutils
+import std/[sequtils, strutils]
 import protobuf_nim
 import protobuf_nim/[codegen, descriptors]
-import trevrpc/services
+import chronos/timer
+import trevrpc/[details, services, status]
 
 importProto "google/protobuf/descriptor.proto"
+importProto "google/protobuf/wrappers.proto"
 importProto("trevrpc/options.proto", roots = ["../../proto"])
 
 type Kind = enum
@@ -149,5 +151,46 @@ refuses(
   Options(priority: some(options_pb.Priority(urgency: some(8'u32)))),
   "priority urgency 8 is above 7",
 )
+
+# Details of a status.
+proc delay(values: varargs[string]): Option[timer.Duration] =
+  ## What a status with these encodings of a RetryInfo, in hexadecimal, says.
+  var status = Status(details: @[StatusDetail(typeName: "other", value: @[0xff'u8])])
+  for value in values:
+    status.details.add StatusDetail(
+      typeName: "google.rpc.RetryInfo", value: value.parseHexStr.toSeq.mapIt(byte(it))
+    )
+  status.retryDelay
+
+# The encodings are those in the tests of the other languages.
+for (delay, encoded) in [
+  (1.seconds + 2.nanoseconds, "0a0408011002"),
+  (30.seconds, "0a02081e"),
+  (500.milliseconds, "0a061080cab5ee01"),
+  (1500.milliseconds, "0a0808011080cab5ee01"),
+  (ZeroDuration, "0a00"),
+]:
+  doAssert newRetryInfo(delay).value == encoded.parseHexStr.toSeq.mapIt(byte(it))
+  doAssert delay(encoded) == some(delay)
+doAssert newRetryInfo(-1.seconds) == newRetryInfo(ZeroDuration)
+doAssert delay("1a036162630a04080110022000") == some(1.seconds + 2.nanoseconds)
+doAssert delay("0a061a0008011002") == some(1.seconds + 2.nanoseconds)
+doAssert delay("0a02080a0a02080b") == some(11.seconds)
+const invalid = [
+  "", "1a03616263", "0a", "0a040801", "0a0108", "0801", "0a050d00000000",
+  "0a0b08ffffffffffffffffff01", "0a0d080110ffffffffffffffffff01", "0a080801108094ebdc03",
+]
+for value in invalid:
+  doAssert delay(value).isNone, value
+  doAssert delay(value, "0a02081e") == some(30.seconds), value
+doAssert delay().isNone
+# The longest there is can be waited for.
+let forever = delay("0a1008ffffffffffffffff7f10ff93ebdc03")
+doAssert forever.get > days(36499)
+discard Moment.now() + forever.get
+
+let failure = Status(details: @[newDetail(StringValue(value: "why"))])
+doAssert failure.findDetails(StringValue) == @[StringValue(value: "why")]
+doAssert failure.findDetails(BytesValue).len == 0
 
 echo "ok"

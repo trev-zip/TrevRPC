@@ -22,6 +22,7 @@ use trevrpc::{
     CompressMessages, CompressStream, Delivery, Error, MessageOptions, MethodDelivery, Priority,
     Status, SupersedeFilter,
 };
+use trevrpc_binding::Wire;
 
 use crate::Bridge;
 use crate::convert::{
@@ -391,22 +392,12 @@ impl NativeChannel {
     /// received, for the bench and interop clients.
     #[napi]
     pub fn wire(&self) -> (f64, f64, f64) {
-        let connections = self
-            .channel
-            .get()
-            .map(Channel::quic_connections)
-            .unwrap_or_default();
-        let (sent, received, datagrams) = connections.iter().map(quinn::Connection::stats).fold(
-            (0_u64, 0_u64, 0_u64),
-            |(sent, received, datagrams), stats| {
-                (
-                    stats.udp_tx.bytes.saturating_add(sent),
-                    stats.udp_rx.bytes.saturating_add(received),
-                    stats.frame_rx.datagram.saturating_add(datagrams),
-                )
-            },
-        );
-        (count(sent), count(received), count(datagrams))
+        let wire = self.channel.get().map(Wire::of).unwrap_or_default();
+        (
+            count(wire.sent),
+            count(wire.received),
+            count(wire.datagrams),
+        )
     }
 
     /// Starts unary call `id`. Only a `cancellable` one can be cancelled. Returns false when the

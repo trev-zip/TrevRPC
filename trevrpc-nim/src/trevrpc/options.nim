@@ -2,7 +2,7 @@
 
 import std/options
 import chronos/timer
-import ./certificates, ./ffi, ./status
+import ./certificates, ./ffi, ./sessions, ./status
 
 export options, timer.Duration
 
@@ -56,6 +56,9 @@ type
     streamCompressionMemory*: int
     earlyData*: bool
       ## Whether calls of methods that allow it go a round trip early when the channel reconnects.
+    session*: Session
+      ## What the first connection resumes: that of an earlier channel to the same server name, which
+      ## trusted the same certificates.
     metadata*: Metadata ## Joins every call's own.
 
   ServerOptions* = object

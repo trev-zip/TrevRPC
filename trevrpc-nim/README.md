@@ -89,6 +89,23 @@ A handler is an async proc. It returns the response of a unary or client-streami
 
 The `raw` of a streaming handler's call is its `ServerCall`, with the metadata and the rest.
 
+## Failures
+
+An `RpcError` has the `status` that a call failed with. `status.findDetails(BadRequest)` gives its details that are messages of a type, which a server adds with `newDetail`. `status.retryDelay` says how long the server asks to wait before another try, which it does with `newRetryInfo`.
+
+## Early data
+
+With `earlyData`, the calls of methods whose schema allows it go a round trip early when a channel connects again. A new channel can do that too, with the TLS session of an earlier one to the same server:
+
+```nim
+let session = await channel.session()
+await channel.close()
+
+let resumed = await client.connect(
+  "https://example.com", ChannelOptions(earlyData: true, session: session)
+)
+```
+
 ## Without a proto
 
 Methods can also be made by hand, and take and return encoded messages, as `seq[byte]`:
@@ -115,9 +132,11 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-A server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, and validation. It has only been tried on Linux with Nim 2.2 and its default memory management, ORC.
+A server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, validation, and answering HTTP requests that are no calls, as a server of web pages does. It has only been tried on Linux with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
+
+The [interop tests](../interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
 
 `tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and `tests/schema.nim` tests the options of methods. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
