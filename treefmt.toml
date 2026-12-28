@@ -71,6 +71,10 @@ excludes = [
   "trevrpc-swift/Sources/protoc-gen-trevrpc-swift/trevrpc/**",
 ]
 
+[formatter.nph]
+command = "nph"
+includes = ["*.nim", "*.nims", "*.nimble"]
+
 [formatter.ruff]
 command = "ruff"
 options = ["format"]
