@@ -150,6 +150,24 @@ proc testClose(client: Client, channel: RpcChannel) {.async.} =
   await channel.close()
   await client.close()
 
+proc testCloseWhileWoken(url, roots: string) {.async.} =
+  ## Closes clients in the turns of the event loop around the one in which it hears of their events.
+  for turns in 0 .. 4:
+    let client = newClient()
+    let channel = await client.connect(
+      url, ChannelOptions(serverName: "localhost", rootCertificates: roots, quicOnly: true)
+    )
+    let call = channel.unary(Unary, message(turns))
+    # Holds up the event loop, so that the answer is there in its next turn.
+    sleep(100)
+    for _ in 1 .. turns:
+      await sleepAsync(ZeroDuration)
+    await client.close()
+    try:
+      doAssert (await call).body == message(turns)
+    except RpcError as error:
+      doAssert error.status.code == Cancelled, error.msg
+
 proc main(url, roots: string) {.async.} =
   for _ in 1 .. 2:
     let client = newClient()
@@ -164,6 +182,7 @@ proc main(url, roots: string) {.async.} =
     await channel.testCancel()
     await client.testConnect(url, roots)
     await client.testClose(channel)
+  await testCloseWhileWoken(url, roots)
   echo "ok"
 
 waitFor main(paramStr(1), readFile(paramStr(2)))

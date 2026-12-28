@@ -156,6 +156,10 @@ proc run(client: Client) {.async: (raises: []).} =
   try:
     while true:
       await client.signal.wait()
+      if client.runtime.isNil:
+        # The signal came just before `close`, whose cancellation is lost then: this must end by
+        # itself, as `close` waits for it.
+        break
       client.drain()
   except CancelledError:
     discard

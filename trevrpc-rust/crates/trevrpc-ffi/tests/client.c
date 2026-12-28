@@ -562,15 +562,17 @@ static void test_wake(TrevrpcRuntime *runtime, uint64_t channel) {
     }
     printf("wake: %d wakes for %d calls\n", wakes(&signal), CALLS);
 
-    /* Events that are queued already wake at once, and only whoever was set last. */
+    /* An event that is queued already wakes at once, and only whoever was set last. */
+    signal.seen = wakes(&signal);
+    CHECK(trevrpc_call_unary(runtime, channel, &options, request, &call) == TREVRPC_RESULT_OK);
+    wait_wake(&signal);
     CHECK(trevrpc_runtime_set_wake(runtime, NULL, NULL) == TREVRPC_RESULT_OK);
     int before = wakes(&signal);
-    CHECK(trevrpc_call_unary(runtime, channel, &options, request, &call) == TREVRPC_RESULT_OK);
-    expect_echo(runtime, call, "wake"); /* leaves the end, which may still be on its way */
-    nanosleep(&(struct timespec){0, 200 * 1000 * 1000}, NULL);
     CHECK(trevrpc_runtime_set_wake(runtime, wake, &late) == TREVRPC_RESULT_OK);
-    CHECK(wakes(&late) == 1 && wakes(&signal) == before);
+    CHECK(wakes(&late) >= 1);
+    expect_echo(runtime, call, "wake");
     expect_end(runtime, call, 0);
+    CHECK(wakes(&signal) == before);
     CHECK(trevrpc_runtime_set_wake(runtime, NULL, NULL) == TREVRPC_RESULT_OK);
 }
 
