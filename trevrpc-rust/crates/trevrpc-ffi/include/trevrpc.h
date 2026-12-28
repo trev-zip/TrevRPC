@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 5
+#define TREVRPC_ABI_VERSION 6
 
 // A number that is not known, or a time that has none.
 #define TREVRPC_UNKNOWN UINT64_MAX
@@ -25,8 +25,8 @@
 // What a function did.
 typedef enum TrevrpcResult {
   TREVRPC_RESULT_OK = 0,
-  // The call has no room for the message, which was not taken. A `SEND_READY` event says when to
-  // try again.
+  // The call has no room for the message, which was not taken, and a `SEND_READY` event says when to
+  // try again. Or the channel has no session yet, and a `CHANNEL_SESSION` event says when it has.
   TREVRPC_RESULT_WOULD_BLOCK = 1,
   // A null pointer, text that is not UTF-8, a value out of range, or a handle of another kind than
   // the function is for.
@@ -84,6 +84,9 @@ typedef enum TrevrpcEventKind {
   // The client finished the requests of a call to a server, if `code` is 0. Otherwise they failed,
   // as `text` says. It comes after the last message.
   TREVRPC_EVENT_KIND_REQUESTS_ENDED = 11,
+  // The channel has a session, after a `trevrpc_channel_session` that returned `WOULD_BLOCK`. A
+  // connection of the channel may have resumed it since, which another of these follows.
+  TREVRPC_EVENT_KIND_CHANNEL_SESSION = 12,
 } TrevrpcEventKind;
 
 // The congestion controller of QUIC connections, which decides how fast this side sends. The peer
@@ -156,6 +159,11 @@ typedef struct TrevrpcQueue TrevrpcQueue;
 
 // The network threads that carry the channels and servers of its queues. A process needs only one.
 typedef struct TrevrpcRuntime TrevrpcRuntime;
+
+// A TLS session, with which a connection to the same server takes a round trip less, and a call of a
+// method that allows it can be sent early (see `TrevrpcChannelOptions`). Only one connection can
+// resume it.
+typedef struct TrevrpcSession TrevrpcSession;
 
 // Bytes the caller owns, which a function reads only until it returns. Text is UTF-8 and needs
 // no terminating zero. `data` may be null when `len` is 0.
@@ -254,6 +262,9 @@ typedef struct TrevrpcChannelOptions {
   // Nonzero for calls of methods that allow it to be sent a round trip early when the channel
   // reconnects.
   uint32_t early_data;
+  // A session of an earlier channel to the same server name that trusted the same roots, for the
+  // first QUIC connection to resume, or null. It is only read until the function returns.
+  const struct TrevrpcSession *session;
   // Metadata that joins every call's own, such as a token, and that each connection sends once.
   // `trevrpc_channel_set_metadata` changes it.
   const struct TrevrpcMetadata *metadata;
@@ -278,6 +289,15 @@ typedef struct TrevrpcStats {
   uint64_t bytes_lost;
   uint64_t packets_lost;
 } TrevrpcStats;
+
+// What the open QUIC connections of a channel carried, which is nothing over `QMux`.
+typedef struct TrevrpcWire {
+  // The bytes of the UDP payloads they sent and received.
+  uint64_t bytes_sent;
+  uint64_t bytes_received;
+  // The DATAGRAM frames they received, one for each message that came as a datagram.
+  uint64_t datagrams_received;
+} TrevrpcWire;
 
 // What a method is, as its schema says. Zero every field that is not set.
 typedef struct TrevrpcMethodOptions {
@@ -483,6 +503,22 @@ typedef struct TrevrpcCallInfo {
   uint64_t time_left;
 } TrevrpcCallInfo;
 
+// How many requests of a call to a server that streams them arrived in which way so far. One may count
+// more than once.
+typedef struct TrevrpcRequestsReceived {
+  // As datagrams.
+  uint64_t datagrams;
+  // On streams of their own.
+  uint64_t message_streams;
+  // Compressed against the earlier ones of the call.
+  uint64_t stream_compressed;
+  // With field compression. These count as `stream_compressed` too.
+  uint64_t field_compressed;
+  // Compressed on their own, without a dictionary and with one.
+  uint64_t plain_compressed;
+  uint64_t dictionary_compressed;
+} TrevrpcRequestsReceived;
+
 // How a call to a server ends. Zero every field that is not set.
 typedef struct TrevrpcCallEnd {
   // 0 for success, or the status code, numbered as gRPC's.
@@ -616,6 +652,34 @@ enum TrevrpcResult trevrpc_channel_set_metadata(const struct TrevrpcQueue *queue
 enum TrevrpcResult trevrpc_channel_stats(const struct TrevrpcQueue *queue,
                                          uint64_t channel,
                                          struct TrevrpcStats *stats);
+
+// Reads what a channel's open QUIC connections carried into `wire`.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `wire` has room for it.
+enum TrevrpcResult trevrpc_channel_wire(const struct TrevrpcQueue *queue,
+                                        uint64_t channel,
+                                        struct TrevrpcWire *wire);
+
+// Writes the TLS session that the channel's next QUIC connection would resume to `session`, for
+// another channel to resume it instead. A server sends one soon after a connection is up: until then
+// this returns `WOULD_BLOCK`, and a `CHANNEL_SESSION` event follows once there is one. Over `QMux`
+// there is none. It is the caller's to free.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `session` has room for a pointer.
+enum TrevrpcResult trevrpc_channel_session(const struct TrevrpcQueue *queue,
+                                           uint64_t channel,
+                                           struct TrevrpcSession **session);
+
+// Frees a session. Channels that were connected with it keep it.
+//
+// # Safety
+//
+// `session` is null, or came from `trevrpc_channel_session` and is used by nothing any more.
+void trevrpc_session_free(struct TrevrpcSession *session);
 
 // Closes a channel, or gives up connecting it. Its calls end as cancelled. A `CHANNEL_CLOSED` event
 // follows.
@@ -853,6 +917,16 @@ enum TrevrpcResult trevrpc_call_stats(const struct TrevrpcQueue *queue,
                                       uint64_t call,
                                       struct TrevrpcStats *stats);
 
+// Counts how the requests of a call to a server arrived into `received`, for tests and to see what the
+// settings of clients do.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `received` has room for the counts.
+enum TrevrpcResult trevrpc_call_requests_received(const struct TrevrpcQueue *queue,
+                                                  uint64_t call,
+                                                  struct TrevrpcRequestsReceived *received);
+
 // Sends the response headers of a call to a server, once, before its first response. Those of a unary
 // or client-streaming one go with the response. Without this, a call has none.
 //
@@ -979,6 +1053,16 @@ enum TrevrpcResult trevrpc_call_info(const struct TrevrpcQueue *queue,
 enum TrevrpcResult trevrpc_call_stats(const struct TrevrpcQueue *queue,
                                       uint64_t call,
                                       struct TrevrpcStats *stats);
+
+// Counts how the requests of a call to a server arrived into `received`, for tests and to see what the
+// settings of clients do.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `received` has room for the counts.
+enum TrevrpcResult trevrpc_call_requests_received(const struct TrevrpcQueue *queue,
+                                                  uint64_t call,
+                                                  struct TrevrpcRequestsReceived *received);
 
 // Sends the response headers of a call to a server, once, before its first response. Those of a unary
 // or client-streaming one go with the response. Without this, a call has none.

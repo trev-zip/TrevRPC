@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::task::AbortHandle;
-use trevrpc::client::{CallOptions, Channel, ChannelConfig, TransportPolicy};
+use trevrpc::client::{CallOptions, ChannelConfig, TransportPolicy};
 use trevrpc::codec::RawMessage;
 use trevrpc::{
     CompressMessages, CompressStream, Compression, CongestionControl, Delivery, Detail, Dictionary,
@@ -25,7 +25,7 @@ use trevrpc::{
     SupersedeFilter, TransportKind,
 };
 use trevrpc_binding::{
-    Connect, Done, Event, Message, Method, Sent, Session, Stream, Taken, UnaryResult,
+    Connect, Done, Event, Message, Method, Sent, Session, Stream, Taken, UnaryResult, Wire,
 };
 
 use crate::channel::{Client, Settings};
@@ -635,12 +635,8 @@ pub unsafe extern "C" fn trv_channel_stats(channel: *const TrvChannel, stats: *m
 pub unsafe extern "C" fn trv_channel_datagrams_received(channel: *const TrvChannel) -> u64 {
     let client = &unsafe { &*channel }.0;
     guard(0, || {
-        let connections = client.current().as_ref().map(Channel::quic_connections);
-        let received = connections.unwrap_or_default();
-        let received = received
-            .iter()
-            .map(|connection| connection.stats().frame_rx.datagram);
-        received.fold(0, u64::saturating_add)
+        let wire = client.current().as_ref().map(Wire::of);
+        wire.unwrap_or_default().datagrams
     })
 }
 

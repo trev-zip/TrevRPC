@@ -13,7 +13,7 @@ use trevrpc::{
     CompressMessages, CompressStream, Delivery, Error, Metadata, MethodDelivery, RpcKind, Status,
     TransportKind,
 };
-use trevrpc_binding::{Closed, Done, LazyChannel, Method, bounded, lock, worker_threads};
+use trevrpc_binding::{Closed, Done, LazyChannel, Method, Wire, bounded, lock, worker_threads};
 
 use crate::handles::UNARY;
 use crate::java;
@@ -204,23 +204,9 @@ impl Client {
     /// The UDP payload bytes that the QUIC connections sent and received, and the DATAGRAM frames
     /// they received, for the bench and interop clients.
     pub fn wire(&self) -> [i64; 3] {
-        let connections = self
-            .0
-            .current()
-            .map(|channel| channel.quic_connections())
-            .unwrap_or_default();
-        let sum = |field: fn(&quinn::ConnectionStats) -> u64| {
-            let sum = connections
-                .iter()
-                .map(|connection| field(&connection.stats()))
-                .fold(0, u64::saturating_add);
-            i64::try_from(sum).unwrap_or(i64::MAX)
-        };
-        [
-            sum(|stats| stats.udp_tx.bytes),
-            sum(|stats| stats.udp_rx.bytes),
-            sum(|stats| stats.frame_rx.datagram),
-        ]
+        let wire = self.0.current().as_ref().map(Wire::of).unwrap_or_default();
+        [wire.sent, wire.received, wire.datagrams]
+            .map(|count| i64::try_from(count).unwrap_or(i64::MAX))
     }
 
     /// Starts a unary call, which tells `callback`, a `UnaryCallback`, how it ended, also when it is

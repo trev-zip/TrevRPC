@@ -4,7 +4,7 @@
 
 import std/[options, tables]
 import chronos
-import ./calls, ./events, ./ffi, ./options, ./status
+import ./calls, ./events, ./ffi, ./options, ./sessions, ./status
 
 {.push raises: [], gcsafe.}
 
@@ -21,13 +21,18 @@ type
     ended: Option[Status]
     changed: AsyncEvent
 
+  Wire* = object ## What the open QUIC connections of a channel carried.
+    bytesSent*, bytesReceived*: uint64 ## Of the payloads of UDP packets.
+    datagramsReceived*: uint64
+      ## The datagrams of QUIC, each of which has one message of an unreliable stream.
+
   UnaryCall* = ref object of Call ## Private.
     response: Response
 
   StreamingCall* = ref object of Call
     ## A client-, server- or bidirectional-streaming call. `receive` until its end, or `cancel` it.
     headers*: Metadata
-      ## The response headers, which are there once a message is received.
+      ## The response headers, which are there once a message is received, or `receiveHeaders` returned.
 
   Response* = object ## What a unary call returned.
     body*: seq[byte]
@@ -48,6 +53,9 @@ proc handle(queue: EventQueue, event: Event) =
   of evChannelConnected, evChannelDisconnected:
     client.channels.withValue(handle, channel):
       channel.connected = event.raw.kind == evChannelConnected
+      channel.changed.fire()
+  of evChannelSession:
+    client.channels.withValue(handle, channel):
       channel.changed.fire()
   of evChannelClosed:
     var channel: RpcChannel
@@ -122,6 +130,7 @@ proc startConnect(
     dictionaries_len: csize_t(views.dictionaries.len),
     stream_compression_memory: csize_t(options.streamCompressionMemory),
     early_data: uint32(options.earlyData),
+    session: options.session.raw,
     metadata: metadata.first,
     metadata_len: csize_t(metadata.len),
   )
@@ -179,6 +188,35 @@ proc stats*(channel: RpcChannel): ConnectionStats {.raises: [RpcError].} =
     ChannelClosed
   )
   stats.toStats
+
+proc wire*(channel: RpcChannel): Wire {.raises: [RpcError].} =
+  ## What the channel's open QUIC connections carried so far, which is nothing over TCP.
+  channel.client.checkOpen()
+  var wire: FfiWire
+  trevrpc_channel_wire(channel.client.raw, channel.handle, addr wire).check(
+    ChannelClosed
+  )
+  Wire(
+    bytesSent: wire.bytes_sent,
+    bytesReceived: wire.bytes_received,
+    datagramsReceived: wire.datagrams_received,
+  )
+
+proc session*(
+    channel: RpcChannel
+): Future[Session] {.async: (raises: [CancelledError, RpcError]).} =
+  ## The TLS session that the channel would resume next, for another channel to resume it instead. The
+  ## server sends one soon after a connection is up, which this waits for. Over TCP there is none, so
+  ## that it waits until the channel closes.
+  while true:
+    channel.client.checkOpen()
+    var raw: ptr FfiSession
+    let found = trevrpc_channel_session(channel.client.raw, channel.handle, addr raw)
+    if found != resWouldBlock:
+      found.check(ChannelClosed)
+      return newSession(raw)
+    channel.changed.clear()
+    await channel.changed.wait()
 
 # Calls.
 
@@ -268,6 +306,16 @@ proc stream*(
   doAssert rpcMethod.kind != Unary, "not a streaming method"
   result = StreamingCall()
   channel.start(result, rpcMethod, request, options)
+
+proc receiveHeaders*(
+    call: StreamingCall
+): Future[Metadata] {.async: (raises: [CancelledError]).} =
+  ## Waits for the response headers, which a server may send long before the first message. Empty once
+  ## it is known that there are none, as a message arrived or the call ended.
+  while call.headers.len == 0 and not call.take() and call.finished.isNone:
+    call.changed.clear()
+    await call.changed.wait()
+  call.headers
 
 proc finish*(call: StreamingCall) =
   ## Ends the requests, after the messages that were sent. Sends that still wait return false.

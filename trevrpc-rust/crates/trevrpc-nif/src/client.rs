@@ -25,6 +25,7 @@ use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{
     MessageOptions, MessageTiming, Metadata, Priority, ResponseEnvelope, Status, SupersedeFilter,
 };
+use trevrpc_binding::Wire;
 
 use crate::server::{compress, compress_stream, delivery, modes};
 use crate::term::{
@@ -294,12 +295,7 @@ fn channel_stats(env: Env<'_>, channel: ResourceArc<ConnectedChannel>) -> Term<'
 /// How many datagrams the channel's QUIC connections received.
 #[rustler::nif]
 fn channel_datagrams(channel: ResourceArc<ConnectedChannel>) -> u64 {
-    channel
-        .0
-        .quic_connections()
-        .iter()
-        .map(|connection| connection.stats().frame_rx.datagram)
-        .sum()
+    Wire::of(&channel.0).datagrams
 }
 
 #[rustler::nif]

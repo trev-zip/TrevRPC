@@ -151,13 +151,33 @@ proc main() {.async.} =
   doAssert (await listing.receive()).isNone
 
   let syncing = notes.sync()
+  # There are none, which it knows once a message arrives.
+  let headers = syncing.raw.receiveHeaders()
   doAssert await syncing.send(Note(id: 9, text: "hi"))
+  doAssert (await headers).len == 0
   doAssert (await syncing.receive()) == some(Note(id: 9, text: "hi!"))
   syncing.finish()
   doAssert (await syncing.receive()).isNone
 
   # Bytes that are no message are the client's fault.
   expectError(InvalidArgument, await channel.unary(NotesGet.raw, @[0xff'u8]))
+
+  # Another channel can resume the session of this one, and it says what it carried.
+  let
+    resumed = await client.connect(
+      "https://127.0.0.1:" & $server.port,
+      ChannelOptions(
+        rootCertificates: certificate.pem,
+        onlyRootCertificates: true,
+        transport: Quic,
+        session: await channel.session(),
+      ),
+    )
+    again = NotesClient(channel: resumed)
+  doAssert (await again.get(GetRequest(id: 2))).message == got
+  doAssert resumed.wire.bytesSent > 0 and resumed.wire.bytesReceived > 0
+  await resumed.close()
+  expectError(Cancelled, await resumed.session())
 
   await client.close()
   await server.stop()

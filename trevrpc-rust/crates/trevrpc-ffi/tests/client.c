@@ -388,6 +388,51 @@ static void test_stats(TrevrpcQueue *queue, uint64_t channel) {
     CHECK(stats.bytes_sent > 0 && stats.bytes_sent != TREVRPC_UNKNOWN);
 }
 
+static void test_wire(TrevrpcQueue *queue, uint64_t channel) {
+    TrevrpcWire wire;
+    CHECK(trevrpc_channel_wire(queue, channel, NULL) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_channel_wire(queue, 99, &wire) == TREVRPC_RESULT_ENDED);
+    CHECK(trevrpc_channel_wire(queue, channel, &wire) == TREVRPC_RESULT_OK);
+    CHECK(wire.bytes_sent > 0 && wire.bytes_received > 0);
+}
+
+/* Another channel can resume the session that one has. */
+static void test_session(TrevrpcQueue *queue, uint64_t channel, const char *url,
+                         TrevrpcBytes roots) {
+    TrevrpcSession *session = NULL;
+    CHECK(trevrpc_channel_session(queue, channel, NULL) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_channel_session(queue, 99, &session) == TREVRPC_RESULT_ENDED);
+    TrevrpcResult result;
+    TrevrpcEvent event;
+    while ((result = trevrpc_channel_session(queue, channel, &session)) ==
+           TREVRPC_RESULT_WOULD_BLOCK) {
+        event = next_kind(queue, TREVRPC_EVENT_KIND_CHANNEL_SESSION, channel);
+        CHECK(event.user_data == 7);
+        trevrpc_event_release(&event);
+    }
+    CHECK(result == TREVRPC_RESULT_OK && session != NULL);
+
+    TrevrpcChannelOptions options = {0};
+    uint8_t buffer[64];
+    uint64_t resumed;
+    options.url = text(url);
+    options.server_name = text("localhost");
+    options.root_certificates = roots;
+    options.transport = TREVRPC_TRANSPORT_QUIC;
+    options.session = session;
+    CHECK(trevrpc_channel_connect(queue, &options, &resumed) == TREVRPC_RESULT_OK);
+    trevrpc_session_free(session); /* the channel keeps it */
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CHANNEL_CONNECTED, resumed);
+    trevrpc_event_release(&event);
+    uint64_t call = start(queue, resumed, ECHO_UNARY, TREVRPC_METHOD_KIND_UNARY,
+                          echo(buffer, "again", 5), NULL);
+    expect_response(queue, call, "again");
+    CHECK(trevrpc_channel_close(queue, resumed) == TREVRPC_RESULT_OK);
+    CHECK(trevrpc_channel_session(queue, resumed, &session) == TREVRPC_RESULT_ENDED);
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CHANNEL_CLOSED, resumed);
+    trevrpc_event_release(&event);
+}
+
 static void test_priority(TrevrpcQueue *queue, uint64_t channel) {
     TrevrpcCallOptions options = {0};
     uint8_t buffer[64];
@@ -937,6 +982,8 @@ int main(int argc, char **argv) {
     test_client_stream(queue, channel);
     test_server_stream(queue, channel);
     test_stats(queue, channel);
+    test_wire(queue, channel);
+    test_session(queue, channel, argv[1], roots);
     test_priority(queue, channel);
     test_bidi(queue, channel);
     test_datagrams(queue, channel);

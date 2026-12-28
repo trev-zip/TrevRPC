@@ -23,7 +23,7 @@ namespace TrevRpc.Native
         ///  The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
         ///  function does.
         /// </summary>
-        internal const uint TREVRPC_ABI_VERSION = 5;
+        internal const uint TREVRPC_ABI_VERSION = 6;
 
 
 
@@ -161,6 +161,39 @@ namespace TrevRpc.Native
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_channel_stats", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern TrevrpcResult trevrpc_channel_stats(TrevrpcQueue* queue, ulong channel, TrevrpcStats* stats);
+
+        /// <summary>
+        ///  Reads what a channel's open QUIC connections carried into `wire`.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `wire` has room for it.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_channel_wire", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_channel_wire(TrevrpcQueue* queue, ulong channel, TrevrpcWire* wire);
+
+        /// <summary>
+        ///  Writes the TLS session that the channel's next QUIC connection would resume to `session`, for
+        ///  another channel to resume it instead. A server sends one soon after a connection is up: until then
+        ///  this returns `WOULD_BLOCK`, and a `CHANNEL_SESSION` event follows once there is one. Over `QMux`
+        ///  there is none. It is the caller's to free.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `session` has room for a pointer.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_channel_session", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_channel_session(TrevrpcQueue* queue, ulong channel, TrevrpcSession** session);
+
+        /// <summary>
+        ///  Frees a session. Channels that were connected with it keep it.
+        ///
+        ///  # Safety
+        ///
+        ///  `session` is null, or came from `trevrpc_channel_session` and is used by nothing any more.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_session_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void trevrpc_session_free(TrevrpcSession* session);
 
         /// <summary>
         ///  Closes a channel, or gives up connecting it. Its calls end as cancelled. A `CHANNEL_CLOSED` event
@@ -459,6 +492,11 @@ namespace TrevRpc.Native
         /// </summary>
         public uint early_data;
         /// <summary>
+        ///  A session of an earlier channel to the same server name that trusted the same roots, for the
+        ///  first QUIC connection to resume, or null. It is only read until the function returns.
+        /// </summary>
+        public TrevrpcSession* session;
+        /// <summary>
         ///  Metadata that joins every call's own, such as a token, and that each connection sends once.
         ///  `trevrpc_channel_set_metadata` changes it.
         /// </summary>
@@ -576,6 +614,23 @@ namespace TrevRpc.Native
         public ulong packets_sent;
         public ulong bytes_lost;
         public ulong packets_lost;
+    }
+
+    /// <summary>
+    ///  What the open QUIC connections of a channel carried, which is nothing over `QMux`.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcWire
+    {
+        /// <summary>
+        ///  The bytes of the UDP payloads they sent and received.
+        /// </summary>
+        public ulong bytes_sent;
+        public ulong bytes_received;
+        /// <summary>
+        ///  The DATAGRAM frames they received, one for each message that came as a datagram.
+        /// </summary>
+        public ulong datagrams_received;
     }
 
     /// <summary>
@@ -705,6 +760,16 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
+    ///  A TLS session, with which a connection to the same server takes a round trip less, and a call of a
+    ///  method that allows it can be sent early (see `TrevrpcChannelOptions`). Only one connection can
+    ///  resume it.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcSession
+    {
+    }
+
+    /// <summary>
     ///  A method, which any number of calls on any channel, and of servers, can be of.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -720,8 +785,8 @@ namespace TrevRpc.Native
     {
         Ok = 0,
         /// <summary>
-        ///  The call has no room for the message, which was not taken. A `SEND_READY` event says when to
-        ///  try again.
+        ///  The call has no room for the message, which was not taken, and a `SEND_READY` event says when to
+        ///  try again. Or the channel has no session yet, and a `CHANNEL_SESSION` event says when it has.
         /// </summary>
         WouldBlock = 1,
         /// <summary>
@@ -815,6 +880,11 @@ namespace TrevRpc.Native
         ///  as `text` says. It comes after the last message.
         /// </summary>
         RequestsEnded = 11,
+        /// <summary>
+        ///  The channel has a session, after a `trevrpc_channel_session` that returned `WOULD_BLOCK`. A
+        ///  connection of the channel may have resumed it since, which another of these follows.
+        /// </summary>
+        ChannelSession = 12,
     }
 
 

@@ -156,6 +156,23 @@ pub struct TrevrpcCallInfo {
     pub time_left: u64,
 }
 
+/// How many requests of a call to a server that streams them arrived in which way so far. One may count
+/// more than once.
+#[repr(C)]
+pub struct TrevrpcRequestsReceived {
+    /// As datagrams.
+    pub datagrams: u64,
+    /// On streams of their own.
+    pub message_streams: u64,
+    /// Compressed against the earlier ones of the call.
+    pub stream_compressed: u64,
+    /// With field compression. These count as `stream_compressed` too.
+    pub field_compressed: u64,
+    /// Compressed on their own, without a dictionary and with one.
+    pub plain_compressed: u64,
+    pub dictionary_compressed: u64,
+}
+
 /// How a call to a server ends. Zero every field that is not set.
 #[repr(C)]
 pub struct TrevrpcCallEnd {
@@ -676,6 +693,41 @@ pub unsafe extern "C" fn trevrpc_call_stats(
         let read = queue.incoming(call, |call| Ok(call.context().connection_stats()))?;
         // SAFETY: the caller's; it is not null.
         unsafe { stats.write(read.into()) };
+        Ok(())
+    })
+}
+
+/// Counts how the requests of a call to a server arrived into `received`, for tests and to see what the
+/// settings of clients do.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed. `received` has room for the counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_call_requests_received(
+    queue: *const TrevrpcQueue,
+    call: u64,
+    received: *mut TrevrpcRequestsReceived,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let queue = unsafe { queue_ref(queue) }?;
+        if received.is_null() {
+            return Err(TrevrpcResult::InvalidArgument);
+        }
+        let read = queue.incoming(call, |call| {
+            let context = call.context();
+            Ok(TrevrpcRequestsReceived {
+                datagrams: context.datagram_requests_received(),
+                message_streams: context.message_stream_requests_received(),
+                stream_compressed: context.stream_compressed_requests_received(),
+                field_compressed: context.field_compressed_requests_received(),
+                plain_compressed: context.plain_compressed_requests_received(),
+                dictionary_compressed: context.dictionary_compressed_requests_received(),
+            })
+        })?;
+        // SAFETY: the caller's; it is not null.
+        unsafe { received.write(read) };
         Ok(())
     })
 }

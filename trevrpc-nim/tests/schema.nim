@@ -3,9 +3,12 @@
 import std/strutils
 import protobuf_nim
 import protobuf_nim/[codegen, descriptors]
-import trevrpc/services
+import chronos/timer
+import trevrpc/[details, services, status]
 
 importProto "google/protobuf/descriptor.proto"
+importProto "google/protobuf/duration.proto"
+importProto "google/protobuf/wrappers.proto"
 importProto("trevrpc/options.proto", roots = ["../../proto"])
 
 type Kind = enum
@@ -149,5 +152,35 @@ refuses(
   Options(priority: some(options_pb.Priority(urgency: some(8'u32)))),
   "priority urgency 8 is above 7",
 )
+
+# Details of a status.
+proc delayOf(seconds: int64, nanos: int32): Option[timer.Duration] =
+  ## What a server says with these.
+  let value = duration_pb.Duration(seconds: seconds, nanos: nanos).encode
+  Status(
+    details: @[
+      StatusDetail(typeName: "other", value: @[0xff'u8]),
+      StatusDetail(
+        typeName: "google.rpc.RetryInfo", value: @[0x0a'u8, byte(value.len)] & value
+      ),
+    ]
+  ).retryDelay
+
+let failure = Status(
+  details: @[newRetryInfo(1500.milliseconds), newDetail(StringValue(value: "why"))]
+)
+doAssert failure.retryDelay == some(1500.milliseconds)
+doAssert failure.findDetails(StringValue) == @[StringValue(value: "why")]
+doAssert failure.findDetails(BytesValue).len == 0
+doAssert Status().retryDelay.isNone
+doAssert delayOf(2, 5) == some(2.seconds + 5.nanoseconds)
+# None of them can crash whoever waits for it.
+doAssert delayOf(-1, 5) == some(ZeroDuration)
+doAssert delayOf(low(int64), low(int32)) == some(ZeroDuration)
+doAssert delayOf(1, -5) == some(1.seconds)
+doAssert delayOf(high(int64), high(int32)).get < InfiniteDuration
+discard Moment.now() + delayOf(high(int64), high(int32)).get
+let malformed = StatusDetail(typeName: "google.rpc.RetryInfo", value: @[0x0a'u8, 9])
+doAssert Status(details: @[malformed]).retryDelay.isNone
 
 echo "ok"

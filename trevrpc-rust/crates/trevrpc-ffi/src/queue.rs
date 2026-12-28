@@ -15,11 +15,11 @@ use trevrpc::{
     SupersedeFilter,
 };
 use trevrpc_binding::{
-    Closed, Connect, Event as Wait, Message, Method, Ready, Sent, Sessions, Stream, Taken,
-    connected, lock,
+    Closed, Connect, Event as Wait, Message, Method, Ready, Sent, Session, Sessions, Stream, Taken,
+    Wire, connected, lock,
 };
 
-use crate::events::{EventQueue, Item, Waiter, WakeFunction};
+use crate::events::{EventQueue, Item, Later, Waiter, WakeFunction};
 use crate::runtime::{Threads, Trust};
 use crate::serving::{Answering, ServerEntry};
 use crate::{TrevrpcEventKind, TrevrpcResult};
@@ -63,7 +63,10 @@ pub struct ChannelEntry {
     /// The channel, once connected.
     channel: Option<Channel>,
     closed: Closed,
-    sessions: Arc<Sessions<Arc<EventQueue>>>,
+    sessions: Arc<Sessions<Later>>,
+    /// Whether an event will say that there is a session.
+    awaits_session: bool,
+    user_data: u64,
     /// The most bytes of a response message, if the channel says so.
     max_message_size: Option<usize>,
     task: AbortHandle,
@@ -152,6 +155,8 @@ pub struct ConnectOptions {
     pub connect: Connect,
     pub trust: Trust,
     pub max_message_size: Option<usize>,
+    /// What the first connection resumes.
+    pub session: Option<Session>,
     pub user_data: u64,
 }
 
@@ -203,9 +208,13 @@ impl Queue {
                 user_data,
             } => {
                 // Nothing comes after its end.
-                let handles = lock(&self.shared.handles);
-                let open =
-                    handles.channels.contains_key(&handle) || handles.servers.contains_key(&handle);
+                let mut handles = lock(&self.shared.handles);
+                let channel = handles.channels.get_mut(&handle);
+                let is_channel = channel.is_some();
+                if let (Some(channel), TrevrpcEventKind::ChannelSession) = (channel, kind) {
+                    channel.awaits_session = false;
+                }
+                let open = is_channel || handles.servers.contains_key(&handle);
                 open.then(|| Event::new(kind, handle, user_data))
             }
             Item::Ended {
@@ -311,18 +320,15 @@ impl Queue {
         }
     }
 
-    pub fn connect(&self, options: ConnectOptions) -> u64 {
+    pub fn connect(&self, mut options: ConnectOptions) -> u64 {
         // Held until the channel is in the table, which its task looks in.
         let mut handles = lock(&self.shared.handles);
         let id = handles.next();
         let max_message_size = options.max_message_size;
-        let sessions = Sessions::new(Arc::clone(&self.shared.events), None);
-        let end = End::new(
-            &self.shared,
-            TrevrpcEventKind::ChannelClosed,
-            id,
-            options.user_data,
-        );
+        let user_data = options.user_data;
+        let later = Later(Arc::clone(&self.shared.events));
+        let sessions = Sessions::new(later, options.session.take());
+        let end = End::new(&self.shared, TrevrpcEventKind::ChannelClosed, id, user_data);
         let task = run_channel(options, Arc::clone(&sessions), end);
         let task = self.threads.handle.spawn(task).abort_handle();
         handles.channels.insert(
@@ -331,6 +337,8 @@ impl Queue {
                 channel: None,
                 closed: Closed::default(),
                 sessions,
+                awaits_session: false,
+                user_data,
                 max_message_size,
                 task,
             },
@@ -377,6 +385,37 @@ impl Queue {
     pub fn stats(&self, channel: u64) -> Result<ConnectionStats, TrevrpcResult> {
         self.channel(channel)
             .map(|channel| channel.connection_stats())
+    }
+
+    /// What a channel's QUIC connections carried.
+    pub fn wire(&self, channel: u64) -> Result<Wire, TrevrpcResult> {
+        self.channel(channel).map(|channel| Wire::of(&channel))
+    }
+
+    /// The TLS session that the channel's next QUIC connection resumes. Without one, an event says
+    /// when there is.
+    pub fn session(&self, channel: u64) -> Result<Session, TrevrpcResult> {
+        let mut handles = lock(&self.shared.handles);
+        let entry = handles
+            .channels
+            .get_mut(&channel)
+            .ok_or(TrevrpcResult::Ended)?;
+        loop {
+            if let Some(session) = entry.sessions.newest() {
+                return Ok(session);
+            }
+            if entry.awaits_session {
+                return Err(TrevrpcResult::WouldBlock);
+            }
+            // Refused if one came since, and not because there will be none: a channel that closes is
+            // no longer in the table.
+            let event = Item::Changed {
+                kind: TrevrpcEventKind::ChannelSession,
+                handle: channel,
+                user_data: entry.user_data,
+            };
+            entry.awaits_session = entry.sessions.wait(event).is_none();
+        }
     }
 
     /// Starts a call. `request` is the message of a unary or server-streaming one.
@@ -664,11 +703,7 @@ impl Drop for End {
 
 /// Connects a channel, and then says when it loses its connection and has one again, until it is
 /// closed.
-async fn run_channel(
-    options: ConnectOptions,
-    sessions: Arc<Sessions<Arc<EventQueue>>>,
-    mut end: End,
-) {
+async fn run_channel(options: ConnectOptions, sessions: Arc<Sessions<Later>>, mut end: End) {
     let ConnectOptions { connect, trust, .. } = options;
     let connected = async {
         let tls = trust.config()?;

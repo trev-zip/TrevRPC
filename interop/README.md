@@ -4,19 +4,20 @@ Cross-runtime interoperability tests. Every server is exercised by every client
 over every transport that client speaks. QUIC is the primary transport; each
 client also has a TCP fallback for networks that block UDP.
 
-| Client                | Primary transport | TCP fallback        | Servers                   |
-| --------------------- | ----------------- | ------------------- | ------------------------- |
-| Go                    | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
-| Rust                  | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
-| Erlang                | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
-| JavaScript (Chromium) | WebTransport      | QMux over WebSocket | Go, Rust, Erlang, Node.js |
-| JavaScript (Firefox)  | WebTransport      | QMux over WebSocket | Go, Rust, Erlang, Node.js |
-| JavaScript (Node.js)  | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
-| Python                | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
-| Swift                 | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js |
-| Swift (iOS Simulator) | native QUIC       | QMux over TLS       | Go, Rust, Erlang          |
-| Kotlin (Android)      | native QUIC       | QMux over TLS       | Go, Rust, Erlang          |
-| JavaScript (Safari)   | WebTransport      | QMux over WebSocket | Go, Rust, Erlang          |
+| Client                | Primary transport | TCP fallback        | Servers                        |
+| --------------------- | ----------------- | ------------------- | ------------------------------ |
+| Go                    | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| Rust                  | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| Erlang                | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| JavaScript (Chromium) | WebTransport      | QMux over WebSocket | Go, Rust, Erlang, Node.js, Nim |
+| JavaScript (Firefox)  | WebTransport      | QMux over WebSocket | Go, Rust, Erlang, Node.js, Nim |
+| JavaScript (Node.js)  | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| Nim                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| Python                | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| Swift                 | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| Swift (iOS Simulator) | native QUIC       | QMux over TLS       | Go, Rust, Erlang               |
+| Kotlin (Android)      | native QUIC       | QMux over TLS       | Go, Rust, Erlang               |
+| JavaScript (Safari)   | WebTransport      | QMux over WebSocket | Go, Rust, Erlang               |
 
 The Node.js server and client, `trevrpc-js` on `trevrpc-rust`, run every scenario over every lane that
 the Rust ones do. Its client runs the scenarios that the browsers do
@@ -33,11 +34,17 @@ files, so the Erlang generator refuses `editions.proto` (see [Partial runtimes](
 The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario.
 
+The Nim server and client, `trevrpc-nim` on `trevrpc-ffi`, are how interop covers the C ABI. The server
+serves native QUIC, QMux over TLS, WebTransport and QMux over WebSocket, but neither the interop page
+nor `validation` (see [Partial runtimes](#partial-runtimes)). The client calls native QUIC and QMux
+over TLS, falling back from one to the other, and runs every scenario. The `safari`, `ios` and
+`android` workflows leave the server out.
+
 The Swift client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario: on Linux in the packaged matrix, and in the iOS Simulator in the `ios` workflow.
 
 `run.py` drives the desktop matrix. `nix run .#trevrpc-interop` runs it with the
-packaged Go, Rust and Erlang servers and clients and, on Linux, Chromium and Firefox,
+packaged servers and native clients and, on Linux, Chromium and Firefox,
 unless the command line names any `--server`, `--client`, or `--browser`, which
 then replace all three. `nix flake check` runs that default matrix. CI runs the Android client on an emulator because it needs
 KVM (once over QUIC and once over QMux over TLS), runs Safari
@@ -69,12 +76,12 @@ what it does, and what it skips is reported, never counted as passed:
 Only the cells of runtimes named with `--may-skip` (a client, browser or server
 name) may skip; a skipped cell or scenario anywhere else fails the run, so a
 regression in a complete runtime cannot pass as a skip. Neither the packaged matrix nor the
-`safari`, `ios` and `android` workflows pass it, as every runtime runs every cell. The Android
+`safari`, `ios` and `android` workflows pass it, as the few skips there are have exemptions. The Android
 runner takes a `--may-skip` of its own, which lets it skip only the scenarios the server leaves
 out of its readiness line.
 
-One exemption holds without `--may-skip`, for as long as it is listed in `SCENARIO_EXEMPTIONS` in
-[`harness.py`](harness.py): the Erlang runtime may skip the `editions` scenario, as a server or as
+A few exemptions hold without `--may-skip`, for as long as they are listed in `SCENARIO_EXEMPTIONS` and
+`PORT_EXEMPTIONS` in [`harness.py`](harness.py). The first is that the Erlang runtime may skip the `editions` scenario, as a server or as
 a client, because gpb cannot represent editions files, so `protoc-gen-trevrpc-erlang` refuses
 [`editions.proto`](proto/editions.proto) ([#1111](https://trev.zip/llc/TrevRPC/issues/1111)). Its server leaves `editions` out of the scenarios in its
 readiness line, so every client skips it against that server, and its client prints
@@ -89,6 +96,12 @@ deleting its entry in `harness.py`, once the Erlang runtime serves and calls `Ed
 then putting `editions` back in `server_scenarios` of the Erlang server and replacing its
 client's `unsupported` entry with the scenario.
 
+The other two are for the Nim server alone, and its client may skip nothing. It leaves `validation` out
+of its scenarios, since there is no protovalidate for Nim. It also leaves the ports `http2` and `http3`
+out of its readiness line, since the C ABI that it is on has no hook for HTTP requests that are no
+calls, so that it cannot serve the interop page: the app cells of browsers, which need one of these
+ports, are skipped. A cell that needs another port that a Nim server leaves out still fails.
+
 Every run that skipped
 anything ends with a summary of the skipped cells and of the passing cells that
 skipped scenarios, and says which runtimes those skips were allowed for, and which exempt skips
@@ -97,7 +110,7 @@ there were, instead of that every cell passed.
 ## Cells
 
 `run.py` runs one cell per client, server, and transport (`X` is a native client: Go, Rust,
-Erlang, Python or Swift; `B` a browser; `S` a server):
+Erlang, Node.js, Nim, Python or Swift; `B` a browser; `S` a server):
 
 | Cell                      | Client  | Transport                                                                                       |
 | ------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
@@ -397,7 +410,7 @@ datagrams to each new connection until the client has sent its first 0-RTT packe
 client cannot complete the handshake before its call goes out, however long a busy machine stalls
 it, and then for another 500 ms, so that the server gets to the call before the handshake
 completes. It gives up on a client that sends no 0-RTT packet within 3 s, whose call then reports
-`0`. The Go, Rust, Erlang, Python, Swift, Node.js and Android clients get a session ticket from a first
+`0`. The Go, Rust, Erlang, Python, Swift, Node.js, Nim and Android clients get a session ticket from a first
 connection to `--addr`, whose call reports `0`, and resume its session through the relay; the QMux
 and fallback lanes, which get no `--early-addr`, and the browser client, which never sends 0-RTT (see
 [TLS Resumption and 0-RTT](../wiki/Connection-Lifecycle.md#tls-resumption-and-0-rtt)), make the

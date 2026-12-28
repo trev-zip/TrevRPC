@@ -24,6 +24,16 @@ type
     priority*: Option[Priority] ## That the client gave it last.
     timeLeft*: Option[Duration] ## Until its deadline.
 
+  RequestsReceived* = object
+    ## How many requests of a call that streams them arrived in which way. One may count more than once.
+    datagrams*: uint64
+    messageStreams*: uint64 ## On streams of their own.
+    streamCompressed*: uint64 ## Compressed against the earlier ones of the call.
+    fieldCompressed*: uint64
+      ## With field compression, which count as `streamCompressed` too.
+    plainCompressed*, dictionaryCompressed*: uint64
+      ## Compressed on their own, without a dictionary and with one.
+
   Handler = proc(call: ServerCall): Future[seq[byte]].Raising([CatchableError]) {.
     gcsafe, raises: []
   .}
@@ -238,6 +248,23 @@ proc stats*(call: ServerCall): ConnectionStats {.raises: [RpcError].} =
   var stats: FfiStats
   trevrpc_call_stats(call.queue.raw, call.handle, addr stats).check(CallOver)
   stats.toStats
+
+proc requestsReceived*(call: ServerCall): RequestsReceived {.raises: [RpcError].} =
+  ## How the requests arrived so far, for tests and to see what the settings of clients do.
+  if not call.isOpen:
+    raise newRpcError(Cancelled, CallOver)
+  var received: FfiRequestsReceived
+  trevrpc_call_requests_received(call.queue.raw, call.handle, addr received).check(
+    CallOver
+  )
+  RequestsReceived(
+    datagrams: received.datagrams,
+    messageStreams: received.message_streams,
+    streamCompressed: received.stream_compressed,
+    fieldCompressed: received.field_compressed,
+    plainCompressed: received.plain_compressed,
+    dictionaryCompressed: received.dictionary_compressed,
+  )
 
 # Servers.
 
