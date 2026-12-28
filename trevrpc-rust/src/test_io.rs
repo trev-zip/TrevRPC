@@ -4,14 +4,42 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Wake;
 
 use ::h3_quinn::trev_quinn as h3_quinn;
 use bytes::Bytes;
 
 use crate::Result;
-use crate::datagram::{DatagramTransport, Unsent};
+use crate::datagram::{DatagramTransport, MessageCount, Unsent};
 use crate::framed::{ChunkSource, FrameRead, FrameWrite};
+
+/// A waker that notes what `count` says when it first wakes its task, which is the earliest that a
+/// waiting reader can take the message it is woken for.
+pub struct CountAtWake {
+    count: MessageCount,
+    seen: OnceLock<u64>,
+}
+
+impl CountAtWake {
+    pub fn new(count: MessageCount) -> Arc<Self> {
+        Arc::new(Self {
+            count,
+            seen: OnceLock::new(),
+        })
+    }
+
+    /// The count at the first wake, `None` before it.
+    pub fn seen(&self) -> Option<u64> {
+        self.seen.get().copied()
+    }
+}
+
+impl Wake for CountAtWake {
+    fn wake(self: Arc<Self>) {
+        self.seen.get_or_init(|| self.count.get());
+    }
+}
 
 /// A readable stream that serves its bytes in small reads and counts what it served.
 pub struct Script {

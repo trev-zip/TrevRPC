@@ -364,10 +364,12 @@ impl Inbox {
             message.payload
         };
         let size = body.len();
-        // A closed queue drops the message: its direction ended meanwhile.
-        if self.sink.send(Arrived { body, timing }, size).await.is_ok() {
-            self.delivered.add();
-        }
+        // A closed queue drops the message, uncounted: its direction ended meanwhile. The call that
+        // reads a message must find it counted.
+        let _ = self
+            .sink
+            .send_and(Arrived { body, timing }, size, || self.delivered.add())
+            .await;
         self.counted.record(1);
         true
     }
@@ -1340,6 +1342,7 @@ fn sealed() -> Error {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use futures_util::FutureExt as _;
@@ -1347,6 +1350,7 @@ mod tests {
     use super::*;
     use crate::MessageTiming;
     use crate::framing::{DEFAULT_MAX_FRAME_SIZE, encode_message_frame};
+    use crate::test_io::CountAtWake;
 
     /// A router with the inboxes of a few flows.
     #[derive(Default)]
@@ -1366,12 +1370,14 @@ mod tests {
         inbox: Arc<Inbox>,
         messages: queue::Receiver<Arrived>,
         counted: Arc<Arrivals>,
+        delivered: MessageCount,
         failure: Failure,
     }
 
     fn call(max_messages: Option<usize>, max_body: Option<usize>) -> Call {
         let (sink, messages) = queue::channel(queue::MESSAGES);
         let counted = Arc::new(Arrivals::default());
+        let delivered = MessageCount::new();
         let failure = Failure::default();
         let inbox = Arc::new(Inbox::new(
             sink,
@@ -1380,12 +1386,13 @@ mod tests {
             Arc::clone(&counted),
             Accept::None,
             Status::invalid_argument,
-            MessageCount::default(),
+            delivered.clone(),
         ));
         Call {
             inbox,
             messages,
             counted,
+            delivered,
             failure,
         }
     }
@@ -1627,6 +1634,36 @@ mod tests {
             error.to_string().contains("maximum body size of 10 bytes"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_is_counted_before_the_call_can_read_it() {
+        let mut call = call(None, None);
+        let reader = CountAtWake::new(call.delivered.clone());
+        let waker = Waker::from(Arc::clone(&reader));
+        let pending = call.messages.poll_recv(&Context::from_waker(&waker));
+        assert!(pending.is_pending());
+        let message = || message_stream::Message {
+            flow: 5,
+            frame_type: frame_type::MESSAGE,
+            payload: Bytes::from_static(b"message"),
+        };
+
+        assert!(
+            call.inbox
+                .deliver(message(), None, DEFAULT_MAX_FRAME_SIZE)
+                .await
+        );
+        assert_eq!(reader.seen(), Some(1));
+
+        // One that comes after the direction ended is dropped, and not counted.
+        drop(call.messages);
+        assert!(
+            call.inbox
+                .deliver(message(), None, DEFAULT_MAX_FRAME_SIZE)
+                .await
+        );
+        assert_eq!(call.delivered.get(), 1);
     }
 
     #[tokio::test]

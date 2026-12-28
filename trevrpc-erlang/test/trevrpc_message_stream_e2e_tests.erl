@@ -69,16 +69,23 @@ routes() ->
     }.
 
 bidi(Call) ->
-    bidi(Call, 0).
+    bidi(Call, 0, 0).
 
-bidi(Call, Received) ->
+%% `First` is how many message streams the first message came on. It is counted
+%% before the echo, which a client can wait for before it sends more.
+bidi(Call, Received, First) ->
     case trevrpc_call:recv(Call) of
+        {ok, Message} when Received =:= 0 ->
+            Streams = trevrpc_call:message_streams_received(Call),
+            ok = trevrpc_call:send(Call, Message),
+            bidi(Call, 1, Streams);
         {ok, Message} ->
             ok = trevrpc_call:send(Call, Message),
-            bidi(Call, Received + 1);
+            bidi(Call, Received + 1, First);
         eof ->
             trevrpc_call:set_trailers(Call, #{
                 <<"x-received">> => integer_to_binary(Received),
+                <<"x-first-message-streams">> => integer_to_binary(First),
                 <<"x-message-streams">> =>
                     integer_to_binary(trevrpc_call:message_streams_received(Call))
             }),
@@ -200,7 +207,8 @@ large_responses_test(Env) ->
     ).
 
 %% Once the ANSWER accepted message streams, each request of a droppable
-%% direction goes on one.
+%% direction goes on one. The first request does too if the ANSWER overtakes it,
+%% so only the streams after it count.
 client_droppable_test(#{transport := Transport} = Env) ->
     {ok, Call} = trevrpc_client:bidi(env_channel(Env), ?BIDI, #{delivery => ?DROPPABLE}),
     %% The first response is behind the ANSWER, which the call took by then.
@@ -212,13 +220,12 @@ client_droppable_test(#{transport := Transport} = Env) ->
     {Responses, Trailers} = drain(Call, []),
     ?assertEqual(lists:sort(Requests), lists:sort(Responses)),
     ?assertEqual(<<"31">>, maps:get(<<"x-received">>, Trailers)),
-    ?assertEqual(
-        case Transport of
-            quic -> <<"30">>;
-            tcp -> <<"0">>
-        end,
-        maps:get(<<"x-message-streams">>, Trailers)
-    ).
+    First = binary_to_integer(maps:get(<<"x-first-message-streams">>, Trailers)),
+    Streams = binary_to_integer(maps:get(<<"x-message-streams">>, Trailers)),
+    case Transport of
+        quic -> ?assertEqual(30, Streams - First);
+        tcp -> ?assertEqual(0, Streams)
+    end.
 
 %% Messages with an urgency of their own, in range or above it, arrive like
 %% the others, and one out of range raises before anything is sent. The

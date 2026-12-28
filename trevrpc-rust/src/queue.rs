@@ -111,6 +111,17 @@ pub struct Sender<T> {
 impl<T> Sender<T> {
     /// Queues `value`, which weighs `size` bytes, if there is room.
     pub fn try_send(&self, value: T, size: usize) -> Result<(), TrySendError<T>> {
+        self.try_send_and(value, size, || ())
+    }
+
+    /// [`Sender::try_send`] that calls `queued` if it queues the value, before the receiver can
+    /// take it. The queue is locked meanwhile, so `queued` must be brief and not use the queue.
+    pub fn try_send_and(
+        &self,
+        value: T,
+        size: usize,
+        queued: impl FnOnce(),
+    ) -> Result<(), TrySendError<T>> {
         let mut state = self.shared.state.lock_unpoisoned();
         if !state.receiver_open {
             return Err(TrySendError::Closed(value));
@@ -119,6 +130,7 @@ impl<T> Sender<T> {
             return Err(TrySendError::Full(value));
         }
         let waker = state.push(value, size);
+        queued();
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
@@ -137,7 +149,18 @@ impl<T> Sender<T> {
     ///
     /// Dropping the future before it completes drops `value`.
     pub async fn send(&self, value: T, size: usize) -> Result<(), Closed> {
-        let mut value = Some(value);
+        self.send_and(value, size, || ()).await
+    }
+
+    /// [`Sender::send`] that calls `queued` once it queues the value, before the receiver can take
+    /// it; see [`Sender::try_send_and`].
+    pub async fn send_and(
+        &self,
+        value: T,
+        size: usize,
+        queued: impl FnOnce(),
+    ) -> Result<(), Closed> {
+        let mut sending = Some((value, queued));
         poll_fn(|cx| {
             let mut state = self.shared.state.lock_unpoisoned();
             if !state.receiver_open {
@@ -147,10 +170,11 @@ impl<T> Sender<T> {
                 register(&mut state.sender_wakers, cx);
                 return Poll::Pending;
             }
-            let Some(value) = value.take() else {
+            let Some((value, queued)) = sending.take() else {
                 return Poll::Ready(Err(Closed));
             };
             let waker = state.push(value, size);
+            queued();
             drop(state);
             if let Some(waker) = waker {
                 waker.wake();
@@ -320,6 +344,7 @@ impl<T> Drop for Receiver<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::time::Duration;
 
     use super::{Closed, Limits, TrySendError, channel};
@@ -359,6 +384,28 @@ mod tests {
         assert_eq!(receiver.try_recv(), Some(2));
         assert_eq!(receiver.try_recv(), Some(3));
         assert_eq!(receiver.try_recv(), None);
+    }
+
+    #[tokio::test]
+    async fn only_a_queued_value_is_reported_as_queued() {
+        let (sender, receiver) = channel(LIMITS);
+        let queued = Cell::new(0);
+        let count = || queued.set(queued.get() + 1);
+        for value in 0..2 {
+            sender.try_send_and(value, 1, count).unwrap();
+        }
+        sender.send_and(2, 1, count).await.unwrap();
+        assert_eq!(queued.get(), 3);
+
+        assert_eq!(sender.try_send_and(3, 1, count), Err(TrySendError::Full(3)));
+        drop(receiver);
+        assert_eq!(
+            sender.try_send_and(3, 1, count),
+            Err(TrySendError::Closed(3))
+        );
+        assert_eq!(sender.send_and(3, 1, count).await, Err(Closed));
+
+        assert_eq!(queued.get(), 3);
     }
 
     #[test]

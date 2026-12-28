@@ -579,10 +579,11 @@ impl Slot {
             let size = body.len();
             // The datagram brings its messages all at once, each as a frame of its own size.
             let timing = arrived.map(|at| MessageTiming::at_once(at, wire_size));
-            // A full queue or a finished direction drops the message.
-            if sink.try_send(Arrived { body, timing }, size).is_ok() {
+            // A full queue or a finished direction drops the message, uncounted. The call that
+            // reads a message must find it counted.
+            let _ = sink.try_send_and(Arrived { body, timing }, size, || {
                 self.datagram_messages.add();
-            }
+            });
         }
     }
 }
@@ -1568,7 +1569,8 @@ impl From<std::result::Result<(), Unsent>> for Flushed {
     }
 }
 
-/// How many request messages of a call arrived as datagrams, counted as they were queued for it.
+/// How many request messages of a call arrived as datagrams, or on message streams, each counted
+/// before the call can read it.
 #[derive(Clone, Debug, Default)]
 pub struct MessageCount(Option<Arc<AtomicU64>>);
 
@@ -1903,10 +1905,12 @@ impl Stream for MergedResponses {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
+    use std::task::Waker;
 
     use tokio::sync::{Notify, mpsc};
 
     use super::*;
+    use crate::test_io::CountAtWake;
     use crate::{Error, Status};
 
     /// A datagram transport the tests drive by hand.
@@ -2799,6 +2803,24 @@ mod tests {
         assert_eq!(waiting.await.unwrap(), &b"d2"[..]);
         assert_eq!(count.get(), 2);
         drop(flow);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_datagram_message_is_counted_before_the_call_can_read_it() {
+        let fake = Fake::new(&[], 1200);
+        let demux = server(&fake);
+        let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
+        let (_stream_tx, stream) = channel_stream::<Bytes>();
+        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
+        let reader = CountAtWake::new(flow.datagram_messages.clone());
+        let waker = Waker::from(Arc::clone(&reader));
+        let pending = merged.poll_next_unpin(&mut Context::from_waker(&waker));
+        assert!(pending.is_pending());
+
+        fake.arrive_for(1, b"message");
+        settle().await;
+
+        assert_eq!(reader.seen(), Some(1));
     }
 
     #[tokio::test(start_paused = true)]
