@@ -779,8 +779,7 @@ for the whole run.
   reports none, like the other QMux clients.
 - The Swift client, `trevrpc-interop-swift bench` from `trevrpc-swift`, runs every
   worker as a task on Swift's global concurrent executor, and its connections on
-  swift-nio's event loops, over native QUIC with swift-nio-quic and QMux with
-  swift-nio-ssl. It runs every scenario and compression mode, and reports no
+  the runtime's own threads, up to four. It runs every scenario and compression mode, and reports no
   `wire_B/msg`: its connection stats count no bytes received.
 - The Android client, `trevrpc-bench-android` from `trevrpc-kotlin`, runs the
   cell on a phone or emulator that adb reaches, over Cronet: `--transport quic`

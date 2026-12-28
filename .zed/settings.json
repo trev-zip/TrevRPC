@@ -36,6 +36,7 @@
     "trevrpc-erlang/interop/src/generated/**",
     "**/*.g.cs",
     "trevrpc-rust/crates/trevrpc-ffi/include/trevrpc.h",
+    "trevrpc-rust/crates/trevrpc-swift/include/trevrpc_swift.h",
     "interop/proto/buf/validate/validate.proto",
     "**/gradle-wrapper.jar"
   ],

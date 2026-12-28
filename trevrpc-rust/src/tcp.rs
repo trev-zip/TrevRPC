@@ -94,13 +94,14 @@ pub(crate) async fn connect(
 }
 
 /// Sets the socket options of a TCP connection, client or server: `TCP_NODELAY`, since `QMux`
-/// and HTTP/2 frame their own writes, and where the platform has them (Linux and Android)
-/// [`NOT_SENT_LOWAT`] and `user_timeout` as `TCP_USER_TIMEOUT`. `QMux` restarts its idle timeout
+/// and HTTP/2 frame their own writes, and where the platform has them [`NOT_SENT_LOWAT`] and
+/// `user_timeout`: `TCP_USER_TIMEOUT` on Linux and Android, and `TCP_RXT_CONNDROPTIME`, in whole
+/// seconds, on Apple's platforms. `QMux` restarts its idle timeout
 /// on every record sent, a server's keep-alives included, so the kernel's bound on unacknowledged
 /// data is what lets go of a peer that vanished. Any of them failing leaves the connection as it
 /// was.
 #[cfg_attr(
-    not(any(target_os = "android", target_os = "linux")),
+    not(any(target_os = "android", target_os = "linux", target_vendor = "apple")),
     allow(unused_variables)
 )]
 fn configure_stream(stream: &TcpStream, user_timeout: Option<Duration>) {
@@ -111,6 +112,54 @@ fn configure_stream(stream: &TcpStream, user_timeout: Option<Duration>) {
         let _ = socket.set_tcp_notsent_lowat(NOT_SENT_LOWAT);
         if user_timeout.is_some() {
             let _ = socket.set_tcp_user_timeout(user_timeout);
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    apple::configure(stream, user_timeout);
+}
+
+#[cfg(target_vendor = "apple")]
+mod apple {
+    use std::os::fd::AsRawFd as _;
+    use std::time::Duration;
+
+    use tokio::net::TcpStream;
+
+    use super::NOT_SENT_LOWAT;
+
+    // `netinet/tcp.h`; the libc crate has neither.
+    pub(super) const TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
+    pub(super) const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
+
+    pub(super) fn configure(stream: &TcpStream, user_timeout: Option<Duration>) {
+        if let Ok(bytes) = libc::c_int::try_from(NOT_SENT_LOWAT) {
+            set(stream, TCP_NOTSENT_LOWAT, bytes);
+        }
+        if let Some(timeout) = user_timeout.filter(|timeout| !timeout.is_zero()) {
+            // Rounded up, since 0 would leave it to the kernel.
+            let seconds = timeout
+                .as_secs()
+                .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+            let seconds = libc::c_int::try_from(seconds).unwrap_or(libc::c_int::MAX);
+            set(stream, TCP_RXT_CONNDROPTIME, seconds);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn set(stream: &TcpStream, option: libc::c_int, value: libc::c_int) {
+        let Ok(len) = libc::socklen_t::try_from(size_of::<libc::c_int>()) else {
+            return;
+        };
+        // SAFETY: `value` is valid for reads of `len` bytes, and `stream` keeps its socket open.
+        // Failing leaves the connection as it was.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                option,
+                (&raw const value).cast(),
+                len,
+            );
         }
     }
 }
@@ -482,6 +531,40 @@ mod tests {
                 Some(Duration::from_secs(user_timeout))
             );
         }
+    }
+
+    /// The same on Apple's platforms, whose timeout is in seconds, rounded up.
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn connected_streams_get_apples_socket_options() {
+        use super::apple::{TCP_NOTSENT_LOWAT, TCP_RXT_CONNDROPTIME};
+        use std::os::fd::AsRawFd as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = super::connect(
+            listener.local_addr().unwrap(),
+            Some(Duration::from_millis(8_500)),
+        );
+        let client = client.await.unwrap();
+        let get = |option| {
+            let mut value: libc::c_int = 0;
+            let mut len = libc::socklen_t::try_from(size_of::<libc::c_int>()).unwrap();
+            // SAFETY: `value` is valid for writes of `len` bytes, and `client` is open.
+            #[allow(unsafe_code)]
+            let result = unsafe {
+                libc::getsockopt(
+                    client.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    option,
+                    (&raw mut value).cast(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(result, 0);
+            value
+        };
+        assert_eq!(get(TCP_NOTSENT_LOWAT), 16 * 1024);
+        assert_eq!(get(TCP_RXT_CONNDROPTIME), 9);
     }
 
     /// Without a `TCP_USER_TIMEOUT`, the kernel's default stays.

@@ -1,0 +1,116 @@
+//! How a channel connects, and how its calls end when it closes.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use quinn::rustls::ClientConfig;
+use quinn::rustls::client::Resumption;
+use tokio::sync::watch;
+use trevrpc::client::{CallOptions, Channel, ChannelConfig};
+use trevrpc::{Code, Error, Status};
+
+use crate::Wake;
+use crate::tls::Sessions;
+
+/// How to connect a channel.
+#[derive(Clone)]
+pub struct Connect {
+    pub address: String,
+    pub server_name: String,
+    pub timeout: Duration,
+    /// The settings other than TLS.
+    pub config: ChannelConfig,
+    /// Whether to connect over QUIC alone.
+    pub quic_only: bool,
+}
+
+impl Connect {
+    /// Connects a channel that trusts as `tls` says and resumes `sessions`.
+    ///
+    /// # Errors
+    ///
+    /// When the address is invalid or the server cannot be reached.
+    pub async fn connect<W: Wake>(
+        self,
+        mut tls: ClientConfig,
+        sessions: &Arc<Sessions<W>>,
+    ) -> Result<Channel, Error> {
+        let mut config = self.config;
+        if !self.quic_only {
+            // QMux over TLS resumes no sessions: a ticket from it is none for QUIC.
+            let mut tcp = tls.clone();
+            tcp.resumption = Resumption::disabled();
+            config = config.with_tcp_fallback(tcp);
+        }
+        tls.resumption = sessions.resumption();
+        let builder = Channel::builder(&self.address)?
+            .config(config)
+            .server_name(self.server_name)
+            .connect_timeout(self.timeout)
+            .tcp_fallback(false)
+            .tls(tls);
+        Box::pin(builder.connect()).await
+    }
+}
+
+/// Waits for `ready`, which the timeout of `options` bounds, and returns the options with the time
+/// that is left.
+///
+/// # Errors
+///
+/// When `ready` fails, or takes longer than the timeout.
+pub async fn bounded<T, E: Into<Error>>(
+    options: CallOptions,
+    ready: impl Future<Output = Result<T, E>>,
+) -> Result<(T, CallOptions), Error> {
+    let Some(timeout) = options.timeout() else {
+        return Ok((ready.await.map_err(Into::into)?, options));
+    };
+    let started = tokio::time::Instant::now();
+    let ready = tokio::time::timeout(timeout, ready)
+        .await
+        .map_err(|_| Status::deadline_exceeded("deadline exceeded"))?
+        .map_err(Into::into)?;
+    let left = timeout.saturating_sub(started.elapsed());
+    Ok((ready, options.with_timeout(left)))
+}
+
+/// Whether the caller closed a channel.
+#[derive(Clone, Default)]
+pub struct Closed(Arc<watch::Sender<bool>>);
+
+impl Closed {
+    /// Says that the channel is closed, before any call can end because of it.
+    pub fn close(&self) {
+        self.0.send_replace(true);
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// The status of what a closed channel refuses or ends.
+    #[must_use]
+    pub fn cancelled() -> Status {
+        Status::cancelled("channel closed")
+    }
+
+    /// The status of a call that ends with `error` now, on this side: `CANCELLED` when it lost its
+    /// connection to the channel being closed.
+    #[must_use]
+    pub fn status(&self, error: Error) -> Status {
+        let status = error.into_status();
+        if status.code() == Code::Unavailable && self.is_closed() {
+            return Self::cancelled();
+        }
+        status
+    }
+
+    /// Resolves with the status of a call that the closing ends, once the channel is closed.
+    pub async fn ended(&self) -> Status {
+        // The sender is this one, so it cannot be gone.
+        let _ = self.0.subscribe().wait_for(|closed| *closed).await;
+        Self::cancelled()
+    }
+}

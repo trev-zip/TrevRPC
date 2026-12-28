@@ -298,21 +298,6 @@
       }
     },
 
-    // apple publishes every release of these as a GitHub prerelease, which renovate takes as
-    // unstable and so would never update them past the release they're on. They're 0.x, so a
-    // breaking release counts as minor, and trevrpc-swift reads swift-network-evolution's SPI:
-    // review each update instead of automerging it
-    {
-      "matchManagers": ["swift"],
-      "matchPackageNames": [
-        "apple/swift-nio-quic",
-        "apple/swift-nio-quic-helpers",
-        "apple/swift-network-evolution"
-      ],
-      "ignoreUnstable": false,
-      "automerge": false
-    },
-
     // update python deps: the pep621 manager raises the ranges in each pyproject.toml and updates
     // its uv.lock with uv, which the Nix packages build from, so no hash needs updating.
     {
@@ -368,16 +353,6 @@
       "matchManagers": ["cargo"],
       "matchPackageNames": ["zstd-safe", "zstd-sys"],
       "groupName": "zstd-rs",
-      "separateMajorMinor": false
-    },
-
-    // group swift-nio-quic with swift-network-evolution, its QUIC implementation, which
-    // trevrpc-swift pins to the version swift-nio-quic resolves so it can read connection stats
-    // through its SPI
-    {
-      "matchManagers": ["swift"],
-      "matchPackageNames": ["apple/swift-nio-quic", "apple/swift-network-evolution"],
-      "groupName": "swift-nio-quic",
       "separateMajorMinor": false
     },
 
@@ -482,16 +457,10 @@
     },
 
     // group apple's swift packages, so each set of releases runs the swift builds once instead of
-    // once per package. swift-nio-quic, its helpers and swift-network-evolution stay out: they're
-    // reviewed by hand (see above), which would hold back the whole group
+    // once per package
     {
       "matchManagers": ["swift"],
-      "matchPackageNames": [
-        "apple/**",
-        "!apple/swift-nio-quic",
-        "!apple/swift-nio-quic-helpers",
-        "!apple/swift-network-evolution"
-      ],
+      "matchPackageNames": ["apple/**"],
       "groupName": "apple-swift"
     }
   ]

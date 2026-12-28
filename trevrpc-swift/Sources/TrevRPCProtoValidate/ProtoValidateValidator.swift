@@ -9,7 +9,7 @@ public import TrevRPC
 /// a channel sends them:
 ///
 /// ```swift
-/// let channel = try Channel(address: address, dialer: QUICDialer(),
+/// let channel = try Channel(address: address,
 ///                           options: ChannelOptions(validator: ProtoValidateValidator()))
 /// do {
 ///     _ = try await users.create(CreateUserRequest())

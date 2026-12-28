@@ -1,2 +1,4 @@
 .build/
 .swiftpm/
+# the runtime, built for the checkout by build-native.sh
+/TrevRPCNative.artifactbundle/

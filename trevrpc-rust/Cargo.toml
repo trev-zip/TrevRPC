@@ -16,6 +16,7 @@ autotests = false
 members = [
   "crates/protoc-gen-trevrpc-rust",
   "crates/ring-rind",
+  "crates/trevrpc-binding",
   "crates/trevrpc-build",
   "crates/trevrpc-ffi",
   "crates/trevrpc-interop",
@@ -24,6 +25,7 @@ members = [
   "crates/trevrpc-opentelemetry",
   "crates/trevrpc-protovalidate",
   "crates/trevrpc-pyo3",
+  "crates/trevrpc-swift",
 ]
 resolver = "3"
 
@@ -300,8 +302,9 @@ webpki-roots = { version = "1", optional = true }
 # frame format.
 zstd-safe = { version = "8.2", default-features = false, features = ["std", "experimental"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# getsockopt(TCP_INFO), for the stats of calls over the TCP fallbacks.
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+# getsockopt(TCP_INFO), and TCP_CONNECTION_INFO on Apple's platforms, for the stats of calls over the
+# TCP fallbacks, and the TCP options that socket2 does not have there.
 libc = "0.2.191"
 
 [dev-dependencies]

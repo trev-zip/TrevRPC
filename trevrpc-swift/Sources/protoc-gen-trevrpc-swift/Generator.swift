@@ -292,6 +292,9 @@ struct FileGenerator {
                 if validated {
                     arguments.append("descriptorSet: \(descriptorSetName)")
                 }
+                if method.options.hasTrevrpc_method && method.options.Trevrpc_method.earlyData {
+                    arguments.append("earlyData: true")
+                }
                 p.print("/// The \(service.fullName).\(method.name) method.")
                 p.print(
                     "\(visibility) static let \(methodName(method)) = TrevRPC.MethodDescriptor<\(request), \(response)>("
@@ -312,7 +315,6 @@ struct FileGenerator {
                     description:
                         "\(service.fullName).\(method.name): priority urgency \(settings.priority.urgency) is above 7")
             }
-            // The Swift client sends no early data; the option is only checked.
             if settings.earlyData && method.clientStreaming {
                 throw GeneratorError(
                     description:

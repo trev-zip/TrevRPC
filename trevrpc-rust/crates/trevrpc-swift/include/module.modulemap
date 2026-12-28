@@ -1,0 +1,4 @@
+module TrevRPCNative {
+    header "trevrpc_swift.h"
+    export *
+}

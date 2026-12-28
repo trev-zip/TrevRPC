@@ -1,0 +1,25 @@
+# What the runtimes of the Python and the Swift client, trevrpc-pyo3 and trevrpc-swift, share.
+[package]
+name = "trevrpc-binding"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95.0"
+description = "The TrevRPC client as the runtimes of other languages' clients share it"
+license = "MIT"
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+# For the rustls that trevrpc uses.
+quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time"] }
+# By path alone: this crate is only ever built from the workspace. Without the Mozilla roots, since
+# each client brings its own trust.
+trevrpc = { path = "../..", default-features = false, features = ["rind"] }

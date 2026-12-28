@@ -188,8 +188,7 @@ impl QmuxTransport {
     }
 
     /// Returns a snapshot of the stats of the connection, as the client sees them; see
-    /// [`ConnectionStats`]. They come from the kernel's `TCP_INFO` on Linux, which has no latest
-    /// RTT sample; elsewhere only the transport is known.
+    /// [`ConnectionStats`].
     #[must_use]
     pub fn connection_stats(&self) -> ConnectionStats {
         ConnectionStats::read(

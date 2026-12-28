@@ -62,5 +62,6 @@ packages = [
   "trevrpc-rust/crates/trevrpc-napi",
   "trevrpc-rust/crates/trevrpc-nif",
   "trevrpc-rust/crates/trevrpc-pyo3",
+  "trevrpc-rust/crates/trevrpc-swift",
   "trevrpc-swift",
 ]

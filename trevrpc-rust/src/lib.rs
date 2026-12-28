@@ -1,4 +1,5 @@
-// The one exception is the getsockopt that reads TCP_INFO in connection_stats.
+// The exceptions are the getsockopt that reads the kernel's TCP stats in connection_stats, and the
+// setsockopt in tcp for Apple's TCP options.
 #![deny(unsafe_code)]
 #![allow(clippy::missing_errors_doc, clippy::module_name_repetitions)]
 // docs.rs builds with nightly and sets docsrs; doc_cfg labels the items that need a feature.

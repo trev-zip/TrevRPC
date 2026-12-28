@@ -25,8 +25,8 @@ public final class ServerStreamingCall<Response: SwiftProtobuf.Message>: AsyncSe
     /// a loop that receives as fast as the server sends still stops. A finished call keeps its
     /// queued responses for a task that is not cancelled.
     public func receive() async throws(RPCError) -> Response? {
-        guard let payload = try await core.receive() else { return nil }
-        return try deserialize(payload)
+        guard let message = try await core.receive() else { return nil }
+        return try message.payload.decode()
     }
 
     /// The response headers, empty when the server sent none, once they, the first message or the
@@ -35,7 +35,9 @@ public final class ServerStreamingCall<Response: SwiftProtobuf.Message>: AsyncSe
         try await core.headers()
     }
 
-    /// The final OK status, once it arrived; throws the call's error otherwise.
+    /// The final OK status, once it arrived; throws the call's error otherwise. It follows the responses,
+    /// of which 128 or 1 MiB are read ahead: when more are left unread, it waits for them to be
+    /// received, or for the call's deadline, its cancellation or the channel's ``Channel/close()``.
     public func status() async throws(RPCError) -> Status {
         try await core.status()
     }
@@ -84,9 +86,8 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
         core.cancel()
     }
 
-    /// Sends one request message, waiting while the transport is not ready for more: until the
-    /// server's flow control lets the message through, over native QUIC. Throws the
-    /// call's status once the server ended it. Sends must not overlap. A request the channel's
+    /// Sends one request message, waiting while the call has no room for more, which the server's
+    /// flow control makes. Throws the call's status once the server ended it. Sends must not overlap. A request the channel's
     /// ``ChannelOptions/validator`` rejects is not sent: this throws the validator's error, and the
     /// call goes on.
     public func send(_ request: Request) async throws(RPCError) {
@@ -123,7 +124,7 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
     /// still gets the response, as a unary call's does.
     public func closeAndReceive() async throws(RPCError) -> Response {
         await core.closeSend()
-        return try deserialize(try await core.response())
+        return try await core.response().decode()
     }
 
     /// The response headers, empty when the server sent none, once they, the response or the final
@@ -139,8 +140,7 @@ public final class ClientStreamingCall<Request: SwiftProtobuf.Message, Response:
 
     /// Changes the call's priority while it runs, as ``ServerStreamingCall/setPriority(_:)`` does,
     /// but without ``CallOptions/priorityUpdates``, until the request stream is closed: the change
-    /// goes out ahead of the requests sent after it, and the call's own stream sends by it where
-    /// the transport schedules streams (QMux). After ``closeAndReceive()``, and once the call ended, it does
+    /// goes out ahead of the requests sent after it, and the call sends by it from now on. After ``closeAndReceive()``, and once the call ended, it does
     /// nothing.
     public func setPriority(_ priority: Priority) {
         core.setPriority(priority)
@@ -172,9 +172,8 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
         core.cancel()
     }
 
-    /// Sends one request message, waiting while the transport is not ready for more: until the
-    /// server's flow control lets the message through, over native QUIC. Throws the
-    /// call's status once the server ended it. Sends must not overlap. A request the channel's
+    /// Sends one request message, waiting while the call has no room for more, which the server's
+    /// flow control makes. Throws the call's status once the server ended it. Sends must not overlap. A request the channel's
     /// ``ChannelOptions/validator`` rejects is not sent: this throws the validator's error, and the
     /// call goes on.
     public func send(_ request: Request) async throws(RPCError) {
@@ -219,8 +218,8 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
     /// a loop that receives as fast as the server sends still stops. A finished call keeps its
     /// queued responses for a task that is not cancelled.
     public func receive() async throws(RPCError) -> Response? {
-        guard let payload = try await core.receive() else { return nil }
-        return try deserialize(payload)
+        guard let message = try await core.receive() else { return nil }
+        return try message.payload.decode()
     }
 
     /// The response headers, empty when the server sent none, once they, the first message or the
@@ -229,15 +228,16 @@ public final class BidiStreamingCall<Request: SwiftProtobuf.Message, Response: S
         try await core.headers()
     }
 
-    /// The final OK status, once it arrived; throws the call's error otherwise.
+    /// The final OK status, once it arrived; throws the call's error otherwise. It follows the responses,
+    /// of which 128 or 1 MiB are read ahead: when more are left unread, it waits for them to be
+    /// received, or for the call's deadline, its cancellation or the channel's ``Channel/close()``.
     public func status() async throws(RPCError) -> Status {
         try await core.status()
     }
 
     /// Changes the call's priority while it runs, as ``ServerStreamingCall/setPriority(_:)`` does,
     /// but without ``CallOptions/priorityUpdates``, until the request stream is closed: the change
-    /// goes out ahead of the requests sent after it, and the call's own stream sends by it where
-    /// the transport schedules streams (QMux). After ``closeSend()``, and once the call ended, it does
+    /// goes out ahead of the requests sent after it, and the call sends by it from now on. After ``closeSend()``, and once the call ended, it does
     /// nothing.
     public func setPriority(_ priority: Priority) {
         core.setPriority(priority)

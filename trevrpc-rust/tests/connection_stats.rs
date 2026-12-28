@@ -138,12 +138,14 @@ fn ensure_growth(
 /// transport reports and no others.
 fn ensure_fields(stats: &ConnectionStats, transport: TransportKind) -> TestResult {
     ensure_eq!(stats.transport, Some(transport));
-    let known = !transport.is_tcp_fallback() || cfg!(target_os = "linux");
+    let tcp = transport.is_tcp_fallback();
+    let apple_tcp = tcp && cfg!(target_vendor = "apple");
+    let known = !tcp || cfg!(any(target_os = "linux", target_vendor = "apple"));
     ensure_eq!(stats.smoothed_rtt.is_some(), known);
-    ensure_eq!(stats.min_rtt.is_some(), known);
+    // TCP_INFO has no latest sample, and TCP_CONNECTION_INFO no minimum.
+    ensure_eq!(stats.min_rtt.is_some(), known && !apple_tcp);
+    ensure_eq!(stats.latest_rtt.is_some(), !tcp || apple_tcp);
     ensure_eq!(stats.rtt_variation.is_some(), known);
-    // TCP_INFO has no latest sample.
-    ensure_eq!(stats.latest_rtt.is_some(), !transport.is_tcp_fallback());
     if let (Some(min), Some(latest)) = (stats.min_rtt, stats.latest_rtt) {
         ensure!(
             latest >= min,

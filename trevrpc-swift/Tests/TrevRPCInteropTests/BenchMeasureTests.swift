@@ -1,8 +1,8 @@
 // The load-benchmark client's settings, payloads and tallies, ported from the Python client's tests
 // (trevrpc-py/interop/test_trevrpc_bench.py), which check the same contract.
 
-import Crypto
 import Foundation
+import TestSupport
 import Testing
 import TrevRPC
 
@@ -30,12 +30,12 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
     /// order, from the seed of worker 0.
     @Test func recordsMatchTheGoldenDigest() {
         var payload = RecordsPayload(worker: 0, size: 0)
-        var hash = Crypto.SHA256()
+        var hashed: [UInt8] = []
         for size in [64, 256, 1024, 4096] {
             payload.size = size
-            hash.update(data: Data(payload.next().text.utf8))
+            hashed += payload.next().text.utf8
         }
-        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(hashed).map { String(format: "%02x", $0) }.joined()
         #expect(digest == "1414f2e3835a891eecc8579d6736157e456eee7f4f3547b5a326b48f625a8a98")
     }
 
@@ -66,14 +66,14 @@ func field(_ result: [(String, JSON)], _ key: String) -> JSON? {
     /// followed by an empty line.
     @Test func structuredMatchesTheGoldenDigest() {
         var payload = StructuredPayload(worker: 0, size: 0)
-        var hash = Crypto.SHA256()
+        var hashed: [UInt8] = []
         for size in [64, 256, 1024, 4096] {
             payload.size = size
             let message = payload.next()
             #expect(message.text.isEmpty)
-            hash.update(data: Data((message.records.map(line).joined() + "\n").utf8))
+            hashed += (message.records.map(line).joined() + "\n").utf8
         }
-        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(hashed).map { String(format: "%02x", $0) }.joined()
         #expect(digest == "5c1aa5815d5e53e98e6ded378e9e1f037f778077b83c116fa064b0d641c1bd6c")
     }
 

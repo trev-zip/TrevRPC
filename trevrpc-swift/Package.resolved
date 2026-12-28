@@ -1,5 +1,5 @@
 {
-  "originHash" : "0a39ce69acbdc8947e848ca7dd44f7ce2248893df69358135843587b4dbe4bce",
+  "originHash" : "f18065577230cf6e70a5abef13d3e921991fd46d8af0389bd2001d56df2a4ea7",
   "pins" : [
     {
       "identity" : "cel-swift",
@@ -20,105 +20,6 @@
       }
     },
     {
-      "identity" : "swift-asn1",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-asn1",
-      "state" : {
-        "revision" : "298eca20ac3bff311aea140d21ee221f1cc04460",
-        "version" : "1.8.1"
-      }
-    },
-    {
-      "identity" : "swift-atomics",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-atomics.git",
-      "state" : {
-        "revision" : "0442cb5a3f98ab802acb777929fdb446bda11a34",
-        "version" : "1.3.1"
-      }
-    },
-    {
-      "identity" : "swift-certificates",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-certificates",
-      "state" : {
-        "revision" : "a102c24bf341dccda049ee9123036bd6331c30c4",
-        "version" : "1.23.1"
-      }
-    },
-    {
-      "identity" : "swift-collections",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-collections.git",
-      "state" : {
-        "revision" : "c423e344e9d88520855da70b8e51c38624895e8b",
-        "version" : "1.7.8"
-      }
-    },
-    {
-      "identity" : "swift-crypto",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-crypto",
-      "state" : {
-        "revision" : "df01f95c89b1e93435419ed15ffd51c9d98293db",
-        "version" : "5.4.0"
-      }
-    },
-    {
-      "identity" : "swift-log",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-log",
-      "state" : {
-        "revision" : "a8e21d20ba39cdcbd148faf0ea78c7c28206449c",
-        "version" : "1.18.0"
-      }
-    },
-    {
-      "identity" : "swift-network-evolution",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-network-evolution",
-      "state" : {
-        "revision" : "35a86f9b773709bd92915675d794afd149577521",
-        "version" : "0.9.0"
-      }
-    },
-    {
-      "identity" : "swift-nio",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-nio",
-      "state" : {
-        "revision" : "ba59188d8fe2b3ae302e70d8836c62a0d50fc38d",
-        "version" : "2.106.1"
-      }
-    },
-    {
-      "identity" : "swift-nio-quic",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-nio-quic",
-      "state" : {
-        "revision" : "f9c315305518e96680e413d255553878d3e3e49f",
-        "version" : "0.9.1"
-      }
-    },
-    {
-      "identity" : "swift-nio-quic-helpers",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-nio-quic-helpers",
-      "state" : {
-        "revision" : "4e8df89a545eedb38d1dd2c5ac0abcc84c3ce2e8",
-        "version" : "0.1.3"
-      }
-    },
-    {
-      "identity" : "swift-nio-ssl",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-nio-ssl",
-      "state" : {
-        "revision" : "9a4d939cb1e6870fcf16a0d447e243b0aaf9aa60",
-        "version" : "2.39.1"
-      }
-    },
-    {
       "identity" : "swift-protobuf",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-protobuf",
@@ -128,39 +29,12 @@
       }
     },
     {
-      "identity" : "swift-system",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-system.git",
-      "state" : {
-        "revision" : "97add3185a407c9c2a8b5a09578c49bda2706dba",
-        "version" : "1.9.1"
-      }
-    },
-    {
-      "identity" : "swift-tls",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-tls.git",
-      "state" : {
-        "revision" : "3d7ab16f905aee6c629e8a70d3bb1c10e61e2fee",
-        "version" : "0.2.1"
-      }
-    },
-    {
       "identity" : "yams",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/jpsim/Yams.git",
       "state" : {
         "revision" : "ec58c1dfc0eed69642d2a68458449e72edcdcabf",
         "version" : "6.4.1"
-      }
-    },
-    {
-      "identity" : "zstd",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/meta/zstd",
-      "state" : {
-        "revision" : "916e8e70b33317d469a41ee837e47317807815c8",
-        "version" : "1.6.0"
       }
     }
   ],

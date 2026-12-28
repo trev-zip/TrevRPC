@@ -176,17 +176,9 @@ func validatedRequestRule(_ expression: String) throws -> DescriptorSet {
         // Nothing listens on the address: a request that got as far as connecting would fail with
         // UNAVAILABLE.
         let channel = try Channel(
-            address: "127.0.0.1:1", dialer: NoDialer(),
-            options: ChannelOptions(validator: ProtoValidateValidator()))
+            address: "127.0.0.1:1", options: ChannelOptions(validator: ProtoValidateValidator()))
         let client = Trevrpc_Interop_V1_ValidatedEchoClient(channel)
         let error = await #expect(throws: RPCError.self) { try await client.unary(validated("")) }
         #expect(try onlyViolation(error).ruleID == "string.min_len")
-    }
-}
-
-/// A dialer that never connects.
-struct NoDialer: Dialer {
-    func connect(to target: DialTarget) async throws -> any ClientConnection {
-        throw RPCError(.unavailable, "no server")
     }
 }

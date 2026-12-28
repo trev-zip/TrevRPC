@@ -260,8 +260,15 @@ jobs:
           fetch_depth: 0
           shell: release
 
-      # flake-release archives the package's source into the Forgejo Swift registry as
-      # llc.trevrpc-swift, with package-metadata.json as its metadata.
+      # The static library with every platform's build, all cross-compiled here, which the released
+      # Package.swift names (see trevrpc-swift/native/release.nix).
+      - name: Upload the runtime
+        run: .forgejo/scripts/upload-swift-native.sh
+        env:
+          PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+
+      # flake-release archives the package's source, with that Package.swift, into the Forgejo Swift
+      # registry as llc.trevrpc-swift, with package-metadata.json as its metadata.
       - name: Release to Forgejo
         run: flake-release
         env:
@@ -269,7 +276,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: packages.x86_64-linux.trevrpc-swift
+          PACKAGES: packages.x86_64-linux.trevrpc-swift-release
 
       # SwiftPM and the Swift Package Index need trevrpc-swift/ at the root of a GitHub repository,
       # so the script pushes it to github.com/trev-zip/trevrpc-swift as its own history, with the

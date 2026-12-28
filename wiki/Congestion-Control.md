@@ -22,11 +22,13 @@ BBRv3 is **experimental**: the draft is, and so is its implementation. TrevRPC h
 
 Rust applications that build their own Quinn configuration get the controller only from `ServerOptions::quic_config` and `ChannelConfig::quic_config`: set it before calling them. A Quinn configuration built without them keeps Quinn's own controller, and a message on a [message stream](Rust-Guide.md#message-streams) may then wait for acknowledgements of the ones before it even when the connection has nothing left to send.
 
+Swift runs on the Rust runtime too, but has no option for this yet: it always uses Cubic.
+
 The other runtimes have controllers of their own:
 
 - **Go** uses quic-go's, NewReno by default. quic-go also has Prague, which is experimental and needs ECN, falling back to NewReno without it. `DialOptions.QUICConfig` and `ListenOptions.QUICConfig` pass it through: `&quic.Config{CongestionControl: quic.CongestionControlPrague}`.
 - **Browsers** pick their own. The `congestionControl` connect option is a hint that the `WebTransport` constructor takes (`"default"`, `"low-latency"` or `"throughput"`), which browsers may ignore.
-- **Kotlin** uses Cronet's, and **Swift** its QUIC library's, neither configurable.
+- **Kotlin** uses Cronet's, which is not configurable.
 
 ## TrevRPC's Cubic
 

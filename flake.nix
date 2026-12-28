@@ -354,6 +354,14 @@
 
               scratch=$(mktemp -d)
               trap 'rm -rf -- "$scratch"' EXIT
+              # SwiftPM resolves only with the runtime in place, and an empty one will do.
+              bundle=trevrpc-swift/TrevRPCNative.artifactbundle
+              if [ ! -e "$bundle" ]; then
+                trap 'rm -rf -- "$scratch" "$bundle"' EXIT
+                cp -R --no-preserve=mode ${
+                  self.packages.${system}.trevrpc-swift.stubBundle
+                }/TrevRPCNative.artifactbundle "$bundle"
+              fi
               swift package --package-path trevrpc-swift --scratch-path "$scratch/trevrpc" "$command"
 
               baseline=bench/baseline/swift
@@ -627,13 +635,17 @@
             };
 
             # swift
+            # The runtime of trevrpc-swift, on trevrpc-rust. The release has its cross builds, such as
+            # trevrpc-swift-native.arm64-apple-darwin, which has all of Apple's platforms.
+            trevrpc-swift-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-swift {
+              inherit licenseFile;
+            };
             trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
-              inherit
-                wireGolden
-                qmuxGolden
-                zstdGolden
-                fieldsGolden
-                ;
+              inherit (self.packages.${system}) trevrpc-swift-native trevrpc-py-native;
+            };
+            # What the release publishes: the package's source with the URL of its runtime.
+            trevrpc-swift-release = pkgs.callPackage ./trevrpc-swift/native/release.nix {
+              inherit (self.packages.${system}) trevrpc-swift trevrpc-swift-native;
             };
 
             # code generator

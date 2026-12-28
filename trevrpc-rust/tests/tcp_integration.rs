@@ -792,6 +792,27 @@ async fn channel_can_use_tcp_only() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
+/// The TCP listener's own host is resolved when `QMux` joins the race too, and every address of it is
+/// tried: `localhost` is often `::1` as well, where this server does not listen.
+#[tokio::test]
+async fn a_race_resolves_the_tcp_host() -> TestResult {
+    let server = spawn_server(test_options()).await?;
+    let channel = within!(
+        TEST_TIMEOUT,
+        // Nothing answers QUIC on the discard port.
+        Channel::builder("https://127.0.0.1:9")?
+            .server_name("localhost")
+            .add_root_certificates([server.cert.clone()])
+            .config(ChannelConfig::new().with_tcp_host("localhost", server.tcp.port()))
+            .connect_timeout(TEST_TIMEOUT)
+            .connect(),
+    )??;
+    ensure_eq!(channel.transport(), Some(TransportKind::Qmux));
+    ensure_eq!(channel.remote_addr(), server.tcp);
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
 #[tokio::test]
 async fn channel_builder_connects_to_a_url() -> TestResult {
     let server = spawn_server(test_options()).await?;

@@ -6,7 +6,7 @@
 -export([run_tests/0]).
 -export([credentials/0, remove/1, sleep/1, register_self/1, is_alive/1, monitor/1, wait_down/2]).
 -export([write_temporary/1, read_text/1, certificate_map/0]).
--export([quietly/1, has_tcp_info/0, monotonic_microseconds/0]).
+-export([quietly/1, tcp_rtts/0, monotonic_microseconds/0]).
 -export([inbox/0, send/2, receive_within/1]).
 -export([http_exchange/5, http_status_for/3, http_unfinished/2, http_upload_in_two/4]).
 
@@ -134,10 +134,15 @@ http_upload_in_two(Port, Path, First, Rest) ->
     trevrpc_test_http:close(Client),
     {Status, Body}.
 
-%% Whether the platform reports the stats of TCP connections (TCP_INFO),
-%% which only Linux does.
--spec has_tcp_info() -> boolean().
-has_tcp_info() -> os:type() =:= {unix, linux}.
+%% The RTTs that the platform reports of TCP connections, or none if it
+%% reports no stats of them.
+-spec tcp_rtts() -> binary().
+tcp_rtts() ->
+    case os:type() of
+        {unix, linux} -> <<"smoothed_rtt min_rtt rtt_variation">>;
+        {unix, darwin} -> <<"smoothed_rtt latest_rtt rtt_variation">>;
+        _ -> <<>>
+    end.
 
 %% Runs `Fun` with the logger off, for handlers that fail on purpose.
 quietly(Fun) ->

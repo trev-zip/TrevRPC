@@ -15,9 +15,9 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use trevrpc::{ResponseEnvelope, Status};
+use trevrpc_binding::lock;
 
 use crate::convert;
-use crate::runtime::lock;
 
 /// How the loop hears that its queue is no longer empty.
 enum Wake {
@@ -99,12 +99,6 @@ impl Ready {
     }
 }
 
-/// Drops `future` from those that wait: nobody awaits it any more. The caller holds a reference, so
-/// this runs no finalizer, which could want a lock that the caller of this has.
-pub fn forget(waiters: &mut Vec<Py<PyAny>>, future: &Py<PyAny>) {
-    waiters.retain(|waiter| !waiter.is(future));
-}
-
 pub struct Queue {
     ready: Mutex<Vec<Ready>>,
     wake: Wake,
@@ -125,6 +119,14 @@ impl Queue {
         if wake {
             self.wake.wake();
         }
+    }
+}
+
+impl trevrpc_binding::Wake for Queue {
+    type Waiter = Py<PyAny>;
+
+    fn wake(&self, waiters: Vec<Py<PyAny>>) {
+        self.extend(waiters.into_iter().map(Ready::Wake));
     }
 }
 

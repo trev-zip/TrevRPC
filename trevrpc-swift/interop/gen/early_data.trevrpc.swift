@@ -12,7 +12,8 @@ internal enum Trevrpc_Interop_V1_EarlyDataEcho {
     /// The trevrpc.interop.v1.EarlyDataEcho.Unary method.
     internal static let unary = TrevRPC.MethodDescriptor<Trevrpc_Interop_V1_EchoRequest, Trevrpc_Interop_V1_EchoResponse>(
         path: "/trevrpc.interop.v1.EarlyDataEcho/Unary",
-        kind: .unary
+        kind: .unary,
+        earlyData: true
     )
 }
 

@@ -1,469 +1,439 @@
-// Calls against a scripted server: the frames they write, how they read the response grammar, and
-// the protocol's cancel semantics.
+// Calls against the test server, over QUIC and QMux over TLS.
 
+import Foundation
 import SwiftProtobuf
 import Synchronization
+import TestSupport
 import Testing
 
 @testable import TrevRPC
 
-typealias Text = Google_Protobuf_StringValue
+@Suite(.timeLimit(.minutes(1))) struct CallTests {
+    static let transports: [TransportPolicy] = [.quic, .tcp]
 
-let unaryMethod = MethodDescriptor<Text, Text>(path: "/test.Echo/Unary", kind: .unary)
-let serverStreamMethod = MethodDescriptor<Text, Text>(path: "/test.Echo/ServerStream", kind: .serverStreaming)
-let clientStreamMethod = MethodDescriptor<Text, Text>(path: "/test.Echo/ClientStream", kind: .clientStreaming)
-let bidiMethod = MethodDescriptor<Text, Text>(path: "/test.Echo/Bidi", kind: .bidiStreaming)
+    let server: TestServer
 
-func text(_ value: String) -> Text {
-    Text(value)
-}
-
-func encoded(_ value: String) -> [UInt8] {
-    try! Text(value).serializedBytes()
-}
-
-func status(_ code: UInt32 = 0, _ message: String = "", metadata: Metadata = [:], details: [StatusDetail] = [])
-    -> [UInt8]
-{
-    var out = ProtoWriter()
-    out.varintField(1, UInt64(code))
-    out.stringField(2, message)
-    out.mapField(3, metadata)
-    for detail in details {
-        var entry = ProtoWriter()
-        entry.stringField(1, detail.type)
-        entry.lengthField(2, detail.value)
-        out.lengthField(5, entry.bytes)
-    }
-    return out.bytes
-}
-
-func headersPayload(_ metadata: Metadata) -> [UInt8] {
-    var out = ProtoWriter()
-    out.mapField(1, metadata)
-    return out.bytes
-}
-
-func makeChannel(_ options: ChannelOptions = ChannelOptions()) throws -> (Channel, FakeConnection) {
-    let connection = FakeConnection()
-    let channel = try Channel(address: "localhost:1", dialer: FakeDialer(connection: connection), options: options)
-    return (channel, connection)
-}
-
-/// Collects what callbacks report.
-final class Box<Value: Sendable>: Sendable {
-    private let values = Mutex<[Value]>([])
-    var all: [Value] { values.withLock { $0 } }
-    func append(_ value: Value) { values.withLock { $0.append(value) } }
-}
-
-@Suite struct UnaryTests {
-    @Test func writesTheRequestAndItsMessageWithTheEndAndReadsTheResponse() async throws {
-        let (channel, connection) = try makeChannel()
-        let headers = Box<Metadata>()
-        let trailers = Box<Metadata>()
-        let response = Task {
-            try await channel.unary(
-                unaryMethod, text("hi"),
-                options: CallOptions(
-                    metadata: ["X-Key": Array("v".utf8)],
-                    onResponseHeaders: { headers.append($0) },
-                    onResponseMetadata: { trailers.append($0) }))
-        }
-        let stream = await connection.accept()
-        let request = try #require(await stream.receiveFrame())
-        #expect(request.type == FrameType.request.rawValue)
-        #expect(
-            request.payload == RpcRequest(method: "/test.Echo/Unary", metadata: ["x-key": Array("v".utf8)]).encode())
-        let message = try #require(await stream.receiveFrame())
-        #expect(message.type == 0 && message.payload == encoded("hi"))
-        #expect(await stream.receiveFrame() == nil)
-        #expect(stream.clientFIN)
-        stream.send(2, headersPayload(["h": Array("1".utf8)]))
-        stream.send(0, encoded("hi!"))
-        stream.send(3, status(metadata: ["t": Array("2".utf8)]), end: true)
-        #expect(try await response.value == text("hi!"))
-        #expect(headers.all == [["h": Array("1".utf8)]])
-        #expect(trailers.all == [["t": Array("2".utf8)]])
-        await stream.waitClosed()
-        #expect(stream.clientReset == nil)
+    init() throws {
+        server = try TestServer()
     }
 
-    @Test func reportsTheStatusItsDetailsAndTheRetryDelay() async throws {
-        let (channel, connection) = try makeChannel()
-        let response = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await connection.accept()
-        // google.rpc.RetryInfo{retry_delay: {seconds: 1, nanos: 500000000}}
-        let retry = StatusDetail(type: "google.rpc.RetryInfo", value: hex("0a0808011080cab5ee01"))
-        stream.send(3, status(8, "slow down", metadata: ["t": Array("x".utf8)], details: [retry]), end: true)
-        let error = try await #require(throws: RPCError.self) { try await response.value }
-        #expect(error.code == .resourceExhausted && error.message == "slow down")
-        #expect(error.metadata == ["t": Array("x".utf8)])
-        #expect(error.retryDelay == .milliseconds(1500))
+    // MARK: Unary
+
+    @Test(arguments: transports) func aUnaryCallEchoes(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        #expect(try await channel.unary(Echo.unary, text("hello")) == text("hello"))
+        let options = CallOptions(metadata: Metadata(strings: ["Suffix": "!"]))
+        #expect(try await channel.unary(Echo.unary, text("hello"), options: options) == text("hello!"))
+        // An empty message has no bytes.
+        #expect(try await channel.unary(Echo.unary, text("")) == text(""))
+        #expect(channel.transport == (transport == .quic ? .quic : .qmux))
     }
 
-    @Test func aServerThatStopsTheRequestReportsItsStatus() async throws {
-        let (channel, connection) = try makeChannel()
-        let stream0 = Task { await connection.accept() }
-        let call = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await stream0.value
-        stream.send(3, status(5, "missing"), end: true)
-        let error = try await #require(throws: RPCError.self) { try await call.value }
-        #expect(error.code == .notFound)
+    @Test func aFailureHasTheServersStatus() async throws {
+        let channel = try server.channel()
+        let error = await failure { try await channel.unary(Echo.unary, text("fail:5:missing")) }
+        #expect(error?.code == .notFound)
+        #expect(error?.message == "missing")
+        #expect(error?.metadata == Metadata(strings: ["t": "2"]))
+        #expect(error?.details.map(\.type) == ["google.rpc.RetryInfo"])
+        #expect(error?.retryDelay == .milliseconds(1500))
+        #expect(error?.description == "NOT_FOUND: missing")
     }
 
-    @Test func endingBeforeStatusIsInternal() async throws {
-        let (channel, connection) = try makeChannel()
-        let response = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await connection.accept()
-        stream.send(0, encoded("hi"), end: true)
-        let error = try await #require(throws: RPCError.self) { try await response.value }
-        #expect(error == RPCError(.internal, "response stream ended before STATUS"))
+    @Test func aUnaryCallReportsItsHeadersAndTrailers() async throws {
+        let channel = try server.channel()
+        let reported = Mutex<[Metadata]>([])
+        let options = CallOptions(
+            onResponseHeaders: { headers in reported.withLock { $0.append(headers) } },
+            onResponseMetadata: { trailers in reported.withLock { $0.append(trailers) } })
+        _ = try await channel.unary(Echo.unary, text("headers"), options: options)
+        #expect(reported.withLock { $0 } == [Metadata(strings: ["h": "1"]), Metadata(strings: ["t": "2"])])
     }
 
-    @Test func aTruncatedFrameIsInternal() async throws {
-        let (channel, connection) = try makeChannel()
-        let response = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await connection.accept()
-        stream.sendRaw([0x00, 0x05, 0x01], end: true)
-        let error = try await #require(throws: RPCError.self) { try await response.value }
-        #expect(error == RPCError(.internal, "stream ended in the middle of a frame"))
+    @Test func aResponseThatDoesNotDecodeIsInternal() async throws {
+        let channel = try server.channel()
+        let error = await failure { try await channel.unary(Echo.undecodable, text("a")) }
+        #expect(error?.code == .internal)
+        #expect(error?.message.hasPrefix("failed to decode response message") == true)
     }
 
-    @Test func okWithoutAMessageIsInternal() async throws {
-        let (channel, connection) = try makeChannel()
-        let response = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await connection.accept()
-        stream.send(3, status(), end: true)
-        let error = try await #require(throws: RPCError.self) { try await response.value }
-        #expect(error == RPCError(.internal, "OK status without a response message"))
-    }
-
-    @Test func aFrameAfterStatusAbortsTheStreamButKeepsTheOutcome() async throws {
-        let (channel, connection) = try makeChannel()
-        let response = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await connection.accept()
-        stream.send(0, encoded("ok"))
-        stream.send(3, status())
-        stream.send(0, encoded("late"), end: true)
-        #expect(try await response.value == text("ok"))
-        #expect(await stream.clientStopCode() == 1)
-    }
-
-    @Test func aResetIsCancelled() async throws {
-        let (channel, connection) = try makeChannel()
-        let response = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await connection.accept()
-        stream.reset(2)
-        let error = try await #require(throws: RPCError.self) { try await response.value }
-        #expect(error.code == .cancelled)
-    }
-
-    @Test func theDeadlineResetsAndStopsTheStream() async throws {
-        // The deadline passes once the request is read, rather than on the clock, which a loaded
-        // machine could let pass before the call even wrote it.
-        let deadlines = DeadlineGate()
-        var options = ChannelOptions()
-        options.deadlineSleep = { try await deadlines.sleep(until: $0) }
-        let (channel, connection) = try makeChannel(options)
-        let response = Task {
-            try await channel.unary(unaryMethod, text("hi"), options: CallOptions(timeout: .milliseconds(50)))
-        }
-        let stream = await connection.accept()
-        let request = try #require(await stream.receiveFrame())
-        var reader = ProtoReader(request.payload)
-        var timeout: UInt64 = 0
-        while let field = try reader.next() {
-            if field.number == 4 { timeout = try field.value.integer() }
-        }
-        #expect(timeout == 50_000_000)
-        deadlines.pass()
-        let error = try await #require(throws: RPCError.self) { try await response.value }
-        #expect(error == RPCError(.deadlineExceeded, "deadline exceeded"))
-        #expect(await stream.clientStopCode() == 1)
-    }
-
-    @Test func cancellingTheTaskCancelsTheCall() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = Task { try await channel.unary(unaryMethod, text("hi")) }
-        let stream = await connection.accept()
-        _ = await stream.receiveFrame()
+    @Test(arguments: transports) func cancellingTheTaskCancelsAUnaryCall(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        try await channel.connect()
+        let call = Task { try await channel.unary(Echo.unary, text("hang")) }
+        while try await server.seen().calls["Unary"] == nil {}
         call.cancel()
-        let error = try await #require(throws: RPCError.self) { try await call.value }
-        #expect(error.code == .cancelled)
-        #expect(await stream.clientStopCode() == 1)
+        #expect(await failure { try await call.value }?.code == .cancelled)
+        try await server.sawCancelled("Unary")
+        // The channel goes on.
+        #expect(try await channel.unary(Echo.unary, text("a")) == text("a"))
     }
 
-    @Test func aTaskCancelledOnceTheCallFinishedStillGetsTheResponse() async throws {
-        let (channel, connection) = try makeChannel()
-        // The call `unary` makes, so that the test can wait for its outcome before the task that
-        // takes the response is cancelled.
-        let core = CallCore(
-            channel: channel, path: unaryMethod.path, traits: CompressionTraits(unaryMethod), options: CallOptions(),
-            defaultPriority: unaryMethod.priority, first: encoded("hi"))
-        let stream = await connection.accept()
-        stream.send(0, encoded("hello"))
-        stream.send(3, status(), end: true)
-        _ = try await core.status()
-        let cancelled = Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            return try await core.response()
-        }
-        #expect(try await cancelled.value == encoded("hello"))
-    }
-
-    @Test func invalidMetadataFailsBeforeAnythingIsSent() async throws {
-        let (channel, _) = try makeChannel()
-        let error = try await #require(throws: RPCError.self) {
-            try await channel.unary(unaryMethod, text("hi"), options: CallOptions(metadata: ["trevrpc-x": []]))
-        }
-        #expect(error.code == .invalidArgument)
-    }
-}
-
-@Suite struct StreamingTests {
-    @Test func serverStreamingDeliversEveryMessageThenEnds() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.serverStream(serverStreamMethod, text("s"))
-        let stream = await connection.accept()
-        _ = await stream.receiveFrame()
-        _ = await stream.receiveFrame()
-        stream.send(2, headersPayload(["h": Array("1".utf8)]))
-        for index in 0..<3 {
-            stream.send(0, encoded("s\(index)"))
-        }
-        stream.send(3, status(), end: true)
-        #expect(try await call.headers() == ["h": Array("1".utf8)])
-        var received: [String] = []
-        for try await message in call {
-            received.append(message.value)
-        }
-        #expect(received == ["s0", "s1", "s2"])
-        #expect(try await call.status() == Status())
-    }
-
-    @Test func serverStreamingReportsAFailureAfterItsMessages() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.serverStream(serverStreamMethod, text("s"))
-        let stream = await connection.accept()
-        stream.send(0, encoded("a"))
-        stream.send(3, status(9, "stop"), end: true)
-        #expect(try await call.receive() == text("a"))
-        let error = try await #require(throws: RPCError.self) { try await call.receive() }
-        #expect(error.code == .failedPrecondition && error.message == "stop")
-    }
-
-    @Test func aCancelledTaskGetsNoQueuedResponseAndCancelsTheCall() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.serverStream(serverStreamMethod, text("s"))
-        let stream = await connection.accept()
-        for index in 0..<3 {
-            stream.send(0, encoded("m\(index)"))
-        }
-        await call.core.wait { $0.queuedCount == 3 }
-        let received = Box<String>()
-        let loop = Task {
-            for try await message in call {
-                received.append(message.value)
+    /// Connected first, so that a call that did start would reach the server at once.
+    @Test(arguments: transports) func aCancelledTaskMakesNoCall(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        try await channel.connect()
+        for _ in 0..<100 {
+            let unary = Task {
                 withUnsafeCurrentTask { $0?.cancel() }
+                return try await channel.unary(Echo.unary, text("cancelled"))
             }
+            #expect(await failure { try await unary.value } == RPCError(.cancelled, "call cancelled"))
+            let stream = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try await channel.serverStream(Echo.serverStream, text("1")).status()
+            }
+            #expect(await failure { try await stream.value } == RPCError(.cancelled, "call cancelled"))
         }
-        let error = try await #require(throws: RPCError.self) { try await loop.value }
-        #expect(error.code == .cancelled)
-        #expect(received.all == ["m0"])
-        #expect(await stream.clientStopCode() == 1)
-        // The call is cancelled, so its queued responses are gone for every task.
-        let later = try await #require(throws: RPCError.self) { try await call.receive() }
-        #expect(later.code == .cancelled)
+        // The server sees this one after those before it.
+        #expect(try await channel.unary(Echo.unary, text("a")) == text("a"))
+        #expect(try await server.seen().calls == ["Unary": 1])
     }
 
-    @Test func aFinishedCallKeepsItsQueuedResponsesFromACancelledTask() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.serverStream(serverStreamMethod, text("s"))
-        let stream = await connection.accept()
-        stream.send(0, encoded("a"))
-        stream.send(0, encoded("b"))
-        stream.send(3, status(), end: true)
-        _ = try await call.status()
-        let cancelled = Task {
+    /// The runtime hands out no headers of a unary call that failed.
+    @Test func aFailedUnaryCallReportsNoHeaders() async throws {
+        let channel = try server.channel()
+        let reported = Mutex(0)
+        let options = CallOptions(
+            onResponseHeaders: { _ in reported.withLock { $0 += 1 } },
+            onResponseMetadata: { _ in reported.withLock { $0 += 1 } })
+        let error = await failure { try await channel.unary(Echo.unary, text("fail:5:missing"), options: options) }
+        #expect(error?.metadata == Metadata(strings: ["t": "2"]))
+        #expect(reported.withLock { $0 } == 0)
+    }
+
+    @Test(arguments: transports) func aDeadlineEndsACall(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let options = CallOptions(timeout: .milliseconds(50))
+        let unary = await failure {
+            try await channel.unary(Echo.unary, text("hang"), options: options)
+        }
+        #expect(unary?.code == .deadlineExceeded)
+        let bidi = channel.bidiStream(Echo.bidi, options: options)
+        #expect(await failure { try await bidi.receive() }?.code == .deadlineExceeded)
+    }
+
+    @Test func optionsThatCannotWorkFailTheCall() async throws {
+        let channel = try server.channel(.quic, ChannelOptions(maxFrameSize: 1000))
+        let options = [
+            CallOptions(timeout: .seconds(-1)),
+            CallOptions(timeout: .seconds(Int64.max)),
+            CallOptions(metadata: ["trevrpc-a": []]),
+            CallOptions(maxFrameSize: 1001),
+            CallOptions(maxFrameSize: 0),
+        ]
+        for options in options {
+            let unary = await failure {
+                try await channel.unary(Echo.unary, text("a"), options: options)
+            }
+            #expect(unary?.code == .invalidArgument, "\(options)")
+            let stream = channel.bidiStream(Echo.bidi, options: options)
+            #expect(await failure { try await stream.receive() }?.code == .invalidArgument)
+            #expect(await failure { try await stream.send(text("a")) }?.code == .invalidArgument)
+            await stream.closeSend()
+        }
+        let wrong = await failure { try await channel.unary(Echo.bidi, text("a")) }
+        #expect(wrong?.code == .invalidArgument)
+        #expect(channel.transport == nil, "a call that cannot work connects")
+    }
+
+    @Test func aRequestLargerThanAFrameIsNotSent() async throws {
+        let channel = try server.channel()
+        let large = text(String(repeating: "x", count: 100))
+        let options = CallOptions(maxFrameSize: 100)
+        let unary = await failure {
+            try await channel.unary(Echo.unary, large, options: options)
+        }
+        #expect(unary == RPCError(.resourceExhausted, "request message of 102 bytes exceeds the 100-byte limit"))
+        // A streaming call goes on without it.
+        let call = channel.bidiStream(Echo.bidi, options: options)
+        #expect(await failure { try await call.send(large) }?.code == .resourceExhausted)
+        try await call.send(text("a"))
+        #expect(try await call.receive() == text("a"))
+    }
+
+    @Test(arguments: transports) func manyCallsRunAtOnce(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for worker in 0..<32 {
+                group.addTask {
+                    for index in 0..<50 {
+                        let message = text("\(worker) \(index)")
+                        #expect(try await channel.unary(Echo.unary, message) == message)
+                    }
+                    let call = channel.bidiStream(Echo.bidi)
+                    for index in 0..<50 {
+                        let message = text("\(worker) \(index)")
+                        try await call.send(message)
+                        #expect(try await call.receive() == message)
+                    }
+                    await call.closeSend()
+                    #expect(try await call.receive() == nil)
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    // MARK: Server streaming
+
+    @Test(arguments: transports) func aServerStreamArrivesInOrder(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let call = channel.serverStream(Echo.serverStream, text("5000"))
+        #expect(try await all(call) == (0..<5000).map(String.init))
+        // It stays ended.
+        #expect(try await call.receive() == nil)
+        #expect(try await call.status() == Status())
+        #expect(try await call.headers() == [:])
+    }
+
+    @Test func aStreamFailsAfterItsResponses() async throws {
+        let channel = try server.channel()
+        let call = channel.serverStream(Echo.serverStream, text("fail"))
+        #expect(try await call.receive() == text("0"))
+        #expect(try await call.receive() == text("1"))
+        for _ in 0..<2 {
+            let error = await failure { try await call.receive() }
+            #expect(error == RPCError(.aborted, "stopped"))
+        }
+        #expect(await failure { try await call.status() }?.code == .aborted)
+    }
+
+    @Test(arguments: transports) func droppingACallCancelsIt(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        do {
+            let call = channel.serverStream(Echo.serverStream, text("flood"))
+            #expect(try await call.receive()?.value.count == 64 * 1024)
+        }
+        try await server.sawCancelled("ServerStream")
+    }
+
+    @Test func aCancelledTaskGetsNoResponse() async throws {
+        let channel = try server.channel()
+        let call = channel.serverStream(Echo.serverStream, text("flood"))
+        #expect(try await call.receive() != nil)
+        let receiving = Task {
+            // More responses are there already.
             withUnsafeCurrentTask { $0?.cancel() }
             return try await call.receive()
         }
-        let error = try await #require(throws: RPCError.self) { try await cancelled.value }
-        #expect(error.code == .cancelled)
+        #expect(await failure { try await receiving.value }?.code == .cancelled)
+        try await server.sawCancelled("ServerStream")
+        #expect(await failure { try await call.receive() }?.code == .cancelled)
+    }
+
+    @Test func cancellingAWaitingReceiveCancelsTheCall() async throws {
+        let channel = try server.channel()
+        let call = channel.bidiStream(Echo.bidi)
+        try await call.send(text("a"))
         #expect(try await call.receive() == text("a"))
-        #expect(try await call.receive() == text("b"))
-        #expect(try await call.receive() == nil)
+        let receiving = Task { try await call.receive() }
+        receiving.cancel()
+        #expect(await failure { try await receiving.value }?.code == .cancelled)
+        try await server.sawCancelled("Bidi")
+    }
+
+    @Test func aFinishedCallKeepsItsResponses() async throws {
+        let channel = try server.channel()
+        let call = channel.serverStream(Echo.serverStream, text("3"))
+        _ = try await call.status()
+        call.cancel()
+        #expect(try await all(call) == ["0", "1", "2"])
+    }
+
+    @Test func aTimedCallSaysWhenItsResponsesArrived() async throws {
+        let channel = try server.channel()
+        let started = ContinuousClock.now
+        let call = channel.serverStream(
+            Echo.serverStream, text("3"), options: CallOptions(messageTiming: true))
+        var last = started
+        var count = 0
+        for try await (message, timing) in call.timed() {
+            let timing = try #require(timing)
+            #expect(message == text("\(count)"))
+            #expect(timing.firstByteAt >= last && timing.lastByteAt >= timing.firstByteAt)
+            // A tag, a length and one digit, after the frame's type and length.
+            #expect(timing.wireSize == 5)
+            last = timing.firstByteAt
+            count += 1
+        }
+        #expect(count == 3 && last <= .now)
+        let untimed = channel.serverStream(Echo.serverStream, text("1"))
+        let first = try #require(try await untimed.receiveTimed())
+        #expect(first.timing == nil)
+    }
+
+    /// A request takes time to check and encode, which its responses' times must not lose.
+    @Test func theTimesOfACallWithASlowRequestAreRight() async throws {
+        let wait = Duration.milliseconds(50)
+        let slow = RejectingValidator { _ in { _, _ in usleep(UInt32(wait / .microseconds(1))) } }
+        let channel = try server.channel(.quic, ChannelOptions(validator: slow))
+        let started = ContinuousClock.now
+        let call = channel.serverStream(Echo.serverStream, text("1"), options: CallOptions(messageTiming: true))
+        let timing = try #require(try await call.receiveTimed()?.timing)
+        #expect(timing.firstByteAt >= started + wait && timing.lastByteAt <= .now)
+    }
+
+    // MARK: Client streaming
+
+    @Test(arguments: transports) func aClientStreamGetsOneResponse(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let call = channel.clientStream(Echo.clientStream)
+        for message in ["a", "b", "c"] { try await call.send(text(message)) }
+        #expect(try await call.closeAndReceive() == text("abc"))
+        // Its messages are gone, but not how it ended.
         #expect(try await call.status() == Status())
     }
 
-    @Test func aCancelledTaskGetsTheFailureOfAFailedCall() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.serverStream(serverStreamMethod, text("s"))
-        let stream = await connection.accept()
-        stream.send(0, encoded("a"))
-        stream.send(3, status(9, "stop"), end: true)
-        await call.core.wait { $0.end != nil }
-        let cancelled = Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            return try await call.receive()
+    @Test func aClientStreamThatTheServerEndsFailsItsSends() async throws {
+        let channel = try server.channel()
+        let call = channel.clientStream(Echo.clientStream)
+        let error = await failure {
+            try await call.send(text("fail:9:stop"))
+            while true { try await call.send(text("a")) }
         }
-        let error = try await #require(throws: RPCError.self) { try await cancelled.value }
-        #expect(error.code == .failedPrecondition && error.message == "stop")
-        #expect(try await call.receive() == text("a"))
+        #expect(error?.code == .failedPrecondition && error?.message == "stop")
+        #expect(await failure { try await call.closeAndReceive() }?.message == "stop")
     }
 
-    @Test func clientStreamingSendsThenEndsThenReceives() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.clientStream(clientStreamMethod)
-        let server = Task { () -> [String] in
-            let stream = await connection.accept()
-            _ = await stream.receiveFrame()
-            var received: [String] = []
-            while let frame = await stream.receiveFrame() {
-                received.append(try! Text(serializedBytes: frame.payload).value)
-            }
-            stream.send(0, encoded(received.joined()))
-            stream.send(3, status(), end: true)
-            return received
-        }
-        for message in ["a", "b", "c"] {
+    // MARK: Bidirectional
+
+    @Test(arguments: transports) func aBidiCallEndsWithItsTrailers(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let reported = Mutex<[Metadata]>([])
+        let call = channel.bidiStream(
+            Echo.bidi,
+            options: CallOptions(
+                metadata: Metadata(strings: ["headers": "1"]),
+                onResponseHeaders: { headers in reported.withLock { $0.append(headers) } },
+                onResponseMetadata: { trailers in reported.withLock { $0.append(trailers) } }))
+        #expect(try await call.headers() == Metadata(strings: ["h": "1"]))
+        for message in ["a", "b"] {
             try await call.send(text(message))
+            #expect(try await call.receive() == text(message))
         }
-        #expect(try await call.closeAndReceive() == text("abc"))
-        #expect(await server.value == ["a", "b", "c"])
-    }
-
-    @Test func closeAndReceiveInATaskCancelledOnceTheCallFinishedReturnsTheResponse() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.clientStream(clientStreamMethod)
-        try await call.send(text("a"))
-        let stream = await connection.accept()
-        stream.send(0, encoded("done"))
-        stream.send(3, status(), end: true)
-        _ = try await call.status()
-        let cancelled = Task {
-            withUnsafeCurrentTask { $0?.cancel() }
-            return try await call.closeAndReceive()
-        }
-        #expect(try await cancelled.value == text("done"))
-    }
-
-    @Test func aSendAfterTheServerStoppedTheRequestsThrowsTheStatus() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.bidiStream(bidiMethod)
-        try await call.send(text("1"))
-        let stream = await connection.accept()
-        stream.send(3, status(10, "abort"), end: true)
-        stream.stop(0)
-        let error = try await #require(throws: RPCError.self) { try await call.send(text("2")) }
-        #expect(error.code == .aborted && error.message == "abort")
-    }
-
-    @Test func aStatusWhileUploadingResetsTheUpload() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.bidiStream(bidiMethod)
-        try await call.send(text("1"))
-        let stream = await connection.accept()
-        stream.send(3, status(), end: true)
+        await call.closeSend()
         #expect(try await call.receive() == nil)
-        #expect(await stream.clientResetCode() == 1)
+        #expect(try await call.status().metadata.number("received") == 2)
+        let all = reported.withLock { $0 }
+        #expect(all.count == 2 && all.first == Metadata(strings: ["h": "1"]) && all.last?.number("received") == 2)
     }
 
-    @Test func droppingACallCancelsIt() async throws {
-        let (channel, connection) = try makeChannel()
-        var call: BidiStreamingCall<Text, Text>? = channel.bidiStream(bidiMethod)
-        try await call?.send(text("1"))
-        let stream = await connection.accept()
-        call = nil
-        #expect(await stream.clientResetCode() == 1)
-        #expect(await stream.clientStopCode() == 1)
+    @Test func requestsEndOnce() async throws {
+        let channel = try server.channel()
+        let call = channel.bidiStream(Echo.bidi)
+        await call.closeSend()
+        await call.closeSend()
+        let error = await failure { try await call.send(text("late")) }
+        #expect(error?.code == .failedPrecondition || error?.code == .cancelled)
+        #expect(try await call.receive() == nil)
     }
 
-    @Test func aSecondResponseOnAUnaryShapedCallIsInternal() async throws {
-        let (channel, connection) = try makeChannel()
-        let call = channel.clientStream(clientStreamMethod)
-        let stream = await connection.accept()
-        stream.send(0, encoded("a"))
-        stream.send(0, encoded("b"))
-        let error = try await #require(throws: RPCError.self) { try await call.closeAndReceive() }
-        #expect(error == RPCError(.internal, "more than one response message"))
-    }
-}
-
-@Suite struct ConnectionMetadataTests {
-    struct Offered: Equatable {
-        var id: UInt32
-        var metadata: Metadata
-    }
-
-    func connectionMetadata(_ payload: [UInt8]) throws -> Offered? {
-        var reader = ProtoReader(payload)
-        while let field = try reader.next() {
-            guard field.number == 9 else { continue }
-            var inner = ProtoReader(try field.value.bytes())
-            var id: UInt32 = 0
-            var metadata: Metadata = [:]
-            while let entry = try inner.next() {
-                if entry.number == 1 { id = try entry.value.uint32() }
-                if entry.number == 2 { try entry.value.mapEntry(into: &metadata) }
+    /// A server that reads nothing fills the call's room, so sends wait. Of two tasks that send at
+    /// once, one is refused, and cancelling the other one cancels the call.
+    @Test(arguments: transports) func aSendWaitsForRoom(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let call = channel.bidiStream(Echo.bidi, options: CallOptions(metadata: ["stall": []]))
+        let large = text(String(repeating: "x", count: 1 << 20))
+        let sent = Mutex(0)
+        let errors = try await withThrowingTaskGroup(of: RPCError?.self) { group in
+            for _ in 0..<2 {
+                group.addTask {
+                    await failure {
+                        while true {
+                            try await call.send(large)
+                            sent.withLock { $0 += 1 }
+                        }
+                    }
+                }
             }
-            return Offered(id: id, metadata: metadata)
+            let refused = try await group.next()
+            // Until a send waits although the server's window, of a frame of 16 MiB, is used up, so that
+            // no room can come.
+            try await until { sent.withLock { $0 } >= 16 && call.core.isSending }
+            group.cancelAll()
+            return [refused, try await group.next()]
         }
-        return nil
+        #expect(errors.map { $0??.code } == [.failedPrecondition, .cancelled])
+        #expect(sent.withLock { $0 } < 64, "nothing holds the sends back")
+        try await server.sawCancelled("Bidi")
     }
 
-    func answer(_ id: UInt32) -> [UInt8] {
-        var out = ProtoWriter()
-        out.varintField(3, UInt64(id))
-        return out.bytes
+    /// Requests end after the send that `closeSend` overlaps.
+    @Test func closingTheRequestsWaitsForASend() async throws {
+        let channel = try server.channel()
+        // Not connected yet, so the send waits for the call to open.
+        let call = channel.bidiStream(Echo.bidi)
+        async let sent = failure { try await call.send(text("a")) }
+        async let closed: Void = call.closeSend()
+        let failed = await sent
+        await closed
+        // The two run in either order.
+        #expect(failed == nil || failed?.code == .failedPrecondition)
+        #expect(try await all(call) == (failed == nil ? ["a"] : []))
     }
 
-    @Test func offersUntilConfirmedThenRefersAndOffersAReplacementAgain() async throws {
-        let (channel, connection) = try makeChannel(ChannelOptions(connectionMetadata: ["k": Array("1".utf8)]))
-        func call(answering id: UInt32?) async throws -> Offered? {
-            let response = Task { try await channel.unary(unaryMethod, text("x")) }
-            let stream = await connection.accept()
-            let request = try #require(await stream.receiveFrame())
-            if let id { stream.send(6, answer(id)) }
-            stream.send(0, encoded("x"))
-            stream.send(3, status(), end: true)
-            _ = try await response.value
-            return try connectionMetadata(request.payload)
+    @Test(arguments: transports) func messagesTravelAsTheirMethodSays(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        for (method, carrier) in [(Echo.droppable, "streams"), (Echo.unreliable, "datagrams")] {
+            let call = channel.bidiStream(method)
+            // The server's answer says that it takes them.
+            try await call.send(text("first"))
+            #expect(try await call.receive() == text("first"))
+            for index in 1...3 {
+                try await call.send(text("\(index)"), options: MessageOptions(group: UInt64(index), urgency: 1))
+                #expect(try await call.receive() == text("\(index)"))
+            }
+            await call.closeSend()
+            #expect(try await call.receive() == nil)
+            let trailers = try await call.status().metadata
+            #expect(trailers.number("received") == 4)
+            #expect(try #require(trailers.number(carrier)) >= (transport == .quic ? 3 : 0))
         }
-        #expect(try await call(answering: nil) == Offered(id: 1, metadata: ["k": Array("1".utf8)]))
-        #expect(try await call(answering: 1) == Offered(id: 1, metadata: ["k": Array("1".utf8)]))
-        #expect(try await call(answering: nil) == Offered(id: 1, metadata: [:]))
-        try channel.setConnectionMetadata(["k": Array("2".utf8)])
-        #expect(try await call(answering: nil) == Offered(id: 2, metadata: ["k": Array("2".utf8)]))
-        try channel.setConnectionMetadata([:])
-        #expect(try await call(answering: nil) == nil)
-    }
-}
-
-@Suite struct ValidationTests {
-    @Test func metadataKeysAreLowercasedAndChecked() throws {
-        #expect(try normalizeMetadata(["A-B": [1]]) == ["a-b": [1]])
-        #expect(throws: RPCError.self) { try normalizeMetadata(["": []]) }
-        #expect(throws: RPCError.self) { try normalizeMetadata(["a b": []]) }
-        #expect(throws: RPCError.self) { try normalizeMetadata(["trevrpc-x": []]) }
-        #expect(throws: RPCError.self) { try normalizeMetadata(["k": [UInt8](repeating: 0, count: 8193)]) }
+        #expect((channel.datagramsReceived > 0) == (transport == .quic))
     }
 
-    @Test func addressesAreHostAndPort() throws {
-        #expect(try parseAddress("localhost:443") == ("localhost", 443))
-        #expect(try parseAddress("[::1]:443") == ("::1", 443))
-        #expect(throws: RPCError.self) { try parseAddress("::1:443") }
-        #expect(throws: RPCError.self) { try parseAddress("localhost") }
-        #expect(throws: RPCError.self) { try parseAddress("localhost:0") }
+    /// Groups that a supersede dropped stay dropped, and those from its group on are sent.
+    @Test func aSupersededGroupIsNotSent() async throws {
+        let channel = try server.channel()
+        let call = channel.bidiStream(Echo.droppable)
+        try await call.send(text("first"), options: MessageOptions(group: 2))
+        #expect(try await call.receive() == text("first"))
+        call.supersedeRequests(.beforeGroup(2))
+        try await call.send(text("stale"), options: MessageOptions(group: 1))
+        try await call.send(text("fresh"), options: MessageOptions(group: 2))
+        #expect(try await call.receive() == text("fresh"))
+        await call.closeSend()
+        #expect(try await call.receive() == nil)
+        #expect(try await call.status().metadata.number("received") == 2)
     }
 
-    @Test func retryDelaysThatAreNotValidDurationsAreIgnored() {
-        #expect(RPCError.retryDelay(hex("0a0808011080cab5ee01")) == .milliseconds(1500))
-        #expect(RPCError.retryDelay(hex("0a020801")) == .seconds(1))
-        // Negative seconds.
-        #expect(RPCError.retryDelay(hex("0a0b08ffffffffffffffffff01")) == nil)
-        // Not a message.
-        #expect(RPCError.retryDelay(hex("0a")) == nil)
+    @Test func aStreamCompressesUnlessItsTypeIsRedacted() async throws {
+        let channel = try server.channel()
+        let message = text(String(repeating: "compress me ", count: 100))
+        for (method, compresses) in [(Echo.compressed, true), (Echo.redacted, false)] {
+            let call = channel.bidiStream(method)
+            for _ in 0..<10 {
+                try await call.send(message)
+                #expect(try await call.receive() == message)
+            }
+            await call.closeSend()
+            #expect(try await call.receive() == nil)
+            let count = try #require(try await call.status().metadata.number("compressed"))
+            #expect((count > 0) == compresses, "\(count)")
+        }
+    }
+
+    @Test(arguments: transports) func aPriorityReachesTheServerAndChanges(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let call = channel.serverStream(
+            Echo.prioritized, text("1"), options: CallOptions(priorityUpdates: true))
+        #expect(try await call.receive() == text("0"))
+        // The method's default.
+        #expect(try await server.nextPriority() == "5 false")
+        call.setPriority(Priority(urgency: 1, incremental: true))
+        #expect(try await server.nextPriority() == "1 true")
+        call.setPriority(Priority(urgency: 100))
+        #expect(try await server.nextPriority() == "7 false")
     }
 }
