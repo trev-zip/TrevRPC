@@ -121,6 +121,12 @@ class OptionsTest(ServerTest):
                                   max_frame_size=100)  # fmt: skip
         await self.expect(call, Code.RESOURCE_EXHAUSTED)
 
+    async def test_a_channel_on_bbr3_sends_and_receives(self) -> None:
+        channel = self.server.channel(transport=self.transport, congestion_control="bbr3")
+        self.addAsyncCleanup(channel.close)
+        value = "x" * (1 << 20)
+        self.assertEqual((await channel.unary(UNARY, s(value))).value, value)
+
     async def test_the_channels_frame_limit_is_every_calls(self) -> None:
         channel = self.server.channel(transport=self.transport, max_frame_size=16 << 20)
         self.addAsyncCleanup(channel.close)

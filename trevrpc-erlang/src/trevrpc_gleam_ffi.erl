@@ -58,7 +58,8 @@
     {config, binary(), inet:port_number(), option(inet:port_number()), auto | quic | tcp,
         option(binary()), option(binary()), boolean(), option(pos_integer()), option(pos_integer()),
         option(pos_integer()), option(pos_integer()), option(pos_integer()),
-        trevrpc_metadata:metadata(), option(validator()), boolean()}.
+        trevrpc_metadata:metadata(), option(validator()), boolean(),
+        trevrpc_server:congestion_control()}.
 %% A Gleam validator: the check of a request type's messages, if any, which
 %% answers `Nil` or a Gleam status.
 -type validator() :: fun((binary()) -> option(fun((term(), binary()) -> result(nil)))).
@@ -68,9 +69,10 @@
         boolean(), [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()),
         [binary()], [binary()], boolean(), boolean(), [binary()],
         option(trevrpc_http_request:handler()), boolean(), boolean(), option(pos_integer()),
-        boolean(), option(pos_integer()), option(pos_integer()), option(pos_integer()),
-        option(non_neg_integer()), option(pos_integer()), option(validator()),
-        option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
+        boolean(), trevrpc_server:congestion_control(), option(pos_integer()),
+        option(pos_integer()), option(pos_integer()), option(non_neg_integer()),
+        option(pos_integer()), option(validator()), option(gleam_authorizer()),
+        [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() ::
     {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata(), transport()}.
@@ -91,7 +93,7 @@
 -spec connect(channel_config(), timeout()) -> result(pid()).
 connect(
     {config, Host, Port, TcpPort, Transport, ServerName, CaFile, Verify, MaxFrame, ConnectTimeout,
-        IdleTimeout, MinQuic, MaxQuic, ConnectionMetadata, Validator, EarlyData},
+        IdleTimeout, MinQuic, MaxQuic, ConnectionMetadata, Validator, EarlyData, CongestionControl},
     Timeout
 ) ->
     Opts = options(
@@ -101,7 +103,8 @@ connect(
             transport => Transport,
             verify => Verify,
             connection_metadata => ConnectionMetadata,
-            early_data => EarlyData
+            early_data => EarlyData,
+            congestion_control => CongestionControl
         },
         [
             {tcp_port, TcpPort},
@@ -397,8 +400,8 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 start(
     {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Routes, Tcp, TcpPort,
         TrustedProxies, TrustedUdpProxies, Http, WebTransport, Origins, Fallback, MisdirectedCheck,
-        ValidateAll, ValidationRate, EarlyData, MaxFrame, MaxStreams, MaxRequests, Grace,
-        StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
+        ValidateAll, ValidationRate, EarlyData, CongestionControl, MaxFrame, MaxStreams,
+        MaxRequests, Grace, StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
     Files = CertFile =/= <<>> orelse KeyFile =/= <<>>,
@@ -437,6 +440,7 @@ start(
                     misdirected_request_check => MisdirectedCheck,
                     validate_all_addresses => ValidateAll,
                     early_data => EarlyData,
+                    congestion_control => CongestionControl,
                     acme_tls_alpn => AcmeTlsAlpn,
                     interceptors => Interceptors,
                     telemetry => Telemetry

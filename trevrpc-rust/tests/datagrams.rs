@@ -6,10 +6,12 @@ use std::time::Duration;
 use crate::support::{self, Serving, TestResult};
 use bytes::Bytes;
 use futures_util::StreamExt;
-use trevrpc::client::{CallInfo, QuicTransport, StreamingRpcTransport};
+use trevrpc::client::{CallInfo, ChannelConfig, QuicTransport, StreamingRpcTransport};
 use trevrpc::framing::{self, DEFAULT_MAX_FRAME_SIZE, frame_type};
 use trevrpc::server::{RouteOptions, Server, ServerOptions};
-use trevrpc::{Metadata, MethodDelivery, ResponseFrame, RpcKind, RpcRequest, Status};
+use trevrpc::{
+    CongestionControl, Metadata, MethodDelivery, ResponseFrame, RpcKind, RpcRequest, Status,
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -220,26 +222,50 @@ async fn native_quic_carries_unreliable_messages_in_datagrams_both_ways() -> Tes
 #[tokio::test]
 async fn unreliable_messages_stay_fresh_on_a_link_slower_than_their_sender() -> TestResult {
     // A quarter of a second of queue: packets are lost early, and old messages wait in the client.
-    messages_stay_fresh_over_a_link_with_a_queue_of(8_000).await
+    messages_stay_fresh_over_a_link_with_a_queue_of(8_000, CongestionControl::Cubic).await
 }
 
 /// The same when the link's queue takes everything, so that no loss ever tells the client to hold
 /// back, and old messages would wait in the network instead.
 #[tokio::test]
 async fn unreliable_messages_stay_fresh_on_a_slow_link_with_a_deep_queue() -> TestResult {
-    messages_stay_fresh_over_a_link_with_a_queue_of(400_000).await
+    messages_stay_fresh_over_a_link_with_a_queue_of(400_000, CongestionControl::Cubic).await
 }
 
-async fn messages_stay_fresh_over_a_link_with_a_queue_of(queue: usize) -> TestResult {
+/// The same with `BBRv3` on both ends.
+#[tokio::test]
+async fn unreliable_messages_stay_fresh_on_a_link_slower_than_their_sender_with_bbr3() -> TestResult
+{
+    messages_stay_fresh_over_a_link_with_a_queue_of(8_000, CongestionControl::Bbr3).await
+}
+
+/// The same with `BBRv3` on both ends, which keeps the deep queue short without Cubic's cap.
+#[tokio::test]
+async fn unreliable_messages_stay_fresh_on_a_slow_link_with_a_deep_queue_with_bbr3() -> TestResult {
+    messages_stay_fresh_over_a_link_with_a_queue_of(400_000, CongestionControl::Bbr3).await
+}
+
+/// Runs a call whose client and server both use `control` over a slow link with a queue of
+/// `queue` bytes, and checks that its newest echoes stay fresh.
+async fn messages_stay_fresh_over_a_link_with_a_queue_of(
+    queue: usize,
+    control: CongestionControl,
+) -> TestResult {
     /// How much older than the call's start a message must be to come from sustained overload.
     const OVERLOAD: Duration = Duration::from_secs(3);
     /// Without a bound the newest echo is about two seconds old by then, and only gets older.
     const FRESH: Duration = Duration::from_millis(1500);
 
-    let server = spawn_server(server_options()).await?;
+    let server = spawn_server(server_options().with_congestion_control(control)).await?;
     // 256 kbit/s, which 1,000 bytes every 10 ms exceed three times over.
     let link = support::SlowLink::to(server.udp, 32_000, queue).await?;
-    let (endpoint, connection) = support::connect_quic(link.addr, &server.cert, &[]).await?;
+    let (endpoint, connection) = support::connect_quic_with(
+        link.addr,
+        &server.cert,
+        &[],
+        ChannelConfig::new().with_congestion_control(control),
+    )
+    .await?;
     let transport = QuicTransport::new(connection.clone());
 
     let start = tokio::time::Instant::now();

@@ -488,7 +488,17 @@ pub async fn connect_quic(
     cert: &CertificateDer<'static>,
     alpn: &[&[u8]],
 ) -> TestResult<(quinn::Endpoint, quinn::Connection)> {
-    let config = ChannelConfig::new().quic_config(client_tls(cert, alpn)?)?;
+    connect_quic_with(addr, cert, alpn, ChannelConfig::new()).await
+}
+
+/// Like [`connect_quic`], configured as `config.quic_config` has it.
+pub async fn connect_quic_with(
+    addr: SocketAddr,
+    cert: &CertificateDer<'static>,
+    alpn: &[&[u8]],
+    config: ChannelConfig,
+) -> TestResult<(quinn::Endpoint, quinn::Connection)> {
+    let config = config.quic_config(client_tls(cert, alpn)?)?;
     let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(config);
     let connection = endpoint.connect(addr, "localhost")?.await?;

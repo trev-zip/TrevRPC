@@ -1510,6 +1510,71 @@ tcp_pipe(From, To) ->
             ok
     end.
 
+%%% Congestion control
+
+congestion_control_test_() ->
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(trevrpc),
+            logger:set_primary_config(level, none),
+            trevrpc_test_tls:credentials()
+        end,
+        fun(_) -> logger:set_primary_config(level, notice) end, fun(Credentials) ->
+            [
+                {timeout, 30, fun() -> congestion_controls(Credentials) end},
+                {timeout, 30, fun() -> unknown_congestion_control(Credentials) end}
+            ]
+        end}.
+
+%% A channel and a server each send with the congestion controller they were
+%% given, in either combination.
+congestion_controls(Credentials) ->
+    Big = binary:copy(<<"x">>, 1 bsl 20),
+    lists:foreach(
+        fun({ClientControl, ServerControl}) ->
+            Server = start_server(Credentials, #{congestion_control => ServerControl}),
+            {ok, Channel} = trevrpc_channel:start(
+                (ports(Server))#{
+                    host => {127, 0, 0, 1},
+                    transport => quic,
+                    server_name => "localhost",
+                    cacerts => maps:get(cacerts, Credentials),
+                    congestion_control => ClientControl
+                }
+            ),
+            try
+                ok = trevrpc_channel:wait_until_ready(Channel, 30000),
+                ?assertMatch(
+                    {ok, Big, _},
+                    trevrpc_client:unary(Channel, ?UNARY, Big, #{}),
+                    {ClientControl, ServerControl}
+                )
+            after
+                trevrpc_channel:close(Channel),
+                trevrpc_server:stop(Server)
+            end
+        end,
+        [{bbr3, cubic}, {cubic, bbr3}, {bbr3, bbr3}]
+    ).
+
+%% A congestion controller that QUIC connections do not have fails the start
+%% of a server and of a channel.
+unknown_congestion_control(#{cert := Cert, key := Key}) ->
+    ?assertEqual(
+        {error, {invalid_option, congestion_control}},
+        trevrpc_server:start(#{
+            ip => {127, 0, 0, 1},
+            cert => Cert,
+            key => Key,
+            routes => routes(),
+            congestion_control => reno
+        })
+    ),
+    ?assertEqual(
+        {error, {invalid_option, congestion_control}},
+        trevrpc_channel:start(#{host => {127, 0, 0, 1}, port => 4433, congestion_control => reno})
+    ).
+
 %%% Transport selection
 
 transport_selection_test_() ->

@@ -52,6 +52,10 @@ type Transport = Literal["quic", "qmux"]
 type TransportPolicy = Literal["auto", "quic", "tcp"]
 """Which transports a channel uses: QUIC with a QMux over TLS fallback, or either alone."""
 
+type CongestionControl = Literal["cubic", "bbr3"]
+"""The congestion controller of a channel's QUIC connections: Cubic, or BBRv3, which is
+experimental. See "Congestion Control" in the wiki."""
+
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_IDLE_TIMEOUT = 30.0
 DEFAULT_FALLBACK_DELAY = 0.3
@@ -88,6 +92,10 @@ class ChannelOptions(TypedDict, total=False):
     """`auto` (the default) connects over QUIC and falls back to QMux over TLS on the server's
     TCP listener when QUIC does not connect within `fallback_delay`; `quic` and `tcp` use one
     transport only."""
+    congestion_control: CongestionControl
+    """The congestion controller of the channel's QUIC connections, which decides how fast the
+    client sends: `cubic` (the default) or `bbr3`, which is experimental. The server picks its own
+    for what it sends, and QMux over TLS uses the kernel's."""
     tcp_address: str
     """The `host:port` of the server's TCP listener; the channel's address by default. Another one
     is resolved once, when the channel first connects."""
@@ -182,6 +190,11 @@ class Channel:
             raise TrevRpcError(
                 Code.INVALID_ARGUMENT,
                 f"transport {options.get('transport')!r} is not auto, quic or tcp",
+            )
+        if options.get("congestion_control", "cubic") not in ("cubic", "bbr3"):
+            raise TrevRpcError(
+                Code.INVALID_ARGUMENT,
+                f"congestion_control {options.get('congestion_control')!r} is not cubic or bbr3",
             )
         for name in ("connect_timeout", "idle_timeout", "tcp_user_timeout", "fallback_delay",
                      "reprobe_interval"):  # fmt: skip
@@ -381,6 +394,7 @@ class Channel:
                 options.get("field_compression", True),
                 metadata,
                 options.get("early_data", False),
+                options.get("congestion_control", "cubic"),
             )
             try:
                 failure = await done

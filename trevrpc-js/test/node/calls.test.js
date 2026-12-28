@@ -132,6 +132,34 @@ test("a channel and a server can take larger messages than by default", async (t
   );
 });
 
+test("a channel and a server each send with the congestion controller they were given", async (t) => {
+  const message = "x".repeat(1 << 20);
+  for (const [client, server] of [
+    ["bbr3", "cubic"],
+    ["cubic", "bbr3"],
+    ["bbr3", "bbr3"],
+  ]) {
+    const echo = await echoClient(
+      t,
+      {},
+      { congestionController: server, channel: { congestionController: client } },
+    );
+    assert.ok((await echo.unary({ message })).message === message, `${client} to ${server}`);
+  }
+});
+
+test("an unknown congestion controller is refused", async (t) => {
+  const served = await serve(t);
+  await assert.rejects(
+    dial(t, served, { congestionController: "reno" }),
+    failsWith(Code.InvalidArgument),
+  );
+  await assert.rejects(
+    async () => serve(t, {}, { congestionController: "reno" }),
+    failsWith(Code.InvalidArgument),
+  );
+});
+
 test("headers, trailers and the context of a call reach both sides", async (t) => {
   let context;
   const echo = await echoClient(t, {

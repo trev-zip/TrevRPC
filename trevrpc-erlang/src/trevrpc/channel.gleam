@@ -2,6 +2,7 @@
 //// QUIC, QMux over TLS where UDP is blocked, or whichever connects first.
 
 import gleam/option.{type Option, None}
+import trevrpc/congestion_control.{type CongestionControl}
 import trevrpc/connection_stats.{type ConnectionStats}
 import trevrpc/metadata.{type Metadata}
 import trevrpc/status.{type Status}
@@ -53,6 +54,9 @@ pub type Config {
     /// trip before its handshake completes; see `trevrpc_channel`. Early
     /// data can be replayed and is not forward secret. Off by default.
     early_data: Bool,
+    /// The congestion controller of the channel's QUIC connections, which
+    /// decides how fast the client sends: `Cubic` by default, or `Bbr3`.
+    congestion_control: CongestionControl,
   )
 }
 
@@ -74,6 +78,7 @@ pub fn config(host: String, port: Int) -> Config {
     connection_metadata: metadata.new(),
     validator: None,
     early_data: False,
+    congestion_control: congestion_control.Cubic,
   )
 }
 

@@ -20,7 +20,7 @@ use trevrpc::client::{
     CallOptions, Channel, ChannelConfig, RequestSender, bidirectional_streaming, unary,
 };
 use trevrpc::codec::{Raw, RawMessage};
-use trevrpc::{Error, MessageOptions, Metadata, Status, SupersedeFilter};
+use trevrpc::{CongestionControl, Error, MessageOptions, Metadata, Status, SupersedeFilter};
 
 use crate::events::{Event, EventQueue};
 use crate::{TrevrpcEventKind, TrevrpcResult};
@@ -47,6 +47,7 @@ pub struct Connect {
     pub roots: Vec<u8>,
     pub timeout: Option<Duration>,
     pub tcp_fallback: bool,
+    pub congestion_control: CongestionControl,
     /// Metadata that joins every call's own.
     pub metadata: Metadata,
 }
@@ -59,7 +60,11 @@ impl Connect {
                 Status::invalid_argument(format!("invalid root certificates: {error}"))
             })?;
         let mut builder = Channel::builder(&self.url)?
-            .config(ChannelConfig::new().with_connection_metadata(self.metadata))
+            .config(
+                ChannelConfig::new()
+                    .with_connection_metadata(self.metadata)
+                    .with_congestion_control(self.congestion_control),
+            )
             .add_root_certificates(roots)
             .tcp_fallback(self.tcp_fallback);
         if let Some(server_name) = self.server_name {

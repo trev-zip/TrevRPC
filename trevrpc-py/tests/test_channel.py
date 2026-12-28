@@ -688,6 +688,7 @@ class OptionsTest(unittest.TestCase):
             self.assertEqual(raised.exception.code, Code.INVALID_ARGUMENT)
         for options in (
             {"transport": "http"},
+            {"congestion_control": "reno"},
             {"tcp_address": "example.com"},
             {"idle_timeout": -1},
             {"tcp_user_timeout": float("inf")},

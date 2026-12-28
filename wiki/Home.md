@@ -46,6 +46,7 @@ Transports and behavior:
 - [TCP Fallback](TCP-Fallback.md)
 - [Connection Lifecycle](Connection-Lifecycle.md)
 - [Compression](Compression.md)
+- [Congestion Control](Congestion-Control.md): the controllers QUIC connections send with, and how to pick one
 - [Streaming Media](Streaming-Media.md): carry live audio and video, and hand it to each platform's decoder
 - [Protocol and Wire Format](Protocol-and-Wire-Format.md)
 

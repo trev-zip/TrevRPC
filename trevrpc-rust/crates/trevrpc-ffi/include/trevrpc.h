@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 1
+#define TREVRPC_ABI_VERSION 2
 
 // What a function did.
 typedef enum TrevrpcResult {
@@ -51,6 +51,16 @@ typedef enum TrevrpcEventKind {
   // the call's first message, and only when there are any.
   TREVRPC_EVENT_KIND_HEADERS = 6,
 } TrevrpcEventKind;
+
+// The congestion controller of a channel's QUIC connections, which decides how fast the client
+// sends. The server picks its own for what it sends, and the TCP fallback uses the kernel's.
+typedef enum TrevrpcCongestionControl {
+  // Cubic, the default.
+  TREVRPC_CONGESTION_CONTROL_CUBIC = 0,
+  // `BBRv3`, which is experimental. It paces packets to the bandwidth it measures, and is
+  // meant for links that lose packets without being congested, such as Wi-Fi and cellular.
+  TREVRPC_CONGESTION_CONTROL_BBR3 = 1,
+} TrevrpcCongestionControl;
 
 // How the messages of a direction travel.
 typedef enum TrevrpcDelivery {
@@ -117,6 +127,8 @@ typedef struct TrevrpcChannelOptions {
   uint32_t connect_timeout_ms;
   // Nonzero to never fall back to TCP where UDP is blocked.
   uint32_t quic_only;
+  // A `TrevrpcCongestionControl`.
+  uint32_t congestion_control;
   // Metadata that joins every call's own, such as a token, and that each connection sends once.
   // `trevrpc_channel_set_metadata` changes it.
   const struct TrevrpcMetadata *metadata;

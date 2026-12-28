@@ -162,6 +162,7 @@ function nativeOptions(url, options) {
     key: key === undefined ? undefined : bytesOf(key),
     streamCompressionMemory: options.streamCompressionMemory,
     fieldCompression: options.fieldCompression !== false,
+    congestionController: options.congestionController,
   };
 }
 

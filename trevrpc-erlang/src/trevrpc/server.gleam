@@ -4,6 +4,7 @@
 
 import gleam/dynamic.{type Dynamic}
 import gleam/option.{type Option, None, Some}
+import trevrpc/congestion_control.{type CongestionControl}
 import trevrpc/dev_certificate.{type DevelopmentCertificate}
 import trevrpc/handler.{type Call}
 import trevrpc/http_request.{type Request}
@@ -248,6 +249,10 @@ pub type Config {
     /// address. Every other call that arrives as early data waits until the
     /// handshake completes. Off by default. See `trevrpc_server`.
     early_data: Bool,
+    /// The congestion controller of QUIC connections, HTTP/3 and
+    /// WebTransport included, which decides how fast the server sends:
+    /// `Cubic` by default, or `Bbr3`.
+    congestion_control: CongestionControl,
     max_frame_size: Option(Int),
     max_streams_per_connection: Option(Int),
     max_concurrent_requests: Option(Int),
@@ -301,6 +306,7 @@ pub fn config(
     validate_all_addresses: False,
     address_validation_rate: None,
     early_data: False,
+    congestion_control: congestion_control.Cubic,
     max_frame_size: None,
     max_streams_per_connection: None,
     max_concurrent_requests: None,

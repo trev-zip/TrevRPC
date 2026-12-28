@@ -23,6 +23,8 @@ var options = new ChannelOptions
     ServerName = "localhost",
     RootCertificates = File.ReadAllBytes(args[1]),
     QuicOnly = true,
+    // The C client sends with Cubic, the default.
+    CongestionControl = CongestionControl.Bbr3,
 };
 
 Expect(Fails(client.ConnectAsync("http://nowhere")).Code == StatusCode.InvalidArgument);

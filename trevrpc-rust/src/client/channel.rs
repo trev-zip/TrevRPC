@@ -16,6 +16,7 @@ use super::race::{
 use super::resolve::{Route, Target};
 use super::{CallInfo, RpcTransport, StreamingRpcTransport};
 use crate::compression::{Compression, CompressionConfig, DEFAULT_CLIENT_MEMORY, StreamBudget};
+use crate::congestion::CongestionControl;
 use crate::connection_metadata::ConnectionMetadataSource;
 use crate::sync::MutexExt as _;
 use bytes::Bytes;
@@ -144,6 +145,7 @@ pub struct ChannelConfig {
     tcp_user_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     early_data: bool,
+    congestion_control: CongestionControl,
 }
 
 impl ChannelConfig {
@@ -173,6 +175,7 @@ impl ChannelConfig {
             tcp_user_timeout: Some(crate::tcp::DEFAULT_CLIENT_USER_TIMEOUT),
             idle_timeout: None,
             early_data: false,
+            congestion_control: CongestionControl::Cubic,
         }
     }
 
@@ -193,6 +196,23 @@ impl ChannelConfig {
     pub const fn with_early_data(mut self, early_data: bool) -> Self {
         self.early_data = early_data;
         self
+    }
+
+    /// Sets the congestion controller of the channel's QUIC connections, which decides how fast
+    /// the client sends; see [`CongestionControl`]. The default is
+    /// [`CongestionControl::Cubic`]. The server picks its own for what it sends. `QMux` over TLS
+    /// uses the kernel's TCP congestion control. [`Self::quic_config`] carries it, so set this
+    /// before that is called.
+    #[must_use]
+    pub const fn with_congestion_control(mut self, control: CongestionControl) -> Self {
+        self.congestion_control = control;
+        self
+    }
+
+    /// Returns the congestion controller of the channel's QUIC connections.
+    #[must_use]
+    pub const fn congestion_control(&self) -> CongestionControl {
+        self.congestion_control
     }
 
     /// Lets messages travel compressed with the dictionaries of `compression`; see
@@ -460,6 +480,7 @@ impl ChannelConfig {
         let mut transport = quinn::TransportConfig::default();
         transport.congestion_controller_factory(crate::congestion::factory(
             crate::congestion::Side::Client,
+            self.congestion_control,
         ));
         let (stream_window, connection_window) =
             crate::quic::client_receive_windows(self.max_frame_size);

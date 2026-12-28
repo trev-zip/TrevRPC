@@ -1,12 +1,15 @@
-//! Congestion control for the QUIC connections this crate configures: Quinn's Cubic, except that a
-//! sender that recently used much of its window counts as limited by it.
+//! Congestion control for the QUIC connections this crate configures: the controller that
+//! [`CongestionControl`] picks, behind a wrapper that tells the message streams how far the
+//! connection got.
 //!
-//! Cubic grows the window only while the window limits the sender, and Quinn counts a sender as
-//! limited only when the window blocked the last packet it wanted to send. A paced sender, such as
-//! one sending datagram messages for real-time traffic, almost always empties its queue before the
-//! window fills, so its window never grows past what it has in flight: every loss then cuts the
-//! window below that, and the next packets wait a round trip for acknowledgements. On a 20 ms
-//! round trip with 1% loss that delayed one message in ten by a round trip.
+//! The default, Quinn's Cubic, has two changes. First, a sender that recently used much of its
+//! window counts as limited by it. Cubic grows the window only while the window limits the sender,
+//! and Quinn counts a sender as limited only when the window blocked the last packet it wanted to
+//! send. A paced sender, such as one sending datagram messages for real-time traffic, almost always
+//! empties its queue before the window fills, so its window never grows past what it has in flight:
+//! every loss then cuts the window below that, and the next packets wait a round trip for
+//! acknowledgements. On a 20 ms round trip with 1% loss that delayed one message in ten by a round
+//! trip.
 //!
 //! As RFC 7661 does for TCP, this counts the window as used while the most the sender had in
 //! flight in the last two round trips reaches half of it, and, like quic-go, while it comes
@@ -14,32 +17,102 @@
 //! so a loss's cut leaves it room for the next one. Bulk senders, which fill the window anyway,
 //! see no change.
 //!
-//! Cubic also grows the window until packets are lost, which on a slow link with a deep queue takes
-//! seconds, and every message then waits as long in that queue. [`OwnQueue`] caps the window before
-//! that, unless the queue is not the connection's own.
+//! Second, Cubic grows the window until packets are lost, which on a slow link with a deep queue
+//! takes seconds, and every message then waits as long in that queue. [`OwnQueue`] caps the window
+//! before that, unless the queue is not the connection's own.
 //!
-//! It also learns, with every acknowledgement, whether quinn had sent everything it was given,
-//! which quinn tells no one else. [`Progress`] passes that on to the message streams, whose writer
-//! keeps a message to itself, where it can still be abandoned, until then (see
-//! [`crate::message_flow`]).
+//! `BBRv3` gets neither change. It measures the bandwidth and paces to it rather than growing the
+//! window until the window limits the sender, and it keeps the queue short by itself.
+//!
+//! Whichever controller runs, the wrapper also learns, with every acknowledgement, whether quinn had
+//! sent everything it was given, which quinn tells no one else. [`Progress`] passes that on to the
+//! message streams, whose writer keeps a message to itself, where it can still be abandoned, until
+//! then (see [`crate::message_flow`]).
 
 use std::any::Any;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use quinn::RttEstimator;
-use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics, CubicConfig};
+use quinn::congestion::{
+    Bbr3Config, Controller, ControllerFactory, ControllerMetrics, CubicConfig, Pacing, PacketState,
+};
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
 use self::own_queue::{Flight, OwnQueue};
+use crate::{Error, Status};
 
 mod own_queue;
 
 /// How many full-size packets of room in the window still count as being limited by it: quic-go's
 /// maximum burst.
 const HEADROOM_PACKETS: u64 = 3;
+
+/// The congestion controller of a channel's or a server's QUIC connections, which decides how
+/// fast each connection sends.
+///
+/// Each end controls what it sends, so a client and its server can each use another. `QMux` over
+/// TLS and the other TCP transports use the kernel's TCP congestion control instead.
+///
+/// The names that [`Self::as_str`] gives and [`FromStr`] reads, `cubic` and `bbr3`, are those
+/// that the runtimes on this crate take.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum CongestionControl {
+    /// Cubic (RFC 9438), the default. It grows the window until packets are lost, then cuts it by
+    /// 30%. On top of Quinn's Cubic, a sender that used much of its window recently counts as
+    /// limited by it, so paced senders (datagram messages, for instance) can still grow their
+    /// window. The window also stops growing before the connection fills a deep queue of its own
+    /// on a slow link.
+    #[default]
+    Cubic,
+    /// `BBRv3` (`draft-ietf-ccwg-bbr-07`). It measures the path's bandwidth and round-trip time and
+    /// paces packets to match them. Loss and ECN marks bound that model instead of cutting the
+    /// window at every loss, and it stops probing for more once a round trip loses more than
+    /// about 2% of its packets. It is designed to keep its throughput on links that drop packets
+    /// without being congested, such as Wi-Fi and cellular, and to keep queues short on links
+    /// with deep buffers.
+    ///
+    /// The draft is experimental, and so is the controller (from `trev-quinn`). `TrevRPC` has not
+    /// measured its throughput yet, nor how fairly it shares a bottleneck with Cubic flows.
+    Bbr3,
+}
+
+impl CongestionControl {
+    /// Returns the controller's name: `cubic` or `bbr3`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cubic => "cubic",
+            Self::Bbr3 => "bbr3",
+        }
+    }
+}
+
+impl fmt::Display for CongestionControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CongestionControl {
+    type Err = Error;
+
+    /// Reads a controller's name, `cubic` or `bbr3`, and fails with `InvalidArgument` on any other.
+    fn from_str(name: &str) -> Result<Self, Error> {
+        match name {
+            "cubic" => Ok(Self::Cubic),
+            "bbr3" => Ok(Self::Bbr3),
+            _ => Err(Error::from(Status::invalid_argument(format!(
+                "unknown congestion control {name:?}: expected \"cubic\" or \"bbr3\""
+            )))),
+        }
+    }
+}
 
 /// Which end of the connection a controller is for.
 #[derive(Clone, Copy, Debug)]
@@ -49,10 +122,15 @@ pub enum Side {
 }
 
 /// The controller factory of every QUIC connection this crate configures.
-pub fn factory(side: Side) -> Arc<dyn ControllerFactory + Send + Sync> {
-    Arc::new(HeadroomFactory {
-        inner: Arc::new(CubicConfig::default()),
+pub fn factory(side: Side, control: CongestionControl) -> Arc<dyn ControllerFactory + Send + Sync> {
+    let inner: Arc<dyn ControllerFactory + Send + Sync> = match control {
+        CongestionControl::Cubic => Arc::new(CubicConfig::default()),
+        CongestionControl::Bbr3 => Arc::new(Bbr3Config::default()),
+    };
+    Arc::new(WrapperFactory {
+        inner,
         side,
+        control,
     })
 }
 
@@ -109,7 +187,7 @@ impl Progress {
     }
 
     fn has_room(&self) -> bool {
-        // In the opposite order of `Headroom::on_sent`, which stores `drained` before it clears
+        // In the opposite order of `Wrapper::on_sent`, which stores `drained` before it clears
         // `handed`: whoever sees a message as sent also sees that the connection is not drained.
         !self.handed.load(Ordering::Acquire) && self.drained.load(Ordering::Acquire)
     }
@@ -142,29 +220,32 @@ impl Progress {
 /// What the controller of `connection` tells, or `None` if it is not one of [`factory`]'s. This
 /// clones the controller, so its result is to be kept.
 pub(crate) fn progress(connection: &quinn::Connection) -> Option<Arc<Progress>> {
-    let headroom = connection
+    let wrapper = connection
         .congestion_state()
         .into_any()
-        .downcast::<Headroom>()
+        .downcast::<Wrapper>()
         .ok()?;
-    Some(headroom.progress)
+    Some(wrapper.progress)
 }
 
-struct HeadroomFactory {
-    inner: Arc<CubicConfig>,
+struct WrapperFactory {
+    inner: Arc<dyn ControllerFactory + Send + Sync>,
     side: Side,
+    control: CongestionControl,
 }
 
-impl ControllerFactory for HeadroomFactory {
+impl ControllerFactory for WrapperFactory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        let controller = Headroom {
+        let cubic = self.control == CongestionControl::Cubic;
+        let controller = Wrapper {
             inner: Arc::clone(&self.inner).build(now, current_mtu),
+            headroom: cubic,
             in_flight: 0,
             peak: 0,
             peak_at: now,
             rtt: Duration::ZERO,
             mtu: u64::from(current_mtu),
-            own_queue: OwnQueue::new(self.side),
+            own_queue: cubic.then(|| OwnQueue::new(self.side)),
             drained: false,
             progress: Arc::default(),
         };
@@ -173,14 +254,18 @@ impl ControllerFactory for HeadroomFactory {
     }
 }
 
-/// Wraps a controller so that a sender that recently used much of its window is not
-/// application-limited.
+/// Wraps the controller that [`CongestionControl`] picks. It passes every call on, and tells the
+/// message streams' writers the window and whether quinn had sent everything it was given (see
+/// [`Progress`]).
 ///
-/// It passes on what Cubic takes. The other methods of [`Controller`], about single packets and
-/// about pacing, have defaults, so a controller that needs them, such as `BBRv3`, does not work in
-/// here until they are passed on too.
-struct Headroom {
+/// For Cubic, it also counts a sender that recently used much of its window as limited by it,
+/// and caps the window with [`OwnQueue`].
+struct Wrapper {
     inner: Box<dyn Controller>,
+    /// Whether a sender that recently used much of its window counts as limited by it (see
+    /// [`Self::app_limited`]): for Cubic only, which grows the window only while it limits the
+    /// sender.
+    headroom: bool,
     /// The bytes in flight as of the last acknowledgements, plus those sent and minus those acked
     /// or lost since. Quinn reports the exact figure after every batch of acknowledgements.
     in_flight: u64,
@@ -190,14 +275,16 @@ struct Headroom {
     /// The smoothed round trip, as of the last acknowledgement.
     rtt: Duration,
     mtu: u64,
-    own_queue: OwnQueue,
+    /// For Cubic only: a controller that paces to the bandwidth it measures, such as `BBRv3`, keeps
+    /// the queue short by itself.
+    own_queue: Option<OwnQueue>,
     /// As of the last acknowledgements, quinn had sent everything it was given, and neither the
     /// window nor the pacer held anything back.
     drained: bool,
     progress: Arc<Progress>,
 }
 
-impl Headroom {
+impl Wrapper {
     /// Tells the message streams' writers the window and whether the connection is drained, and
     /// returns the latter.
     fn publish(&self) -> bool {
@@ -209,20 +296,29 @@ impl Headroom {
         drained
     }
 
-    /// Whether the sender counts as application-limited: Quinn says it is, and the most it had in
-    /// flight recently left more than half the window, and more than [`HEADROOM_PACKETS`], free. So
-    /// does one that [`OwnQueue`] holds back: it does not use what the window already allows.
+    /// Whether the sender counts as application-limited. With [`Self::headroom`], that is when
+    /// Quinn says it is, and the most it had in flight recently left more than half the window,
+    /// and more than [`HEADROOM_PACKETS`], free; without, it is when Quinn says it is. A sender
+    /// that [`OwnQueue`] holds back counts as application-limited either way: it does not use
+    /// what the window already allows.
     fn app_limited(&self, app_limited: bool) -> bool {
         let window = self.inner.window();
-        if self.own_queue.holds_back(window) {
+        if self
+            .own_queue
+            .as_ref()
+            .is_some_and(|own_queue| own_queue.holds_back(window))
+        {
             return true;
+        }
+        if !self.headroom {
+            return app_limited;
         }
         let room = window.saturating_sub(self.peak.max(self.in_flight));
         app_limited && room > self.mtu.saturating_mul(HEADROOM_PACKETS) && room > window / 2
     }
 }
 
-impl Controller for Headroom {
+impl Controller for Wrapper {
     fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
         self.in_flight = self.in_flight.saturating_add(bytes);
         let stale = now.saturating_duration_since(self.peak_at) > self.rtt.saturating_mul(2);
@@ -234,13 +330,44 @@ impl Controller for Headroom {
         // acknowledgements tell.
         let handed = self.progress.handed.load(Ordering::Acquire);
         self.drained &= !handed;
-        self.own_queue.on_sent(now);
+        if let Some(own_queue) = &mut self.own_queue {
+            own_queue.on_sent(now);
+        }
         self.inner.on_sent(now, bytes, last_packet_number);
         self.publish();
         // After `drained`: see `Progress::has_room`.
         if handed {
             self.progress.handed.store(false, Ordering::Release);
         }
+    }
+
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        in_flight: u64,
+    ) -> Option<Box<PacketState>> {
+        self.inner.on_packet_sent(now, bytes, in_flight)
+    }
+
+    fn on_packet_acked(&mut self, now: Instant, sent: Instant, bytes: u64, packet: &PacketState) {
+        self.inner.on_packet_acked(now, sent, bytes, packet);
+    }
+
+    fn on_packet_lost(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        in_flight: u64,
+        packet: &PacketState,
+    ) {
+        self.inner
+            .on_packet_lost(now, sent, bytes, in_flight, packet);
+    }
+
+    fn on_lost_packet_acked(&mut self, now: Instant, sent: Instant, bytes: u64) {
+        self.inner.on_lost_packet_acked(now, sent, bytes);
     }
 
     fn on_ack(
@@ -254,7 +381,9 @@ impl Controller for Headroom {
         self.rtt = rtt.get();
         let app_limited = self.app_limited(app_limited);
         self.inner.on_ack(now, sent, bytes, app_limited, rtt);
-        self.own_queue.on_ack(sent, bytes, rtt.min());
+        if let Some(own_queue) = &mut self.own_queue {
+            own_queue.on_ack(sent, bytes, rtt.min());
+        }
         self.in_flight = self.in_flight.saturating_sub(bytes);
     }
 
@@ -270,19 +399,47 @@ impl Controller for Headroom {
         let app_limited = self.app_limited(app_limited);
         self.inner
             .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
-        self.own_queue.on_end_acks(
-            now,
-            Flight {
-                now: in_flight,
-                peak: self.peak,
-                window: self.inner.window(),
-                mtu: self.mtu,
-            },
-        );
+        if let Some(own_queue) = &mut self.own_queue {
+            own_queue.on_end_acks(
+                now,
+                Flight {
+                    now: in_flight,
+                    peak: self.peak,
+                    window: self.inner.window(),
+                    mtu: self.mtu,
+                },
+            );
+        }
+        // What the acknowledgements tell is published once Quinn has also looked for the losses
+        // and the ECN marks they reveal, in `on_ack_processed`.
+    }
+
+    fn on_ack_processed(&mut self, now: Instant, in_flight: u64) {
+        self.in_flight = in_flight;
+        // `BBRv3` updates its model here rather than in `on_ack` and `on_end_acks`, so this is
+        // also where its window changes.
+        self.inner.on_ack_processed(now, in_flight);
         // Nothing else makes a connection drained, so nothing else has to wake a writer.
         if self.publish() {
             self.progress.room.notify_one();
         }
+    }
+
+    fn on_app_limited(&mut self, in_flight: u64) {
+        self.inner.on_app_limited(in_flight);
+    }
+
+    fn on_cwnd_limited(&mut self) {
+        self.inner.on_cwnd_limited();
+    }
+
+    fn on_ack_frequency_requested(
+        &mut self,
+        ack_eliciting_threshold: u64,
+        max_ack_delay: Duration,
+    ) {
+        self.inner
+            .on_ack_frequency_requested(ack_eliciting_threshold, max_ack_delay);
     }
 
     fn on_congestion_event(
@@ -302,7 +459,8 @@ impl Controller for Headroom {
     }
 
     fn on_spurious_congestion_event(&mut self) {
-        // Everything that counted as lost arrived after all: Cubic takes its window back.
+        // Everything that counted as lost arrived after all: the controller may take its window
+        // back, as Cubic does.
         self.inner.on_spurious_congestion_event();
         self.publish();
     }
@@ -315,7 +473,14 @@ impl Controller for Headroom {
 
     fn window(&self) -> u64 {
         let window = self.inner.window();
-        self.own_queue.cap().map_or(window, |cap| cap.min(window))
+        self.own_queue
+            .as_ref()
+            .and_then(OwnQueue::cap)
+            .map_or(window, |cap| cap.min(window))
+    }
+
+    fn pacing(&self) -> Option<Pacing> {
+        self.inner.pacing()
     }
 
     fn metrics(&self) -> ControllerMetrics {
@@ -327,6 +492,7 @@ impl Controller for Headroom {
     fn clone_box(&self) -> Box<dyn Controller> {
         Box::new(Self {
             inner: self.inner.clone_box(),
+            headroom: self.headroom,
             in_flight: self.in_flight,
             peak: self.peak,
             peak_at: self.peak_at,
@@ -386,20 +552,21 @@ mod tests {
 
     const MTU: u64 = 1200;
 
-    fn headroom(window: u64, now: Instant) -> (Headroom, Arc<std::sync::Mutex<Vec<bool>>>) {
+    fn headroom(window: u64, now: Instant) -> (Wrapper, Arc<std::sync::Mutex<Vec<bool>>>) {
         let app_limited = Arc::default();
         let inner = Fixed {
             window,
             app_limited: Arc::clone(&app_limited),
         };
-        let controller = Headroom {
+        let controller = Wrapper {
             inner: Box::new(inner),
+            headroom: true,
             in_flight: 0,
             peak: 0,
             peak_at: now,
             rtt: Duration::from_millis(20),
             mtu: MTU,
-            own_queue: OwnQueue::new(Side::Client),
+            own_queue: Some(OwnQueue::new(Side::Client)),
             drained: false,
             progress: Arc::default(),
         };
@@ -452,12 +619,15 @@ mod tests {
         assert_eq!(controller.in_flight, 0);
     }
 
-    /// Acknowledgements that leave `in_flight` bytes, `app_limited` as quinn's last transmit was.
-    fn acknowledge(controller: &mut Headroom, in_flight: u64, app_limited: bool) {
-        controller.on_end_acks(Instant::now(), in_flight, app_limited, Some(0));
+    /// Acknowledgements that leave `in_flight` bytes, `app_limited` as quinn's last transmit was,
+    /// in the calls quinn makes for them.
+    fn acknowledge(controller: &mut Wrapper, in_flight: u64, app_limited: bool) {
+        let now = Instant::now();
+        controller.on_end_acks(now, in_flight, app_limited, Some(0));
+        controller.on_ack_processed(now, in_flight);
     }
 
-    fn drained(controller: &Headroom) -> bool {
+    fn drained(controller: &Wrapper) -> bool {
         controller.progress.drained.load(Ordering::Acquire)
             && !controller.progress.handed.load(Ordering::Acquire)
     }
@@ -513,12 +683,12 @@ mod tests {
     #[test]
     fn a_loss_that_turns_out_spurious_gives_the_window_back() {
         let now = Instant::now();
-        let mut controller = factory(Side::Client).build(now, 1200);
+        let mut controller = factory(Side::Client, CongestionControl::Cubic).build(now, 1200);
         let progress = Arc::clone(
             &controller
                 .clone_box()
                 .into_any()
-                .downcast::<Headroom>()
+                .downcast::<Wrapper>()
                 .unwrap()
                 .progress,
         );
@@ -610,5 +780,308 @@ mod tests {
         // A writer that dropped its message lets the next one go.
         progress.release();
         assert!(second.as_mut().now_or_never().is_some());
+    }
+
+    /// A controller that records which of its methods were called.
+    #[derive(Clone, Default)]
+    struct Recording {
+        calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl Recording {
+        fn record(&self, call: &'static str) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl Controller for Recording {
+        fn on_sent(&mut self, _: Instant, _: u64, _: u64) {
+            self.record("on_sent");
+        }
+
+        fn on_packet_sent(&mut self, _: Instant, _: u64, _: u64) -> Option<Box<PacketState>> {
+            self.record("on_packet_sent");
+            None
+        }
+
+        fn on_packet_acked(&mut self, _: Instant, _: Instant, _: u64, _: &PacketState) {
+            self.record("on_packet_acked");
+        }
+
+        fn on_packet_lost(&mut self, _: Instant, _: Instant, _: u64, _: u64, _: &PacketState) {
+            self.record("on_packet_lost");
+        }
+
+        fn on_lost_packet_acked(&mut self, _: Instant, _: Instant, _: u64) {
+            self.record("on_lost_packet_acked");
+        }
+
+        fn on_ack_processed(&mut self, _: Instant, _: u64) {
+            self.record("on_ack_processed");
+        }
+
+        fn on_app_limited(&mut self, _: u64) {
+            self.record("on_app_limited");
+        }
+
+        fn on_cwnd_limited(&mut self) {
+            self.record("on_cwnd_limited");
+        }
+
+        fn on_ack_frequency_requested(&mut self, _: u64, _: Duration) {
+            self.record("on_ack_frequency_requested");
+        }
+
+        fn on_ack(&mut self, _: Instant, _: Instant, _: u64, _: bool, _: &RttEstimator) {
+            self.record("on_ack");
+        }
+
+        fn on_end_acks(&mut self, _: Instant, _: u64, _: bool, _: Option<u64>) {
+            self.record("on_end_acks");
+        }
+
+        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64) {
+            self.record("on_congestion_event");
+        }
+
+        fn on_spurious_congestion_event(&mut self) {
+            self.record("on_spurious_congestion_event");
+        }
+
+        fn on_mtu_update(&mut self, _: u16) {
+            self.record("on_mtu_update");
+        }
+
+        fn window(&self) -> u64 {
+            20 * MTU
+        }
+
+        fn pacing(&self) -> Option<Pacing> {
+            self.record("pacing");
+            None
+        }
+
+        fn metrics(&self) -> ControllerMetrics {
+            self.record("metrics");
+            ControllerMetrics::default()
+        }
+
+        fn clone_box(&self) -> Box<dyn Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            self.record("initial_window");
+            20 * MTU
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+    }
+
+    #[test]
+    fn every_call_reaches_the_controller() {
+        let now = Instant::now();
+        let recording = Recording::default();
+        let mut controller = Wrapper {
+            inner: Box::new(recording.clone()),
+            headroom: false,
+            in_flight: 0,
+            peak: 0,
+            peak_at: now,
+            rtt: Duration::from_millis(20),
+            mtu: MTU,
+            own_queue: None,
+            drained: false,
+            progress: Arc::default(),
+        };
+        // Only `BBRv3` hands out the state of a packet.
+        let packet = Arc::new(Bbr3Config::default())
+            .build(now, 1200)
+            .on_packet_sent(now, MTU, MTU)
+            .unwrap();
+        // `on_ack` is left out: only quinn can make the `RttEstimator` it takes.
+        controller.on_sent(now, MTU, 0);
+        controller.on_packet_sent(now, MTU, MTU);
+        controller.on_packet_acked(now, now, MTU, &packet);
+        controller.on_packet_lost(now, now, MTU, 0, &packet);
+        controller.on_lost_packet_acked(now, now, MTU);
+        controller.on_end_acks(now, 0, true, Some(0));
+        controller.on_ack_processed(now, 0);
+        controller.on_app_limited(0);
+        controller.on_cwnd_limited();
+        controller.on_ack_frequency_requested(2, Duration::from_millis(25));
+        controller.on_congestion_event(now, now, false, false, MTU);
+        controller.on_spurious_congestion_event();
+        controller.on_mtu_update(1400);
+        let _ = controller.pacing();
+        let _ = controller.metrics();
+        let _ = controller.initial_window();
+
+        assert_eq!(
+            *recording.calls.lock().unwrap(),
+            [
+                "on_sent",
+                "on_packet_sent",
+                "on_packet_acked",
+                "on_packet_lost",
+                "on_lost_packet_acked",
+                "on_end_acks",
+                "on_ack_processed",
+                "on_app_limited",
+                "on_cwnd_limited",
+                "on_ack_frequency_requested",
+                "on_congestion_event",
+                "on_spurious_congestion_event",
+                "on_mtu_update",
+                "pacing",
+                "metrics",
+                "initial_window",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bbr3_connection_paces_without_cubics_changes_and_tells_the_writers() {
+        let now = Instant::now();
+        let mut controller = factory(Side::Server, CongestionControl::Bbr3).build(now, 1200);
+        assert!(controller.on_packet_sent(now, MTU, MTU).is_some());
+        assert!(controller.pacing().is_some());
+        let wrapper = controller.into_any().downcast::<Wrapper>().unwrap();
+        assert!(!wrapper.headroom);
+        assert!(wrapper.own_queue.is_none());
+        assert_eq!(wrapper.progress.window(), wrapper.inner.window());
+    }
+
+    /// The writers fetch the controller's [`Progress`] again whenever its window is not the
+    /// connection's, which clones the controller.
+    #[test]
+    fn a_bbr3_connection_tells_the_writers_each_new_window() {
+        let start = Instant::now();
+        let mut controller = factory(Side::Server, CongestionControl::Bbr3).build(start, 1200);
+        let progress = Arc::clone(
+            &controller
+                .clone_box()
+                .into_any()
+                .downcast::<Wrapper>()
+                .unwrap()
+                .progress,
+        );
+        let initial = controller.window();
+        for round in 0..5 {
+            let sent = start + Duration::from_millis(20) * round;
+            let packets: Vec<_> = (1..=8)
+                .map(|count| {
+                    let packet = controller.on_packet_sent(sent, MTU, count * MTU).unwrap();
+                    controller.on_sent(sent, MTU, count);
+                    packet
+                })
+                .collect();
+            let acked = sent + Duration::from_millis(20);
+            for packet in &packets {
+                controller.on_packet_acked(acked, sent, MTU, packet);
+            }
+            controller.on_end_acks(acked, 0, true, Some(8));
+            controller.on_ack_processed(acked, 0);
+            assert_eq!(progress.window(), controller.window());
+            assert!(
+                progress.claim(),
+                "round {round} left the connection drained"
+            );
+            progress.release();
+        }
+        assert!(controller.window() > initial, "the window never changed");
+        controller.on_congestion_event(start, start, true, false, 0);
+        assert_eq!(progress.window(), controller.window());
+    }
+
+    #[test]
+    fn a_cubic_connection_has_both_changes() {
+        let controller =
+            factory(Side::Client, CongestionControl::default()).build(Instant::now(), 1200);
+        let wrapper = controller.into_any().downcast::<Wrapper>().unwrap();
+        assert!(wrapper.headroom);
+        assert!(wrapper.own_queue.is_some());
+        assert!(wrapper.inner.pacing().is_none());
+    }
+
+    #[test]
+    fn congestion_controls_are_read_by_their_names() {
+        for control in [CongestionControl::Cubic, CongestionControl::Bbr3] {
+            assert_eq!(
+                control.as_str().parse::<CongestionControl>().unwrap(),
+                control
+            );
+            assert_eq!(control.to_string(), control.as_str());
+        }
+        let error = "reno".parse::<CongestionControl>().unwrap_err();
+        assert_eq!(error.into_status().code(), crate::Code::InvalidArgument);
+    }
+
+    /// Whether the controller of `connection` has Cubic's changes, as only Cubic's does.
+    fn runs_cubic(connection: &quinn::Connection) -> bool {
+        connection
+            .congestion_state()
+            .into_any()
+            .downcast::<Wrapper>()
+            .unwrap_or_else(|_| panic!("the connection runs another controller than the crate's"))
+            .headroom
+    }
+
+    #[tokio::test]
+    async fn channels_and_servers_give_their_connections_the_controller_they_were_set_to() {
+        use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
+        let cert = CertificateDer::from(certified.cert);
+        for (client_control, server_control) in [
+            (CongestionControl::Cubic, CongestionControl::Bbr3),
+            (CongestionControl::Bbr3, CongestionControl::Cubic),
+        ] {
+            let tls = crate::crypto::server_config_builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key.clone_key())
+                .unwrap();
+            let mut server = crate::server::Server::new();
+            server.set_options(
+                crate::server::ServerOptions::new().with_congestion_control(server_control),
+            );
+            let server =
+                quinn::Endpoint::server(server.quic_config(tls).unwrap(), loopback).unwrap();
+
+            let mut roots = quinn::rustls::RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let tls = crate::crypto::client_config_builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let client = quinn::Endpoint::client(loopback).unwrap();
+            client.set_default_client_config(
+                crate::client::ChannelConfig::new()
+                    .with_congestion_control(client_control)
+                    .quic_config(tls)
+                    .unwrap(),
+            );
+
+            let accepting = server.clone();
+            let accepted =
+                tokio::spawn(async move { accepting.accept().await.unwrap().await.unwrap() });
+            let connection = client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            let server_connection = accepted.await.unwrap();
+            assert_eq!(
+                runs_cubic(&connection),
+                client_control == CongestionControl::Cubic
+            );
+            assert_eq!(
+                runs_cubic(&server_connection),
+                server_control == CongestionControl::Cubic
+            );
+        }
     }
 }

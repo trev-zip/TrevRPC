@@ -27,6 +27,20 @@ namespace TrevRpc
         Unauthenticated = 16,
     }
 
+    /// <summary>The congestion controller of a channel's QUIC connections.</summary>
+    public enum CongestionControl : uint
+    {
+        /// <summary>Cubic, the default.</summary>
+        Cubic = 0,
+
+        /// <summary>
+        /// BBRv3, which is experimental. It paces packets to the bandwidth it measures, and
+        /// is meant for links that lose packets without being congested, such as Wi-Fi and
+        /// cellular.
+        /// </summary>
+        Bbr3 = 1,
+    }
+
     /// <summary>How the messages of a direction travel.</summary>
     public enum Delivery : uint
     {
@@ -98,6 +112,12 @@ namespace TrevRpc
 
         /// <summary>Never falls back to TCP where UDP is blocked.</summary>
         public bool QuicOnly { get; set; }
+
+        /// <summary>
+        /// The congestion controller of the channel's QUIC connections, which decides how fast
+        /// the client sends.
+        /// </summary>
+        public CongestionControl CongestionControl { get; set; }
 
         /// <summary>Metadata that joins every call's own, such as a token.</summary>
         public IReadOnlyDictionary<string, byte[]>? Metadata { get; set; }

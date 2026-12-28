@@ -29,9 +29,9 @@ use trevrpc::{
 use crate::call::{QUEUE_BYTES, QUEUE_MESSAGES};
 use crate::server::{compress, compress_stream, delivery, modes};
 use crate::term::{
-    atoms, binaries, binary, compression, decode_metadata, decode_priority, encode_metadata,
-    encode_stats, encode_status, encode_transport, intern, iodata, is, lock, message_options,
-    option, optional, send, supersede_filters, text, timeout,
+    atoms, binaries, binary, compression, congestion_control, decode_metadata, decode_priority,
+    encode_metadata, encode_stats, encode_status, encode_transport, intern, iodata, is, lock,
+    message_options, option, optional, send, supersede_filters, text, timeout,
 };
 use crate::tls::Sessions;
 use crate::{BATCHES, clock, gather, next_id, runtime};
@@ -134,6 +134,9 @@ fn channel_config(options: Term<'_>) -> NifResult<ChannelConfig> {
     }
     if let Some(enabled) = option(options, atoms::field_compression())? {
         config = config.with_field_compression(enabled);
+    }
+    if let Some(control) = congestion_control(options)? {
+        config = config.with_congestion_control(control);
     }
     if let Some(connections) = option(options, atoms::min_quic_connections())? {
         config = config.with_min_quic_connections(connections);

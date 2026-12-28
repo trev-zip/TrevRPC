@@ -8,8 +8,8 @@ use napi::bindgen_prelude::{Result, Uint8Array};
 use napi_derive::napi;
 use prost::Message as _;
 use trevrpc::{
-    Compression, ConnectionStats, Delivery, Dictionary, MessageOptions, Metadata, Priority,
-    RpcHeaders, RpcStatus, Status, SupersedeFilter,
+    Compression, CongestionControl, ConnectionStats, Delivery, Dictionary, MessageOptions,
+    Metadata, Priority, RpcHeaders, RpcStatus, Status, SupersedeFilter,
 };
 
 use crate::runtime::lock;
@@ -43,6 +43,14 @@ pub fn status(bytes: Option<&[u8]>) -> Result<Status> {
     RpcStatus::decode(bytes)
         .map(Status::from)
         .map_err(|error| invalid(error.to_string()))
+}
+
+/// The congestion controller that `name` (`"cubic"` or `"bbr3"`) names, or the default for none.
+pub fn congestion_control(name: Option<&str>) -> Result<CongestionControl> {
+    name.map_or(Ok(CongestionControl::default()), |name| {
+        name.parse()
+            .map_err(|error: trevrpc::Error| thrown(&error.into_status()))
+    })
 }
 
 /// A timeout in milliseconds. One too long to be a duration is none.

@@ -1,0 +1,36 @@
+# Congestion Control
+
+A QUIC connection's congestion controller decides how fast its end sends: how much it may have in flight, and, for some controllers, at what rate it paces packets. Each end runs its own for what it sends, so a client and its server can use different ones. The TCP fallbacks (QMux over TLS, HTTP/2 and QMux over WebSocket) use the kernel's TCP congestion control, which the operating system configures (on Linux, `net.ipv4.tcp_congestion_control`).
+
+## Choosing one
+
+The runtimes on the Rust runtime (Rust, Node.js, Erlang, Gleam, Elixir, Python and the C ABI) offer two controllers, for servers and clients alike:
+
+- **Cubic** (RFC 9438), the default, with TrevRPC's [two changes](#trevrpcs-cubic). It grows the window until packets are lost, then cuts it by 30%.
+- **BBRv3** ([draft-ietf-ccwg-bbr-07](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html)), from `trev-quinn`. It measures the path's bandwidth and round-trip time and paces packets to match them. Loss and ECN marks bound that model instead of cutting the window at every loss, and it stops probing for more once a round trip loses more than about 2% of its packets. It is designed to keep its throughput on links that drop packets without being congested, such as Wi-Fi and cellular links, and to keep queues short on links with deep buffers.
+
+BBRv3 is **experimental**: the draft is, and so is its implementation. TrevRPC has not measured it yet, neither its throughput nor how fairly it shares a bottleneck with Cubic flows, and the [benchmarks](Benchmarks.md) use Cubic. Measure it on your own network before you rely on it. TrevRPC's changes to Cubic do not apply to it.
+
+| Runtime                               | Server                                                       | Client                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| [Rust](Rust-Guide.md)                 | `ServerOptions::with_congestion_control`                     | `ChannelConfig::with_congestion_control`                                                 |
+| [Node.js](JavaScript-Guide.md#nodejs) | `congestionController: "cubic" \| "bbr3"`                    | `congestionController: "cubic" \| "bbr3"`, for `"quic"`                                  |
+| [Erlang and Elixir](Erlang-Guide.md)  | `congestion_control => cubic \| bbr3`                        | `congestion_control => cubic \| bbr3`                                                    |
+| [Gleam](Erlang-Guide.md#gleam)        | `server.Config(congestion_control: congestion_control.Bbr3)` | `channel.Config(congestion_control: congestion_control.Bbr3)`                            |
+| [Python](Python-Guide.md)             | none                                                         | `congestion_control="cubic"` or `"bbr3"`                                                 |
+| C ABI (`trevrpc-ffi`)                 | none                                                         | `TrevrpcChannelOptions.congestion_control`, and `ChannelOptions.CongestionControl` in C# |
+
+Rust applications that build their own Quinn configuration get the controller only from `ServerOptions::quic_config` and `ChannelConfig::quic_config`: set it before calling them. A Quinn configuration built without them keeps Quinn's own controller, and a message on a [message stream](Rust-Guide.md#message-streams) may then wait for acknowledgements of the ones before it even when the connection has nothing left to send.
+
+The other runtimes have controllers of their own:
+
+- **Go** uses quic-go's, NewReno by default. quic-go also has Prague, which is experimental and needs ECN, falling back to NewReno without it. `DialOptions.QUICConfig` and `ListenOptions.QUICConfig` pass it through: `&quic.Config{CongestionControl: quic.CongestionControlPrague}`.
+- **Browsers** pick their own. The `congestionControl` connect option is a hint that the `WebTransport` constructor takes (`"default"`, `"low-latency"` or `"throughput"`), which browsers may ignore.
+- **Kotlin** uses Cronet's, and **Swift** its QUIC library's, neither configurable.
+
+## TrevRPC's Cubic
+
+Cubic in the Rust runtime is Quinn's, with two changes.
+
+- **Paced senders keep room in the window.** A connection counts as limited by its window while the most it had in flight in the last two round trips reaches half the window, or comes within three packets of it (RFC 7661 does the same for TCP). Quinn on its own grows the window only after the window blocked a packet, which a paced sender, such as one sending datagrams on a schedule, almost never runs into: its window stays at what it sends per round trip, every loss cuts it below that, and the next messages wait a round trip. On the earlier bench host, with 1% loss on a 20 ms round trip, that delayed one datagram in ten by a round trip.
+- **A connection does not fill a deep queue in the network.** Cubic grows the window until packets are lost. In front of a slow link with a deep queue that takes seconds, and by then every message waits for seconds in that queue. So once two round trips in a row take longer than about two and a half times the shortest one plus 125 ms, and the connection uses at least half of its window, it lowers what it has in flight by up to a quarter and looks whether the round trip falls with it. If it does, the queue is the connection's own: further cuts, while round trips stay long, take up to half, and the window stays capped at what fills the link at the best rate of the last 4 to 8 seconds. If not, as next to a download that keeps the queue full anyway, or when the queue is on the way back, holding back would only give up the connection's share: the cap is lifted, and the connection tries again after 1 to 8 seconds. A server first waits for five such round trips instead of two, because the round trip is also the client's, and both ends trying at once would mislead each other. On an uplink of 256 kbit/s with a queue of 400 KB, 1,000-byte datagram messages sent at twice that rate arrive about 1 second old, where they were 8 seconds old after 15 seconds and still getting older. A connection that starts on such a link still queues up to about 3 seconds of messages at first, until the cuts take hold, and a server's own queue there takes longer to shorten. Links whose queue holds less than 125 ms never see a cap. On a link whose rate changes as quickly as LTE's does in a moving car, a cut that turns out to be wrong costs an upload about 5% of its throughput.

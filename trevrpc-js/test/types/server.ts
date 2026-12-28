@@ -52,6 +52,7 @@ const server: Server = createServer({
   webTransport: { allowedOrigins: ["http://localhost:5173"] },
   interceptors: [authenticate],
   addressValidation: { aboveRate: 1000 },
+  congestionController: "bbr3",
   fetch: (request, { protocol }) => new Response(`${request.url} ${protocol}`),
   onError: (error, context) => console.error(context?.method, error),
 }).addService(Echo, implementation);
@@ -64,7 +65,10 @@ const channel = await connect(`https://localhost:${port}`, {
   tls: { ca: server.developmentCertificate?.pem ?? "", serverName: "localhost" },
   serverCertificateHashes: server.developmentCertificate?.hashes ?? [],
   earlyData: true,
+  congestionController: "cubic",
 });
+// @ts-expect-error a congestion controller that QUIC connections do not have
+createServer({ congestionController: "reno" });
 channel.transport satisfies TransportKind | undefined;
 null as unknown as EchoResponse satisfies { message: string };
 await server.close();

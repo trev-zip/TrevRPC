@@ -251,6 +251,7 @@ export class Server {
       path: options.path,
       allowedOrigins: origins === "*" ? undefined : [...origins],
       earlyData: options.earlyData === true,
+      congestionController: options.congestionController,
       fieldCompression: options.fieldCompression !== false,
       compression: nativeCompression(options.compression),
       trustedUdpProxies: options.trustedUdpProxies ?? [],

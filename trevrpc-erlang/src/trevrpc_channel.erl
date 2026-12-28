@@ -128,6 +128,11 @@ only: a server takes each ticket once.
     field_compression => boolean(),
     min_quic_connections => pos_integer(),
     max_quic_connections => pos_integer(),
+    %% The congestion controller of the channel's QUIC connections, which
+    %% decides how fast the client sends: `cubic' (the default) or `bbr3',
+    %% which is experimental. The server picks its own for what it sends,
+    %% and QMux over TLS uses the kernel's.
+    congestion_control => trevrpc_server:congestion_control(),
     %% Calls and bytes per second, per connection, the pool spreads and
     %% grows at (5000 and 100 MB/s by default).
     quic_connection_call_rate => pos_integer(),
@@ -196,7 +201,8 @@ only: a server takes each ticket once.
     quic_crowded_dial_wait,
     quic_connection_idle_timeout,
     connection_metadata,
-    early_data
+    early_data,
+    congestion_control
 ]).
 -define(CONNECT_TIMEOUT, 10000).
 %% How many channels a process remembers before it looks for those that are gone.
@@ -444,6 +450,8 @@ check_options(Opts) ->
     Checks = [
         {field_compression, is_boolean(maps:get(field_compression, Opts, true))},
         {early_data, is_boolean(Early)},
+        {congestion_control,
+            trevrpc_server:is_congestion_control(maps:get(congestion_control, Opts, cubic))},
         {verify, is_boolean(maps:get(verify, Opts, true))},
         {transport, lists:member(maps:get(transport, Opts, auto), [auto, quic, tcp])},
         {port, is_port_number(maps:get(port, Opts, 0))},

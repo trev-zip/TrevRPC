@@ -18,6 +18,7 @@ use crate::compression::{
     self, Accept, CompressMessages, CompressStream, Compression, CompressionConfig,
     DEFAULT_SERVER_MEMORY, Inflater, ServerStream, StreamBudget,
 };
+use crate::congestion::CongestionControl;
 use crate::connection_stats::StatsSource;
 use crate::datagram::{Announced, MessageCount};
 use crate::fallback::HttpFallback;
@@ -1141,6 +1142,7 @@ pub struct ServerOptions {
     connection_threads: usize,
     address_validation: AddressValidation,
     early_data: bool,
+    congestion_control: CongestionControl,
 }
 
 /// When the QUIC endpoint asks a client to prove its address with a Retry packet before the
@@ -1193,6 +1195,7 @@ impl Default for ServerOptions {
             connection_threads: 0,
             address_validation: AddressValidation::Off,
             early_data: false,
+            congestion_control: CongestionControl::Cubic,
         }
     }
 }
@@ -1298,6 +1301,24 @@ impl ServerOptions {
     #[must_use]
     pub const fn with_early_data(mut self, early_data: bool) -> Self {
         self.early_data = early_data;
+        self
+    }
+
+    /// Returns the congestion controller of the QUIC connections; see
+    /// [`ServerOptions::with_congestion_control`].
+    #[must_use]
+    pub const fn congestion_control(&self) -> CongestionControl {
+        self.congestion_control
+    }
+
+    /// Sets the congestion controller of the QUIC connections, which decides how fast the server
+    /// sends on each, HTTP/3 and `WebTransport` included; see [`CongestionControl`]. The default
+    /// is [`CongestionControl::Cubic`]. Clients pick their own for what they send. The TCP
+    /// listener's connections use the kernel's TCP congestion control. [`Server::quic_config`]
+    /// carries it, so set this before that is called.
+    #[must_use]
+    pub const fn with_congestion_control(mut self, control: CongestionControl) -> Self {
+        self.congestion_control = control;
         self
     }
 

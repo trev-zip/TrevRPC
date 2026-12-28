@@ -305,6 +305,7 @@ impl Client {
         field_compression: bool,
         metadata: Metadata,
         early_data: bool,
+        congestion_control: &str,
     ) -> PyResult<Cancel> {
         let mut config = ChannelConfig::new()
             .with_transport_policy(match transport {
@@ -323,7 +324,12 @@ impl Client {
             .with_stream_compression_memory(stream_compression_memory)
             .with_field_compression(field_compression)
             .with_connection_metadata(metadata)
-            .with_early_data(early_data);
+            .with_early_data(early_data)
+            .with_congestion_control(congestion_control.parse().map_err(
+                |error: trevrpc::Error| {
+                    PyValueError::new_err(error.into_status().message().to_owned())
+                },
+            )?);
         if let Some(address) = tcp_address {
             let address = address
                 .parse()

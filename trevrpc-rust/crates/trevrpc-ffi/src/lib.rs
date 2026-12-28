@@ -17,14 +17,16 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use trevrpc::client::CallOptions;
-use trevrpc::{Delivery, Detail, MessageOptions, Metadata, MethodDelivery, SupersedeFilter};
+use trevrpc::{
+    CongestionControl, Delivery, Detail, MessageOptions, Metadata, MethodDelivery, SupersedeFilter,
+};
 
 use events::Event;
 use runtime::{Connect, Runtime};
 
 /// The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 /// function does.
-pub const TREVRPC_ABI_VERSION: u32 = 1;
+pub const TREVRPC_ABI_VERSION: u32 = 2;
 
 /// What a function did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +82,17 @@ pub enum TrevrpcDelivery {
     Unreliable = 2,
 }
 
+/// The congestion controller of a channel's QUIC connections, which decides how fast the client
+/// sends. The server picks its own for what it sends, and the TCP fallback uses the kernel's.
+#[repr(C)]
+pub enum TrevrpcCongestionControl {
+    /// Cubic, the default.
+    Cubic = 0,
+    /// `BBRv3`, which is experimental. It paces packets to the bandwidth it measures, and is
+    /// meant for links that lose packets without being congested, such as Wi-Fi and cellular.
+    Bbr3 = 1,
+}
+
 /// Bytes the caller owns, which a function reads only until it returns. Text is UTF-8 and needs
 /// no terminating zero. `data` may be null when `len` is 0.
 #[derive(Clone, Copy)]
@@ -127,6 +140,8 @@ pub struct TrevrpcChannelOptions {
     pub connect_timeout_ms: u32,
     /// Nonzero to never fall back to TCP where UDP is blocked.
     pub quic_only: u32,
+    /// A `TrevrpcCongestionControl`.
+    pub congestion_control: u32,
     /// Metadata that joins every call's own, such as a token, and that each connection sends once.
     /// `trevrpc_channel_set_metadata` changes it.
     pub metadata: *const TrevrpcMetadata,
@@ -322,6 +337,14 @@ unsafe fn read_metadata(
 
 fn millis(milliseconds: u32) -> Option<Duration> {
     (milliseconds != 0).then(|| Duration::from_millis(milliseconds.into()))
+}
+
+const fn congestion_control(value: u32) -> Result<CongestionControl, TrevrpcResult> {
+    match value {
+        0 => Ok(CongestionControl::Cubic),
+        1 => Ok(CongestionControl::Bbr3),
+        _ => Err(TrevrpcResult::InvalidArgument),
+    }
 }
 
 const fn delivery(value: u32) -> Result<Delivery, TrevrpcResult> {
@@ -594,6 +617,7 @@ pub unsafe extern "C" fn trevrpc_channel_connect(
             roots,
             timeout: millis(options.connect_timeout_ms),
             tcp_fallback: options.quic_only == 0,
+            congestion_control: congestion_control(options.congestion_control)?,
             metadata,
         };
         let handle = runtime.connect(connect, options.user_data);

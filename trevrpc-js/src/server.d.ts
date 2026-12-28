@@ -12,6 +12,7 @@ import type {
   CallFinish,
   CallKind,
   Compression,
+  CongestionController,
   ConnectionStats,
   MessageOptions,
   Metadata,
@@ -24,6 +25,7 @@ import type {
 
 // What handlers throw and read, so that a server needs no other package.
 export { Code, TrevRpcError, codeName } from "./index.js";
+export type { CongestionController } from "./index.js";
 
 /** The transports a server's calls arrive over. */
 export type ServerTransportKind =
@@ -256,6 +258,13 @@ export interface ServerOptions extends ServiceOptions {
    * default.
    */
   earlyData?: boolean;
+  /**
+   * The congestion controller of QUIC connections, HTTP/3 and WebTransport included, which decides
+   * how fast the server sends: `"cubic"`, the default, or `"bbr3"`, which is experimental; see
+   * "Congestion Control" in the wiki. Each client picks its own for what it sends. Connections
+   * over TCP use the kernel's congestion control.
+   */
+  congestionController?: CongestionController;
   /** The largest message accepted and sent, in bytes; 4 MiB by default. */
   maxFrameSize?: number;
   /** 256 by default. */

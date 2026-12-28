@@ -23,7 +23,7 @@ namespace TrevRpc.Native
         ///  The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
         ///  function does.
         /// </summary>
-        internal const uint TREVRPC_ABI_VERSION = 1;
+        internal const uint TREVRPC_ABI_VERSION = 2;
 
 
 
@@ -303,6 +303,10 @@ namespace TrevRpc.Native
         ///  Nonzero to never fall back to TCP where UDP is blocked.
         /// </summary>
         public uint quic_only;
+        /// <summary>
+        ///  A `TrevrpcCongestionControl`.
+        /// </summary>
+        public uint congestion_control;
         /// <summary>
         ///  Metadata that joins every call's own, such as a token, and that each connection sends once.
         ///  `trevrpc_channel_set_metadata` changes it.

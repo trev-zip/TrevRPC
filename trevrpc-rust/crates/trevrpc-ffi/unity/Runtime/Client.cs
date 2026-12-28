@@ -111,6 +111,7 @@ namespace TrevRpc
                 root_certificates = arena.Bytes(options.RootCertificates),
                 connect_timeout_ms = Milliseconds(options.ConnectTimeout),
                 quic_only = options.QuicOnly ? 1u : 0u,
+                congestion_control = (uint)options.CongestionControl,
                 metadata = arena.Metadata(options.Metadata, out nuint metadata),
                 metadata_len = metadata,
             };

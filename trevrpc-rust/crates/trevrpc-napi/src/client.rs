@@ -167,6 +167,8 @@ pub struct ChannelOptions {
     pub stream_compression_memory: Option<f64>,
     pub field_compression: bool,
     pub connection_metadata: Option<Uint8Array>,
+    /// `"cubic"` or `"bbr3"`, or none for the default.
+    pub congestion_controller: Option<String>,
 }
 
 impl ChannelOptions {
@@ -199,7 +201,10 @@ impl ChannelOptions {
             .with_compression(convert::compression(self.compression.take())?)
             .with_field_compression(self.field_compression)
             .with_connection_metadata(convert::metadata(self.connection_metadata.as_deref())?)
-            .with_early_data(self.early_data);
+            .with_early_data(self.early_data)
+            .with_congestion_control(convert::congestion_control(
+                self.congestion_controller.as_deref(),
+            )?);
         if let Some(size) = self.max_frame_size {
             config = config.with_max_frame_size(bytes_size(size)?);
         }

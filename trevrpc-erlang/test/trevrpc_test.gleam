@@ -20,6 +20,7 @@ import greet/v1/idle_trevrpc
 import trevrpc/bearer
 import trevrpc/channel
 import trevrpc/client
+import trevrpc/congestion_control
 import trevrpc/connection_stats
 import trevrpc/dev_certificate
 import trevrpc/handler
@@ -467,6 +468,35 @@ pub fn address_validation_rate_test() {
     let assert Ok(srv) = server.start(with_rate(rate))
     server.stop(srv)
   })
+  remove(dir)
+}
+
+/// `congestion_control` reaches a server and a channel, which call each other
+/// with BBRv3; trevrpc_e2e_tests tests the other combinations.
+pub fn congestion_control_test() {
+  let #(cert, key, dir) = credentials()
+  let assert Ok(srv) =
+    server.start(
+      server.Config(
+        ..server.config(0, cert, key, greeter_trevrpc.routes(handlers())),
+        congestion_control: congestion_control.Bbr3,
+      ),
+    )
+  let assert Ok(port) = server.port(srv)
+  let config =
+    channel.Config(
+      ..channel.config("127.0.0.1", port),
+      transport: channel.Quic,
+      server_name: Some("localhost"),
+      ca_file: Some(cert),
+      congestion_control: congestion_control.Bbr3,
+    )
+  let assert Ok(ch) = channel.connect(config, 10_000)
+  let assert Ok(reply) =
+    greeter_trevrpc.say_hello(ch, hello("erin"), client.options())
+  reply.message |> should.equal(HelloReply(message: "hello erin", index: 0))
+  channel.close(ch)
+  server.stop(srv)
   remove(dir)
 }
 

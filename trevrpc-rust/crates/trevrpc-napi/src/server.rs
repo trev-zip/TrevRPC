@@ -117,6 +117,8 @@ pub struct NativeServerOptions {
     pub compression: Option<CompressionOptions>,
     pub stream_compression_memory: Option<f64>,
     pub field_compression: bool,
+    /// `"cubic"` or `"bbr3"`, or none for the default.
+    pub congestion_controller: Option<String>,
 }
 
 fn server_options(options: &mut NativeServerOptions) -> Result<ServerOptions> {
@@ -124,6 +126,9 @@ fn server_options(options: &mut NativeServerOptions) -> Result<ServerOptions> {
         .with_compression(convert::compression(options.compression.take())?)
         .with_field_compression(options.field_compression)
         .with_early_data(options.early_data)
+        .with_congestion_control(convert::congestion_control(
+            options.congestion_controller.as_deref(),
+        )?)
         .with_http_enabled(options.http)
         .with_webtransport_enabled(options.web_transport);
     if let Some(path) = &options.path {

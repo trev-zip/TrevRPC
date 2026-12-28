@@ -171,8 +171,10 @@ cancellation and shutdown end a handler, whether or not it cooperates.
 
 -export([start_link/1, start/1, port/1, tcp_port/1, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+-export([is_congestion_control/1]).
 
 -export_type([options/0, routes/0, route/0, handler/0, result/0, prefix/0]).
+-export_type([congestion_control/0]).
 -export_type([authorizer/0, interceptor/0, finish/0, call_info/0, finished/0]).
 -export_type([certificate_resolver/0, tls_hello/0]).
 
@@ -354,6 +356,10 @@ cancellation and shutdown end a handler, whether or not it cooperates.
 %% Method paths (`/package.Service/Method`) to their routes.
 -type routes() :: #{binary() => route()}.
 
+%% A congestion controller of QUIC connections: Cubic, the default, or BBRv3,
+%% which is experimental. See "Congestion Control" in the wiki.
+-type congestion_control() :: cubic | bbr3.
+
 -type options() :: #{
     routes := routes(),
     port => inet:port_number(),
@@ -412,6 +418,11 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     %% address: do not key its rate limits or authorization on the peer in
     %% `t:call_info/0`.
     early_data => boolean(),
+    %% The congestion controller of QUIC connections, HTTP/3 and WebTransport
+    %% included, which decides how fast the server sends: `cubic' (the
+    %% default) or `bbr3', which is experimental. Each client picks its own
+    %% for what it sends, and TCP connections use the kernel's.
+    congestion_control => congestion_control(),
     http => boolean(),
     http_admission => trevrpc_admission:admission(),
     webtransport => boolean(),
@@ -472,6 +483,7 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     stream_compression_memory,
     field_compression,
     early_data,
+    congestion_control,
     http,
     webtransport,
     http_path,
@@ -631,6 +643,8 @@ check_values(Opts) ->
             true;
         (address_validation_rate, Rate) ->
             is_integer(Rate) andalso Rate > 0 andalso Rate =< 1000000000;
+        (congestion_control, Control) ->
+            is_congestion_control(Control);
         (Option, Value) ->
             case {lists:member(Option, Booleans), lists:member(Option, Ports)} of
                 {true, _} -> is_boolean(Value);
@@ -640,13 +654,20 @@ check_values(Opts) ->
     end,
     Invalid = [
         Option
-     || Option <- [address_validation_rate | Booleans ++ Ports ++ Limits],
+     || Option <- [address_validation_rate, congestion_control | Booleans ++ Ports ++ Limits],
         not Valid(Option, maps:get(Option, Opts, undefined))
     ],
     case Invalid of
         [] -> ok;
         [Option | _] -> {error, {invalid_option, Option}}
     end.
+
+%% Whether `Control` names a congestion controller; trevrpc_channel checks its
+%% option with it too.
+-doc false.
+-spec is_congestion_control(term()) -> boolean().
+is_congestion_control(Control) ->
+    lists:member(Control, [cubic, bbr3]).
 
 %% Networks as the runtime takes them, in CIDR notation.
 prefixes(Option, Opts) ->

@@ -96,6 +96,7 @@ pub use bearer::bearer_metadata;
 /// transports need no `bytes` dependency of their own.
 pub use bytes::Bytes;
 pub use compression::{CompressMessages, CompressStream, Compression, Dictionary};
+pub use congestion::CongestionControl;
 pub use connection_stats::ConnectionStats;
 pub use delivery::{Delivery, MethodDelivery};
 pub use error::{Error, Result};

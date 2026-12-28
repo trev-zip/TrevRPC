@@ -97,13 +97,15 @@ static void expect_echo(TrevrpcRuntime *runtime, uint64_t call, const char *expe
     CHECK(event.data == NULL);
 }
 
-static uint64_t connect(TrevrpcRuntime *runtime, const char *url, TrevrpcBytes roots) {
+static uint64_t connect(TrevrpcRuntime *runtime, const char *url, TrevrpcBytes roots,
+                        uint32_t congestion_control) {
     TrevrpcChannelOptions options = {0};
     uint64_t channel = 0;
     options.url = text(url);
     options.server_name = text("localhost");
     options.root_certificates = roots;
     options.quic_only = 1;
+    options.congestion_control = congestion_control;
     options.user_data = 7;
     CHECK(trevrpc_channel_connect(runtime, &options, &channel) == TREVRPC_RESULT_OK);
     TrevrpcEvent event = next(runtime);
@@ -141,6 +143,10 @@ static void test_arguments(TrevrpcRuntime *runtime) {
     CHECK(trevrpc_channel_connect(runtime, NULL, &channel) == TREVRPC_RESULT_INVALID_ARGUMENT);
     options.url = text("\xff");
     CHECK(trevrpc_channel_connect(runtime, &options, &channel) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    options.url = text("https://localhost");
+    options.congestion_control = 2;
+    CHECK(trevrpc_channel_connect(runtime, &options, &channel) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    options.congestion_control = TREVRPC_CONGESTION_CONTROL_CUBIC;
     call_options.method = text(ECHO_BIDI);
     CHECK(trevrpc_call_bidi(runtime, 99, &call_options, &call) == TREVRPC_RESULT_ENDED);
 
@@ -538,7 +544,7 @@ int main(int argc, char **argv) {
     TrevrpcRuntime *runtime = trevrpc_runtime_new(1);
     CHECK(runtime != NULL);
     test_arguments(runtime);
-    uint64_t channel = connect(runtime, argv[1], roots);
+    uint64_t channel = connect(runtime, argv[1], roots, TREVRPC_CONGESTION_CONTROL_CUBIC);
     test_unary(runtime, channel);
     test_metadata(runtime, channel);
     test_details(runtime, channel);
@@ -560,9 +566,10 @@ int main(int argc, char **argv) {
     CHECK(echoed(&held, &message) == 4 && memcmp(message, "held", 4) == 0);
     trevrpc_event_release(&held);
 
+    /* The new runtime's channel sends with BBRv3. */
     runtime = trevrpc_runtime_new(0);
     CHECK(runtime != NULL);
-    channel = connect(runtime, argv[1], roots);
+    channel = connect(runtime, argv[1], roots, TREVRPC_CONGESTION_CONTROL_BBR3);
     CHECK(channel != 0);
     test_unary(runtime, channel);
     CHECK(trevrpc_channel_close(runtime, channel) == TREVRPC_RESULT_OK);

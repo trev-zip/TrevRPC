@@ -13,8 +13,8 @@ use rustler::{
     OwnedEnv, Term,
 };
 use trevrpc::{
-    Code, Compression, ConnectionStats, Detail, Dictionary, MessageOptions, Metadata, Priority,
-    Status, SupersedeFilter, TransportKind,
+    Code, Compression, CongestionControl, ConnectionStats, Detail, Dictionary, MessageOptions,
+    Metadata, Priority, Status, SupersedeFilter, TransportKind,
 };
 
 pub mod atoms {
@@ -41,7 +41,7 @@ pub mod atoms {
         idle_timeout, fallback_delay, reprobe_interval, min_quic_connections,
         max_quic_connections, quic_connection_call_rate, quic_connection_byte_rate,
         quic_crowded_dial_wait, quic_connection_idle_timeout, connection_metadata, sessions,
-        before_group, from_layer, infinity, auto,
+        before_group, from_layer, infinity, auto, congestion_control,
     }
 }
 
@@ -252,6 +252,17 @@ pub fn option<'a, T: Decoder<'a>>(options: Term<'a>, name: Atom) -> NifResult<Op
     options
         .map_get(name)
         .map_or(Ok(None), |value| value.decode().map(Some))
+}
+
+/// The congestion controller that the `congestion_control` option names, `cubic` or `bbr3`, or
+/// `None` when it is absent.
+pub fn congestion_control(options: Term<'_>) -> NifResult<Option<CongestionControl>> {
+    option::<Term<'_>>(options, atoms::congestion_control())?
+        .map(|name| {
+            let name = name.atom_to_string().map_err(|_| Error::BadArg)?;
+            name.parse().map_err(|_| Error::BadArg)
+        })
+        .transpose()
 }
 
 /// A limit: a number, or `infinity`, or `None` when it is absent.

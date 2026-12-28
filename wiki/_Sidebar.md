@@ -13,6 +13,7 @@
 - [TCP Fallback](TCP-Fallback.md)
 - [Connection Lifecycle](Connection-Lifecycle.md)
 - [Compression](Compression.md)
+- [Congestion Control](Congestion-Control.md)
 - [Streaming Media](Streaming-Media.md)
 - [Protocol and Wire Format](Protocol-and-Wire-Format.md)
 - [Operations, Limits, and Security](Operations-Limits-and-Security.md)

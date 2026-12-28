@@ -96,6 +96,7 @@ impl Server {
         let mut transport = quinn::TransportConfig::default();
         transport.congestion_controller_factory(crate::congestion::factory(
             crate::congestion::Side::Server,
+            self.options().congestion_control(),
         ));
         apply_transport_limits(&mut transport, self.options());
         config.transport_config(Arc::new(transport));

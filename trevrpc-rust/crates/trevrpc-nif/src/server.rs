@@ -24,8 +24,8 @@ use crate::hooks::{ErlangAuthorizer, Finishes, Telemetry, admission};
 use crate::http::{Fallback, protocol};
 use crate::runtime;
 use crate::term::{
-    Failure, atoms, binary, compression, decode_priority, encode_addr, intern, limit, lock, option,
-    optional, optional_term, send, text, timeout,
+    Failure, atoms, binary, compression, congestion_control, decode_priority, encode_addr, intern,
+    limit, lock, option, optional, optional_term, send, text, timeout,
 };
 use crate::tls::{Credentials, Development, certified_key};
 
@@ -237,6 +237,9 @@ fn server_options(options: Term<'_>, owner: LocalPid) -> NifResult<ServerOptions
     }
     if let Some(enabled) = option(options, atoms::field_compression())? {
         server = server.with_field_compression(enabled);
+    }
+    if let Some(control) = congestion_control(options)? {
+        server = server.with_congestion_control(control);
     }
     if let Some(timeout) = timeout(options, atoms::tcp_user_timeout())? {
         server = server.with_tcp_user_timeout(timeout);

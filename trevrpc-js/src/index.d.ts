@@ -993,7 +993,17 @@ export interface ConnectOptions {
    * see "TLS Resumption and 0-RTT" in the wiki. False by default. Browsers ignore it.
    */
   earlyData?: boolean;
+  /**
+   * The congestion controller of the "quic" transport of Node.js, which decides how fast the
+   * client sends: `"cubic"`, the default, or `"bbr3"`, which is experimental; see "Congestion
+   * Control" in the wiki. The server picks its own for what it sends. Browsers ignore it, and so
+   * do "qmux" and "webtransport": `congestionControl` is the hint that WebTransport takes.
+   */
+  congestionController?: CongestionController;
 }
+
+/** A congestion controller of QUIC connections in Node.js; see "Congestion Control" in the wiki. */
+export type CongestionController = "cubic" | "bbr3";
 
 /** Whom a channel over "quic" or "qmux" trusts, and what it presents; see `ConnectOptions.tls`. */
 export interface ClientTlsOptions {
