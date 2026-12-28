@@ -538,14 +538,20 @@ count(Call, Count) ->
         {error, Status} -> {error, Status}
     end.
 
-%% A process that sends `Count` requests and then ends, and its handler.
+%% A process that sends `Count` requests and then ends, and its handler. The
+%% process sends once the handler runs: its end cancels the call, and a call that
+%% is cancelled before its handler runs never gets one.
 sender(Channel, Count) ->
     Pid = spawn(fun() ->
         {ok, Call} = trevrpc_client:client_stream(Channel, ?PARK, #{}),
-        send(Call, Count, binary:copy(<<"x">>, 100000), 0)
+        receive
+            parked -> send(Call, Count, binary:copy(<<"x">>, 100000), 0)
+        end
     end),
     receive
-        {parked, Handler} -> {Pid, Handler}
+        {parked, Handler} ->
+            Pid ! parked,
+            {Pid, Handler}
     after 5000 -> error(not_parked)
     end.
 

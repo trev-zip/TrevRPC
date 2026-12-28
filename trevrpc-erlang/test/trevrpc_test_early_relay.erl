@@ -1,6 +1,9 @@
 %% A UDP relay to a QUIC server on 127.0.0.1, for the tests of 0-RTT early
-%% data. It relays one client at a time. While it holds (hold/1), it keeps
-%% back every datagram of the server, so the client's handshake cannot
+%% data and of deadlines. It relays one client at a time: the last one that
+%% sent a datagram starting with an Initial packet, as a new connection's
+%% first ones do. One that is closing may still send others, and must not take
+%% the server's answers from the client after it. While it holds (hold/1), it
+%% keeps back every datagram of the server, so the client's handshake cannot
 %% complete and its connection stays in 0-RTT, and the client's datagrams
 %% that carry Handshake or 1-RTT packets, which would complete the server's,
 %% until release/1 sends them on in order. The client's Initial packets and
@@ -82,12 +85,17 @@ socket_opts() ->
 relay(#{front := Front, back := Back, server_port := ServerPort, held := Held} = State) ->
     receive
         {udp, Front, IP, Port, Data} ->
+            Client =
+                case starts_with_initial(Data) of
+                    true -> {IP, Port};
+                    false -> maps:get(client, State)
+                end,
             case {Held, advances_handshake(Data)} of
                 {Datagrams, true} when Held =/= none ->
-                    relay(State#{client := {IP, Port}, held := [Data | Datagrams]});
+                    relay(State#{client := Client, held := [Data | Datagrams]});
                 _ ->
                     _ = gen_udp:send(Back, ?LOOPBACK, ServerPort, Data),
-                    relay(State#{client := {IP, Port}})
+                    relay(State#{client := Client})
             end;
         {udp, Back, _IP, _Port, Data} ->
             case Held of
@@ -121,6 +129,12 @@ to_client(Data, #{front := Front} = State) ->
         #{client := {IP, Port}} -> gen_udp:send(Front, IP, Port, Data);
         #{} -> ok
     end.
+
+%% Whether a datagram starts with an Initial packet of QUIC version 1, a long
+%% header of type 0 (RFC 9000 §17.2.2).
+-spec starts_with_initial(binary()) -> boolean().
+starts_with_initial(<<1:1, _Fixed:1, 0:2, _:4, 1:32, _/binary>>) -> true;
+starts_with_initial(_Datagram) -> false.
 
 %% Whether a client datagram carries a Handshake or 1-RTT packet: the
 %% client's Finished, or what it sends once it has sent it. It reads the

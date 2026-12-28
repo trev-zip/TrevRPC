@@ -26,8 +26,9 @@ routes() ->
         ?BIDI => #{
             kind => bidirectional_streaming, handler => fun bidi/1, delivery => ?DROPPABLE
         },
-        %% The same, once the test lets the call through its interceptor
-        %% (see start_server/2), which runs before the call's ANSWER.
+        %% The same, once the test lets the call through its authorizer
+        %% (see start_server/2), which runs before the call's ANSWER, as
+        %% interceptors do not.
         ?GATED => #{
             kind => bidirectional_streaming, handler => fun bidi/1, delivery => ?DROPPABLE
         },
@@ -38,10 +39,12 @@ routes() ->
             delivery => #{requests => droppable}
         },
         %% The same as ?SINK, but reads nothing until the test, which
-        %% registers as the gate, tells it to go.
+        %% registers as the gate, tells it to go. Its headers tell the client
+        %% that the ANSWER, which is ahead of them, arrived.
         ?STALLED => #{
             kind => client_streaming,
             handler => fun(Call) ->
+                ok = trevrpc_call:send_headers(Call, #{<<"x-stalled">> => <<"true">>}),
                 ?GATE ! {stalled, self()},
                 receive
                     go -> sink(Call, 0)
@@ -137,7 +140,7 @@ start_server(Credentials, Opts) ->
             ok
     end,
     trevrpc_test_support:start_server(
-        Credentials, #{routes => routes(), interceptors => [Gate]}, Opts
+        Credentials, #{routes => routes(), authorizer => Gate}, Opts
     ).
 
 connect(Credentials, Server) ->
@@ -429,6 +432,9 @@ with_stalled(Env, Count, Size, Fun) ->
             {ok, Call} = trevrpc_client:client_stream(env_channel(Env), ?STALLED, #{
                 delivery => #{requests => droppable}
             }),
+            %% Requests sent before the ANSWER go on the call's stream, whose
+            %% window has room for them all, so none may.
+            {ok, #{<<"x-stalled">> := _}} = trevrpc_client:headers(Call),
             Request = binary:copy(<<"r">>, Size),
             Test ! {answer, self(), send_requests(Call, Count, Request, Sent)}
         end),
