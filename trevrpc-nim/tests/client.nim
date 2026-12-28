@@ -74,6 +74,30 @@ proc testBidi(channel: RpcChannel) {.async.} =
   doAssert (await call.receive()).isNone
   doAssert not await call.send(message(0))
 
+proc testReceives(channel: RpcChannel) {.async.} =
+  ## Several receives wait at once, and each message goes to one of them.
+  let call = channel.stream(EchoBidi)
+  for index in 0 ..< 100:
+    let
+      first = call.receive()
+      second = call.receive()
+      timed = call.receiveTimed()
+    await sleepAsync(ZeroDuration)
+    var received: seq[seq[byte]]
+    for part in 0 .. 2:
+      doAssert await call.send(message(3 * index + part))
+      if index mod 2 == 0:
+        await sleepAsync(1.milliseconds)
+    received.add (await first).get
+    received.add (await second).get
+    received.add (await timed).get.body
+    for part in 0 .. 2:
+      doAssert message(3 * index + part) in received
+  let last = [call.receive(), call.receive()]
+  call.finish()
+  for receiving in last:
+    doAssert (await receiving).isNone
+
 proc testClientStream(channel: RpcChannel) {.async.} =
   let call = channel.stream(EchoClient)
   var all: seq[byte]
@@ -279,6 +303,7 @@ proc main(url, roots: string) {.async.} =
     await channel.testMetadata()
     await channel.testConcurrent()
     await channel.testBidi()
+    await channel.testReceives()
     await channel.testClientStream()
     await channel.testServerStream()
     await client.testOptions(channel, url, roots)

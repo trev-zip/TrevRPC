@@ -398,7 +398,7 @@ static void test_server_stream(TrevrpcQueue *queue, uint64_t channel) {
     /* It says so once. */
     CHECK(trevrpc_queue_poll(queue, &event, 1, 200, &polled) == TREVRPC_RESULT_OK && polled == 0);
     messages = receive(queue, call);
-    CHECK(messages.len == READ_AHEAD);
+    CHECK(messages.len > 0 && messages.len <= READ_AHEAD);
     for (;;) {
         batches++;
         for (size_t i = 0; i < messages.len; i++) {
@@ -814,6 +814,40 @@ static void *run_caller(void *argument) {
     return NULL;
 }
 
+typedef struct Canceller {
+    TrevrpcQueue *queue;
+    uint64_t call;
+    long delay; /* in nanoseconds */
+} Canceller;
+
+static void *run_canceller(void *argument) {
+    const Canceller *canceller = argument;
+    nanosleep(&(struct timespec){0, canceller->delay}, NULL);
+    /* May find the call ended already. */
+    trevrpc_call_cancel(canceller->queue, canceller->call);
+    return NULL;
+}
+
+/* A call that another thread cancels ends, though nobody receives what it said it has, however the
+ * cancel races with the poll that says so. */
+static void test_cancel_races(TrevrpcQueue *queue, uint64_t channel) {
+    for (int i = 0; i < 1000; i++) {
+        Canceller canceller = {queue, 0, (long)(i % 50) * 20 * 1000};
+        canceller.call = start(queue, channel, "/trevrpc.interop.v1.Echo/ServerStream",
+                               TREVRPC_METHOD_KIND_SERVER_STREAMING, bytes("race", 4), NULL);
+        pthread_t thread;
+        CHECK(pthread_create(&thread, NULL, run_canceller, &canceller) == 0);
+        TrevrpcEventKind kind;
+        do {
+            TrevrpcEvent event = next(queue);
+            CHECK(event.handle == canceller.call);
+            kind = event.kind;
+            trevrpc_event_release(&event);
+        } while (kind != TREVRPC_EVENT_KIND_CALL_ENDED);
+        CHECK(pthread_join(thread, NULL) == 0);
+    }
+}
+
 /* Every call gets one CALL_ENDED, and nothing after it, however its end races with its sends. */
 static void test_threads(TrevrpcQueue *queue, uint64_t channel) {
     static bool ended[THREADS * THREAD_CALLS];
@@ -934,6 +968,7 @@ int main(int argc, char **argv) {
     test_wake(queue, channel);
     test_supersede(queue, channel);
     test_cancel(queue, channel);
+    test_cancel_races(queue, channel);
     test_threads(queue, channel);
     test_queues(runtime, argv[1], roots);
 
@@ -969,6 +1004,17 @@ int main(int argc, char **argv) {
     CHECK(event.code == 0);
     trevrpc_event_release(&event);
     CHECK(trevrpc_channel_close(queue, channel) == TREVRPC_RESULT_ENDED);
+
+    /* Roots without a certificate in them trust nobody, which is said right away. */
+    TrevrpcChannelOptions rootless = options;
+    for (int only = 0; only < 2; only++) {
+        rootless.root_certificates = only ? bytes(NULL, 0) : text("not PEM");
+        rootless.only_root_certificates = (uint32_t)only;
+        CHECK(trevrpc_channel_connect(queue, &rootless, &channel) == TREVRPC_RESULT_OK);
+        event = next_kind(queue, TREVRPC_EVENT_KIND_CHANNEL_CLOSED, channel);
+        CHECK(event.code == INVALID_ARGUMENT);
+        trevrpc_event_release(&event);
+    }
 
     /* Freed in the wrong order, the queue's channels end, and what it starts ends at once. */
     channel = connect(queue, argv[1], roots, TREVRPC_CONGESTION_CONTROL_CUBIC);

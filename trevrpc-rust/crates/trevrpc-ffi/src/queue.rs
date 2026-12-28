@@ -250,6 +250,12 @@ impl Queue {
                 match call.stream.ready() {
                     Ready::Messages => {
                         call.waiting.store(false, Ordering::SeqCst);
+                        if call.cancelled.load(Ordering::SeqCst) {
+                            // Since it was looked at above, by another thread, which may have found
+                            // the call waiting. The application need not take these any more.
+                            call.resume(&self.shared.events, id);
+                            return None;
+                        }
                         Some(event(TrevrpcEventKind::Readable))
                     }
                     Ready::End(status) => {
@@ -483,7 +489,10 @@ impl Queue {
             Ok(Call::Unary(task)) => task.abort(),
             Ok(Call::Streaming(call)) => {
                 call.cancelled.store(true, Ordering::SeqCst);
-                call.stream.cancel(CANCELLED);
+                if !call.stream.cancel(CANCELLED) {
+                    // It ended before, which leaves what was not taken.
+                    let _ = call.stream.take();
+                }
                 // The application may have the event that says there is something to receive, which
                 // it need not do any more.
                 call.resume(&self.shared.events, id);

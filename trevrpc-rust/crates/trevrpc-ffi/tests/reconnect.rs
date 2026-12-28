@@ -1,5 +1,5 @@
-//! Loses a channel's connection under it, over QUIC and over `QMux` on TCP: its events say so, and a
-//! call made meanwhile waits for the next connection.
+//! Loses a channel's connection under it, over QUIC and over `QMux` on TCP: its events say so, a call
+//! made meanwhile fails, and one made once there is a connection again works.
 #![allow(
     clippy::expect_used,
     clippy::indexing_slicing,
@@ -32,6 +32,9 @@ const fn bytes(text: &[u8]) -> TrevrpcBytes {
 const NO_TRANSPORT: u32 = 0;
 const QUIC: u32 = 1;
 const QMUX: u32 = 2;
+
+/// A status code.
+const UNAVAILABLE: u32 = 14;
 
 /// A server that listens on UDP and TCP at `addr`, whose port may be 0, until its task is aborted.
 fn listen(
@@ -165,6 +168,8 @@ async fn reconnects(transport: u32) {
     options.server_name = bytes(b"localhost");
     options.root_certificates = bytes(roots.as_bytes());
     options.transport = transport;
+    // Which is how long the call that finds no server takes over QUIC.
+    options.connect_timeout_ms = 3000;
     // SAFETY: as above.
     let mut method_options: TrevrpcMethodOptions = unsafe { std::mem::zeroed() };
     method_options.path = bytes(b"/test.Echo/Unary");
@@ -202,6 +207,13 @@ async fn reconnects(transport: u32) {
     while std::net::UdpSocket::bind(addr).is_err() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    queue.call(channel, method, b"meanwhile");
+    let failed = queue.next().await;
+    assert_eq!(
+        failed,
+        (TrevrpcEventKind::CallEnded, UNAVAILABLE, Vec::new()),
+        "nobody answers"
+    );
     let (_, endpoint, serving) = listen(&certificate, addr);
     let (kind, ..) = queue.next().await;
     assert_eq!(kind, TrevrpcEventKind::ChannelConnected);

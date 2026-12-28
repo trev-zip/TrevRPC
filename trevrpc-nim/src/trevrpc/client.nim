@@ -330,7 +330,8 @@ proc close*(channel: RpcChannel) {.async: (raises: [CancelledError]).} =
     await channel.changed.wait()
 
 proc isConnected*(channel: RpcChannel): bool =
-  ## Whether the channel has a connection now. Calls wait for one.
+  ## Whether the channel has a connection now. Without one, a call has it try to connect at once, and
+  ## fails if that attempt does.
   channel.connected
 
 proc setMetadata*(channel: RpcChannel, metadata: Metadata) {.raises: [RpcError].} =
@@ -540,8 +541,10 @@ proc receive*(
   ## The next encoded message, or none after the last one of a call that succeeded. A
   ## client-streaming call has one. Cancelled, it loses no message.
   let state = CallState(call)
-  if not state.take() and not await state.arrived():
-    return none(seq[byte])
+  # Another `receive` may take the message first that this one was woken for.
+  while not state.take():
+    if not await state.arrived():
+      return none(seq[byte])
   some(state.next.body.copy)
 
 proc receiveTimed*(
@@ -549,8 +552,9 @@ proc receiveTimed*(
 ): Future[Option[TimedMessage]] {.async: (raises: [CancelledError, RpcError]).} =
   ## As `receive`, with when the message arrived, for a call that has `messageTiming`.
   let state = CallState(call)
-  if not state.take() and not await state.arrived():
-    return none(TimedMessage)
+  while not state.take():
+    if not await state.arrived():
+      return none(TimedMessage)
   let message = state.next
   some(
     TimedMessage(

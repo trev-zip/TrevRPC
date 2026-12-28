@@ -777,8 +777,8 @@ namespace TrevRpc.Native
         /// </summary>
         Headers = 6,
         /// <summary>
-        ///  The channel lost its connection. It reconnects by itself, which `CHANNEL_CONNECTED` follows,
-        ///  and calls started meanwhile wait for that.
+        ///  The channel lost its connection. It reconnects by itself, which `CHANNEL_CONNECTED` follows.
+        ///  Calls started meanwhile have it try to connect at once, and fail if that attempt does.
         /// </summary>
         ChannelDisconnected = 7,
     }

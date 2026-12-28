@@ -33,7 +33,12 @@ impl Trust {
             if trust.mozilla {
                 store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             }
-            add_roots(&mut store, &trust.roots)?;
+            let added = add_roots(&mut store, &trust.roots)?;
+            if added == 0 && !(trust.mozilla && trust.roots.is_empty()) {
+                return Err(Status::invalid_argument(
+                    "invalid trust roots: no certificates in them",
+                ));
+            }
             Ok(trevrpc::crypto::client_config_builder()
                 .with_root_certificates(store)
                 .with_no_client_auth())
