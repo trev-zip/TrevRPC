@@ -3,6 +3,7 @@
 import std/tables
 import chronos
 import trevrpc
+import ./others
 
 importProto("proto/notes.proto", roots = ["proto", "../../proto"])
 importProto "google/protobuf/empty.proto"
@@ -58,9 +59,15 @@ proc newNotesServer(
   .}:
     while (let request = await call.receive(); request.isSome):
       result = request.get
-  # Sends what is no message, and has more to come.
+  result.handle(ChatLineMethod) do(
+    call: ServerCall, request: ChatLine
+  ) -> Future[ChatRoom] {.async.}:
+    return ChatRoom(topic: ChatRoomTopic(kind: ChatRoomTopicKind.name, name: "nim"))
+  result.serveOthers()
+  # Sends what is no message, then one, and has more to come.
   result.handle(NamesWatch.raw) do(call: ServerCall) {.async.}:
     doAssert await call.send(@[0xff'u8])
+    doAssert await call.send(newSeq[byte]())
     try:
       await sleepAsync(1.hours)
     finally:
@@ -110,10 +117,18 @@ proc main() {.async.} =
   collecting.finish()
   doAssert (await collecting.receive()) == some(fields)
 
+  let chat = ChatClientService(channel: channel)
+  doAssert (await chat.line(ChatLine())).message.topic.name == "nim"
+  doAssert ChatRoomTopicMethod.raw.kind == Unary
+  doAssert ChatRoomMethod.raw.kind == Unary
+  doAssert ServerCallMethod.raw.kind == Unary
+  await channel.callOthers()
+
   # A response that is no message ends the call, on the server too.
   let watching = names.watch(fields)
   expectError(Internal, await watching.receive())
   await unwatched
+  expectError(Internal, await watching.receive())
 
   expectError(NotFound, await notes.get(GetRequest(id: 1)))
   let adding = notes.add()

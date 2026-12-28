@@ -23,6 +23,8 @@ type
     writable: AsyncEvent ## Fires for room and for the end.
     batch: Batch ## The messages that were taken, but not received yet.
     readable: bool ## Whether the library has more to take.
+    unreadable: bool
+      ## Whether a message made no sense, so that later ones are not taken.
     sending: AsyncLock
       ## Held by a send that waits for room, so that later ones stay behind it. Nil until one does.
 
@@ -42,6 +44,11 @@ type
 proc `=copy`(target: var Batch, source: Batch) {.error.}
 proc `=destroy`(batch: Batch) =
   trevrpc_messages_release(unsafeAddr batch.raw)
+
+proc failed*[T](error: ref RpcError): Future[T].Raising([CancelledError, RpcError]) =
+  ## What a proc returns that failed before it had to wait.
+  result = Future[T].Raising([CancelledError, RpcError]).init("trevrpc.failed")
+  result.fail(error)
 
 proc init*(call: Call, queue: CallQueue) =
   ## Sets the call up, which joins the queue once it has a handle.
@@ -111,7 +118,16 @@ proc trySend*(
   of resInvalidArgument, resNotConnected, resInternal:
     raiseAssert "trevrpc_call_send: " & $sent
 
-proc sendWaiting(
+proc sendNow*(
+    call: Call, message: openArray[byte], options: MessageOptions
+): SendResult =
+  ## As `trySend`, but there is no room for one that would overtake sends that wait.
+  if call.sending.isNil or not call.sending.locked:
+    call.trySend(message, options)
+  else:
+    Full
+
+proc sendWaiting*(
     call: Call, message: seq[byte], options: MessageOptions
 ): Future[bool] {.async: (raises: [CancelledError]).} =
   if call.sending.isNil:
@@ -135,13 +151,11 @@ proc send*(
   ## Sends an encoded message once the call has room, in the order of the sends. Returns false when
   ## the call takes no more messages; `receive` of a client then says why. Cancelled, it did not send
   ## it.
-  if call.sending.isNil or not call.sending.locked:
-    let sent = call.trySend(message, options)
-    if sent != Full:
-      let done = Future[bool].Raising([CancelledError]).init("trevrpc.send")
-      done.complete(sent == Sent)
-      return done
-  call.sendWaiting(message, options)
+  let sent = call.sendNow(message, options)
+  if sent == Full:
+    return call.sendWaiting(message, options)
+  result = Future[bool].Raising([CancelledError]).init("trevrpc.send")
+  result.complete(sent == Sent)
 
 proc supersede*(call: Call, beforeGroup = 0'u64, fromLayer = 0'u8) =
   ## Abandons the messages that are not fully sent yet and that newer ones replace: those of the
@@ -158,8 +172,10 @@ proc setPriority*(call: Call, priority: Priority) =
       call.queue.raw, call.handle, priority.urgency, uint32(priority.incremental)
     )
 
-proc take(call: Call): bool =
+proc take*(call: Call): bool =
   ## Makes `batch.next` the next message, if there is one now.
+  if call.unreadable:
+    return false
   while call.batch.next >= call.batch.raw.len:
     if not call.readable or not call.isOpen:
       return false
@@ -169,7 +185,9 @@ proc take(call: Call): bool =
     discard trevrpc_call_receive(call.queue.raw, call.handle, addr call.batch.raw)
   true
 
-proc arrived(call: Call): Future[bool] {.async: (raises: [CancelledError, RpcError]).} =
+proc arrived*(
+    call: Call
+): Future[bool] {.async: (raises: [CancelledError, RpcError]).} =
   ## Waits until `take` has a message. False after the last one, unless they failed.
   while not call.take():
     if call.finished.isSome:
@@ -180,10 +198,17 @@ proc arrived(call: Call): Future[bool] {.async: (raises: [CancelledError, RpcErr
     await call.changed.wait()
   true
 
-proc next(call: Call): FfiMessage =
+proc next*(call: Call): FfiMessage =
   ## The message that `take` found. Its body is there until the next `take`.
   result = call.batch.raw.items[call.batch.next]
   inc call.batch.next
+
+proc stopReading*(call: Call, status: Status) =
+  ## The last message made no sense. Whoever receives after it hears that too, not the one behind it.
+  call.batch = Batch()
+  call.unreadable = true
+  call.finished = some(status)
+  call.changed.fire()
 
 proc receive*(
     call: Call

@@ -5,7 +5,7 @@
 import std/options
 import chronos
 import protobuf_nim/runtime
-import ./calls, ./client, ./options, ./server, ./status
+import ./calls, ./client, ./ffi, ./options, ./server, ./status
 
 {.push raises: [], gcsafe.}
 
@@ -68,19 +68,31 @@ proc decodeMessage[T](
 
 # Clients.
 
-proc call*[Req, Res](
-    channel: RpcChannel,
-    rpcMethod: UnaryMethod[Req, Res],
-    request: Req,
-    options = CallOptions(),
+# What is encoded is so before anything waits, since what waits needs a copy of what it is given.
+
+proc answerMessage[Res](
+    call: UnaryCall
 ): Future[UnaryResponse[Res]] {.async: (raises: [CancelledError, RpcError]).} =
-  ## Makes a unary call. Cancelling the future cancels the call.
-  let response = await channel.unary(rpcMethod.raw, encodeMessage(request), options)
+  let response = await call.answer
   UnaryResponse[Res](
     message: decodeMessage[Res](response.body, Internal),
     headers: response.headers,
     trailers: response.trailers,
   )
+
+proc call*[Req, Res](
+    channel: RpcChannel,
+    rpcMethod: UnaryMethod[Req, Res],
+    request: Req,
+    options = CallOptions(),
+): Future[UnaryResponse[Res]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
+  ## Makes a unary call. Cancelling the future cancels the call.
+  try:
+    answerMessage[Res](
+      channel.startUnary(rpcMethod.raw, encodeMessage(request), options)
+    )
+  except RpcError as error:
+    failed[UnaryResponse[Res]](error)
 
 proc call*[Req, Res](
     channel: RpcChannel,
@@ -101,73 +113,85 @@ proc call*[Req, Res](
 
 # What the calls of clients and servers do.
 
-proc sendTo[T](
-    call: Call, message: T, options: MessageOptions
+proc sendLater(
+    call: Call, message: seq[byte], options: MessageOptions
 ): Future[bool] {.async: (raises: [CancelledError, RpcError]).} =
-  await call.send(encodeMessage(message), options)
+  await call.sendWaiting(message, options)
 
-proc receiveRequest[T](
-    call: ServerCall
-): Future[Option[T]] {.async: (raises: [CancelledError, RpcError]).} =
-  let body = await call.receive()
-  if body.isSome:
-    result = some(decodeMessage[T](body.get, InvalidArgument))
+proc sendMessage[T](
+    call: Call, message: T, options: MessageOptions
+): Future[bool] {.async: (raises: [CancelledError, RpcError], raw: true).} =
+  try:
+    let encoded = encodeMessage(message)
+    let sent = call.sendNow(encoded, options)
+    if sent == Full:
+      return sendLater(call, encoded, options)
+    result = Future[bool].Raising([CancelledError, RpcError]).init("trevrpc.send")
+    result.complete(sent == Sent)
+  except RpcError as error:
+    result = failed[bool](error)
 
-proc receiveResponse[T](
-    call: StreamingCall
+proc receiveMessage[C, T](
+    call: C
 ): Future[Option[T]] {.async: (raises: [CancelledError, RpcError]).} =
-  let body = await call.receive()
-  if body.isSome:
-    try:
-      result = some(decodeMessage[T](body.get, Internal))
-    except RpcError as error:
+  ## As `receive` of an encoded message, but decodes it where the library has it.
+  while not call.take():
+    if not await call.arrived():
+      return none(T)
+  const failure = when C is StreamingCall: Internal else: InvalidArgument
+  let message = call.next
+  try:
+    result = some(decodeMessage[T](message.body.content, failure))
+  except RpcError as error:
+    call.stopReading(error.status)
+    when C is StreamingCall:
       # The call is over for whoever gets an error, so it must not stay open.
       call.cancel()
-      raise error
+    raise error
 
 proc send*[Req, Res](
     call: RequestCall[Req, Res], message: Req, options = MessageOptions()
 ): Future[bool] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## Sends a request once the call has room. Returns false when the call takes no more; `receive` then
   ## says why.
-  sendTo(call.raw, message, options)
+  sendMessage(call.raw, message, options)
 
 proc send*[Res](
     call: ResponseStream[Res], message: Res, options = MessageOptions()
 ): Future[bool] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## Sends a response once the call has room. Returns false when the call is over.
-  sendTo(call.raw, message, options)
+  sendMessage(call.raw, message, options)
 
 proc send*[Req, Res](
     call: MessageStream[Req, Res], message: Res, options = MessageOptions()
 ): Future[bool] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## Sends a response once the call has room. Returns false when the call is over.
-  sendTo(call.raw, message, options)
+  sendMessage(call.raw, message, options)
 
 proc receive*[Res](
     call: ResponseCall[Res]
 ): Future[Option[Res]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next response, or none after the last one of a call that succeeded.
-  receiveResponse[Res](call.raw)
+  receiveMessage[StreamingCall, Res](call.raw)
 
 proc receive*[Req, Res](
     call: RequestCall[Req, Res]
 ): Future[Option[Res]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next response, or none after the last one of a call that succeeded. A client-streaming call
   ## has one.
-  receiveResponse[Res](call.raw)
+  receiveMessage[StreamingCall, Res](call.raw)
 
 proc receive*[Req](
     call: RequestStream[Req]
 ): Future[Option[Req]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next request, or none after the last one.
-  receiveRequest[Req](call.raw)
+  receiveMessage[ServerCall, Req](call.raw)
 
 proc receive*[Req, Res](
     call: MessageStream[Req, Res]
 ): Future[Option[Req]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next request, or none after the last one.
-  receiveRequest[Req](call.raw)
+  receiveMessage[ServerCall, Req](call.raw)
 
 proc finish*[Req, Res](call: RequestCall[Req, Res]) =
   ## Ends the requests, after those that were sent.

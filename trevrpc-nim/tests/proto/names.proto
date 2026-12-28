@@ -23,6 +23,30 @@ service Names {
   rpc Watch(Fields) returns (stream Fields);
 }
 
+// Its methods would have the names of messages, and of types that these have.
+service Chat {
+  rpc Line(ChatLine) returns (ChatRoom);
+  rpc RoomTopic(ChatRoom.Client) returns (ChatClient);
+  rpc Room(ChatRoom.Client) returns (ChatClient);
+}
+
+// Its method would have the name of a type of the library.
+service Server {
+  rpc Call(ChatLine) returns (ChatRoom);
+}
+
+message ChatLine {}
+
+message ChatClient {}
+
+message ChatRoom {
+  oneof topic {
+    string name = 1;
+  }
+
+  message Client {}
+}
+
 message Priority {}
 
 message Droppable {}

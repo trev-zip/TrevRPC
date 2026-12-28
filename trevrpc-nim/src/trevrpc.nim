@@ -5,7 +5,8 @@ import
     [calls, certificates, client, events, importing, options, server, status, typed]
 import protobuf_nim/runtime
 
-export client, options, status
+export client except UnaryCall, answer, startUnary
+export options, status
 export
   calls.Call, calls.SendResult, calls.TimedMessage, calls.receive, calls.receiveTimed,
   calls.send, calls.setPriority, calls.supersede, calls.trySend

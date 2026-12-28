@@ -97,6 +97,51 @@ proc settingsCode(generator: Generator, rpc: Method, fullName: string): string =
       ", incremental: " & $settings.incremental & "))"
   "MethodOptions(" & fields.join(", ") & ")"
 
+const libraryTypes = [
+  "Call", "CallInfo", "CallOptions", "ChannelOptions", "Client",
+  "ClientStreamingMethod", "BidirectionalMethod", "CongestionControl",
+  "ConnectionStats", "Delivery", "DevelopmentCertificate", "Dictionary",
+  "DictionaryViews", "ErrorHandler", "MessageOptions", "MessageStream", "Metadata",
+  "MethodKind", "MethodOptions", "Priority", "ProtobufError", "RequestCall",
+  "RequestStream", "Response", "ResponseCall", "ResponseStream", "RpcChannel",
+  "RpcError", "RpcMethod", "SendResult", "Server", "ServerCall", "ServerOptions",
+  "ServerStreamingMethod", "Status", "StatusCode", "StatusDetail", "StreamingCall",
+  "TimedMessage", "Transport", "UnaryMethod", "UnaryResponse", "UnknownFields",
+] ## What a program that imports `trevrpc` has already.
+
+proc splitReference(generator: Generator, fullName: string): (string, string) =
+  ## The module of a message or an enum, as it is imported, and its name there.
+  let parts = generator.reference(fullName).split('.', maxsplit = 1)
+  (parts[0], parts[1].strip(chars = {'`'}))
+
+proc addNames(
+    names: var HashSet[string], generator: Generator, messages: seq[Message]
+) =
+  ## Adds the names of the types that messages have in Nim.
+  for message in messages:
+    if message.mapEntry:
+      continue
+    let name = generator.splitReference(message.fullName)[1]
+    names.incl name
+    for oneof in message.oneofs:
+      let choice = name & typeName(oneof.name)
+      names.incl choice
+      names.incl choice & "Kind"
+    for enumType in message.enums:
+      names.incl generator.splitReference(enumType.fullName)[1]
+    names.addNames(generator, message.messages)
+
+proc takenNames(generator: Generator, file: ProtoFile, types: seq[string]): Scope =
+  ## The names that a program has besides those of the services, which must not be the same.
+  var names = libraryTypes.toHashSet
+  names.addNames(generator, file.messages)
+  for enumType in file.enums:
+    names.incl generator.splitReference(enumType.fullName)[1]
+  for fullName in types:
+    names.incl generator.splitReference(fullName)[1]
+  for name in names:
+    discard result.take(name)
+
 proc generateServices(generator: Generator, file: ProtoFile): string {.nimcall.} =
   if file.services.len == 0:
     return
@@ -110,7 +155,16 @@ proc generateServices(generator: Generator, file: ProtoFile): string {.nimcall.}
   result.add "import std/options\nimport trevrpc/client as trevrpc_client\n"
   result.add "import trevrpc/options as trevrpc_options\nimport trevrpc/typed as trevrpc_typed\n"
   result.add generator.imports(file, types)
-  var scope: Scope
+  # Calls and handlers find these where they are used, which need not import the protos of all types.
+  var modules: seq[string]
+  for fullName in types:
+    let module = generator.splitReference(fullName)[0]
+    if module notin modules:
+      modules.add module
+      result.add "export " & module & ".protoName, " & module & ".mergeFields, " & module &
+        ".fieldsLen, " & module & ".writeFields,\n  " & module & ".missingRequired, " &
+        module & ".`==`, " & module & ".`$`\n"
+  var scope = generator.takenNames(file, types)
   for service in file.services:
     var clientProcs: string
     let client = scope.take(typeName(service.name) & "Client", "Service")

@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package other.v1;
+
+import "shared.proto";
+
+service Others {
+  rpc Get(Id) returns (shared.v1.Shared);
+  rpc Echo(stream shared.v1.Shared) returns (stream shared.v1.Shared);
+}
+
+message Id {}
