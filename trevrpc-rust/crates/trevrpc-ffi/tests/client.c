@@ -428,6 +428,11 @@ static void test_session_event(TrevrpcQueue *queue, const char *url, TrevrpcByte
                 trevrpc_event_release(&event);
             }
             CHECK(connected == 1 && sessions == 1);
+            /* Another one would be queued by now, and go with the channel. */
+            TrevrpcEvent extra;
+            size_t count;
+            CHECK(trevrpc_queue_poll(queue, &extra, 1, 0, &count) == TREVRPC_RESULT_OK);
+            CHECK(count == 0);
             CHECK(trevrpc_channel_session(queue, channel, &session) == TREVRPC_RESULT_OK);
         } else {
             CHECK(result == TREVRPC_RESULT_OK);
