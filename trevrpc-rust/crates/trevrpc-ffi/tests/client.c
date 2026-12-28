@@ -513,6 +513,10 @@ static void test_threads(TrevrpcRuntime *runtime, uint64_t channel) {
         TrevrpcEvent event = next(runtime);
         CHECK(!ended[event.user_data]);
         if (event.kind == TREVRPC_EVENT_KIND_CALL_ENDED) {
+            if (event.code != 0 && event.code != CANCELLED)
+                fprintf(stderr, "call %llu ended with code %u: %.*s\n",
+                        (unsigned long long)event.user_data, event.code, (int)event.len,
+                        event.data ? (const char *)event.data : "");
             CHECK(event.code == 0 || event.code == CANCELLED);
             succeeded += event.code == 0;
             ended[event.user_data] = true;

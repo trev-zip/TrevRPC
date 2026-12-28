@@ -13,6 +13,9 @@ use tokio::process::Command;
 use trevrpc::server::{DevelopmentCertificate, RequestContext, RouteOptions, Server};
 use trevrpc::{BoxStream, MethodDelivery, RpcKind, Status};
 
+/// More calls than a client of these tests has open at once.
+const MAX_CALLS: usize = 4096;
+
 /// What the server saw.
 #[derive(Default)]
 pub struct Seen {
@@ -68,6 +71,17 @@ fn echo(
 
 fn routes(seen: &Arc<Seen>) -> Server {
     let mut server = Server::new();
+    // The clients open hundreds of calls at once and cancel most of them right away. A server that
+    // falls behind, as under a busy CI machine, still holds the cancelled ones when the next calls
+    // arrive, and the default limits would turn those away as Unavailable: these tests are about
+    // how a call's events interleave, not about admission. A limit, rather than none, keeps the
+    // connection receive window the default limit gives.
+    let options = server
+        .options()
+        .clone()
+        .with_max_concurrent_streams_per_connection(Some(MAX_CALLS))
+        .with_max_concurrent_requests(Some(MAX_CALLS));
+    server.set_options(options);
     server.route_with_context(
         "/trevrpc.interop.v1.Echo/Unary",
         |context, body| async move {
