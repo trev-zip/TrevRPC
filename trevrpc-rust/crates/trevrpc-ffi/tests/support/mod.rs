@@ -220,11 +220,10 @@ pub async fn run(mut client: Command, dir: &Path) -> (String, Arc<Seen>) {
         .expect("the client should finish")
         .expect("the client should run");
     let printed = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        output.status.success(),
-        "{printed}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{printed}{errors}");
+    // Such as a panic of the library, which it catches.
+    assert_eq!(errors, "", "the client should print no errors");
 
     // The server hears of the end of every call it saw, cancelled ones included.
     let ended = async {

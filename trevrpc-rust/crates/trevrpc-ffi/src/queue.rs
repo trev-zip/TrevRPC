@@ -98,6 +98,18 @@ impl Streaming {
             self.wait(events, Waiter { call, event });
         }
     }
+
+    /// Leaves it to the application to take the responses that there are, unless it cancelled the
+    /// call. It may have done so on another thread since the call was found to have some, when the
+    /// call still said by itself what comes next: then that is the end, which the call says again.
+    fn hand_over(&self, events: &EventQueue, call: u64) -> bool {
+        self.waiting.store(false, Ordering::SeqCst);
+        let cancelled = self.cancelled.load(Ordering::SeqCst);
+        if cancelled {
+            self.resume(events, call);
+        }
+        !cancelled
+    }
 }
 
 #[derive(Clone)]
@@ -249,14 +261,8 @@ impl Queue {
                 }
                 match call.stream.ready() {
                     Ready::Messages => {
-                        call.waiting.store(false, Ordering::SeqCst);
-                        if call.cancelled.load(Ordering::SeqCst) {
-                            // Since it was looked at above, by another thread, which may have found
-                            // the call waiting. The application need not take these any more.
-                            call.resume(&self.shared.events, id);
-                            return None;
-                        }
-                        Some(event(TrevrpcEventKind::Readable))
+                        let readable = call.hand_over(&self.shared.events, id);
+                        readable.then(|| event(TrevrpcEventKind::Readable))
                     }
                     Ready::End(status) => {
                         lock(&self.shared.handles).calls.remove(&id);
@@ -672,4 +678,67 @@ async fn run_unary(
     };
     let result = result.await.map_err(|error| closed.status(error));
     end.result = Some(result);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A call that says by itself what happens next, of a stream that never does anything.
+    fn call(runtime: &tokio::runtime::Runtime, events: &Arc<EventQueue>) -> Streaming {
+        let kind = RpcKind::ServerStreaming;
+        let stream = Stream::start(
+            Arc::clone(events),
+            runtime.handle(),
+            Closed::default(),
+            kind,
+            |_reading| std::future::pending(),
+        );
+        Streaming {
+            stream,
+            user_data: 0,
+            started: Instant::now(),
+            waiting: AtomicBool::new(true),
+            refused: AtomicBool::new(false),
+            finished: AtomicBool::new(true),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Another thread cancels the call after the poll found that it has responses, and before the poll
+    /// hands them over.
+    #[test]
+    fn a_call_cancelled_as_it_is_handed_over_still_ends() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let events = Arc::<EventQueue>::default();
+        let call = call(&runtime, &events);
+        call.cancelled.store(true, Ordering::SeqCst);
+        call.stream.cancel(CANCELLED);
+        call.resume(&events, 7);
+        assert!(
+            events.take(1, Duration::ZERO).is_empty(),
+            "the call waits already"
+        );
+
+        assert!(
+            !call.hand_over(&events, 7),
+            "nobody takes the responses of a cancelled call"
+        );
+        let said = events.take(2, Duration::ZERO);
+        assert!(
+            matches!(said.iter().collect::<Vec<_>>()[..], [Item::Call(waiter)] if waiter.call == 7),
+            "the call should say that it ended"
+        );
+        assert!(matches!(call.stream.ready(), Ready::End(_)));
+    }
+
+    #[test]
+    fn a_call_hands_over_its_responses_once() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let events = Arc::<EventQueue>::default();
+        let call = call(&runtime, &events);
+        assert!(call.hand_over(&events, 7));
+        assert!(!call.waiting.load(Ordering::SeqCst));
+        assert!(events.take(1, Duration::ZERO).is_empty());
+    }
 }

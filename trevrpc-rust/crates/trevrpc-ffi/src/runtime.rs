@@ -95,8 +95,14 @@ impl Drop for Runtime {
             return;
         };
         let mut closing = std::mem::take(&mut *lock(&self.threads.closing));
-        // Each gives up after a while.
-        tokio.block_on(async { while closing.join_next().await.is_some() {} });
+        // Waits without entering the runtime, which takes data of this thread that is gone when the
+        // process exits. Each gives up after a while.
+        let (closed, all_closed) = std::sync::mpsc::channel::<()>();
+        tokio.spawn(async move {
+            while closing.join_next().await.is_some() {}
+            drop(closed);
+        });
+        let _ = all_closed.recv();
         tokio.shutdown_timeout(SHUTDOWN_TIMEOUT);
     }
 }

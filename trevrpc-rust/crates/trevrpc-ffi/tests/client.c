@@ -775,6 +775,9 @@ static void test_cancel(TrevrpcQueue *queue, uint64_t channel) {
     trevrpc_event_release(&event);
     nanosleep(&(struct timespec){0, 100 * 1000 * 1000}, NULL);
     CHECK(trevrpc_call_cancel(queue, call) == TREVRPC_RESULT_OK);
+    TrevrpcMessages dropped = receive(queue, call);
+    CHECK(dropped.len == 0);
+    trevrpc_messages_release(&dropped);
     event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_ENDED, call);
     trevrpc_event_release(&event);
 
@@ -938,6 +941,20 @@ static void test_sigpipe(void) {
     CHECK(blocking > 0);
 }
 
+static TrevrpcRuntime *last;
+
+static void free_last(void) { trevrpc_runtime_free(last); }
+
+/* A runtime can be freed as the process exits, when this thread's own data is gone already. */
+static void test_exit(const char *url, TrevrpcBytes roots) {
+    last = trevrpc_runtime_new(0);
+    TrevrpcQueue *queue = trevrpc_queue_new(last);
+    CHECK(last != NULL && queue != NULL);
+    connect(queue, url, roots, TREVRPC_CONGESTION_CONTROL_CUBIC);
+    trevrpc_queue_free(queue);
+    CHECK(atexit(free_last) == 0);
+}
+
 int main(int argc, char **argv) {
     static char pem[16384];
     uint8_t buffer[64];
@@ -1030,6 +1047,7 @@ int main(int argc, char **argv) {
     trevrpc_event_release(&event);
     trevrpc_queue_free(queue);
     trevrpc_runtime_free(NULL);
+    test_exit(argv[1], roots);
     printf("ok\n");
     return 0;
 }
