@@ -8,13 +8,28 @@ importProto("proto/notes.proto", roots = ["proto", "../../proto"])
 importProto "google/protobuf/empty.proto"
 importProto("proto/names.proto", roots = ["proto", "../../proto"])
 
-proc newNotesServer(certificate: DevelopmentCertificate): Server =
+const fields = Fields(
+  encode: @[1'u8],
+  encoded: @[2'u8],
+  decode: @[3'u8],
+  decoded: @[4'u8],
+  protoName: "name",
+  encodeMessage: @[5'u8],
+  decodeMessage: @[6'u8],
+)
+
+proc newNotesServer(
+    certificate: DevelopmentCertificate, unwatched: Future[void]
+): Server =
   let notes = newTable[uint32, Note]()
   result =
     newServer(ServerOptions(address: "127.0.0.1", developmentCertificate: certificate))
   result.handle(NotesGet) do(call: ServerCall, request: GetRequest) -> Future[Note] {.
     async
   .}:
+    # What the schema says, unless the client says otherwise.
+    doAssert call.info.priority ==
+      some(trevrpc.Priority(urgency: uint8(call.metadata.len + 1), incremental: true))
     if request.id notin notes:
       raise newRpcError(NotFound, "no such note")
     return notes[request.id]
@@ -31,6 +46,26 @@ proc newNotesServer(certificate: DevelopmentCertificate): Server =
     while (let note = await call.receive(); note.isSome):
       doAssert await call.send(Note(id: note.get.id, text: note.get.text & "!"))
 
+  result.handle(NamesRepeat) do(call: ServerCall, request: Fields) -> Future[Fields] {.
+    async
+  .}:
+    return request
+  result.handle(NamesRepeatAll) do(call: MessageStream[Fields, Fields]) {.async.}:
+    while (let request = await call.receive(); request.isSome):
+      doAssert await call.send(request.get)
+  result.handle(NamesCollect) do(call: RequestStream[Fields]) -> Future[Fields] {.
+    async
+  .}:
+    while (let request = await call.receive(); request.isSome):
+      result = request.get
+  # Sends what is no message, and has more to come.
+  result.handle(NamesWatch.raw) do(call: ServerCall) {.async.}:
+    doAssert await call.send(@[0xff'u8])
+    try:
+      await sleepAsync(1.hours)
+    finally:
+      unwatched.complete()
+
 template expectError(expected: StatusCode, body: untyped) =
   try:
     discard body
@@ -41,7 +76,8 @@ template expectError(expected: StatusCode, body: untyped) =
 proc main() {.async.} =
   let
     certificate = newDevelopmentCertificate()
-    server = newNotesServer(certificate)
+    unwatched = newFuture[void]("unwatched")
+    server = newNotesServer(certificate, unwatched)
     client = newClient()
   await server.start()
   let
@@ -63,6 +99,21 @@ proc main() {.async.} =
   expectError(Unimplemented, await names.channelMethod(names_pb.Priority()))
   let ended = names.`proc`()
   ended.cancel()
+  doAssert (await names.repeat(fields)).message == fields
+  let repeating = names.repeatAll()
+  doAssert await repeating.send(fields)
+  repeating.finish()
+  doAssert (await repeating.receive()) == some(fields)
+  doAssert (await repeating.receive()).isNone
+  let collecting = names.collect()
+  doAssert await collecting.send(fields)
+  collecting.finish()
+  doAssert (await collecting.receive()) == some(fields)
+
+  # A response that is no message ends the call, on the server too.
+  let watching = names.watch(fields)
+  expectError(Internal, await watching.receive())
+  await unwatched
 
   expectError(NotFound, await notes.get(GetRequest(id: 1)))
   let adding = notes.add()
@@ -74,6 +125,11 @@ proc main() {.async.} =
 
   let got: Note = (await notes.get(GetRequest(id: 2))).message
   doAssert got == Note(id: 2, text: "note 2")
+  let ranked = trevrpc.CallOptions(
+    metadata: @[("rank", @[2'u8])],
+    priority: some(trevrpc.Priority(urgency: 2, incremental: true)),
+  )
+  doAssert (await notes.get(GetRequest(id: 2), ranked)).message == got
   let listing = notes.list(Empty())
   for id in 1'u32 .. 3'u32:
     doAssert (await listing.receive()).get.id == id

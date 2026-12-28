@@ -42,7 +42,7 @@ proc readSettings(options: string): Settings =
 
 proc isRedacted(generator: Generator, message: string): bool =
   ## Whether a message has a field marked `debug_redact`, itself or in one that it contains. The size
-  ## of what is compressed says something about its content, so these are not.
+  ## of what is compressed says something about its content, so `compression` leaves these out.
   var seen = [message].toHashSet
   var pending = @[message]
   while pending.len > 0:

@@ -199,10 +199,11 @@ proc start(
     metadata: metadata.first,
     metadata_len: csize_t(metadata.len),
   )
-  if options.priority.isSome:
+  let priority = if options.priority.isSome: options.priority else: rpcMethod.priority
+  if priority.isSome:
     native.has_priority = 1
-    native.urgency = options.priority.get.urgency
-    native.incremental = uint32(options.priority.get.incremental)
+    native.urgency = priority.get.urgency
+    native.incremental = uint32(priority.get.incremental)
   call.init(client)
   trevrpc_call_start(
     client.raw,

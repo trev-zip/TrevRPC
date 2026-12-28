@@ -17,6 +17,10 @@ service Names {
       response_delivery: DELIVERY_UNRELIABLE
     };
   }
+  rpc Repeat(Fields) returns (Fields);
+  rpc RepeatAll(stream Fields) returns (stream Fields);
+  rpc Collect(stream Fields) returns (Fields);
+  rpc Watch(Fields) returns (stream Fields);
 }
 
 message Priority {}
@@ -32,3 +36,14 @@ message MethodOptions {}
 message CallOptions {}
 
 message Unary {}
+
+// Fields are found before the procs of their names.
+message Fields {
+  bytes encode = 1;
+  bytes encoded = 2;
+  bytes decode = 3;
+  bytes decoded = 4;
+  string proto_name = 5;
+  bytes encode_message = 6;
+  bytes decode_message = 7;
+}

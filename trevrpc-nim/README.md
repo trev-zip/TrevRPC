@@ -25,7 +25,7 @@ message GreetReply {
 
 `importProto "greet.proto"` runs `protoc`, which must be on `PATH` or be named with `-d:protoc=`, while Nim compiles. It gives the messages and, for each service, its methods, such as `GreeterGreet`, and a client, `GreeterClient`.
 
-The options of methods, [`trevrpc/options.proto`](../proto/trevrpc/options.proto), are followed: compression, priority, delivery and early data. A proto that has any needs a directory with that file among its `roots`, or in `-d:protoRoots=`. As in every language, messages with a field marked `debug_redact` are not compressed, and options that a method cannot have are an error, here of the compiler.
+The options of methods, [`trevrpc/options.proto`](../proto/trevrpc/options.proto), are followed: compression, priority, delivery and early data. A proto that has any needs a directory with that file among its `roots`, or in `-d:protoRoots=`. As in every language, the `compression` option leaves out messages with a field marked `debug_redact`, but the dictionaries of a channel or server still apply to them. Options that a method cannot have are an error, here of the compiler.
 
 ## Client
 

@@ -107,7 +107,7 @@ type
   CallOptions* = object
     timeout*: Duration ## Zero for none.
     metadata*: Metadata
-    priority*: Option[Priority]
+    priority*: Option[Priority] ## Instead of the method's.
     priorityUpdates*: bool ## Whether `setPriority` will change it.
     messageTiming*: bool ## Whether `receiveTimed` says when messages arrived.
 
@@ -129,7 +129,8 @@ type
     compressRequestStream*, compressResponseStream*: bool
     earlyData*: bool
     priority*: Option[Priority]
-      ## Of the responses of a server, unless the client gave the call one.
+      ## Of the calls of a client without one of their own, and of a server's responses to clients that
+      ## gave none.
 
   RpcMethod* = object
     ## A method. Make it once, such as in a global `let`, which any thread may use: it is never freed.

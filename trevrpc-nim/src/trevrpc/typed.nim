@@ -46,18 +46,25 @@ type
     ## The call of a bidirectional method as its handler has it, which `receive`s and `send`s.
     raw*: ServerCall
 
-proc encoded[T](message: T): seq[byte] {.raises: [RpcError].} =
-  try:
-    message.encode
-  except ProtobufError as error:
-    raise newRpcError(Internal, "cannot encode " & T.protoName & ": " & error.msg)
+# These are always called as `encodeMessage(message)`: after a dot, a field of the message with the
+# name of the proc would be meant instead.
 
-proc decoded[T](data: openArray[byte], code: StatusCode): T {.raises: [RpcError].} =
-  ## A message that arrived. `code` says whose fault it is when it is none.
+proc encodeMessage[T](message: T): seq[byte] {.raises: [RpcError].} =
+  mixin protoName
   try:
-    T.decode(data)
+    encode(message)
   except ProtobufError as error:
-    raise newRpcError(code, "cannot decode " & T.protoName & ": " & error.msg)
+    raise newRpcError(Internal, "cannot encode " & protoName(T) & ": " & error.msg)
+
+proc decodeMessage[T](
+    data: openArray[byte], code: StatusCode
+): T {.raises: [RpcError].} =
+  ## A message that arrived. `code` says whose fault it is when it is none.
+  mixin protoName
+  try:
+    decode(T, data)
+  except ProtobufError as error:
+    raise newRpcError(code, "cannot decode " & protoName(T) & ": " & error.msg)
 
 # Clients.
 
@@ -68,9 +75,9 @@ proc call*[Req, Res](
     options = CallOptions(),
 ): Future[UnaryResponse[Res]] {.async: (raises: [CancelledError, RpcError]).} =
   ## Makes a unary call. Cancelling the future cancels the call.
-  let response = await channel.unary(rpcMethod.raw, request.encoded, options)
+  let response = await channel.unary(rpcMethod.raw, encodeMessage(request), options)
   UnaryResponse[Res](
-    message: decoded[Res](response.body, Internal),
+    message: decodeMessage[Res](response.body, Internal),
     headers: response.headers,
     trailers: response.trailers,
   )
@@ -82,7 +89,7 @@ proc call*[Req, Res](
     options = CallOptions(),
 ): ResponseCall[Res] {.raises: [RpcError].} =
   ## Starts a server-streaming call.
-  ResponseCall[Res](raw: channel.stream(rpcMethod.raw, request.encoded, options))
+  ResponseCall[Res](raw: channel.stream(rpcMethod.raw, encodeMessage(request), options))
 
 proc call*[Req, Res](
     channel: RpcChannel,
@@ -97,14 +104,26 @@ proc call*[Req, Res](
 proc sendTo[T](
     call: Call, message: T, options: MessageOptions
 ): Future[bool] {.async: (raises: [CancelledError, RpcError]).} =
-  await call.send(message.encoded, options)
+  await call.send(encodeMessage(message), options)
 
-proc receiveFrom[T](
-    call: Call, code: StatusCode
+proc receiveRequest[T](
+    call: ServerCall
 ): Future[Option[T]] {.async: (raises: [CancelledError, RpcError]).} =
   let body = await call.receive()
   if body.isSome:
-    result = some(decoded[T](body.get, code))
+    result = some(decodeMessage[T](body.get, InvalidArgument))
+
+proc receiveResponse[T](
+    call: StreamingCall
+): Future[Option[T]] {.async: (raises: [CancelledError, RpcError]).} =
+  let body = await call.receive()
+  if body.isSome:
+    try:
+      result = some(decodeMessage[T](body.get, Internal))
+    except RpcError as error:
+      # The call is over for whoever gets an error, so it must not stay open.
+      call.cancel()
+      raise error
 
 proc send*[Req, Res](
     call: RequestCall[Req, Res], message: Req, options = MessageOptions()
@@ -129,26 +148,26 @@ proc receive*[Res](
     call: ResponseCall[Res]
 ): Future[Option[Res]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next response, or none after the last one of a call that succeeded.
-  receiveFrom[Res](call.raw, Internal)
+  receiveResponse[Res](call.raw)
 
 proc receive*[Req, Res](
     call: RequestCall[Req, Res]
 ): Future[Option[Res]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next response, or none after the last one of a call that succeeded. A client-streaming call
   ## has one.
-  receiveFrom[Res](call.raw, Internal)
+  receiveResponse[Res](call.raw)
 
 proc receive*[Req](
     call: RequestStream[Req]
 ): Future[Option[Req]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next request, or none after the last one.
-  receiveFrom[Req](call.raw, InvalidArgument)
+  receiveRequest[Req](call.raw)
 
 proc receive*[Req, Res](
     call: MessageStream[Req, Res]
 ): Future[Option[Req]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next request, or none after the last one.
-  receiveFrom[Req](call.raw, InvalidArgument)
+  receiveRequest[Req](call.raw)
 
 proc finish*[Req, Res](call: RequestCall[Req, Res]) =
   ## Ends the requests, after those that were sent.
@@ -168,8 +187,9 @@ proc handle*[Req, Res, F](
   ## Has `handler`, an async proc, answer the calls of a method with the response that it returns. How
   ## it fails is as for a handler of encoded messages.
   server.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
-    let response: Res = await handler(call, decoded[Req](call.request, InvalidArgument))
-    return response.encoded
+    let response: Res =
+      await handler(call, decodeMessage[Req](call.request, InvalidArgument))
+    return encodeMessage(response)
 
 proc handle*[Req, Res, F](
     server: Server,
@@ -179,7 +199,7 @@ proc handle*[Req, Res, F](
   ## As above, for a handler that `send`s the responses.
   server.handle(rpcMethod.raw) do(call: ServerCall) {.async.}:
     await handler(
-      ResponseStream[Res](raw: call), decoded[Req](call.request, InvalidArgument)
+      ResponseStream[Res](raw: call), decodeMessage[Req](call.request, InvalidArgument)
     )
 
 proc handle*[Req, Res, F](
@@ -190,7 +210,7 @@ proc handle*[Req, Res, F](
   ## As above, for a handler that `receive`s the requests and returns the response.
   server.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
     let response: Res = await handler(RequestStream[Req](raw: call))
-    return response.encoded
+    return encodeMessage(response)
 
 proc handle*[Req, Res, F](
     server: Server,
