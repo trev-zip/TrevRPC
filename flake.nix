@@ -44,8 +44,8 @@
         licenseFile = ./LICENSE;
 
         # The packages that run on trevrpc-rust, through a library that trevrpc-erlang-native,
-        # trevrpc-js-addon, trevrpc-py-native or trevrpc-swift-native has in `packages`, which are all
-        # packages.
+        # trevrpc-js-addon, trevrpc-py-native, trevrpc-swift-native or trevrpc-ffi has in `packages`,
+        # which are all packages.
         runtimePackages = packages: {
           trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {
             inherit zstdGolden trevrpcProto;
@@ -85,6 +85,10 @@
 
           trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
             inherit (packages) trevrpc-swift-native trevrpc-py-native;
+          };
+
+          trevrpc-nim = pkgs.callPackage ./trevrpc-nim {
+            inherit (packages) trevrpc-ffi;
           };
 
           # interop
@@ -143,6 +147,7 @@
             trevrpc-js-addon = shared.javascript;
             trevrpc-py-native = shared.python;
             trevrpc-swift-native = shared.swift;
+            trevrpc-ffi = shared.ffi;
           }
           // runtimePackages checked;
       in
@@ -209,6 +214,12 @@
               # swift: swift, swiftpm, swift-format, and sourcekit-lsp with the clangd it needs to
               # load a package
               swift-toolchain
+
+              # nim
+              nim
+              nimble
+              nimlangserver
+              nph
 
               # erlang / gleam
               beamMinimal29Packages.erlang
@@ -714,6 +725,12 @@
             trevrpc-swift-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-swift {
               inherit licenseFile;
             };
+
+            # nim
+            # The C ABI of trevrpc-rust, which trevrpc-nim runs on.
+            trevrpc-ffi = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-ffi {
+              inherit licenseFile;
+            };
             # What the release publishes: the package's source with the URL of its runtime.
             trevrpc-swift-release = pkgs.callPackage ./trevrpc-swift/native/release.nix {
               inherit (self.packages.${system}) trevrpc-swift trevrpc-swift-native;
@@ -832,6 +849,7 @@
             erlfmt
             gleam
             swift-format
+            nph
           ];
         };
 
@@ -860,6 +878,7 @@
             trevrpc-go = callChecks ./trevrpc-go;
             trevrpc-js = callChecks ./trevrpc-js;
             trevrpc-kotlin = callChecks ./trevrpc-kotlin;
+            trevrpc-nim = callChecks ./trevrpc-nim;
             trevrpc-py = callChecks ./trevrpc-py;
             # On the package itself, which has the tests that the shared build leaves out.
             trevrpc-rust = pkgs.trev.libs.callChecks ./trevrpc-rust { inherit self; };

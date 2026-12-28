@@ -18,12 +18,25 @@ default = ["server"]
 # The functions of servers, which add more than half to the size of the library. Games that only call
 # servers do without.
 server = []
+# The executable that runs the tests of clients in other languages.
+test-server = ["dep:futures-util", "tokio/macros"]
+
+# Runs trevrpc-nim's test of its client against the server of this crate's tests. Behind a feature, as
+# the library doesn't have what it needs, and not an example, whose dev-dependencies a build of the
+# whole workspace would turn on for every crate in it.
+[[bin]]
+name = "test_ffi_client"
+path = "tests/support/test_ffi_client.rs"
+required-features = ["test-server"]
+test = false
 
 [lints]
 workspace = true
 
 [dependencies]
 bytes = "1"
+# For test_ffi_client.
+futures-util = { version = "0.3", optional = true }
 # For the rustls that trevrpc uses.
 quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time"] }

@@ -88,4 +88,4 @@ The static library exposes the symbols of the zstd it bundles, which can clash w
 nix shell nixpkgs#dotnet-sdk_11 -c cargo test -p trevrpc-ffi --test unity -- --ignored
 ```
 
-[`tests/nim.rs`](tests/nim.rs) does the same for the client and the server of [`trevrpc-nim`](../../../trevrpc-nim), and needs Nim 2.2 and chronos. No check runs it yet.
+[`trevrpc-nim`](../../../trevrpc-nim) has tests of its own. Its client's runs against the server of the tests here, which the executable `test_ffi_client` gives to any program: `cargo run -p trevrpc-ffi --features test-server --bin test_ffi_client -- PROGRAM`.

@@ -75,10 +75,13 @@ Protobuf messages and generated code, and a server whose handlers run on several
 
 ## Tests
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself, on Linux with Nim 2.2 and chronos installed. CI does not run it yet.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. The `trevrpc-nim` package runs both, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble and nph, which formats the code.
 
 ```sh
-cd trevrpc-rust && cargo test -p trevrpc-ffi --test nim -- --ignored
+cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server
+cd trevrpc-nim
+nimble setup
+nim test
 ```
 
-`TREVRPC_NIMBLE_PACKAGES` says where chronos is, if not in `~/.nimble/pkgs2`.
+`TREVRPC_FFI` names a directory with another build of the library, such as the output of `nix build .#trevrpc-ffi`.

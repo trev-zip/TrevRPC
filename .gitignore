@@ -16,6 +16,11 @@ __pycache__/
 # the runtime of trevrpc-py, built for the checkout (trevrpc-rust/crates/trevrpc-pyo3)
 /trevrpc-py/src/trevrpc/_native.abi3.so
 
+# nim
+/trevrpc-nim/nimbledeps/
+nimble.develop
+nimble.paths
+
 # nix
 /result*
 /.direnv/
