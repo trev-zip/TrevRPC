@@ -31,6 +31,24 @@ import Testing
         #expect(channel.transport == .qmux)
     }
 
+    @Test func aChannelSendsWithTheCongestionControllerItsOptionsName() async throws {
+        // BBRv3's window grows with every acknowledgement, those of the handshake included, and that
+        // of Cubic, the default, only once the connection uses about half of it.
+        var windows: [Int] = []
+        for options in [ChannelOptions(), ChannelOptions(congestionControl: .bbr3)] {
+            let channel = try server.channel(.quic, options)
+            #expect(try await channel.unary(Echo.unary, text("a")) == text("a"))
+            windows.append(try #require(channel.connectionStats()?.congestionWindow))
+        }
+        #expect(windows[0] < windows[1])
+    }
+
+    @Test func aChannelOnBBR3SendsAndReceives() async throws {
+        let channel = try server.channel(.quic, ChannelOptions(congestionControl: .bbr3))
+        let request = text(String(repeating: "x", count: 1 << 20))
+        #expect(try await channel.unary(Echo.unary, request) == request)
+    }
+
     @Test(arguments: CallTests.transports)
     func aChannelReconnectsAfterItsServerRestarts(_ transport: TransportPolicy) async throws {
         let channel = try server.channel(transport)

@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trv_abi_version` returns. It changes when a struct or a function
 // does.
-#define TRV_ABI_VERSION 1
+#define TRV_ABI_VERSION 2
 
 // A time, in nanoseconds, that there is none of.
 #define TRV_NONE UINT64_MAX
@@ -52,6 +52,14 @@ typedef enum TrvSent {
   // The message was not sent, for the reason in `failure`.
   TRV_SENT_FAILED = 3,
 } TrvSent;
+
+// The congestion controller of a channel's QUIC connections, which decides how fast the client
+// sends.
+typedef enum TrvCongestionControl {
+  TRV_CONGESTION_CONTROL_CUBIC = 0,
+  // `BBRv3`, which is experimental.
+  TRV_CONGESTION_CONTROL_BBR3 = 1,
+} TrvCongestionControl;
 
 // Which transports a channel uses.
 typedef enum TrvTransport {
@@ -142,6 +150,8 @@ typedef struct TrvChannelOptions {
   uint64_t quic_connection_byte_rate;
   uint64_t quic_crowded_dial_wait;
   uint64_t quic_connection_idle_timeout;
+  // A `TrvCongestionControl`.
+  uint8_t congestion_control;
   const struct TrvCompression *compression;
   size_t stream_compression_memory;
   bool field_compression;
@@ -271,8 +281,8 @@ void trv_channel_wait_session(const struct TrvChannel *channel, void *context, T
 // stops waiting.
 void trv_channel_wake_sessions(const struct TrvChannel *channel);
 
-// Returns null if the client's threads do not start, with the reason in `failure`, which is then
-// Swift's.
+// Returns null for an unknown congestion controller, or if the client's threads do not start, with
+// the reason in `failure`, which is then Swift's.
 struct TrvChannel *trv_channel_new(const struct TrvChannelOptions *options,
                                    struct TrvStatus **failure);
 

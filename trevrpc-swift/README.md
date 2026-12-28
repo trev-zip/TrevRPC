@@ -261,6 +261,9 @@ if let stats = channel.connectionStats(), let rtt = stats.smoothedRTT {
 - **`maxQUICConnections`** and the options after it: a channel that starts many calls or moves many bytes a second spreads
   them over up to four QUIC connections. See
   [Connection Lifecycle](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle).
+- **`congestionControl`**: what decides how fast the client sends over QUIC, `.cubic` (the default) or `.bbr3`, which is
+  experimental. The server picks its own for what it sends. See
+  [Congestion Control](https://trev.zip/llc/TrevRPC/wiki/Congestion-Control).
 
 ## Validating requests
 

@@ -25,6 +25,23 @@ public enum TransportPolicy: Sendable, Hashable {
     }
 }
 
+/// The congestion controller of a channel's QUIC connections, which decides how fast the client sends.
+/// The server picks its own for what it sends, and QMux over TLS uses the kernel's.
+public enum CongestionControl: Sendable, Hashable {
+    /// Cubic (RFC 9438), which grows its window until packets are lost, and then cuts it.
+    case cubic
+    /// BBRv3, which is experimental. It paces packets to the bandwidth it measures, and is meant for
+    /// links that lose packets without being congested, such as Wi-Fi and cellular.
+    case bbr3
+
+    fileprivate var native: TrvCongestionControl {
+        switch self {
+        case .cubic: TRV_CONGESTION_CONTROL_CUBIC
+        case .bbr3: TRV_CONGESTION_CONTROL_BBR3
+        }
+    }
+}
+
 /// How a channel connects.
 public struct ChannelOptions: Sendable {
     /// The transports the channel connects over; ``TransportPolicy/auto`` by default.
@@ -101,6 +118,9 @@ public struct ChannelOptions: Sendable {
     public var quicCrowdedDialWait: Duration?
     /// How long a connection the channel added may go unused before it closes; 30 s by default.
     public var quicConnectionIdleTimeout: Duration?
+    /// The congestion controller of the channel's QUIC connections; ``CongestionControl/cubic`` by
+    /// default. ``CongestionControl/bbr3`` is experimental.
+    public var congestionControl: CongestionControl
     /// Checks every request message before it is sent, such as `TrevRPCProtoValidate`'s
     /// `ProtoValidateValidator()` for `buf.validate` rules. A request it rejects is not sent: a
     /// unary or server-streaming call fails with its error, and `send(_:)` of a client-streaming or
@@ -132,6 +152,7 @@ public struct ChannelOptions: Sendable {
         quicConnectionByteRate: Int? = nil,
         quicCrowdedDialWait: Duration? = nil,
         quicConnectionIdleTimeout: Duration? = nil,
+        congestionControl: CongestionControl = .cubic,
         validator: (any RequestValidator)? = nil
     ) {
         self.transport = transport
@@ -156,6 +177,7 @@ public struct ChannelOptions: Sendable {
         self.quicConnectionByteRate = quicConnectionByteRate
         self.quicCrowdedDialWait = quicCrowdedDialWait
         self.quicConnectionIdleTimeout = quicConnectionIdleTimeout
+        self.congestionControl = congestionControl
         self.validator = validator
     }
 }
@@ -252,6 +274,7 @@ public final class Channel: Sendable {
                         quic_connection_byte_rate: rate(options.quicConnectionByteRate),
                         quic_crowded_dial_wait: options.quicCrowdedDialWait?.nanoseconds ?? .max,
                         quic_connection_idle_timeout: options.quicConnectionIdleTimeout?.nanoseconds ?? .max,
+                        congestion_control: UInt8(options.congestionControl.native.rawValue),
                         compression: compression.native.raw,
                         stream_compression_memory: max(options.streamCompressionMemory, 0),
                         field_compression: options.fieldCompression,

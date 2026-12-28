@@ -42,6 +42,14 @@ import TrevRPCNative
         #expect(error?.code == .invalidArgument && error?.message.isEmpty == false)
     }
 
+    @Test func anUnknownCongestionControllerIsRefused() throws {
+        var options = TrvChannelOptions()
+        options.congestion_control = 2
+        var failure: OpaquePointer?
+        #expect(trv_channel_new(&options, &failure) == nil)
+        #expect(RPCError(taking: try #require(failure)).code == .invalidArgument)
+    }
+
     @Test func metadataIsNormalizedAndChecked() throws {
         #expect(try normalizeMetadata(["Key": [1]]) == ["key": [1]])
         let invalid: [Metadata] = [

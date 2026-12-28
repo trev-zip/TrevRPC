@@ -9,6 +9,6 @@ line_length = 100
 rename_variants = "QualifiedScreamingSnakeCase"
 
 [export]
-# Named only in documentation: the functions and fields that hold it are integers, so that a value C
+# Named only in documentation: the functions and fields that hold them are integers, so that a value C
 # made up is an error instead of undefined behaviour.
-include = ["TrvTransport"]
+include = ["TrvCongestionControl", "TrvTransport"]

@@ -4,25 +4,24 @@ A QUIC connection's congestion controller decides how fast its end sends: how mu
 
 ## Choosing one
 
-The runtimes on the Rust runtime (Rust, Node.js, Erlang, Gleam, Elixir, Python and the C ABI) offer two controllers, for servers and clients alike:
+The runtimes on the Rust runtime (Rust, Node.js, Erlang, Gleam, Elixir, Python, Swift and the C ABI) offer two controllers, for servers and clients alike:
 
 - **Cubic** (RFC 9438), the default, with TrevRPC's [two changes](#trevrpcs-cubic). It grows the window until packets are lost, then cuts it by 30%.
 - **BBRv3** ([draft-ietf-ccwg-bbr-07](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html)), from `trev-quinn`. It measures the path's bandwidth and round-trip time and paces packets to match them. Loss and ECN marks bound that model instead of cutting the window at every loss, and it stops probing for more once a round trip loses more than about 2% of its packets. It is designed to keep its throughput on links that drop packets without being congested, such as Wi-Fi and cellular links, and to keep queues short on links with deep buffers.
 
 BBRv3 is **experimental**: the draft is, and so is its implementation. TrevRPC has not measured it yet, neither its throughput nor how fairly it shares a bottleneck with Cubic flows, and the [benchmarks](Benchmarks.md) use Cubic. Measure it on your own network before you rely on it. TrevRPC's changes to Cubic do not apply to it.
 
-| Runtime                               | Server                                                       | Client                                                                                   |
-| ------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| [Rust](Rust-Guide.md)                 | `ServerOptions::with_congestion_control`                     | `ChannelConfig::with_congestion_control`                                                 |
-| [Node.js](JavaScript-Guide.md#nodejs) | `congestionController: "cubic" \| "bbr3"`                    | `congestionController: "cubic" \| "bbr3"`, for `"quic"`                                  |
-| [Erlang and Elixir](Erlang-Guide.md)  | `congestion_control => cubic \| bbr3`                        | `congestion_control => cubic \| bbr3`                                                    |
-| [Gleam](Erlang-Guide.md#gleam)        | `server.Config(congestion_control: congestion_control.Bbr3)` | `channel.Config(congestion_control: congestion_control.Bbr3)`                            |
-| [Python](Python-Guide.md)             | none                                                         | `congestion_control="cubic"` or `"bbr3"`                                                 |
-| C ABI (`trevrpc-ffi`)                 | none                                                         | `TrevrpcChannelOptions.congestion_control`, and `ChannelOptions.CongestionControl` in C# |
+| Runtime                                                             | Server                                                       | Client                                                                                   |
+| ------------------------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| [Rust](Rust-Guide.md)                                               | `ServerOptions::with_congestion_control`                     | `ChannelConfig::with_congestion_control`                                                 |
+| [Node.js](JavaScript-Guide.md#nodejs)                               | `congestionController: "cubic" \| "bbr3"`                    | `congestionController: "cubic" \| "bbr3"`, for `"quic"`                                  |
+| [Erlang and Elixir](Erlang-Guide.md)                                | `congestion_control => cubic \| bbr3`                        | `congestion_control => cubic \| bbr3`                                                    |
+| [Gleam](Erlang-Guide.md#gleam)                                      | `server.Config(congestion_control: congestion_control.Bbr3)` | `channel.Config(congestion_control: congestion_control.Bbr3)`                            |
+| [Python](Python-Guide.md)                                           | none                                                         | `congestion_control="cubic"` or `"bbr3"`                                                 |
+| [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) | none                                                         | `ChannelOptions.congestionControl`: `.cubic` or `.bbr3`                                  |
+| C ABI (`trevrpc-ffi`)                                               | none                                                         | `TrevrpcChannelOptions.congestion_control`, and `ChannelOptions.CongestionControl` in C# |
 
 Rust applications that build their own Quinn configuration get the controller only from `ServerOptions::quic_config` and `ChannelConfig::quic_config`: set it before calling them. A Quinn configuration built without them keeps Quinn's own controller, and a message on a [message stream](Rust-Guide.md#message-streams) may then wait for acknowledgements of the ones before it even when the connection has nothing left to send.
-
-Swift runs on the Rust runtime too, but has no option for this yet: it always uses Cubic.
 
 The other runtimes have controllers of their own:
 

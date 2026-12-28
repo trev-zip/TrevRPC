@@ -20,9 +20,9 @@ use tokio::task::AbortHandle;
 use trevrpc::client::{CallOptions, Channel, ChannelConfig, TransportPolicy};
 use trevrpc::codec::RawMessage;
 use trevrpc::{
-    CompressMessages, CompressStream, Compression, Delivery, Detail, Dictionary, MessageOptions,
-    MessageTiming, Metadata, MethodDelivery, Priority, RpcKind, Status, SupersedeFilter,
-    TransportKind,
+    CompressMessages, CompressStream, Compression, CongestionControl, Delivery, Detail, Dictionary,
+    MessageOptions, MessageTiming, Metadata, MethodDelivery, Priority, RpcKind, Status,
+    SupersedeFilter, TransportKind,
 };
 use trevrpc_binding::{Connect, Event, Message, Method, Sent, Session, Stream, Taken};
 
@@ -33,7 +33,7 @@ use crate::waiter::{Waiter, Wake};
 
 /// The version of this ABI, which `trv_abi_version` returns. It changes when a struct or a function
 /// does.
-pub const TRV_ABI_VERSION: u32 = 1;
+pub const TRV_ABI_VERSION: u32 = 2;
 
 /// A time, in nanoseconds, that there is none of.
 pub const TRV_NONE: u64 = u64::MAX;
@@ -312,6 +312,15 @@ pub enum TrvTransport {
     Qmux = 3,
 }
 
+/// The congestion controller of a channel's QUIC connections, which decides how fast the client
+/// sends.
+#[repr(C)]
+pub enum TrvCongestionControl {
+    Cubic = 0,
+    /// `BBRv3`, which is experimental.
+    Bbr3 = 1,
+}
+
 /// How a channel connects. Times are in nanoseconds.
 #[repr(C)]
 pub struct TrvChannelOptions {
@@ -339,6 +348,8 @@ pub struct TrvChannelOptions {
     pub quic_connection_byte_rate: u64,
     pub quic_crowded_dial_wait: u64,
     pub quic_connection_idle_timeout: u64,
+    /// A `TrvCongestionControl`.
+    pub congestion_control: u8,
     pub compression: *const TrvCompression,
     pub stream_compression_memory: usize,
     pub field_compression: bool,
@@ -399,8 +410,8 @@ pub unsafe extern "C" fn trv_channel_wake_sessions(channel: *const TrvChannel) {
 /// A channel, which connects at its first call.
 pub struct TrvChannel(Client);
 
-/// Returns null if the client's threads do not start, with the reason in `failure`, which is then
-/// Swift's.
+/// Returns null for an unknown congestion controller, or if the client's threads do not start, with
+/// the reason in `failure`, which is then Swift's.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trv_channel_new(
     options: *const TrvChannelOptions,
@@ -415,6 +426,14 @@ pub unsafe extern "C" fn trv_channel_new(
         }
     };
     let options = unsafe { &*options };
+    let Some(congestion_control) = congestion_control(options.congestion_control) else {
+        let status = Status::invalid_argument(format!(
+            "unknown congestion controller {}",
+            options.congestion_control
+        ));
+        unsafe { report(failure, status) };
+        return ptr::null_mut();
+    };
     let duration = Duration::from_nanos;
     let quic_only = options.transport == TrvTransport::Quic.id();
     let mut config = ChannelConfig::new()
@@ -430,6 +449,7 @@ pub unsafe extern "C" fn trv_channel_new(
         .with_tcp_user_timeout(time(options.tcp_user_timeout))
         .with_idle_timeout(duration(options.idle_timeout))
         .with_max_frame_size(options.max_frame_size)
+        .with_congestion_control(congestion_control)
         .with_compression(unsafe { &*options.compression }.0.clone())
         .with_stream_compression_memory(options.stream_compression_memory)
         .with_field_compression(options.field_compression)
@@ -480,6 +500,15 @@ impl TrvTransport {
             Self::Quic => 2,
             Self::Qmux => 3,
         }
+    }
+}
+
+/// The controller of a `TrvCongestionControl`, unless `value` is none.
+const fn congestion_control(value: u8) -> Option<CongestionControl> {
+    match value {
+        0 => Some(CongestionControl::Cubic),
+        1 => Some(CongestionControl::Bbr3),
+        _ => None,
     }
 }
 
