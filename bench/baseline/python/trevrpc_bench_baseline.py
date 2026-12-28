@@ -394,8 +394,9 @@ class RestTransport:
 
 async def dial_rest(config: Config, ca: bytes) -> RestTransport:
     """Connects httpx's client, with its defaults but the TLS settings, the protocol, the pool and
-    the timeouts, and makes one call, which establishes the connection the workers share, or for
-    rest-h1 the first of the pool's, whose others open during the warmup:
+    the timeouts, and makes as many calls at once as it has connections, which establishes the one
+    the workers share, or for rest-h1 the whole pool. A connection of the pool that opened later
+    could do so in the measured window, whose wire bytes would then be unknown (see WireSampler):
 
     - rest speaks HTTP/2 only, over at most one connection, as the Go baseline's rest does;
     - rest-h1 speaks HTTP/1.1 only, with a pool of at most --concurrency connections, all of
@@ -416,7 +417,10 @@ async def dial_rest(config: Config, ca: bytes) -> RestTransport:
     transport = RestTransport(client, config)
     try:
         async with asyncio.timeout(CONNECT_TIMEOUT):
-            _ = await transport.unary(transport.request(Message()))
+            # Each starts before any has an answer, so none finds a connection it could reuse.
+            _ = await asyncio.gather(
+                *(transport.unary(transport.request(Message())) for _ in range(connections))
+            )
     except Exception as exc:
         await transport.close()
         raise BenchError(f"could not connect to {config.addr}: {exc!r}") from exc

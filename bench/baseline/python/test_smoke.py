@@ -155,6 +155,14 @@ class SmokeTest(unittest.TestCase):
                 timeline = cast(dict[str, object], line["timeline"])
                 self.assertEqual(len(cast(list[int], timeline["msgs"])), 3)
 
+    def test_every_connection_is_open_before_the_first_operation(self) -> None:
+        # Without a warmup the window starts with the workers. One that had to open a connection
+        # then would leave the wire bytes unknown, which bench checks they are not.
+        for transport in COMPRESSIONS:
+            with self.subTest(transport=transport):
+                line = self.bench(transport, "--scenario", "unary", "--warmup", "0")
+                self.assertGreater(cast(int, line["ops"]), 0)
+
     def test_could_not_connect(self) -> None:
         client = [CLIENT] if CLIENT else [sys.executable, str(HERE / "trevrpc_bench_baseline.py")]
         for transport in COMPRESSIONS:
