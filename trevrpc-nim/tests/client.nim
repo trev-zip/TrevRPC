@@ -9,10 +9,12 @@ import trevrpc
 
 privateAccess(Client)
 
-const
-  Unary = "/trevrpc.interop.v1.Echo/Unary"
-  Bidi = "/trevrpc.interop.v1.Echo/Bidi"
-  ReadAhead = 64 ## How many messages of a call the library lets wait.
+let
+  Echo = newMethod("/trevrpc.interop.v1.Echo/Unary", Unary)
+  EchoClient = newMethod("/trevrpc.interop.v1.Echo/ClientStream", ClientStreaming)
+  EchoServer = newMethod("/trevrpc.interop.v1.Echo/ServerStream", ServerStreaming)
+  Missing = newMethod("/trevrpc.interop.v1.Echo/No", Unary)
+  EchoBidi = newMethod("/trevrpc.interop.v1.Echo/Bidi", BidirectionalStreaming)
 
 proc message(index: int, size = 4): seq[byte] =
   ## An EchoRequest whose message is unlike the others'.
@@ -31,24 +33,24 @@ template expectError(expected: StatusCode, body: untyped): Status =
   status
 
 proc testUnary(channel: RpcChannel) {.async.} =
-  let response = await channel.unary(Unary, message(1))
+  let response = await channel.unary(Echo, message(1))
   doAssert response.body == message(1)
-  doAssert (await channel.unary(Unary, @[])).body.len == 0
+  doAssert (await channel.unary(Echo, @[])).body.len == 0
 
-  discard expectError(Unimplemented, await channel.unary("/trevrpc.interop.v1.Echo/No", @[]))
+  discard expectError(Unimplemented, await channel.unary(Missing, @[]))
   # An EchoRequest that asks to fail with RESOURCE_EXHAUSTED, which says when to retry.
-  let status = expectError(ResourceExhausted, await channel.unary(Unary, @[0x18'u8, 8]))
+  let status = expectError(ResourceExhausted, await channel.unary(Echo, @[0x18'u8, 8]))
   doAssert status.message == "asked to"
   doAssert status.details.len == 1
   doAssert status.details[0].typeName == "google.rpc.RetryInfo"
 
 proc testMetadata(channel: RpcChannel) {.async.} =
   let options = CallOptions(metadata: @[("Interop-Header", @[1'u8, 0, 2])])
-  let response = await channel.unary(Unary, message(1), options)
+  let response = await channel.unary(Echo, message(1), options)
   doAssert response.headers == @[("interop-header", @[1'u8, 0, 2])]
   doAssert response.trailers == @[("interop-trailer", @[1'u8, 0, 2])]
 
-  let call = channel.bidi(Bidi, options)
+  let call = channel.stream(EchoBidi, options = options)
   doAssert await call.send(message(2))
   call.finish()
   doAssert (await call.receive()) == some(message(2))
@@ -59,12 +61,12 @@ proc testMetadata(channel: RpcChannel) {.async.} =
 proc testConcurrent(channel: RpcChannel) {.async.} =
   var calls: seq[Future[Response].Raising([CancelledError, RpcError])]
   for index in 0 ..< 500:
-    calls.add channel.unary(Unary, message(index))
+    calls.add channel.unary(Echo, message(index))
   for index, call in calls:
     doAssert (await call).body == message(index)
 
 proc testBidi(channel: RpcChannel) {.async.} =
-  let call = channel.bidi(Bidi)
+  let call = channel.stream(EchoBidi)
   for index in 0 ..< 200:
     doAssert await call.send(message(index))
     doAssert (await call.receive()) == some(message(index))
@@ -72,11 +74,81 @@ proc testBidi(channel: RpcChannel) {.async.} =
   doAssert (await call.receive()).isNone
   doAssert not await call.send(message(0))
 
+proc testClientStream(channel: RpcChannel) {.async.} =
+  let call = channel.stream(EchoClient)
+  var all: seq[byte]
+  for index in 0 ..< 10:
+    doAssert await call.send(message(index))
+    all.add message(index)
+  call.finish()
+  doAssert (await call.receive()) == some(all)
+  doAssert (await call.receive()).isNone
+
+proc testServerStream(channel: RpcChannel) {.async.} =
+  const Count = 20_000
+  let call = channel.stream(
+    EchoServer,
+    message(7),
+    CallOptions(metadata: @[("interop-count", @(($Count).toOpenArrayByte(0, 4)))]),
+  )
+  doAssert not await call.send(message(0))
+  for index in 0 ..< Count:
+    doAssert (await call.receive()) == some(message(7)), $index
+  doAssert (await call.receive()).isNone
+
+  let timed = channel.stream(EchoServer, message(7), CallOptions(messageTiming: true))
+  let received = (await timed.receiveTimed()).get
+  doAssert received.body == message(7) and received.wireSize >= 4
+  doAssert received.firstByteAt.get <= received.lastByteAt.get
+  doAssert (await timed.receiveTimed()).isNone
+
+proc testOptions(client: Client, channel: RpcChannel, url, roots: string) {.async.} =
+  let stats = channel.stats
+  doAssert stats.transport == some(Quic) and stats.bytesSent.get > 0
+  doAssert stats.smoothedRtt.get > ZeroDuration
+  doAssert channel.isConnected
+
+  let metadata: Metadata = @[("interop-header", @[9'u8])]
+  channel.setMetadata(metadata)
+  doAssert (await channel.unary(Echo, message(1))).headers == metadata
+  channel.setMetadata(@[])
+  doAssert (await channel.unary(Echo, message(1))).headers.len == 0
+
+  let call = channel.stream(
+    EchoBidi,
+    options = CallOptions(priority: some(Priority(urgency: 1)), priorityUpdates: true),
+  )
+  call.setPriority(Priority(urgency: 7, incremental: true))
+  doAssert await call.send(message(1), MessageOptions(group: 1, urgency: some(0'u8)))
+  call.supersede(beforeGroup = 1)
+  call.finish()
+  doAssert (await call.receive()) == some(message(1))
+  doAssert (await call.receive()).isNone
+
+  # A channel that trusts nobody but the server, and says so of a dictionary that is none.
+  var options = ChannelOptions(
+    serverName: "localhost",
+    rootCertificates: roots,
+    onlyRootCertificates: true,
+    transport: Quic,
+    connectTimeout: 5.seconds,
+    idleTimeout: 20.seconds,
+    maxQuicConnections: 1,
+    maxMessageSize: 1024,
+    metadata: metadata,
+  )
+  let other = await client.connect(url, options)
+  doAssert (await other.unary(Echo, message(1))).headers == metadata
+  discard expectError(ResourceExhausted, await other.unary(Echo, message(1, 2048)))
+  await other.close()
+  options.dictionaries = @[Dictionary(data: @[1'u8], messages: @["a.B", "a.C"])]
+  discard expectError(InvalidArgument, await client.connect(url, options))
+
 proc testBackpressure(channel: RpcChannel) {.async.} =
-  ## Nobody receives, so sends stop finding room, and the messages that wait here stay few. A send
-  ## that is cancelled then is not sent, and the others that wait keep their order.
+  ## Nobody receives, so sends stop finding room. A send that is cancelled then is not sent, and the
+  ## others that wait keep their order.
   const Size = 16 * 1024
-  let call = channel.bidi(Bidi)
+  let call = channel.stream(EchoBidi)
   var sent = 0
   # `withTimeout` cancels the send that finds no room, since the server stopped reading as well.
   while await call.send(message(sent, Size)).withTimeout(200.milliseconds):
@@ -87,7 +159,6 @@ proc testBackpressure(channel: RpcChannel) {.async.} =
     waiting.add call.send(message(index, Size))
   await sleepAsync(100.milliseconds)
   doAssert not waiting[0].finished
-  doAssert call.waiting <= ReadAhead, $call.waiting
 
   for index in 0 ..< sent + waiting.len:
     doAssert (await call.receive()) == some(message(index, Size)), $index
@@ -99,7 +170,7 @@ proc testBackpressure(channel: RpcChannel) {.async.} =
 
 proc testCancel(channel: RpcChannel) {.async.} =
   # Receives that are cancelled lose no message.
-  let call = channel.bidi(Bidi)
+  let call = channel.stream(EchoBidi)
   doAssert not await call.receive().withTimeout(20.milliseconds)
   doAssert await call.send(message(1))
   doAssert (await call.receive()) == some(message(1))
@@ -109,43 +180,43 @@ proc testCancel(channel: RpcChannel) {.async.} =
 
   # Calls whose futures are cancelled, before and after they are on their way.
   for index in 0 ..< 200:
-    let request = channel.unary(Unary, message(index))
+    let request = channel.unary(Echo, message(index))
     if index mod 2 == 0:
       await sleepAsync(ZeroDuration)
     await request.cancelAndWait()
     doAssert request.finished
 
-  let late = channel.bidi(Bidi, CallOptions(timeout: 50.milliseconds))
+  let late = channel.stream(EchoBidi, options = CallOptions(timeout: 50.milliseconds))
   discard expectError(DeadlineExceeded, await late.receive())
 
 proc testConnect(client: Client, url, roots: string) {.async.} =
   discard expectError(InvalidArgument, await client.connect("http://localhost"))
   # Its certificate is signed by nobody else trusted.
   discard expectError(
-    Unavailable, await client.connect(url, ChannelOptions(serverName: "localhost", quicOnly: true))
+    Unavailable, await client.connect(url, ChannelOptions(serverName: "localhost", transport: Quic))
   )
   # Nobody answers.
-  let connecting = client.connect("https://192.0.2.1:1", ChannelOptions(quicOnly: true))
+  let connecting = client.connect("https://192.0.2.1:1", ChannelOptions(transport: Quic))
   doAssert not await connecting.withTimeout(20.milliseconds)
   doAssert connecting.cancelled
 
   let channel = await client.connect(
-    url, ChannelOptions(serverName: "localhost", rootCertificates: roots, quicOnly: true)
+    url, ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic)
   )
   await channel.close()
   await channel.close()
-  discard expectError(Cancelled, await channel.unary(Unary, @[]))
+  discard expectError(Cancelled, await channel.unary(Echo, @[]))
 
 proc testClose(client: Client, channel: RpcChannel) {.async.} =
   ## Closing the client ends what is still going on.
   let
-    call = channel.bidi(Bidi)
+    call = channel.stream(EchoBidi)
     receiving = call.receive()
-    abandoned = channel.bidi(Bidi)
+    abandoned = channel.stream(EchoBidi)
   doAssert await abandoned.send(message(1))
   await client.close()
   discard expectError(Cancelled, await receiving)
-  discard expectError(Cancelled, await channel.unary(Unary, @[]))
+  discard expectError(Cancelled, await channel.unary(Echo, @[]))
   doAssert not await call.send(message(1))
   call.finish()
   call.cancel()
@@ -157,9 +228,9 @@ proc testCloseWhileWoken(url, roots: string) {.async.} =
   for turns in 0 .. 4:
     let client = newClient()
     let channel = await client.connect(
-      url, ChannelOptions(serverName: "localhost", rootCertificates: roots, quicOnly: true)
+      url, ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic)
     )
-    let call = channel.unary(Unary, message(turns))
+    let call = channel.unary(Echo, message(turns))
     # Holds up the event loop until the library signals the answer, and leaves the signal for its next
     # turn.
     doAssert client.signal.waitSync(10.seconds).get()
@@ -172,21 +243,51 @@ proc testCloseWhileWoken(url, roots: string) {.async.} =
     except RpcError as error:
       doAssert error.status.code == Cancelled, error.msg
 
+type Server = object
+  url, roots: string
+
+proc clientThread(server: Server) {.thread.} =
+  ## A client of its own, on an event loop of its own, that calls the same methods.
+  proc calls() {.async.} =
+    let client = newClient()
+    let channel = await client.connect(
+      server.url,
+      ChannelOptions(
+        serverName: "localhost", rootCertificates: server.roots, transport: Quic
+      ),
+    )
+    await channel.testConcurrent()
+    await channel.testBidi()
+    await client.close()
+
+  {.cast(gcsafe).}:
+    waitFor calls()
+
+proc testThreads(url, roots: string) =
+  var threads: array[4, Thread[Server]]
+  for thread in threads.mitems:
+    createThread(thread, clientThread, Server(url: url, roots: roots))
+  joinThreads(threads)
+
 proc main(url, roots: string) {.async.} =
   for _ in 1 .. 2:
     let client = newClient()
     let channel = await client.connect(
-      url, ChannelOptions(serverName: "localhost", rootCertificates: roots, quicOnly: true)
+      url, ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic)
     )
     await channel.testUnary()
     await channel.testMetadata()
     await channel.testConcurrent()
     await channel.testBidi()
+    await channel.testClientStream()
+    await channel.testServerStream()
+    await client.testOptions(channel, url, roots)
     await channel.testBackpressure()
     await channel.testCancel()
     await client.testConnect(url, roots)
     await client.testClose(channel)
   await testCloseWhileWoken(url, roots)
+  testThreads(url, roots)
   echo "ok"
 
 waitFor main(paramStr(1), readFile(paramStr(2)))

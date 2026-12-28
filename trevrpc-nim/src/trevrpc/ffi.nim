@@ -18,13 +18,15 @@ type
   FfiEventKind* {.importc: "TrevrpcEventKind", header: header, size: sizeof(cint).} = enum
     evChannelConnected = 1
     evChannelClosed = 2
-    evMessage = 3
+    evReadable = 3
     evSendReady = 4
     evCallEnded = 5
     evHeaders = 6
+    evChannelDisconnected = 7
 
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
-  FfiBuffer* {.importc: "TrevrpcBuffer", header: header, incompleteStruct.} = object
+  FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
+  FfiMethod* {.importc: "TrevrpcMethod", header: header, incompleteStruct.} = object
 
   FfiBytes* {.importc: "TrevrpcBytes", header: header.} = object
     data*: ptr byte
@@ -33,24 +35,58 @@ type
   FfiMetadata* {.importc: "TrevrpcMetadata", header: header.} = object
     key*, value*: FfiBytes
 
-  FfiEvent* {.importc: "TrevrpcEvent", header: header.} = object
+  FfiDictionary* {.importc: "TrevrpcDictionary", header: header.} = object
+    data*: FfiBytes
+    messages*: ptr FfiBytes
+    messages_len*: csize_t
+
+  FfiEvent* {.importc: "TrevrpcEvent", header: header, incompleteStruct.} = object
     kind*: FfiEventKind
     code*: uint32
     handle*, user_data*: uint64
-    data*: ptr byte
-    len*, metadata_len*, details_len*: csize_t
-    buffer*: ptr FfiBuffer
+    text*, message*: FfiBytes
+    headers*, trailers*, details*: ptr UncheckedArray[FfiMetadata]
+    headers_len*, trailers_len*, details_len*: csize_t
+
+  FfiMessage* {.importc: "TrevrpcMessage", header: header.} = object
+    body*: FfiBytes
+    first_byte_at*, last_byte_at*: uint64
+    wire_size*, later_bytes*: csize_t
+
+  FfiMessages* {.importc: "TrevrpcMessages", header: header, incompleteStruct.} = object
+    items*: ptr UncheckedArray[FfiMessage]
+    len*: csize_t
 
   FfiChannelOptions* {.importc: "TrevrpcChannelOptions", header: header.} = object
     url*, server_name*, root_certificates*: FfiBytes
-    connect_timeout_ms*, quic_only*, congestion_control*: uint32
+    only_root_certificates*, transport*: uint32
+    tcp_host*: FfiBytes
+    tcp_port*: uint32
+    connect_timeout_ms*, idle_timeout_ms*, tcp_user_timeout_ms*: uint32
+    fallback_delay_ms*, reprobe_interval_ms*, congestion_control*: uint32
+    min_quic_connections*, max_quic_connections*: uint32
+    max_message_size*: csize_t
+    compression_level*: int32
+    no_field_compression*: uint32
+    dictionaries*: ptr FfiDictionary
+    dictionaries_len*, stream_compression_memory*: csize_t
+    early_data*: uint32
     metadata*: ptr FfiMetadata
     metadata_len*: csize_t
     user_data*: uint64
 
+  FfiMethodOptions* {.importc: "TrevrpcMethodOptions", header: header.} = object
+    path*: FfiBytes
+    kind*: uint32
+    request_type*, response_type*: FfiBytes
+    request_delivery*, response_delivery*: uint32
+    compress_requests*, compress_responses*: uint32
+    compress_request_stream*, compress_response_stream*: uint32
+    early_data*: uint32
+
   FfiCallOptions* {.importc: "TrevrpcCallOptions", header: header.} = object
-    `method`*: FfiBytes
-    request_delivery*, response_delivery*, timeout_ms*: uint32
+    timeout_ms*, has_priority*, urgency*, incremental*: uint32
+    priority_updates*, message_timing*: uint32
     metadata*: ptr FfiMetadata
     metadata_len*: csize_t
     user_data*: uint64
@@ -59,22 +95,31 @@ type
     group*: uint64
     layer*, has_urgency*, urgency*: uint32
 
+  FfiStats* {.importc: "TrevrpcStats", header: header.} = object
+    transport*: uint32
+    smoothed_rtt*, min_rtt*, latest_rtt*, rtt_variation*, congestion_window*: uint64
+    bytes_sent*, packets_sent*, bytes_lost*, packets_lost*: uint64
+
   FfiWake* = proc(context: pointer) {.cdecl, gcsafe, raises: [].}
 
 let abiVersion* {.importc: "TREVRPC_ABI_VERSION", header: header, nodecl.}: uint32
   ## The version of the header, where the function has the library's.
+
+const unknown* = high(uint64) ## TREVRPC_UNKNOWN
 
 {.push importc, header: header, cdecl.}
 
 proc trevrpc_abi_version*(): uint32
 proc trevrpc_runtime_new*(worker_threads: uint32): ptr FfiRuntime
 proc trevrpc_runtime_free*(runtime: ptr FfiRuntime)
-proc trevrpc_runtime_set_wake*(
-  runtime: ptr FfiRuntime, wake: FfiWake, context: pointer
+proc trevrpc_queue_new*(runtime: ptr FfiRuntime): ptr FfiQueue
+proc trevrpc_queue_free*(queue: ptr FfiQueue)
+proc trevrpc_queue_set_wake*(
+  queue: ptr FfiQueue, wake: FfiWake, context: pointer
 ): FfiResult
 
-proc trevrpc_runtime_poll*(
-  runtime: ptr FfiRuntime,
+proc trevrpc_queue_poll*(
+  queue: ptr FfiQueue,
   events: ptr FfiEvent,
   capacity: csize_t,
   timeout_ms: uint32,
@@ -82,43 +127,54 @@ proc trevrpc_runtime_poll*(
 ): FfiResult
 
 proc trevrpc_event_release*(event: ptr FfiEvent)
-proc trevrpc_event_metadata*(
-  event: ptr FfiEvent, index: csize_t, key, value: ptr FfiBytes
-): FfiResult
-
-proc trevrpc_event_detail*(
-  event: ptr FfiEvent, index: csize_t, type_name, value: ptr FfiBytes
-): FfiResult
-
 proc trevrpc_channel_connect*(
-  runtime: ptr FfiRuntime, options: ptr FfiChannelOptions, channel: ptr uint64
+  queue: ptr FfiQueue, options: ptr FfiChannelOptions, channel: ptr uint64
 ): FfiResult
 
-proc trevrpc_channel_close*(runtime: ptr FfiRuntime, channel: uint64): FfiResult
-proc trevrpc_call_unary*(
-  runtime: ptr FfiRuntime,
+proc trevrpc_channel_set_metadata*(
+  queue: ptr FfiQueue, channel: uint64, metadata: ptr FfiMetadata, len: csize_t
+): FfiResult
+
+proc trevrpc_channel_stats*(
+  queue: ptr FfiQueue, channel: uint64, stats: ptr FfiStats
+): FfiResult
+
+proc trevrpc_channel_close*(queue: ptr FfiQueue, channel: uint64): FfiResult
+proc trevrpc_method_new*(
+  options: ptr FfiMethodOptions, rpcMethod: ptr ptr FfiMethod
+): FfiResult
+
+proc trevrpc_call_start*(
+  queue: ptr FfiQueue,
   channel: uint64,
-  options: ptr FfiCallOptions,
+  rpcMethod: ptr FfiMethod,
   request: FfiBytes,
-  call: ptr uint64,
-): FfiResult
-
-proc trevrpc_call_bidi*(
-  runtime: ptr FfiRuntime,
-  channel: uint64,
   options: ptr FfiCallOptions,
   call: ptr uint64,
 ): FfiResult
 
+proc trevrpc_call_receive*(
+  queue: ptr FfiQueue, call: uint64, messages: ptr FfiMessages
+): FfiResult
+
+proc trevrpc_messages_release*(messages: ptr FfiMessages)
 proc trevrpc_call_send*(
-  runtime: ptr FfiRuntime,
+  queue: ptr FfiQueue,
   call: uint64,
   message: FfiBytes,
   options: ptr FfiMessageOptions,
 ): FfiResult
 
-proc trevrpc_call_finish*(runtime: ptr FfiRuntime, call: uint64): FfiResult
-proc trevrpc_call_cancel*(runtime: ptr FfiRuntime, call: uint64): FfiResult
+proc trevrpc_call_supersede*(
+  queue: ptr FfiQueue, call: uint64, before_group: uint64, from_layer: uint32
+): FfiResult
+
+proc trevrpc_call_set_priority*(
+  queue: ptr FfiQueue, call: uint64, urgency, incremental: uint32
+): FfiResult
+
+proc trevrpc_call_finish*(queue: ptr FfiQueue, call: uint64): FfiResult
+proc trevrpc_call_cancel*(queue: ptr FfiQueue, call: uint64): FfiResult
 
 {.pop.}
 
@@ -129,6 +185,10 @@ proc view*(data: openArray[byte]): FfiBytes =
 
 proc view*(text: string): FfiBytes =
   text.toOpenArrayByte(0, text.high).view
+
+proc first*[T](items: seq[T]): ptr T =
+  ## Points at `items`, which must outlive it.
+  if items.len > 0: unsafeAddr items[0] else: nil
 
 proc copy*(bytes: FfiBytes): seq[byte] =
   if bytes.len > 0:
