@@ -56,12 +56,15 @@ pub struct Threads {
 impl Threads {
     /// Closes `channel` without waiting until its server was told, which freeing the runtime does.
     pub fn close(&self, channel: &Channel) {
-        // Closing connections wants the runtime.
-        let _entered = self.handle.enter();
-        let told = trevrpc_binding::close(channel);
+        let channel = channel.clone();
         let mut closing = lock(&self.closing);
         while closing.try_join_next().is_some() {}
-        closing.spawn_on(told, &self.handle);
+        // Closing connections wants the runtime, which this thread cannot enter when the process
+        // exits: the data that takes is gone then.
+        closing.spawn_on(
+            async move { trevrpc_binding::close(&channel).await },
+            &self.handle,
+        );
     }
 }
 
@@ -95,8 +98,7 @@ impl Drop for Runtime {
             return;
         };
         let mut closing = std::mem::take(&mut *lock(&self.threads.closing));
-        // Waits without entering the runtime, which takes data of this thread that is gone when the
-        // process exits. Each gives up after a while.
+        // Waits without entering the runtime, as above. Each gives up after a while.
         let (closed, all_closed) = std::sync::mpsc::channel::<()>();
         tokio.spawn(async move {
             while closing.join_next().await.is_some() {}

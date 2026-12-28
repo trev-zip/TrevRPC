@@ -942,16 +942,21 @@ static void test_sigpipe(void) {
 }
 
 static TrevrpcRuntime *last;
+static TrevrpcQueue *last_queue;
 
-static void free_last(void) { trevrpc_runtime_free(last); }
+static void free_last(void) {
+    trevrpc_queue_free(last_queue);
+    trevrpc_runtime_free(last);
+}
 
-/* A runtime can be freed as the process exits, when this thread's own data is gone already. */
+/* A queue with a channel and a call, and its runtime, can be freed as the process exits, when this
+ * thread's own data is gone already. */
 static void test_exit(const char *url, TrevrpcBytes roots) {
     last = trevrpc_runtime_new(0);
-    TrevrpcQueue *queue = trevrpc_queue_new(last);
-    CHECK(last != NULL && queue != NULL);
-    connect(queue, url, roots, TREVRPC_CONGESTION_CONTROL_CUBIC);
-    trevrpc_queue_free(queue);
+    last_queue = trevrpc_queue_new(last);
+    CHECK(last != NULL && last_queue != NULL);
+    uint64_t channel = connect(last_queue, url, roots, TREVRPC_CONGESTION_CONTROL_CUBIC);
+    open_bidi(last_queue, channel, ECHO_BIDI, TREVRPC_DELIVERY_RELIABLE);
     CHECK(atexit(free_last) == 0);
 }
 
