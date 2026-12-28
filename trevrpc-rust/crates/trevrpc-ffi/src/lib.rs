@@ -11,22 +11,24 @@
 mod events;
 mod runtime;
 
+use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::OwnedSemaphorePermit;
 use trevrpc::client::CallOptions;
 use trevrpc::{
     CongestionControl, Delivery, Detail, MessageOptions, Metadata, MethodDelivery, SupersedeFilter,
 };
 
-use events::Event;
+use events::{Event, Wake};
 use runtime::{Connect, Runtime};
 
 /// The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 /// function does.
-pub const TREVRPC_ABI_VERSION: u32 = 2;
+pub const TREVRPC_ABI_VERSION: u32 = 3;
 
 /// What a function did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +176,8 @@ pub struct TrevrpcBuffer {
     body: Bytes,
     metadata: Vec<(String, Vec<u8>)>,
     details: Vec<Detail>,
+    #[expect(dead_code, reason = "held for the call's room that it takes")]
+    credit: Option<OwnedSemaphorePermit>,
 }
 
 /// Something that happened to a channel or a call. Release it with `trevrpc_event_release`.
@@ -213,7 +217,7 @@ impl From<Event> for TrevrpcEvent {
             body,
             metadata,
             details,
-            credit: _,
+            credit,
         } = event;
         let (data, len) = (body.as_ptr(), body.len());
         let (metadata_len, details_len) = (metadata.len(), details.len());
@@ -227,13 +231,14 @@ impl From<Event> for TrevrpcEvent {
             metadata_len,
             details_len,
             // The bytes stay where they are when their owner moves into the box.
-            buffer: if len == 0 && metadata_len == 0 && details_len == 0 {
+            buffer: if len == 0 && metadata_len == 0 && details_len == 0 && credit.is_none() {
                 ptr::null_mut()
             } else {
                 Box::into_raw(Box::new(TrevrpcBuffer {
                     body,
                     metadata: metadata.into_iter().collect(),
                     details,
+                    credit,
                 }))
             },
         }
@@ -437,9 +442,10 @@ pub unsafe extern "C" fn trevrpc_runtime_free(runtime: *mut TrevrpcRuntime) {
 /// `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame wants. Each
 /// event is then the caller's to release.
 ///
-/// Events of one channel or call arrive in order. A call whose messages are not polled stops
-/// reading after about 64, which holds its server back. While one of its sends waits for room, it
-/// reads on for the status that may have ended the call, up to 4096 messages or 16 MiB more.
+/// Events of one channel or call arrive in order. A call stops reading while about 64 of its
+/// messages are not polled and released, which holds its server back. While one of its sends waits
+/// for room, it reads on for the status that may have ended the call, up to 4096 messages or 16 MiB
+/// more.
 ///
 /// # Safety
 ///
@@ -467,6 +473,37 @@ pub unsafe extern "C" fn trevrpc_runtime_poll(
             // SAFETY: the caller's; at most `capacity` events were taken.
             unsafe { events.add(index).write(event.into()) };
         }
+        Ok(())
+    })
+}
+
+/// Has the runtime call `wake` with `context` when an event arrives and none was queued, for an
+/// application that waits for other things too, in an event loop, and so cannot wait in
+/// `trevrpc_runtime_poll`. Null calls nothing, as at first.
+///
+/// Once woken, poll until fewer events come than there was room for: `wake` is not called for
+/// events that join others. It is called at once, on this thread, if there are events already, and
+/// may be called when there are none any more.
+///
+/// When this returns, the `wake` set before is not running and will not be called again. The same
+/// is true of the last one when `trevrpc_runtime_free` returns.
+///
+/// # Safety
+///
+/// `runtime` came from `trevrpc_runtime_new` and is not freed. `wake` is null or a function that any
+/// thread may call with `context`, which it does while it holds locks of the runtime. So `wake`
+/// must be quick, call no function of this library and not wait for a thread that does: all it
+/// should do is signal the event loop. It must not unwind either.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_runtime_set_wake(
+    runtime: *const TrevrpcRuntime,
+    wake: Option<unsafe extern "C" fn(context: *mut c_void)>,
+    context: *mut c_void,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let runtime = unsafe { runtime_ref(runtime) }?;
+        runtime.set_wake(wake.map(|call| Wake { call, context }));
         Ok(())
     })
 }

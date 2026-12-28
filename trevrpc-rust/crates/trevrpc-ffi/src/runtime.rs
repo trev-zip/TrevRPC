@@ -22,10 +22,10 @@ use trevrpc::client::{
 use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{CongestionControl, Error, MessageOptions, Metadata, Status, SupersedeFilter};
 
-use crate::events::{Event, EventQueue};
+use crate::events::{Event, EventQueue, Wake};
 use crate::{TrevrpcEventKind, TrevrpcResult};
 
-/// The most messages of a call that wait to be polled. The call then takes no more from `trevrpc`,
+/// The most messages of a call that wait to be polled or released. The call then takes no more from `trevrpc`,
 /// which stops reading so that flow control holds the server back. While a send waits for room it
 /// reads on, up to 4096 messages or 16 MiB, since the status that ends the call may come after them.
 const RECEIVE_QUEUE: usize = 64;
@@ -128,6 +128,10 @@ impl Runtime {
 
     pub fn poll(&self, max: usize, timeout: Duration) -> Vec<Event> {
         self.shared.events.take(max, timeout)
+    }
+
+    pub fn set_wake(&self, wake: Option<Wake>) {
+        self.shared.events.set_wake(wake);
     }
 
     pub fn connect(&self, connect: Connect, user_data: u64) -> u64 {
@@ -344,6 +348,8 @@ impl Drop for Runtime {
         let Some(tokio) = self.tokio.take() else {
             return;
         };
+        // Nobody can poll any more.
+        self.shared.events.set_wake(None);
         let (channels, calls) = {
             let mut handles = lock(&self.shared.handles);
             (
