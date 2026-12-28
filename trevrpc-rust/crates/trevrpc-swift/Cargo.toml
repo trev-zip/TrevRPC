@@ -22,7 +22,6 @@ workspace = true
 bytes = "1"
 futures-util = "0.3"
 # pthread_sigmask, against SIGPIPE.
-libc = "0.2.191"
 # For the rustls that trevrpc uses.
 quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
 # The system's trust: Security.framework on Apple's platforms, which knows the roots that a device's

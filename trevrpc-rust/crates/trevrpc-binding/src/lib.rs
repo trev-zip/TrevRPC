@@ -11,10 +11,10 @@ mod tls;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-pub use channel::{Closed, Connect, bounded};
+pub use channel::{Closed, Connect, bounded, close, connected};
 pub use method::Method;
-pub use stream::{Event, Message, Reading, Sent, Stream, Taken};
-pub use tls::{Configs, Session, Sessions};
+pub use stream::{Event, Message, Reading, Ready, Sent, Stream, Taken};
+pub use tls::{Configs, Session, Sessions, add_roots};
 
 /// How a binding wakes those who wait for something to happen.
 pub trait Wake: Send + Sync + 'static {
@@ -48,4 +48,22 @@ pub fn worker_threads(default: usize) -> usize {
         .and_then(|threads| threads.parse().ok())
         .filter(|&threads| threads > 0)
         .unwrap_or(default)
+}
+
+/// Has a write to a TCP connection that its server closed fail with `EPIPE`, on this thread, instead
+/// of raising `SIGPIPE`, which ends a process that does not ignore it. For the threads of a runtime in
+/// a process that may not, as most languages' do not. The rest of the process keeps its signals: it
+/// is not a library's to ignore one for the whole of it.
+pub fn block_sigpipe() {
+    #[cfg(unix)]
+    {
+        let mut signals = std::mem::MaybeUninit::uninit();
+        // SAFETY: `sigemptyset` initializes the set that the others take, and only this thread's mask
+        // changes.
+        unsafe {
+            libc::sigemptyset(signals.as_mut_ptr());
+            libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
+            libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut());
+        }
+    }
 }

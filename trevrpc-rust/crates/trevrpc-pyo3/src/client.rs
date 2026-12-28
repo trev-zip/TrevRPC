@@ -3,7 +3,6 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use tokio::runtime::Runtime;
@@ -14,15 +13,12 @@ use trevrpc::{
     CompressMessages, CompressStream, Compression, Delivery, Detail, Dictionary, Error, Metadata,
     MethodDelivery, Priority, RpcKind, Status,
 };
-use trevrpc_binding::{Closed, Connect, Sessions, bounded};
+use trevrpc_binding::{Closed, Connect, Sessions, close, connected};
 
 use crate::reactor::{Queue, Reactor, Ready};
 use crate::runtime::runtime;
 use crate::stream::{Stream, epoch};
 use crate::tls::{Session, Trust};
-
-/// The most that closing a channel waits for its connections to say so.
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn seconds(value: f64) -> PyResult<Duration> {
     Duration::try_from_secs_f64(value).map_err(|error| PyValueError::new_err(error.to_string()))
@@ -105,34 +101,6 @@ fn call_options(
         options = options.with_priority(Priority::new(urgency, incremental));
     }
     Ok(options)
-}
-
-/// Waits for `channel` to have a connection, which `options` bound too. Usually it has one.
-async fn connected(channel: &Channel, options: CallOptions) -> Result<CallOptions, Error> {
-    if let Some(connected) = channel.connected().now_or_never() {
-        return connected.map(|()| options);
-    }
-    let ((), options) = bounded(options, channel.connected()).await?;
-    Ok(options)
-}
-
-/// Waits until each connection that was just closed has told its server so, so that the process may
-/// exit. quinn sends that at once, and then keeps the connection for a while to answer late
-/// packets, which nobody has to wait for. It does not say when it sent it, but a closed connection
-/// sends nothing else, so it is there once `datagrams`, the number sent before the close, grew.
-async fn closes_sent(connections: Vec<(quinn::Connection, u64)>) {
-    for (connection, datagrams) in connections {
-        let mut turns = 0_u32;
-        while connection.stats().udp_tx.datagrams <= datagrams {
-            // It usually takes a few turns of another thread.
-            if turns < 100 {
-                turns = turns.saturating_add(1);
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-    }
 }
 
 /// Validated compression settings: the zstd level, and dictionaries with the message types each
@@ -255,8 +223,8 @@ impl Client {
         }
         let connect = Connect {
             address,
-            server_name,
-            timeout: seconds(connect_timeout)?,
+            server_name: Some(server_name),
+            timeout: Some(seconds(connect_timeout)?),
             config,
             quic_only: transport == "quic",
         };
@@ -292,29 +260,17 @@ impl Client {
         Ok(Cancel(task.abort_handle()))
     }
 
-    /// Closes the channel, and resolves `future` once it told the server, or could not for
-    /// [`CLOSE_TIMEOUT`].
+    /// Closes the channel, and resolves `future` once it told the server, or could not for a while.
     fn close(&self, future: Py<PyAny>) {
         // Before any call can end because of it.
         self.closed.close();
-        let mut closing = Vec::new();
-        if let Some(channel) = self.channel.get() {
-            closing = channel
-                .quic_connections()
-                .into_iter()
-                // One that ended before says nothing more.
-                .filter(|connection| connection.close_reason().is_none())
-                .map(|connection| {
-                    let datagrams = connection.stats().udp_tx.datagrams;
-                    (connection, datagrams)
-                })
-                .collect();
-            channel.close();
-        }
+        let told = self.channel.get().map(close);
         self.sessions.close();
         let queue = Arc::clone(&self.queue);
         self.runtime.spawn(async move {
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, closes_sent(closing)).await;
+            if let Some(told) = told {
+                told.await;
+            }
             queue.push(Ready::Done(future, None));
         });
     }
@@ -456,7 +412,7 @@ impl Client {
         let epoch = clock.map(|clock| epoch(&clock)).transpose()?;
         let call = trevrpc_binding::Stream::start(
             Arc::clone(&self.queue),
-            self.runtime,
+            self.runtime.handle(),
             self.closed.clone(),
             method.kind(),
             move |call| async move {

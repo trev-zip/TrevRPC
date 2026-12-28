@@ -236,7 +236,8 @@ impl Client {
         }
         let closed = self.0.closed.clone();
         let kind = method.kind();
-        Stream::start(Wake, self.0.runtime, closed, kind, move |call| async move {
+        let runtime = self.0.runtime.handle();
+        Stream::start(Wake, runtime, closed, kind, move |call| async move {
             let (channel, options) = bounded(options, client.connected()).await?;
             method.stream(&channel, request, options, call).await
         })
