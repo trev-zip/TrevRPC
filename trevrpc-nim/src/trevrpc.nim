@@ -1,5 +1,16 @@
-## A TrevRPC client on chronos, which runs on trevrpc-rust through trevrpc-ffi's C ABI.
+## A TrevRPC client and server on chronos, which run on trevrpc-rust through trevrpc-ffi's C ABI.
 
-import trevrpc/[client, options, status]
+import trevrpc/[calls, certificates, client, events, options, server, status]
 
 export client, options, status
+export
+  calls.Call, calls.SendResult, calls.TimedMessage, calls.receive, calls.receiveTimed,
+  calls.send, calls.setPriority, calls.supersede, calls.trySend
+export
+  certificates.DevelopmentCertificate, certificates.hashes, certificates.newDevelopmentCertificate,
+  certificates.pem
+export events.ConnectionStats
+export
+  server.CallInfo, server.ErrorHandler, server.Server, server.ServerCall, server.handle, server.info,
+  server.join, server.newServer, server.port, server.sendHeaders,
+  server.setCertificate, server.setTrailers, server.start, server.stats, server.stop, server.tcpPort

@@ -1,5 +1,6 @@
 ## The declarations of `trevrpc.h` (trevrpc-rust/crates/trevrpc-ffi). The C compiler sees the header
-## too, so a field or function that changed there does not compile here.
+## too, so a field or function that changed there does not compile here. A struct that Nim makes must
+## have all of its fields here, or those that are missing are not zeroed.
 
 {.push raises: [], gcsafe.}
 
@@ -23,10 +24,17 @@ type
     evCallEnded = 5
     evHeaders = 6
     evChannelDisconnected = 7
+    evServerListening = 8
+    evServerStopped = 9
+    evCallReceived = 10
+    evRequestsEnded = 11
 
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
   FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
   FfiMethod* {.importc: "TrevrpcMethod", header: header, incompleteStruct.} = object
+  FfiDevelopmentCertificate* {.
+    importc: "TrevrpcDevelopmentCertificate", header: header, incompleteStruct
+  .} = object
 
   FfiBytes* {.importc: "TrevrpcBytes", header: header.} = object
     data*: ptr byte
@@ -100,12 +108,67 @@ type
     smoothed_rtt*, min_rtt*, latest_rtt*, rtt_variation*, congestion_window*: uint64
     bytes_sent*, packets_sent*, bytes_lost*, packets_lost*: uint64
 
+  FfiRoute* {.importc: "TrevrpcRoute", header: header.} = object
+    `method`*: ptr FfiMethod
+    has_priority*, urgency*, incremental*: uint32
+    user_data*: uint64
+
+  FfiServerOptions* {.importc: "TrevrpcServerOptions", header: header.} = object
+    address*: FfiBytes
+    port*, tcp_port*, no_tcp*: uint32
+    certificate*, private_key*: FfiBytes
+    development_certificate*: ptr FfiDevelopmentCertificate
+    routes*: ptr FfiRoute
+    routes_len*: csize_t
+    queues*: ptr ptr FfiQueue
+    queues_len*: csize_t
+    http*, web_transport*: uint32
+    http_path*: FfiBytes
+    allowed_origins*: ptr FfiBytes
+    allowed_origins_len*: csize_t
+    allow_any_origin*, early_data*: uint32
+    max_message_size*: csize_t
+    max_connections*, max_calls_per_connection*, max_calls*: uint32
+    max_call_messages*, max_call_bytes*: uint32
+    request_timeout_ms*, stream_idle_timeout_ms*, idle_timeout_ms*: uint32
+    shutdown_timeout_ms*, tcp_user_timeout_ms*: uint32
+    no_misdirected_request_check*: uint32
+    address_validation_rate*, validate_all_addresses*: uint32
+    trusted_udp_proxies*: ptr FfiBytes
+    trusted_udp_proxies_len*: csize_t
+    trusted_tcp_proxies*: ptr FfiBytes
+    trusted_tcp_proxies_len*: csize_t
+    congestion_control*: uint32
+    compression_level*: int32
+    no_field_compression*: uint32
+    dictionaries*: ptr FfiDictionary
+    dictionaries_len*, stream_compression_memory*: csize_t
+    user_data*: uint64
+
+  FfiCallInfo* {.importc: "TrevrpcCallInfo", header: header.} = object
+    transport*: uint32
+    address*: array[16, byte]
+    address_len*, port*, early_data*: uint32
+    has_priority*, urgency*, incremental*: uint32
+    time_left*: uint64
+
+  FfiCallEnd* {.importc: "TrevrpcCallEnd", header: header.} = object
+    code*: uint32
+    text*, message*: FfiBytes
+    trailers*: ptr FfiMetadata
+    trailers_len*: csize_t
+    details*: ptr FfiMetadata
+    details_len*: csize_t
+
   FfiWake* = proc(context: pointer) {.cdecl, gcsafe, raises: [].}
 
 let abiVersion* {.importc: "TREVRPC_ABI_VERSION", header: header, nodecl.}: uint32
   ## The version of the header, where the function has the library's.
 
-const unknown* = high(uint64) ## TREVRPC_UNKNOWN
+const
+  unknown* = high(uint64) ## TREVRPC_UNKNOWN
+  noBound* = high(uint32) ## TREVRPC_NONE
+  hashLen* = 32 ## TREVRPC_HASH_LEN
 
 {.push importc, header: header, cdecl.}
 
@@ -175,6 +238,47 @@ proc trevrpc_call_set_priority*(
 
 proc trevrpc_call_finish*(queue: ptr FfiQueue, call: uint64): FfiResult
 proc trevrpc_call_cancel*(queue: ptr FfiQueue, call: uint64): FfiResult
+proc trevrpc_development_certificate_new*(
+  hosts: ptr FfiBytes, len: csize_t, certificate: ptr ptr FfiDevelopmentCertificate
+): FfiResult
+
+proc trevrpc_development_certificate_pem*(
+  certificate: ptr FfiDevelopmentCertificate,
+  pem: ptr byte,
+  capacity: csize_t,
+  len: ptr csize_t,
+): FfiResult
+
+proc trevrpc_development_certificate_hashes*(
+  certificate: ptr FfiDevelopmentCertificate, hashes: ptr byte
+): FfiResult
+
+proc trevrpc_development_certificate_free*(certificate: ptr FfiDevelopmentCertificate)
+proc trevrpc_server_start*(
+  queue: ptr FfiQueue, options: ptr FfiServerOptions, server: ptr uint64
+): FfiResult
+
+proc trevrpc_server_ports*(
+  queue: ptr FfiQueue, server: uint64, udp: ptr uint32, tcp: ptr uint32
+): FfiResult
+
+proc trevrpc_server_set_certificate*(
+  queue: ptr FfiQueue, server: uint64, certificate: FfiBytes, private_key: FfiBytes
+): FfiResult
+
+proc trevrpc_server_stop*(queue: ptr FfiQueue, server: uint64): FfiResult
+proc trevrpc_call_info*(
+  queue: ptr FfiQueue, call: uint64, info: ptr FfiCallInfo
+): FfiResult
+
+proc trevrpc_call_stats*(queue: ptr FfiQueue, call: uint64, stats: ptr FfiStats): FfiResult
+proc trevrpc_call_send_headers*(
+  queue: ptr FfiQueue, call: uint64, headers: ptr FfiMetadata, len: csize_t
+): FfiResult
+
+proc trevrpc_call_end*(
+  queue: ptr FfiQueue, call: uint64, `end`: ptr FfiCallEnd
+): FfiResult
 
 {.pop.}
 
@@ -185,6 +289,12 @@ proc view*(data: openArray[byte]): FfiBytes =
 
 proc view*(text: string): FfiBytes =
   text.toOpenArrayByte(0, text.high).view
+
+proc views*(texts: seq[string]): seq[FfiBytes] =
+  ## Points at `texts`, which must outlive it.
+  result = newSeqOfCap[FfiBytes](texts.len)
+  for index in 0 ..< texts.len:
+    result.add texts[index].view
 
 proc first*[T](items: seq[T]): ptr T =
   ## Points at `items`, which must outlive it.

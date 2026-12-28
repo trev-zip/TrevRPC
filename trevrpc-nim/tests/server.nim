@@ -1,0 +1,339 @@
+## Serves, and calls the server, on one event loop.
+
+import std/strutils
+import chronos
+import trevrpc
+
+let
+  Echo = newMethod("/test.v1.Test/Echo", Unary)
+  Fail = newMethod("/test.v1.Test/Fail", Unary)
+  Crash = newMethod("/test.v1.Test/Crash", Unary)
+  Describe = newMethod("/test.v1.Test/Describe", Unary)
+  Slow = newMethod("/test.v1.Test/Slow", Unary)
+  Collect = newMethod("/test.v1.Test/Collect", ClientStreaming)
+  Count = newMethod("/test.v1.Test/Count", ServerStreaming)
+  Chat = newMethod(
+    "/test.v1.Test/Chat",
+    BidirectionalStreaming,
+    options = MethodOptions(priority: some(Priority(urgency: 1))),
+  )
+  State = newMethod(
+    "/test.v1.Test/State",
+    ServerStreaming,
+    options = MethodOptions(responseDelivery: Droppable),
+  )
+  Missing = newMethod("/test.v1.Test/Missing", Unary)
+
+type Seen = ref object
+  cancelled: int ## Handlers that were.
+  waiting: int ## Handlers that wait for nothing to come.
+  errors: seq[string]
+
+proc bytes(text: string): seq[byte] =
+  @(text.toOpenArrayByte(0, text.high))
+
+proc text(bytes: seq[byte]): string =
+  result = newString(bytes.len)
+  for index, value in bytes:
+    result[index] = char(value)
+
+template expectError(expected: StatusCode, body: untyped): Status =
+  var status: Status
+  try:
+    discard body
+    doAssert false, "it should fail as " & $expected
+  except RpcError as error:
+    doAssert error.status.code == expected, error.msg
+    status = error.status
+  status
+
+proc wait(seen: Seen) {.async: (raises: [CancelledError]).} =
+  ## Until the handler is cancelled.
+  inc seen.waiting
+  try:
+    await newAsyncEvent().wait()
+  finally:
+    dec seen.waiting
+    inc seen.cancelled
+
+proc newTestServer(seen: Seen, options: ServerOptions): Server =
+  result = newServer(options)
+  result.onError = proc(call: ServerCall, error: ref CatchableError) =
+    seen.errors.add error.msg
+
+  result.handle(Echo) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    if call.request.len > 0 and call.request[0] == byte('s'):
+      await sleepAsync(5.milliseconds)
+    return call.request
+
+  result.handle(Fail) do(call: ServerCall) -> Future[seq[byte]] {.
+    async: (raises: [RpcError])
+  .}:
+    call.setTrailers(@[("set", bytes("trailer"))])
+    raise newRpcError(
+      Status(
+        code: ResourceExhausted,
+        message: "too much",
+        metadata: @[("raised", bytes("trailer"))],
+        details: @[StatusDetail(typeName: "test.v1.Detail", value: @[10'u8, 1, 0])],
+      )
+    )
+
+  result.handle(Crash) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    if call.request == bytes("metadata"):
+      call.setTrailers(@[("no spaces", bytes("value"))])
+      return bytes("response")
+    raise newException(ValueError, "a secret")
+
+  result.handle(Describe) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    let info = call.info
+    doAssert call.stats.transport == some(info.transport)
+    call.sendHeaders(call.metadata)
+    try:
+      call.sendHeaders(@[])
+      doAssert false, "the headers are sent once"
+    except RpcError as error:
+      doAssert error.status.code == FailedPrecondition
+    call.setTrailers(call.metadata)
+    doAssert (await call.receive()).isNone
+    doAssert call.trySend(@[]) == Ended
+    return bytes(
+      [
+        $info.transport, info.peer.get.host, $info.priority.get.urgency, $info.earlyData,
+        $(info.timeLeft.get > 50.seconds),
+      ].join(" ")
+    )
+
+  result.handle(Slow) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    await seen.wait()
+
+  result.handle(Collect) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    var all: seq[byte]
+    while (let request = await call.receive(); request.isSome):
+      all.add request.get
+    return all
+
+  result.handle(Count) do(call: ServerCall) {.async.}:
+    for index in 0 ..< parseInt(call.request.text):
+      if not await call.send(bytes($index)):
+        return
+
+  result.handle(Chat) do(call: ServerCall) {.async.}:
+    call.sendHeaders(@[("greeting", bytes("hello"))])
+    while (let request = await call.receive(); request.isSome):
+      doAssert await call.send(request.get)
+      if request.get == bytes("wait"):
+        await seen.wait()
+    call.setTrailers(@[("farewell", bytes("bye"))])
+
+  result.handle(State) do(call: ServerCall) {.async.}:
+    for tick in 1'u64 .. 200'u64:
+      call.supersede(beforeGroup = tick)
+      doAssert await call.send(@[byte(tick)], MessageOptions(group: tick))
+
+proc testUnary(channel: RpcChannel, seen: Seen) {.async.} =
+  doAssert (await channel.unary(Echo, bytes("hi"))).body == bytes("hi")
+  doAssert (await channel.unary(Echo, @[])).body.len == 0
+  let options = CallOptions(
+    metadata: @[("Test-Key", bytes("value"))],
+    timeout: 1.minutes,
+    priority: some(Priority(urgency: 2)),
+  )
+  let response = await channel.unary(Describe, @[], options)
+  doAssert response.body.text == "Quic 127.0.0.1 2 false true", response.body.text
+  doAssert response.headers == @[("test-key", bytes("value"))]
+  doAssert response.trailers == response.headers
+
+  let status = expectError(ResourceExhausted, await channel.unary(Fail, @[]))
+  doAssert status.message == "too much"
+  doAssert status.details == @[
+    StatusDetail(typeName: "test.v1.Detail", value: @[10'u8, 1, 0])
+  ]
+  doAssert status.metadata.len == 2
+  for key in ["raised", "set"]:
+    doAssert (key, bytes("trailer")) in status.metadata
+  # The client does not hear what else a handler raised.
+  let failed = expectError(Internal, await channel.unary(Crash, @[]))
+  doAssert "secret" notin failed.message
+  doAssert seen.errors.len == 1 and seen.errors[0].startsWith("a secret"), $seen.errors
+  discard expectError(Internal, await channel.unary(Crash, bytes("metadata")))
+  discard expectError(Unimplemented, await channel.unary(Missing, @[]))
+
+proc testConcurrent(channel: RpcChannel) {.async.} =
+  var calls: seq[Future[Response].Raising([CancelledError, RpcError])]
+  for index in 0 ..< 500:
+    calls.add channel.unary(Echo, bytes((if index mod 2 == 0: "slow" else: "") & $index))
+  for index, call in calls:
+    doAssert (await call).body.text.endsWith($index)
+
+proc testStreams(channel: RpcChannel) {.async.} =
+  let collect = channel.stream(Collect)
+  for part in ["one", "two", "three"]:
+    doAssert await collect.send(bytes(part))
+  collect.finish()
+  doAssert (await collect.receive()) == some(bytes("onetwothree"))
+  doAssert (await collect.receive()).isNone
+
+  const Messages = 50_000
+  let count = channel.stream(Count, bytes($Messages))
+  # The server fills what is read ahead, and waits.
+  await sleepAsync(50.milliseconds)
+  for index in 0 ..< Messages:
+    doAssert (await count.receive()) == some(bytes($index)), $index
+  doAssert (await count.receive()).isNone
+
+  let chat = channel.stream(Chat)
+  for index in 0 ..< 200:
+    doAssert await chat.send(bytes($index))
+    doAssert (await chat.receive()) == some(bytes($index))
+  doAssert chat.headers == @[("greeting", bytes("hello"))]
+  chat.finish()
+  doAssert (await chat.receive()).isNone
+  doAssert chat.trailers == @[("farewell", bytes("bye"))]
+
+  let state = channel.stream(State)
+  var newest = 0'u8
+  while (let tick = await state.receive(); tick.isSome):
+    newest = max(newest, tick.get[0])
+  doAssert newest == 200
+
+proc until(condition: proc(): bool {.gcsafe, raises: [].}) {.async.} =
+  let started = Moment.now
+  while not condition():
+    doAssert Moment.now - started < 10.seconds
+    await sleepAsync(1.milliseconds)
+
+proc testCancelled(channel: RpcChannel, seen: Seen) {.async.} =
+  ## The handler of a call that ends is cancelled, whatever it waits for.
+  let before = seen.cancelled
+  let slow = channel.unary(Slow, @[])
+  await until(proc(): bool = seen.waiting == 1)
+  await slow.cancelAndWait()
+  await until(proc(): bool = seen.cancelled == before + 1)
+
+  let chat = channel.stream(Chat)
+  doAssert await chat.send(bytes("wait"))
+  doAssert (await chat.receive()).isSome
+  chat.cancel()
+  await until(proc(): bool = seen.cancelled == before + 2)
+
+  let options = CallOptions(timeout: 50.milliseconds)
+  discard expectError(DeadlineExceeded, await channel.unary(Slow, @[], options))
+  await until(proc(): bool = seen.cancelled >= before + 2 and seen.waiting == 0)
+
+  # Those that wait for a message, or for room.
+  let receiving = channel.stream(Chat)
+  receiving.cancel()
+  let sending = channel.stream(Count, bytes("1000000"))
+  doAssert (await sending.receive()).isSome
+  sending.cancel()
+  doAssert (await channel.unary(Echo, bytes("still"))).body == bytes("still")
+
+proc connect(
+    client: Client, server: Server, certificate: DevelopmentCertificate, transport = Quic
+): Future[RpcChannel] {.async.} =
+  let port = if transport == Qmux: server.tcpPort else: server.port
+  return await client.connect(
+    "https://127.0.0.1:" & $port,
+    ChannelOptions(
+      rootCertificates: certificate.pem,
+      onlyRootCertificates: true,
+      transport: transport,
+    ),
+  )
+
+proc testStart(certificate: DevelopmentCertificate, port: uint16) {.async.} =
+  template startFails(expected: StatusCode, server: Server): string =
+    var message: string
+    try:
+      await server.start()
+      doAssert false, "it should not start"
+    except RpcError as error:
+      doAssert error.status.code == expected, error.msg
+      message = error.status.message
+    message
+
+  let listen = ServerOptions(address: "127.0.0.1", developmentCertificate: certificate)
+  doAssert "certificate" in
+    startFails(InvalidArgument, newServer(ServerOptions(address: "127.0.0.1")))
+  var options = listen
+  options.port = port
+  doAssert "cannot listen on UDP" in startFails(Unavailable, newServer(options))
+  options = listen
+  options.webTransport = true
+  options.allowedOrigins = @["example.com"]
+  doAssert "origin" in startFails(InvalidArgument, newServer(options))
+
+  # Bounds of every kind, and starting that is given up.
+  options = listen
+  options.maxCalls = noLimit
+  options.maxConnections = 2
+  options.idleTimeout = InfiniteDuration
+  options.requestTimeout = 5.seconds
+  options.trustedTcpProxies = @["10.0.0.0/8"]
+  let server = newServer(options)
+  for turns in 0 .. 3:
+    let starting = server.start()
+    for _ in 0 ..< turns:
+      await sleepAsync(ZeroDuration)
+    await starting.cancelAndWait()
+    await server.stop()
+  await server.start()
+  let first = server.port
+  await server.stop()
+  await server.stop()
+  await server.start()
+  doAssert first != 0 and server.port != 0 and server.tcpPort != 0
+  await server.stop()
+
+proc testStop(
+    client: Client, server: Server, certificate: DevelopmentCertificate, seen: Seen
+) {.async.} =
+  ## Stopping cancels the handlers, and frees the port.
+  let
+    channel = await client.connect(server, certificate)
+    before = seen.cancelled
+    slow = channel.unary(Slow, @[])
+    joined = server.join()
+  await until(proc(): bool = seen.waiting == 1)
+  doAssert not joined.finished
+  await server.stop()
+  doAssert seen.waiting == 0 and seen.cancelled == before + 1
+  await joined
+  try:
+    discard await slow
+    doAssert false, "the server is gone"
+  except RpcError as error:
+    doAssert error.status.code in {Cancelled, Unavailable}, error.msg
+
+proc main() {.async.} =
+  let certificate = newDevelopmentCertificate()
+  doAssert certificate.pem.startsWith("-----BEGIN CERTIFICATE-----")
+  doAssert certificate.hashes[0] != certificate.hashes[1]
+  let
+    seen = Seen()
+    client = newClient()
+  var options = ServerOptions(address: "127.0.0.1", developmentCertificate: certificate)
+  # More than the test has open at once.
+  options.maxCalls = 4096
+  options.maxCallsPerConnection = 4096
+  for _ in 1 .. 2:
+    let server = newTestServer(seen, options)
+    await server.start()
+    # The next one takes the port of the first.
+    options.port = server.port
+    for transport in [Quic, Qmux]:
+      let channel = await client.connect(server, certificate, transport)
+      if transport == Quic:
+        await channel.testUnary(seen)
+      await channel.testConcurrent()
+      await channel.testStreams()
+      await channel.testCancelled(seen)
+      await channel.close()
+    await testStart(certificate, server.port)
+    await client.testStop(server, certificate, seen)
+    seen.errors.setLen(0)
+  await client.close()
+  echo "ok"
+
+waitFor main()

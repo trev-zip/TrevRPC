@@ -1,18 +1,22 @@
-## How to connect channels and make calls, and what methods are.
+## How to connect channels, serve and make calls, and what methods are.
 
 import std/options
 import chronos/timer
-import ./ffi, ./status
+import ./certificates, ./ffi, ./status
 
 export options, timer.Duration
 
 {.push raises: [], gcsafe.}
 
 type
-  Transport* = enum
+  Transport* = enum ## How a connection reaches its peer. A channel takes the first three.
     Auto = 0 ## QUIC, and QMux over TLS on TCP where UDP is blocked.
     Quic = 1
     Qmux = 2 ## QMux over TLS on TCP.
+    Http3 = 3 ## Of Cronet.
+    Http2 = 4 ## Of Cronet, on TCP.
+    WebTransport = 5 ## Of browsers.
+    WebSocket = 6 ## Of browsers, on TCP.
 
   CongestionControl* = enum
     Cubic = 0
@@ -51,6 +55,46 @@ type
       ## Whether calls of methods that allow it go a round trip early when the channel reconnects.
     metadata*: Metadata ## Joins every call's own.
 
+  ServerOptions* = object
+    ## Zero, or empty, is the default of each. `InfiniteDuration` and `noLimit` are none.
+    address*: string ## The IP address to listen on, instead of all of the machine's.
+    port*: uint16 ## The UDP port, or 0 for one that is free.
+    tcpPort*: uint16 ## The TCP port, if not the UDP port's number.
+    noTcp*: bool
+    certificate*, privateKey*: string
+      ## The certificate and those that signed it, and its key, in PEM.
+    developmentCertificate*: DevelopmentCertificate ## Instead of those.
+    http*: bool ## Whether to take calls over HTTP/3 and HTTP/2, for Cronet.
+    webTransport*: bool ## Whether to take calls over WebTransport and WebSocket, for browsers.
+    httpPath*: string ## The path that both are at, if not `/trevrpc`.
+    allowedOrigins*: seq[string]
+      ## The origins whose pages may call, such as `https://example.com`, besides the server's own.
+    allowAnyOrigin*: bool
+    earlyData*: bool
+      ## Whether to take calls of methods that allow it a round trip early, which somebody on the path
+      ## can repeat.
+    maxMessageSize*: int
+    maxConnections*, maxCallsPerConnection*, maxCalls*: uint32
+      ## How many there may be at a time: 256, 64 and 1024.
+    maxCallMessages*, maxCallBytes*: uint32 ## Of the requests of a call.
+    requestTimeout*: Duration ## How long a client may take to send the start of a call.
+    streamIdleTimeout*: Duration ## How long a streaming call may go without a message.
+    idleTimeout*: Duration ## After how long without a sign of the client a connection is lost.
+    shutdownTimeout*: Duration ## How long stopping waits for connections to close.
+    tcpUserTimeout*: Duration ## How long sent data may go unacknowledged on TCP.
+    noMisdirectedRequestCheck*: bool
+      ## Whether to take HTTP requests for names that the certificate is not for.
+    addressValidationRate*: uint32
+      ## After how many attempts to connect in a second clients must prove their address first.
+    validateAllAddresses*: bool
+    trustedUdpProxies*, trustedTcpProxies*: seq[string]
+      ## The networks, such as `10.0.0.0/8`, of the load balancers that speak the PROXY protocol.
+    congestionControl*: CongestionControl
+    compressionLevel*: int32 ## The zstd level of the messages that methods compress.
+    noFieldCompression*: bool
+    dictionaries*: seq[Dictionary]
+    streamCompressionMemory*: int
+
   Priority* = object ## The rank of a call among those of its connection.
     urgency*: uint8 ## From 0, the most urgent, to 7.
     incremental*: bool ## Whether to share with calls as urgent instead of taking turns.
@@ -79,11 +123,16 @@ type
     compressRequests*, compressResponses*: bool
     compressRequestStream*, compressResponseStream*: bool
     earlyData*: bool
+    priority*: Option[Priority]
+      ## Of the responses of a server, unless the client gave the call one.
 
   RpcMethod* = object
     ## A method. Make it once, such as in a global `let`, which any thread may use: it is never freed.
     raw*: ptr FfiMethod ## Private.
     kind*: MethodKind
+    priority*: Option[Priority]
+
+const noLimit* = noBound ## As a limit of a server, that there is none.
 
 proc timeoutMs*(duration: Duration): uint32 =
   ## Rounded up, since zero means none.
@@ -92,6 +141,24 @@ proc timeoutMs*(duration: Duration): uint32 =
   let whole = duration.nanoseconds div 1_000_000
   let rounded = if duration.nanoseconds mod 1_000_000 > 0: whole + 1 else: whole
   uint32(clamp(rounded, 1, int64(uint32.high)))
+
+proc boundMs*(duration: Duration): uint32 =
+  ## A timeout of a server, of which zero is the default instead of none.
+  if duration.isInfinite: noBound else: duration.timeoutMs
+
+type DictionaryViews* = object ## Dictionaries as the library takes them.
+  names: seq[seq[FfiBytes]]
+  dictionaries*: seq[FfiDictionary]
+
+proc view*(dictionaries: seq[Dictionary]): DictionaryViews =
+  ## Points at `dictionaries`, which must outlive it.
+  for index in 0 ..< dictionaries.len:
+    result.names.add dictionaries[index].messages.views
+    result.dictionaries.add FfiDictionary(
+      data: dictionaries[index].data.view,
+      messages: result.names[index].first,
+      messages_len: csize_t(result.names[index].len),
+    )
 
 proc view*(metadata: Metadata): seq[FfiMetadata] =
   ## Points at `metadata`, which must outlive it.
@@ -121,6 +188,6 @@ proc newMethod*(
     compress_response_stream: uint32(options.compressResponseStream),
     early_data: uint32(options.earlyData),
   )
-  result = RpcMethod(kind: kind)
+  result = RpcMethod(kind: kind, priority: options.priority)
   let made = trevrpc_method_new(addr native, addr result.raw)
   doAssert made == resOk, "not a method: " & path
