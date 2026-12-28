@@ -77,7 +77,12 @@ trev.libs.mkRustPackage (final: {
   # mcfgthread, which nixpkgs' GCC runtimes use for threads. rustc links libraries that don't say
   # they are static as DLLs, whatever crt-static says, so libprotoc's build script leaves the C++
   # one out and the linker gets the archives by name, as a group with the libraries they use.
-  env = lib.optionalAttrs isMinGW { CXXSTDLIB = ""; };
+  env = {
+    # As trevrpc-rust's: what the tests and lints compile is used once.
+    CARGO_INCREMENTAL = "0";
+    CARGO_PROFILE_DEV_DEBUG = "none";
+  }
+  // lib.optionalAttrs isMinGW { CXXSTDLIB = ""; };
   RUSTFLAGS = lib.optionals isMinGW [
     "-Ctarget-feature=+crt-static"
     (
@@ -136,7 +141,7 @@ trev.libs.mkRustPackage (final: {
   };
 
   passthru = {
-    licenses = buildPackages.callPackage ./licenses { inherit (final) src sourceRoot; };
+    licenses = buildPackages.callPackage ./licenses { trevrpc-cli = final.finalPackage; };
     # The tests run protoc, the binary under its plugin names, and git, which serves the git
     # dependencies' repositories. The trevrpc-cli-test check lists them itself, as a check built
     # from a package that doesn't run its tests doesn't get the package's nativeCheckInputs.

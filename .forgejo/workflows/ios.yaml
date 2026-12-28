@@ -22,6 +22,22 @@ concurrency:
 enable-openid-connect: true
 
 jobs:
+  # The bundle a release would have, cross-built for Apple's platforms, which the flake check leaves
+  # out. The Mac takes it from the binary cache.
+  runtime:
+    # zizmor: ignore[excessive-permissions]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        with:
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+
+      - name: Build the runtime
+        run: nix build --no-link .#packages.x86_64-linux.trevrpc-swift-release.bundle
+
   # One job runs the servers one after another, rather than a matrix job per server: the macOS
   # runner is one shared Mac that takes more than one job at a time, and Forgejo ignores
   # strategy.max-parallel. trevrpc-interop runs its cells in turn, and runs every server's even
@@ -29,6 +45,9 @@ jobs:
   interop:
     # zizmor: ignore[excessive-permissions]
     name: ios
+    needs: runtime
+    # Without the runtime job's bundle, it builds one here.
+    if: ${{ !cancelled() }}
     runs-on: macos-27
     timeout-minutes: 60
     env:
@@ -56,8 +75,7 @@ jobs:
           echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
 
-      # The bundle a release would have, which the flake check built on Linux, from the binary cache,
-      # or else one built here.
+      # The bundle that the job before this one built, from the binary cache, or else one built here.
       - name: Place the runtime
         run: |
           build=(nix build --no-link --print-out-paths)

@@ -5,15 +5,12 @@
   abseil-cpp,
   musl,
   protobuf,
-  # trevrpc-cli's.
-  src,
-  sourceRoot,
+  trevrpc-cli,
 }:
 callPackage ../../nix/licenses { } {
   name = "trevrpc-cli-third-party-licenses";
   subject = "The trevrpc executables contain";
-  inherit src sourceRoot;
-  lockFile = ../Cargo.lock;
+  package = trevrpc-cli;
   about = ./about.toml;
   expressions = [
     "MIT"

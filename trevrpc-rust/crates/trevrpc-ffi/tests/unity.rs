@@ -1,5 +1,5 @@
 //! Compiles the Unity package as Unity does, C# 9 against .NET Standard 2.1, and runs a C# client that
-//! uses it against a server. The `trevrpc-rust-unity` check runs it.
+//! uses it against a server. The `trevrpc-rust-test` check runs it.
 
 // Where a program looks for the library differs elsewhere.
 #![cfg(target_os = "linux")]

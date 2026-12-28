@@ -12,6 +12,9 @@
   trevrpc-swift,
   # Has the build for each platform, by triple.
   trevrpc-swift-native,
+  # Whether the bundle has the library of every platform, as a release does, or only of the one it is
+  # built on, which is what the checks test.
+  cross ? true,
 }:
 let
   inherit (trevrpc-swift) version;
@@ -22,9 +25,7 @@ let
   licenses = callPackage ../../nix/licenses { } {
     name = "trevrpc-swift-third-party-licenses";
     subject = "The static libraries of TrevRPCNative.artifactbundle contain";
-    inherit (trevrpc-swift-native) src;
-    sourceRoot = "source/trevrpc-rust";
-    lockFile = ../../trevrpc-rust/Cargo.lock;
+    package = trevrpc-swift-native;
     manifestPath = "crates/trevrpc-swift/Cargo.toml";
     about = ./about.toml;
     # The program that links them brings the C runtime.
@@ -42,11 +43,15 @@ let
 
   bundle = callPackage ./. { } {
     inherit version licenses;
-    natives = [
-      trevrpc-swift-native.x86_64-unknown-linux-gnu
-      trevrpc-swift-native.aarch64-unknown-linux-gnu
-      trevrpc-swift-native.arm64-apple-darwin
-    ];
+    natives =
+      if cross then
+        [
+          trevrpc-swift-native.x86_64-unknown-linux-gnu
+          trevrpc-swift-native.aarch64-unknown-linux-gnu
+          trevrpc-swift-native.arm64-apple-darwin
+        ]
+      else
+        [ trevrpc-swift-native ];
   };
 
   # The same bytes from the same bundle, since the checksum is in the source.
@@ -85,7 +90,7 @@ stdenvNoCC.mkDerivation {
     unzip -q ${archive} -d "$TMPDIR/bundle"
     cd "$TMPDIR/bundle/TrevRPCNative.artifactbundle"
     libraries=$(grep -oE '"[^"]+\.a"' info.json | tr -d '"')
-    test "$(wc -l <<<"$libraries")" = 7
+    test "$(wc -l <<<"$libraries")" = ${if cross then "7" else "1"}
     for library in $libraries; do
       grep -q trv_channel_new "$library"
     done
@@ -93,7 +98,11 @@ stdenvNoCC.mkDerivation {
     runHook postInstallCheck
   '';
 
-  passthru = { inherit archive bundle url; };
+  passthru = {
+    inherit archive bundle url;
+    # The trevrpc-swift-release check has the library of the platform it runs on.
+    packageCheck = !cross;
+  };
 
   meta = {
     description = "The release of TrevRPC's Swift client";

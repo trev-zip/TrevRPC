@@ -35,7 +35,7 @@ Releases run on Forgejo only, at `origin` (trev.zip/llc/TrevRPC). Use the Forgej
 
 2. If nothing releases, bumper changes nothing. Tell the user which commits it skipped and ask whether to force a release.
 3. Read the plan, `git show --stat HEAD` and `git tag --points-at HEAD`. Check that there's a `v*` tag, without which nothing is released. If they hold a major bump or a package the user didn't ask for, or change files that shouldn't hold the version, ask the user before going on. bumper's commit is the same release commit the `bump` workflow makes, so leave its message as it is.
-4. Run `nix flake check`. The release builds the bumped version, so a failure here would fail it too.
+4. Run `nix flake check`, then `nix build --no-link .#trevrpc-cross`, the packages for other platforms, which the check leaves out. The release builds the bumped version, so a failure here would fail it too.
 5. Push the bump commit and its tags together, with `git push --atomic origin main <tag>...`. Never force push.
 
 To drop a bump that hasn't been pushed, such as when the check fails or the push is rejected because `main` moved, delete its tags with `git tag -d <tag>...` and run `git reset --hard @{u}`. The tree was clean, so this only drops bumper's commit. Fix the cause in its own commit if there is one, and start again from the beginning.

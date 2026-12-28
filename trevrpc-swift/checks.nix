@@ -1,5 +1,6 @@
 # The Swift client's checks, which the flake names trevrpc-swift-<name>. The package runs the tests.
 {
+  callPackage,
   protobuf,
   self,
   stdenv,
@@ -14,6 +15,13 @@ in
     src = packages.trevrpc-swift;
     env = packages.trevrpc-swift.testEnv;
     script = packages.trevrpc-swift.testCommands;
+  };
+
+  # What the release publishes, with the library of this platform alone in its bundle. The release
+  # cross-builds those of the other ones.
+  release = callPackage ./native/release.nix {
+    inherit (packages) trevrpc-swift trevrpc-swift-native;
+    cross = false;
   };
 
   # The interop bindings are what interop/generate.sh generates from interop/proto with the

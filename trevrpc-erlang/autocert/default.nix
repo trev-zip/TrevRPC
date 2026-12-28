@@ -10,6 +10,7 @@
 }:
 let
   elpLint = callPackage ../elp-lint.nix { };
+  otpPlt = callPackage ../otp-plt.nix { };
 in
 mkGleamPackage (finalAttrs: {
   pname = "autocert";
@@ -35,13 +36,10 @@ mkGleamPackage (finalAttrs: {
   nativeCheckInputs = [ pebble ];
 
   # Gleam compiles the Erlang modules without checking their calls, so dialyzer checks them, not
-  # the tests that share their ebin, against OTP. Exit status 2 is warnings, which building the PLT
-  # has for OTP's own calls.
+  # the tests that share their ebin, against OTP.
   postCheck = ''
     ebin=build/dev/erlang/autocert/ebin
-    dialyzer --build_plt --output_plt "$TMPDIR/plt" \
-      --apps erts kernel stdlib crypto public_key ssl inets asn1 || [ $? -eq 2 ]
-    dialyzer --plt "$TMPDIR/plt" -Werror_handling -Wmissing_return -Wunmatched_returns \
+    dialyzer --plt ${otpPlt} -Werror_handling -Wmissing_return -Wunmatched_returns \
       $ebin/autocert{,_acme,_x509,_cache,_gleam_ffi}.beam
     ${lib.getExe elpLint} src test
   '';

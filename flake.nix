@@ -38,6 +38,113 @@
         # The Erlang packages' and checks' scope, whose builds and checks run the VM with one
         # scheduler (see trevrpc-erlang/scope.nix).
         erlang = pkgs.callPackage ./trevrpc-erlang/scope.nix { };
+
+        zstdGolden = ./testdata/zstd-golden-vectors.txt;
+        trevrpcProto = ./proto;
+        licenseFile = ./LICENSE;
+
+        # The packages that run on trevrpc-rust, through a library that trevrpc-erlang-native,
+        # trevrpc-js-addon, trevrpc-py-native or trevrpc-swift-native has in `packages`, which are all
+        # packages.
+        runtimePackages = packages: {
+          trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {
+            inherit zstdGolden trevrpcProto;
+            inherit (packages) trevrpc-erlang-native;
+          };
+          trevrpc-erlang-otel = erlang.callPackage ./trevrpc-erlang/opentelemetry {
+            inherit (packages) trevrpc-erlang-native;
+          };
+          trevrpc-erlang-protovalidate = erlang.callPackage ./trevrpc-erlang/protovalidate {
+            inherit (packages) trevrpc-erlang trevrpc-erlang-native;
+          };
+          trevrpc-erlang-interop = erlang.callPackage ./trevrpc-erlang/interop {
+            inherit (packages)
+              trevrpc-erlang
+              trevrpc-erlang-native
+              trevrpc-erlang-protovalidate
+              ;
+          };
+
+          # The npm package that trevrpc-js runs on in Node.js, with the addon.
+          trevrpc-js-native = pkgs.callPackage ./trevrpc-js/native {
+            inherit licenseFile;
+            inherit (packages) trevrpc-js-addon;
+          };
+          # The Node.js interop executable, a package of its own so that trevrpc-js does not wait
+          # for the addon.
+          trevrpc-js-interop-node = pkgs.callPackage ./trevrpc-js/interop-node {
+            inherit (packages) trevrpc-js trevrpc-js-native;
+          };
+
+          trevrpc-py = pkgs.callPackage ./trevrpc-py {
+            inherit (packages) trevrpc-py-native;
+          };
+          trevrpc-py-interop = pkgs.callPackage ./trevrpc-py/interop {
+            inherit (packages) trevrpc-py;
+          };
+
+          trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
+            inherit (packages) trevrpc-swift-native trevrpc-py-native;
+          };
+
+          # interop
+          # nix run .#trevrpc-interop: the interop matrix; see interop/README.md.
+          trevrpc-interop = pkgs.callPackage ./interop {
+            inherit (packages)
+              trevrpc-erlang-interop
+              trevrpc-go-interop
+              trevrpc-js-interop
+              trevrpc-js-interop-node
+              trevrpc-py-interop
+              trevrpc-rust
+              trevrpc-swift
+              ;
+          };
+
+          # bench
+          # nix run .#trevrpc-bench: the load benchmarks; see bench/README.md.
+          trevrpc-bench = pkgs.callPackage ./bench {
+            inherit (packages)
+              trevrpc-bench-baseline-go
+              trevrpc-bench-baseline-python
+              trevrpc-bench-baseline-rust
+              trevrpc-bench-baseline-swift
+              trevrpc-go-interop
+              trevrpc-js-interop
+              trevrpc-py-interop
+              trevrpc-rust
+              trevrpc-swift
+              ;
+          };
+          # nix run .#trevrpc-bench-fairness: how flows with different congestion controllers share
+          # a link.
+          trevrpc-bench-fairness = pkgs.callPackage ./bench/fairness.nix {
+            inherit (packages) trevrpc-rust;
+          };
+        };
+
+        # The packages as the checks build them, where one build of trevrpc-rust has all of those
+        # libraries (see trevrpc-rust/shared.nix). The packages themselves have what is released.
+        checked = self.packages.${system} // checkedPackages;
+        checkedPackages =
+          let
+            shared = pkgs.callPackage ./trevrpc-rust/shared.nix {
+              inherit (self.packages.${system}) trevrpc-rust;
+            };
+            # An output in place of the package `name`, with that package's version, which the checks
+            # compare with those of what is released with it.
+            replace = name: output: output // { inherit (self.packages.${system}.${name}) version; };
+          in
+          {
+            trevrpc-rust = shared;
+          }
+          // pkgs.lib.mapAttrs replace {
+            trevrpc-erlang-native = shared.erlang;
+            trevrpc-js-addon = shared.javascript;
+            trevrpc-py-native = shared.python;
+            trevrpc-swift-native = shared.swift;
+          }
+          // runtimePackages checked;
       in
       {
 
@@ -142,26 +249,27 @@
             ];
           };
 
-          # The Android interop harness and every server, for the android workflow. The shell is
-          # only offered where the harness builds.
+          # The Android interop harness and every server, for the android workflow, as the checks
+          # built them. The shell is only offered where the harness builds.
           android = pkgs.mkShell {
-            packages = with self.packages.${system}; [
+            packages = with checked; [
               trevrpc-kotlin.interopAndroid
               trevrpc-erlang-interop
               trevrpc-go-interop
               trevrpc-rust
             ];
-            meta.platforms = self.packages.${system}.trevrpc-kotlin.interopAndroid.meta.platforms;
+            meta.platforms = checked.trevrpc-kotlin.interopAndroid.meta.platforms;
           };
 
-          # The interop runner and every server, for the safari and ios workflows on macOS. Without
+          # The interop runner and every server, for the safari and ios workflows on macOS, as the
+          # checks build them. Without
           # a C compiler, so that Xcode builds the Swift client: a stdenv with one points
           # DEVELOPER_DIR and SDKROOT at nixpkgs' macOS SDK and puts its own xcrun on the PATH.
           interop = pkgs.mkShellNoCC {
             packages = [
               pkgs.jq
             ]
-            ++ (with self.packages.${system}; [
+            ++ (with checked; [
               trevrpc-erlang-interop
               trevrpc-go-interop
               trevrpc-interop
@@ -418,12 +526,9 @@
           let
             wireGolden = ./testdata/wire-golden-vectors.txt;
             qmuxGolden = ./testdata/qmux-golden-vectors.txt;
-            zstdGolden = ./testdata/zstd-golden-vectors.txt;
             fieldsGolden = ./testdata/fields-golden-vectors.txt;
             interopProto = ./interop/proto;
             interopHarness = ./interop/harness.py;
-            trevrpcProto = ./proto;
-            licenseFile = ./LICENSE;
             # The sources of the crates the rust release job publishes (see nix/crate-source.nix).
             crateSource = pkgs.callPackage ./nix/crate-source.nix { inherit licenseFile; };
 
@@ -441,7 +546,8 @@
               crossBuilds = self.packages.${system}.trevrpc-cli;
             };
           in
-          {
+          runtimePackages self.packages.${system}
+          // {
             # go
             trevrpc-go = pkgs.callPackage ./trevrpc-go {
               inherit
@@ -505,24 +611,7 @@
               inherit licenseFile;
               inherit (self.packages.${system}) trevrpc-erlang-native;
             };
-            trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {
-              inherit zstdGolden trevrpcProto;
-              inherit (self.packages.${system}) trevrpc-erlang-native;
-            };
-            trevrpc-erlang-otel = erlang.callPackage ./trevrpc-erlang/opentelemetry {
-              inherit (self.packages.${system}) trevrpc-erlang-native;
-            };
             trevrpc-erlang-autocert = erlang.callPackage ./trevrpc-erlang/autocert { };
-            trevrpc-erlang-protovalidate = erlang.callPackage ./trevrpc-erlang/protovalidate {
-              inherit (self.packages.${system}) trevrpc-erlang trevrpc-erlang-native;
-            };
-            trevrpc-erlang-interop = erlang.callPackage ./trevrpc-erlang/interop {
-              inherit (self.packages.${system})
-                trevrpc-erlang
-                trevrpc-erlang-native
-                trevrpc-erlang-protovalidate
-                ;
-            };
             # The sources of the protoc plugins' Hex packages, which the release publishes: the
             # Erlang and Elixir plugins with rebar3, which `mix escript.install hex` installs, and
             # the Gleam plugin with Gleam, which Gleam projects run with `gleam run -m`. The
@@ -573,15 +662,6 @@
             trevrpc-js-addon = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-napi {
               inherit licenseFile;
             };
-            trevrpc-js-native = pkgs.callPackage ./trevrpc-js/native {
-              inherit licenseFile;
-              inherit (self.packages.${system}) trevrpc-js-addon;
-            };
-            # The Node.js interop executable, a package of its own so that trevrpc-js does not wait
-            # for the addon.
-            trevrpc-js-interop-node = pkgs.callPackage ./trevrpc-js/interop-node {
-              inherit (self.packages.${system}) trevrpc-js trevrpc-js-native;
-            };
             trevrpc-js-qmux = pkgs.callPackage ./trevrpc-js/qmux {
               inherit qmuxGolden;
             };
@@ -622,16 +702,10 @@
             trevrpc-py-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-pyo3 {
               inherit licenseFile;
             };
-            trevrpc-py = pkgs.callPackage ./trevrpc-py {
-              inherit (self.packages.${system}) trevrpc-py-native;
-            };
             # The wheels the release publishes, one for each platform.
             trevrpc-py-wheels = pkgs.callPackage ./trevrpc-py/wheels {
               inherit licenseFile;
               inherit (self.packages.${system}) trevrpc-py trevrpc-py-native;
-            };
-            trevrpc-py-interop = pkgs.callPackage ./trevrpc-py/interop {
-              inherit (self.packages.${system}) trevrpc-py;
             };
 
             # swift
@@ -639,9 +713,6 @@
             # trevrpc-swift-native.arm64-apple-darwin, which has all of Apple's platforms.
             trevrpc-swift-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-swift {
               inherit licenseFile;
-            };
-            trevrpc-swift = pkgs.callPackage ./trevrpc-swift {
-              inherit (self.packages.${system}) trevrpc-swift-native trevrpc-py-native;
             };
             # What the release publishes: the package's source with the URL of its runtime.
             trevrpc-swift-release = pkgs.callPackage ./trevrpc-swift/native/release.nix {
@@ -664,42 +735,8 @@
               inherit crateSource;
             };
 
-            # interop
-            # nix run .#trevrpc-interop: the interop matrix; see interop/README.md.
-            trevrpc-interop = pkgs.callPackage ./interop {
-              inherit (self.packages.${system})
-                trevrpc-erlang-interop
-                trevrpc-go-interop
-                trevrpc-js-interop
-                trevrpc-js-interop-node
-                trevrpc-py-interop
-                trevrpc-rust
-                trevrpc-swift
-                ;
-            };
-
-            # bench
-            # nix run .#trevrpc-bench: the load benchmarks; see bench/README.md.
-            trevrpc-bench = pkgs.callPackage ./bench {
-              inherit (self.packages.${system})
-                trevrpc-bench-baseline-go
-                trevrpc-bench-baseline-python
-                trevrpc-bench-baseline-rust
-                trevrpc-bench-baseline-swift
-                trevrpc-go-interop
-                trevrpc-js-interop
-                trevrpc-py-interop
-                trevrpc-rust
-                trevrpc-swift
-                ;
-            };
             # nix run .#trevrpc-bench-micro: the Go and Rust microbenchmarks, from the checkout.
             trevrpc-bench-micro = pkgs.callPackage ./bench/micro.nix { };
-            # nix run .#trevrpc-bench-fairness: how flows with different congestion controllers share
-            # a link.
-            trevrpc-bench-fairness = pkgs.callPackage ./bench/fairness.nix {
-              inherit (self.packages.${system}) trevrpc-rust;
-            };
             # Each runtime's stock gRPC and Connect libraries, which the load benchmarks compare
             # TrevRPC with; see bench/baseline/README.md.
             trevrpc-bench-baseline-go = pkgs.callPackage ./bench/baseline/go {
@@ -717,6 +754,54 @@
             trevrpc-bench-baseline-swift = pkgs.callPackage ./bench/baseline/swift {
               inherit interopProto;
             };
+
+            # The packages and images for other platforms that a release publishes, each with the checks
+            # of its own build. nix flake check leaves them out, as cross-building them all takes longer than the
+            # rest of it, so build this before a release, or after changing how they are built.
+            trevrpc-cross =
+              let
+                inherit (self.packages.${system})
+                  trevrpc-cli-npm
+                  trevrpc-cli-pypi
+                  trevrpc-erlang-platforms
+                  trevrpc-js-native
+                  trevrpc-py-wheels
+                  trevrpc-swift-release
+                  ;
+                packages = [
+                  trevrpc-cli-npm
+                  trevrpc-cli-pypi
+                  trevrpc-py-wheels
+                  trevrpc-swift-release
+                ]
+                ++ pkgs.lib.attrValues trevrpc-js-native.platforms;
+              in
+              pkgs.runCommand "trevrpc-cross"
+                {
+                  passthru.packageCheck = false;
+                  # Their install checks; what they publish is their source.
+                  inherit packages;
+                  meta = {
+                    description = "The packages and images for other platforms that a release publishes";
+                    platforms = [ "x86_64-linux" ];
+                  };
+                }
+                ''
+                  mkdir "$out"
+                  ln -s ${trevrpc-erlang-platforms} "$out/trevrpc-erlang-platforms"
+                  ${pkgs.lib.concatMapStrings (package: ''
+                    ln -s ${package.src} "$out/${package.pname}"
+                  '') packages}
+                  ${pkgs.lib.concatMapStrings
+                    (triple: ''
+                      ln -s ${self.images.${system}.trevrpc-web.${triple}} "$out/trevrpc-web-image-${triple}"
+                    '')
+                    [
+                      "x86_64-unknown-linux-musl"
+                      "aarch64-unknown-linux-musl"
+                    ]
+                  }
+                '';
 
             # web
             # nix run .#trevrpc-web: the website, a static site in web/, with the server that serves
@@ -750,25 +835,34 @@
           ];
         };
 
-        # nix flake check, which also builds every package as the check package_<name>
+        # nix flake check, which also builds every package as the check package_<name>, except for
+        # those that say otherwise with passthru.packageCheck, as cross builds do
         checks =
           let
-            packages = self.packages.${system};
+            packages = checked;
+            # The flake with the packages as the checks build them.
+            checkedSelf = self // {
+              packages = self.packages // {
+                ${system} = checked;
+              };
+            };
 
             # A directory's checks.nix, whose checks are named after the group: lint in the
             # trevrpc-go group is trevrpc-go-lint.
-            callChecks = path: pkgs.trev.libs.callChecks path { inherit self; };
+            callChecks = path: pkgs.trev.libs.callChecks path { self = checkedSelf; };
           in
-          pkgs.trev.libs.mkChecks {
+          pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "package_${name}") checkedPackages
+          // pkgs.trev.libs.mkChecks {
             trevrpc-erlang = pkgs.trev.libs.callChecks ./trevrpc-erlang {
-              inherit self;
+              self = checkedSelf;
               inherit (erlang) beamMinimal29Packages callPackage erlangBuildEnv;
             };
             trevrpc-go = callChecks ./trevrpc-go;
             trevrpc-js = callChecks ./trevrpc-js;
             trevrpc-kotlin = callChecks ./trevrpc-kotlin;
             trevrpc-py = callChecks ./trevrpc-py;
-            trevrpc-rust = callChecks ./trevrpc-rust;
+            # On the package itself, which has the tests that the shared build leaves out.
+            trevrpc-rust = pkgs.trev.libs.callChecks ./trevrpc-rust { inherit self; };
             trevrpc-swift = callChecks ./trevrpc-swift;
             trevrpc-bench-baseline-go = callChecks ./bench/baseline/go;
             trevrpc-bench-baseline-rust = callChecks ./bench/baseline/rust;
@@ -778,9 +872,7 @@
             trevrpc-cli = callChecks ./cli;
             trevrpc-web = callChecks ./web;
 
-            bench = pkgs.callPackage ./bench/check.nix {
-              inherit (packages) trevrpc-bench;
-            };
+            bench = callChecks ./bench;
             interop = pkgs.callPackage ./interop/check.nix {
               inherit (packages) trevrpc-interop;
             };
@@ -865,9 +957,9 @@
               # The interop runner takes its compression dictionary from these, erlang_deps's tests
               # render the runtime's locks, and the bench tests read the Android client's scenarios,
               # check that the baselines' copies of the interop clients' ticket caches match, and
-              # check that the bench check runs the baselines against their home server only.
+              # check that the bench checks run the baselines against their home server only.
               include = [
-                ./bench/check.nix
+                ./bench/checks.nix
                 ./trevrpc-kotlin/interop-android/src/main/kotlin/zip/trev/trevrpc/interop/bench/BenchConfig.kt
                 ./trevrpc-go/cmd/trevrpc-interop/tickets.go
                 ./bench/baseline/go/tickets.go

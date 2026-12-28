@@ -6,11 +6,11 @@ The runtime of the Python client, [`trevrpc-py`](../../../trevrpc-py): the Rust 
 
 ```sh
 cd trevrpc-rust
-cargo build --release -p trevrpc-pyo3 --lib --example test_server
+cargo build --release -p trevrpc-pyo3 --features test-server
 cp target/release/lib_native.so ../trevrpc-py/src/trevrpc/_native.abi3.so
 ```
 
-On macOS the library is `lib_native.dylib`, and on Windows `_native.dll`, which becomes `_native.pyd`. The `test_server` example is the server that `trevrpc-py`'s tests call.
+On macOS the library is `lib_native.dylib`, and on Windows `_native.dll`, which becomes `_native.pyd`. `test_server`, which the `test-server` feature adds, is the server that `trevrpc-py`'s tests call.
 
 `nix build .#trevrpc-py-native` builds both, and its cross builds, such as `.#trevrpc-py-native.x86_64-w64-mingw32`, are what the wheels contain.
 

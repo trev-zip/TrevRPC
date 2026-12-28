@@ -12,8 +12,11 @@
   procps,
   python3,
   trevrpc-cli,
-  # Has trevrpc-cli's build for each platform, by triple.
-  crossBuilds,
+  # Whether to package the executable of every platform, as a release does, or only trevrpc-cli's own,
+  # as the one for this platform, which is what the checks test.
+  cross ? true,
+  # Has trevrpc-cli's build for each platform, by triple, with cross.
+  crossBuilds ? { },
   licenseFile,
 }:
 let
@@ -31,16 +34,22 @@ let
     map
       (
         target:
+        let
+          build = if cross then crossBuilds.${target.triple} else trevrpc-cli;
+        in
         target
         // {
-          executable = lib.getExe crossBuilds.${target.triple};
+          executable = lib.getExe build;
+          inherit (build.meta) mainProgram;
           npmName = "@trevrpc/cli-${target.platform}";
         }
       )
       (
-        import ./targets.nix {
-          inherit (crossBuilds.arm64-apple-darwin.stdenv.hostPlatform) darwinMinVersion;
-        }
+        lib.filter (target: cross || target.platform == "linux-x64") (
+          import ./targets.nix {
+            inherit (crossBuilds.arm64-apple-darwin.stdenv.hostPlatform) darwinMinVersion;
+          }
+        )
       );
 
   # A package that flake-release publishes from `src`, for the cli/v<version> release: without a
@@ -60,6 +69,9 @@ let
       }
       // args
       // {
+        passthru = args.passthru // {
+          packageCheck = !cross;
+        };
         meta = {
           inherit homepage;
           inherit (trevrpc-cli.meta) license maintainers sourceProvenance;
@@ -122,7 +134,7 @@ let
             (
               licenses
               // {
-                "bin/${crossBuilds.${target.triple}.meta.mainProgram}" = target.executable;
+                "bin/${target.mainProgram}" = target.executable;
               }
             );
         passthru.registry = "npm on ${target.platform}";

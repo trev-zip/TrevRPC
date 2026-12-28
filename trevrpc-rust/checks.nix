@@ -22,18 +22,12 @@ in
   # that what needs only the executables doesn't wait for them.
   test = {
     src = package;
-    packages = package.testInputs;
-    script = package.testCommands;
-  };
-
-  # trevrpc-ffi's Unity package, compiled as Unity compiles it and called from C#. Apart from the
-  # other tests, so that they and the package don't need the .NET SDK.
-  unity = {
-    src = package;
-    packages = [ dotnet-sdk_11 ];
-    script = ''
+    packages = package.testInputs ++ [ dotnet-sdk_11 ];
+    script = package.testCommands + ''
+      # trevrpc-ffi's Unity package, compiled as Unity compiles it and called from C#. With the
+      # features of the whole workspace, for which the tests above compiled everything it needs.
       export NUGET_FALLBACK_PACKAGES=${netstandard}/share/nuget/packages
-      cargo test -p trevrpc-ffi --all-features --offline --test unity -- --ignored
+      cargo test --workspace --all-features --offline --test unity -- --ignored
     '';
   };
 

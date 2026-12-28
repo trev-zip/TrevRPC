@@ -15,12 +15,24 @@ crate-type = ["cdylib"]
 test = false
 doctest = false
 
+# The server of trevrpc-py's tests, behind a feature, as the module doesn't have what it needs. Not an
+# example, whose dev-dependencies a build of the whole workspace would turn on for every crate in it.
+[[bin]]
+name = "test_server"
+required-features = ["test-server"]
+test = false
+
+[features]
+test-server = ["dep:prost", "tokio/macros", "tokio/net", "trevrpc/dev-certificate"]
+
 [lints]
 workspace = true
 
 [dependencies]
 bytes = "1"
 futures-util = "0.3"
+# The messages of test_server.
+prost = { version = "0.14.4", optional = true }
 # The stable ABI: one wheel per platform for every Python from 3.14 on, as protobuf-py ships.
 pyo3 = { version = "0.30.1", features = ["abi3-py314"] }
 # For the rustls that trevrpc uses.
@@ -35,9 +47,3 @@ trevrpc-binding = { path = "../trevrpc-binding" }
 # Links the module on macOS.
 [build-dependencies]
 pyo3-build-config = "0.30.1"
-
-# examples/test_server.rs, the server of trevrpc-py's tests.
-[dev-dependencies]
-prost = "0.14.4"
-tokio = { version = "1.48.0", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-trevrpc = { path = "../..", features = ["dev-certificate"] }

@@ -11,6 +11,7 @@
 }:
 let
   elpLint = callPackage ../elp-lint.nix { };
+  otpPlt = callPackage ../otp-plt.nix { };
 in
 mkGleamPackage (finalAttrs: {
   pname = "trevrpc-erlang-otel";
@@ -44,11 +45,10 @@ mkGleamPackage (finalAttrs: {
 
   # Gleam compiles the Erlang modules without checking their calls, so dialyzer checks them, not
   # the tests that share their ebin, against the code of the dependencies they call, which gleam
-  # test built. Exit status 2 is warnings, which building the PLT has for the dependencies' own
-  # calls.
+  # test built. Exit status 2 is warnings, which adding them to the PLT has for their own calls.
   postCheck = ''
     erlang=build/dev/erlang
-    dialyzer --build_plt --output_plt "$TMPDIR/plt" --apps erts kernel stdlib crypto public_key ssl \
+    dialyzer --add_to_plt --plt ${otpPlt} --output_plt "$TMPDIR/plt" \
       -r $erlang/{opentelemetry_api,opentelemetry_api_experimental,telemetry,trevrpc}/ebin \
       || [ $? -eq 2 ]
     dialyzer --plt "$TMPDIR/plt" -Werror_handling -Wmissing_return -Wunmatched_returns \

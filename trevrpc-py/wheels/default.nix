@@ -14,6 +14,8 @@
   trevrpc-py,
   # Has the build for each platform, by triple.
   trevrpc-py-native,
+  # Whether to make the wheels of the platforms that the runtime is cross-built for, as a release does.
+  cross ? true,
 }:
 let
   inherit (trevrpc-py) version;
@@ -25,6 +27,8 @@ let
       native = trevrpc-py-native;
       platform = "manylinux_2_34_x86_64";
     }
+  ]
+  ++ lib.optionals cross [
     {
       native = trevrpc-py-native.aarch64-unknown-linux-gnu;
       platform = "manylinux_2_34_aarch64";
@@ -85,8 +89,7 @@ let
   thirdParty = callPackage ../../nix/licenses { } {
     name = "trevrpc-py-third-party-licenses";
     subject = "The runtime of the trevrpc wheels, trevrpc/_native, contains";
-    inherit (trevrpc-py-native) src sourceRoot;
-    lockFile = ../../trevrpc-rust/Cargo.lock;
+    package = trevrpc-py-native;
     manifestPath = "crates/trevrpc-pyo3/Cargo.toml";
     about = ./about.toml;
     expressions = [
@@ -150,6 +153,9 @@ stdenvNoCC.mkDerivation {
       )
     }
   '';
+
+  # The trevrpc-py-wheels check makes the wheel of the platform it runs on.
+  passthru.packageCheck = !cross;
 
   dontConfigure = true;
   dontBuild = true;

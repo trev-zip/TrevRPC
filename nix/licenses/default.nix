@@ -14,10 +14,9 @@
   # What the binary is called in the file, such as "The trevrpc executables contain".
   subject,
   name,
-  # The cargo workspace, its lock, and the package in it if not the workspace's own.
-  src,
-  sourceRoot,
-  lockFile,
+  # The build of the binary, from mkRustPackage, and the package in its workspace if not the
+  # workspace's own.
+  package,
   manifestPath ? "Cargo.toml",
   # cargo-about's settings.
   about,
@@ -33,6 +32,11 @@
 }:
 let
   expression = lib.concatStringsSep " AND " expressions;
+
+  # The workspace's manifests and lockfile alone, which mkRustPackage builds the dependencies with, so
+  # that a change to its code doesn't collect them again. Its own crates have empty targets and the
+  # version 0.0.0 there, but the file leaves them out.
+  inherit (package.cargoArtifacts) src sourceRoot;
 
   # Files that aren't in the store are those that the build unpacks.
   every =
@@ -77,7 +81,7 @@ stdenvNoCC.mkDerivation {
     sourceRoot
     preBuild
     ;
-  cargoDeps = rustPlatform.importCargoLock { inherit lockFile; };
+  cargoDeps = rustPlatform.importCargoLock { inherit (src) lockFileContents; };
   nativeBuildInputs = [
     rustPlatform.cargoSetupHook
     cargo

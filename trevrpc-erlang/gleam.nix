@@ -29,6 +29,7 @@ mkGleamPackage (finalAttrs: {
           ./default.nix
           ./deps.nix
           ./elp-lint.nix
+          ./otp-plt.nix
           ./gleam.nix
           ./rebar3-checks.nix
           ./erlang_deps.py

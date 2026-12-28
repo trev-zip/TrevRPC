@@ -1,5 +1,6 @@
 # The Python client's checks, which the flake names trevrpc-py-<name>. The package runs the tests.
 {
+  callPackage,
   trev,
   protobuf,
   pyrefly,
@@ -42,7 +43,15 @@ in
     '';
   };
 
-  # The plugin's distributions, which the release publishes to PyPI; trevrpc-py-wheels checks the
+  # The runtime's wheel for this platform, which installs and loads. The release makes those of the
+  # platforms it is cross-built for too.
+  wheels = callPackage ./wheels {
+    inherit (packages) trevrpc-py trevrpc-py-native;
+    cross = false;
+    licenseFile = ../LICENSE;
+  };
+
+  # The plugin's distributions, which the release publishes to PyPI; the wheels check checks the
   # runtime's. flake-release does not publish what Nix builds: it copies the package's src and builds
   # the sdist and wheel there with uv. This builds the same tree the same way, offline with the
   # uv_build backend nixpkgs provides, so a file the package's fileset leaves out fails here instead of

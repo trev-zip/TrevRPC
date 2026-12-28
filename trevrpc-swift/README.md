@@ -351,8 +351,8 @@ Not there yet:
 nix develop                              # Swift 6.4, SwiftPM, swift-format and Rust
 ./build-native.sh                        # in trevrpc-swift/, first and after changing trevrpc-rust/
 swift build
-(cd ../trevrpc-rust && cargo build --release -p trevrpc-pyo3 --example test_server)
-export TREVRPC_TEST_SERVER=$PWD/../trevrpc-rust/target/release/examples/test_server
+(cd ../trevrpc-rust && cargo build --release -p trevrpc-pyo3 --features test-server)
+export TREVRPC_TEST_SERVER=$PWD/../trevrpc-rust/target/release/test_server
 SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0 swift test
 bash interop/generate.sh                 # after changing interop/proto or the plugin
 ```

@@ -46,7 +46,10 @@ trev.libs.mkRustPackage (final: {
     "--package=trevrpc-pyo3"
     "--lib"
   ]
-  ++ lib.optional tested "--example=test_server";
+  ++ lib.optionals tested [
+    "--bin=test_server"
+    "--features=test-server"
+  ];
   # The bundled libzstd, as crates.io users get.
   dontCargoUseSystemLibs = true;
 
@@ -81,7 +84,8 @@ trev.libs.mkRustPackage (final: {
     install -Dm755 "$module" "$out/lib/${if isMinGW then "_native.pyd" else "_native.abi3.so"}"
   ''
   + lib.optionalString tested ''
-    server=$(find target -path '*/release/examples/test_server${stdenv.hostPlatform.extensions.executable}' | head -n1)
+    server=$(find target -path '*/release/*' -maxdepth 3 \
+      -name 'test_server${stdenv.hostPlatform.extensions.executable}' | head -n1)
     install -Dm755 "$server" "$out/libexec/$(basename "$server")"
   ''
   + ''

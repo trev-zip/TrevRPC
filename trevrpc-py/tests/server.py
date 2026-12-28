@@ -1,9 +1,9 @@
-"""The server the tests call: trevrpc-rust's, run by `examples/test_server.rs` of the crate that the
+"""The server the tests call: trevrpc-rust's, run by `src/bin/test_server.rs` of the crate that the
 runtime's extension module comes from, whose comment lists its methods.
 
 `TREVRPC_TEST_SERVER` names the executable; otherwise it is the one cargo built in the checkout::
 
-    cargo build -p trevrpc-pyo3 --example test_server
+    cargo build -p trevrpc-pyo3 --features test-server
 """
 
 from __future__ import annotations
@@ -74,11 +74,7 @@ def executable() -> Path:
         return Path(path)
     name = "test_server.exe" if sys.platform == "win32" else "test_server"
     target = Path(__file__).parents[2] / "trevrpc-rust" / "target"
-    built = [
-        path
-        for profile in ("debug", "release")
-        if (path := target / profile / "examples" / name).exists()
-    ]
+    built = [path for profile in ("debug", "release") if (path := target / profile / name).exists()]
     if not built:
         raise FileNotFoundError("build the test server first; see tests/server.py")
     return max(built, key=lambda path: path.stat().st_mtime)

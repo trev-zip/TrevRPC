@@ -22,8 +22,25 @@ concurrency:
 enable-openid-connect: true
 
 jobs:
+  # What only a release builds, as the check workflow leaves it out. Once bumper has pushed the tags, a
+  # package that doesn't build would be missing from a release that other registries already have.
+  cross:
+    # zizmor: ignore[excessive-permissions]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        with:
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+
+      - name: Build the packages for other platforms
+        run: nix build --no-link .#trevrpc-cross
+
   bump:
     # zizmor: ignore[excessive-permissions]
+    needs: cross
     runs-on: ubuntu-slim
     steps:
       - name: Initialize

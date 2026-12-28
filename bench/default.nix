@@ -14,6 +14,10 @@
   trevrpc-py-interop,
   trevrpc-rust,
   trevrpc-swift,
+  # What the default matrix has: TrevRPC's servers and clients, and the baselines. The checks run them
+  # apart.
+  trevrpc ? true,
+  baselines ? true,
 }:
 callPackage ../interop/runner.nix {
   name = "trevrpc-bench";
@@ -36,17 +40,17 @@ callPackage ../interop/runner.nix {
   # and Connect baselines (see baseline/README.md), and on Linux Chromium, from the browsers
   # playwright-driver ships. The Erlang runtime and its baseline are named on the command line.
   defaults = {
-    server = [
+    server = lib.optionals trevrpc [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
       "rust=${lib.getExe' trevrpc-rust "trevrpc-interop-rust"}"
     ];
-    client = [
+    client = lib.optionals trevrpc [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
       "rust=${lib.getExe' trevrpc-rust "trevrpc-interop-rust"}"
       "python=${lib.getExe trevrpc-py-interop}"
       "swift=${lib.getExe' trevrpc-swift "trevrpc-interop-swift"}"
     ];
-    baseline = [
+    baseline = lib.optionals baselines [
       "go=${lib.getExe trevrpc-bench-baseline-go}"
       "rust=${lib.getExe trevrpc-bench-baseline-rust}"
       "python=${lib.getExe trevrpc-bench-baseline-python}"

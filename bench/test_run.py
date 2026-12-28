@@ -1271,8 +1271,8 @@ class TableTest(unittest.TestCase):
         args = run.parse_args(["--baseline", "rust=rs", "--baseline", "python=py"])
         self.assertEqual(["rust", "python"], [baseline.name for baseline in args.baseline])
 
-    def test_the_bench_check_runs_the_baselines_against_their_home_server_only(self) -> None:
-        check = (Path(__file__).parent / "check.nix").read_text(encoding="utf-8")
+    def test_the_bench_checks_run_the_baselines_against_their_home_server_only(self) -> None:
+        check = (Path(__file__).parent / "checks.nix").read_text(encoding="utf-8")
         runs = re.findall(r"^\s*trevrpc-bench .*$", check, re.MULTILINE)
         self.assertGreater(len(runs), 0)
         for line in runs:

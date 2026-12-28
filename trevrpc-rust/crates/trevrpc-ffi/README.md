@@ -63,7 +63,7 @@ The static library exposes the symbols of the zstd it bundles, which can clash w
 
 `cargo test -p trevrpc-ffi` compiles [`tests/client.c`](tests/client.c) against the header and both libraries and runs it against a server. After changing the ABI, write the C and C# declarations again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-ffi --test header`.
 
-[`tests/csharp/client`](tests/csharp/client) does the same for the Unity package, and needs the .NET 11 SDK. The `trevrpc-rust-unity` check runs it, and so does:
+[`tests/csharp/client`](tests/csharp/client) does the same for the Unity package, and needs the .NET 11 SDK. The `trevrpc-rust-test` check runs it, and so does:
 
 ```sh
 nix shell nixpkgs#dotnet-sdk_11 -c cargo test -p trevrpc-ffi --test unity -- --ignored

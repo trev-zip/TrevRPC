@@ -1,5 +1,6 @@
 # The CLI's checks, which the flake names trevrpc-cli-<name>.
 {
+  callPackage,
   clippy,
   lib,
   rustfmt,
@@ -54,8 +55,18 @@ let
       executable = "${packages.trevrpc-swift}/bin/protoc-gen-trevrpc-swift";
     }
   ];
+
+  # The npm and PyPI packages with the executable of this platform. The release packages those of
+  # every platform, which it cross-builds.
+  registries = callPackage ./registries {
+    trevrpc-cli = package;
+    cross = false;
+    licenseFile = ../LICENSE;
+  };
 in
 {
+  inherit (registries) npm pypi;
+
   # The tests, then each plugin on its corpus (tests/<test>.rs and tests/support/generators.rs).
   test = {
     src = package;

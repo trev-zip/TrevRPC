@@ -305,11 +305,11 @@ From a checkout, in `trevrpc-py/`:
 
 ```shell
 # The runtime and the tests' server, from trevrpc-rust.
-(cd ../trevrpc-rust && cargo build --release -p trevrpc-pyo3 --lib --example test_server)
+(cd ../trevrpc-rust && cargo build --release -p trevrpc-pyo3 --features test-server)
 cp ../trevrpc-rust/target/release/lib_native.so src/trevrpc/_native.abi3.so  # lib_native.dylib on macOS
 uv sync
 uv run pytest
 pyrefly check --min-severity warn --python-interpreter-path .venv/bin/python
 ```
 
-`nix build .#trevrpc-py` runs the tests in the Nix sandbox, and `nix flake check` runs strict pyrefly (`trevrpc-py-typecheck`), ruff (`python-lint`), the wheels (`trevrpc-py-wheels`, which the release publishes), and the interop suite. See [Local Development](Local-Development.md).
+`nix build .#trevrpc-py` runs the tests in the Nix sandbox, and `nix flake check` runs strict pyrefly (`trevrpc-py-typecheck`), ruff (`python-lint`), the wheel for this platform (`trevrpc-py-wheels`; the release publishes one for each), and the interop suite. See [Local Development](Local-Development.md).

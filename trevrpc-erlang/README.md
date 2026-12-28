@@ -79,7 +79,7 @@ The runtime is the `trevrpc-nif` crate in `../trevrpc-rust/crates/trevrpc-nif`, 
 mkdir -p priv && ln -s ../../trevrpc-rust/target/release/libtrevrpc_nif.so priv/trevrpc_nif.so # .dylib on macOS
 ```
 
-The Nix packages and checks take it from the `trevrpc-erlang-native` package. On Hex, it is in a package for each platform, `trevrpc_native_<platform>`, which `native/` generates from the cross builds of `trevrpc-erlang-native`. `trevrpc` depends on them at exactly its own version. The repository's `gleam.toml` doesn't list them, as Hex only has them once a release publishes them: `default.nix` adds them to the one that is published. A new platform needs an entry in `native/targets.nix`, `trevrpc_nif:package/2` and the release workflow, and the `trevrpc-erlang-platforms` check loads the library for its own platform from its package.
+The Nix packages take it from the `trevrpc-erlang-native` package, and the checks from a build that they share with the other runtimes (`trevrpc-rust/shared.nix`). On Hex, it is in a package for each platform, `trevrpc_native_<platform>`, which `native/` generates from the cross builds of `trevrpc-erlang-native`. `trevrpc` depends on them at exactly its own version. The repository's `gleam.toml` doesn't list them, as Hex only has them once a release publishes them: `default.nix` adds them to the one that is published. A new platform needs an entry in `native/targets.nix`, `trevrpc_nif:package/2` and the release workflow, and the `trevrpc-erlang-platforms` check loads the library for its own platform from its package.
 
 rebar3 and Erlang/OTP 29 are in the repository's dev shell; the Gleam binding also needs `gleam` (`nix shell nixpkgs#gleam`) and `protoc`.
 

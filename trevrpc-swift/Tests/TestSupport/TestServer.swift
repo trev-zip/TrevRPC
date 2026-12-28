@@ -1,4 +1,4 @@
-// The server the tests call: trevrpc-rust/crates/trevrpc-pyo3/examples/test_server.rs, in a process
+// The server the tests call: trevrpc-rust/crates/trevrpc-pyo3/src/bin/test_server.rs, in a process
 // of its own. Its documentation says what its methods and commands do.
 
 import Dispatch

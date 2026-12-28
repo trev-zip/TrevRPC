@@ -32,6 +32,11 @@ let
     cargo clippy --workspace --all-targets --offline -- -D warnings
     cargo clippy --workspace --all-targets --all-features --offline -- -D warnings
     ${eachOtherProvider "clippy --all-targets" "-- -D warnings"}
+    # That the libraries of the other languages' runtimes compile on their own, as a release builds
+    # them: a feature that one of them misses, another crate of the workspace may turn on.
+    for crate in trevrpc-nif trevrpc-napi trevrpc-pyo3 trevrpc-swift; do
+      cargo check -p "$crate" --lib --offline
+    done
     # Rustdoc's lints, such as broken intra-doc links. trevrpc also on its own with its default
     # features, where its links must resolve without the buffa feature that other crates in the
     # workspace turn on.
@@ -92,6 +97,15 @@ trev.libs.mkRustPackage (final: {
   # Build the bundled C libraries (libzstd) that crates.io users get by default, instead of the
   # system ones that cargoSetupHook would otherwise make the -sys crates link.
   dontCargoUseSystemLibs = true;
+
+  # What the tests and lints compile is used once, so it has no debug information, which was most of the
+  # 5 GB of dependencies that each check unpacked, nor the state that a next build would start from.
+  # With debug information, cargo also compiles what build scripts use, and all that depends on it,
+  # again for the benchmarks.
+  env = {
+    CARGO_INCREMENTAL = "0";
+    CARGO_PROFILE_DEV_DEBUG = "none";
+  };
 
   # The trevrpc-rust-test check runs testCommands.
   doCheck = false;

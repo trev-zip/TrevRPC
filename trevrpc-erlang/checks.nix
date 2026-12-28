@@ -135,7 +135,7 @@ in
 
   # trevrpc as a project that takes it from Hex has it: without a library of its own, which it loads
   # from the package for its platform. trevrpc_nif names the package of every platform as the release
-  # does.
+  # does, which cross-builds the other ones.
   platforms = {
     root = ./.;
     files = [ ./native/targets.nix ];
@@ -146,18 +146,21 @@ in
     env = erlangBuildEnv;
     script =
       let
-        inherit (packages) trevrpc-erlang trevrpc-erlang-platforms;
+        inherit (packages) trevrpc-erlang;
+        trevrpc-erlang-platforms = callPackage ./native {
+          inherit (packages) trevrpc-erlang-native;
+          licenseFile = ../LICENSE;
+        };
+        platform = trevrpc-erlang-platforms.linux_x86_64;
       in
       ''
         export HOME=$(mktemp -d)
-        for application in ${trevrpc-erlang-platforms}/*; do
-          name=$(basename "$application")
-          cp -RL "$application" "$TMPDIR/$name"
-          chmod -R u+w "$TMPDIR/$name"
-          (cd "$TMPDIR/$name" && rebar3 compile)
-          mkdir -p "$TMPDIR/lib/$name"
-          cp -RL "$TMPDIR/$name/_build/default/lib/$name/ebin" "$TMPDIR/$name/priv" "$TMPDIR/lib/$name"
-        done
+        name=${platform.app}
+        cp -RL ${platform.src} "$TMPDIR/$name"
+        chmod -R u+w "$TMPDIR/$name"
+        (cd "$TMPDIR/$name" && rebar3 compile)
+        mkdir -p "$TMPDIR/lib/$name"
+        cp -RL "$TMPDIR/$name/_build/default/lib/$name/ebin" "$TMPDIR/$name/priv" "$TMPDIR/lib/$name"
         cp -R ${trevrpc-erlang}/lib/erlang/lib/trevrpc-* "$TMPDIR/lib/trevrpc"
         chmod -R u+w "$TMPDIR/lib/trevrpc"
         rm -r "$TMPDIR/lib/trevrpc/priv"

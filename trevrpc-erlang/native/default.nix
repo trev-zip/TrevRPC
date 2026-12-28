@@ -95,8 +95,7 @@ let
   thirdParty = callPackage ../../nix/licenses { } {
     name = "trevrpc-erlang-native-third-party-licenses";
     subject = "The native library of the trevrpc_native packages, priv/trevrpc_nif, contains";
-    inherit (trevrpc-erlang-native) src sourceRoot;
-    lockFile = ../../trevrpc-rust/Cargo.lock;
+    package = trevrpc-erlang-native;
     manifestPath = "crates/trevrpc-nif/Cargo.toml";
     about = ./about.toml;
     inherit expressions;
@@ -194,6 +193,9 @@ in
       (previous.passthru or { })
       // {
         inherit targets;
+        # Cross builds, which only a release needs (see trevrpc-cross in the flake). The
+        # trevrpc-erlang-platforms check builds the package of the platform it runs on.
+        packageCheck = false;
       }
       // lib.listToAttrs (map (target: lib.nameValuePair target.platform (package target)) targets);
     meta = (previous.meta or { }) // {

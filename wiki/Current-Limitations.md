@@ -115,7 +115,7 @@ Response headers (sent before the first message) and trailing metadata (sent wit
 
 ## Platform Evidence
 
-`nix flake check` runs in CI on Ubuntu 26.04 (Forgejo), with no macOS run. The desktop browser interop in it runs for Chromium and Firefox only on Linux, where the Playwright browsers are available. The Android emulator interop runs in a separate Forgejo workflow on Ubuntu 26.04 with KVM, Safari in another on macOS 27, and the Swift client in the iOS Simulator in a third on macOS 27. There is no Windows CI. The check builds the Erlang runtime's native library for every platform it is released for, but only runs the one for Linux with glibc on x86-64. The one for Windows has only run under Wine, as a client over TCP.
+`nix flake check` runs in CI on Ubuntu 26.04 (Forgejo), with no macOS run. The desktop browser interop in it runs for Chromium and Firefox only on Linux, where the Playwright browsers are available. The Android emulator interop runs in a separate Forgejo workflow on Ubuntu 26.04 with KVM, Safari in another on macOS 27, and the Swift client in the iOS Simulator in a third on macOS 27. There is no Windows CI. The check builds and runs the native library of the Erlang, Node.js, Python and Swift runtimes for Linux with glibc on x86-64 only. `nix build .#trevrpc-cross`, which the `bump` workflow runs before a release, builds the ones for the other platforms, but doesn't run them. The Erlang one for Windows has only run under Wine, as a client over TCP.
 
 ## Releases
 

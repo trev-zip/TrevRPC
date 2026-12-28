@@ -99,8 +99,7 @@ trev.libs.mkRustPackage (final: {
   passthru.licenses = callPackage ../../../nix/licenses { } {
     name = "trevrpc-js-addon-third-party-licenses";
     subject = "The addon, trevrpc.node, contains";
-    inherit (final) src sourceRoot;
-    lockFile = ../../Cargo.lock;
+    package = final.finalPackage;
     manifestPath = "crates/trevrpc-napi/Cargo.toml";
     about = ./about.toml;
     expressions = [
