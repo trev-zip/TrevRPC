@@ -16,13 +16,18 @@ serves the page, test harness rather than what the browser costs.
 from __future__ import annotations
 
 import itertools
-import os
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+# The shared harness; appended so it never shadows modules next to this script.
+sys.path.append(str(Path(__file__).resolve().parents[1] / "interop"))
+
+from harness import Proc, Stat, descendants
 
 # How often the sampler reads the trees, in seconds. A sample reads the stat of every process of
 # both trees, and lists /proc to find new ones, so it costs about 0.4 ms of the runner's CPU time
@@ -66,87 +71,6 @@ def role(argv: list[str]) -> str:
     if "crashpad" in name:
         return "crashpad"
     return "browser" if BROWSER_EXECUTABLES.search(name) else DRIVER
-
-
-@dataclass(frozen=True)
-class Stat:
-    """What /proc/PID/stat says about a process: its parent, when it started, in clock ticks
-    since boot, which tells it from a later process with the same ID, the CPU time it has used,
-    in seconds, and its resident set, in bytes."""
-
-    ppid: int
-    start: int
-    user: float
-    system: float
-    rss: int
-
-
-class Proc:
-    """Reads processes from a /proc directory, a fake one in the tests."""
-
-    root: Path
-    ticks: int
-    page: int
-
-    def __init__(self, root: Path = Path("/proc")) -> None:
-        self.root = root
-        # /proc counts CPU time in clock ticks and the resident set in pages.
-        self.ticks = os.sysconf("SC_CLK_TCK")
-        self.page = os.sysconf("SC_PAGE_SIZE")
-
-    def available(self) -> bool:
-        return (self.root / "self" / "stat").exists()
-
-    def pids(self) -> set[int]:
-        try:
-            return {int(name) for name in os.listdir(self.root) if name.isdigit()}
-        except OSError:
-            return set()
-
-    def stat(self, pid: int) -> Stat | None:
-        """The process's stat, or None once it is gone."""
-        try:
-            text = (self.root / str(pid) / "stat").read_bytes().decode(errors="replace")
-        except OSError:
-            return None
-        # The command name, in parentheses, may hold spaces and parentheses itself: the fields
-        # after it start after the last one. They count from field 3, the state.
-        fields = text[text.rfind(")") + 2 :].split()
-        try:
-            return Stat(
-                ppid=int(fields[1]),
-                start=int(fields[19]),
-                user=int(fields[11]) / self.ticks,
-                system=int(fields[12]) / self.ticks,
-                rss=int(fields[21]) * self.page,
-            )
-        except IndexError, ValueError:
-            return None
-
-    def cmdline(self, pid: int) -> list[str] | None:
-        """The process's command line, or None once it is gone or has none: a zombie, which has
-        exited and waits for its parent to reap it, has an empty one. A process that rewrote it,
-        as Chromium's zygote's children do, may hold its arguments in one string with spaces."""
-        try:
-            text = (self.root / str(pid) / "cmdline").read_bytes().decode(errors="replace")
-        except OSError:
-            return None
-        return text.replace("\0", " ").split() or None
-
-    def peak_rss(self, pid: int) -> int | None:
-        """The process's peak resident set (VmHWM) in bytes, or None once it is gone."""
-        try:
-            text = (self.root / str(pid) / "status").read_text(errors="replace")
-        except OSError:
-            return None
-        for line in text.splitlines():
-            if line.startswith("VmHWM:"):
-                parts = line.split()
-                try:
-                    return int(parts[1]) * 1024
-                except IndexError, ValueError:
-                    return None
-        return None
 
 
 @dataclass(frozen=True)
@@ -233,14 +157,11 @@ class Tree:
                 del self.members[pid], self.roles[pid], self.offsets[pid], self.seen[pid]
             else:
                 self.members[pid] = stat
-        # A new process may be the child of another new one, whichever was listed first.
         pending = {pid: stat for pid, stat in new.items() if pid not in self.members}
-        while found := [
-            pid for pid, stat in pending.items() if pid == self.root or stat.ppid in self.members
-        ]:
-            for pid in found:
-                self.members[pid] = pending.pop(pid)
+        if self.root in pending:
+            self.members[self.root] = pending.pop(self.root)
             self.found = True
+        self.members |= descendants(pending, self.members)
         for pid, stat in self.members.items():
             settled = at - self.seen.setdefault(pid, at) > ROLE_SETTLE
             argv = None if settled else proc.cmdline(pid)

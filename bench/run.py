@@ -45,6 +45,7 @@ import tables
 import usage
 from harness import (
     Certificate,
+    Completed,
     Failure,
     NamedCommand,
     RunnerError,
@@ -1025,6 +1026,25 @@ class Runner:
                 # its CPU time from the emulator's and the guest's: it reports its own.
                 started=None if sampler is None or client == ANDROID_CLIENT else sampler.watch,
             )
+        attempt = self.judge(client, server, netem, log, offset, completed, outages, sampler)
+        if attempt.reason is not None:
+            # After the client's own lines, the last of which says whether to run it again.
+            with log.open("a", encoding="utf-8") as output:
+                output.writelines(f"{line}\n" for line in completed.stalls)
+        return attempt
+
+    def judge(
+        self,
+        client: str,
+        server: str,
+        netem: str | None,
+        log: Path,
+        offset: int,
+        completed: Completed,
+        outages: list[tuple[float, float]],
+        sampler: usage.Sampler | None,
+    ) -> Attempt:
+        """Says how a client's run went, from how it ended, its result and its log."""
         line = completed.stdout.strip()
         if completed.returncode is None:
             reason = f"timed out after {self.matrix.deadline}s (see {log})"

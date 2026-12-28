@@ -359,7 +359,12 @@ def run_cell(cell: Cell, server: Server, out: Path) -> Failure | Skipped | Passe
         print(f"skipped: {reason}", flush=True)
         return Skipped(cell.name, reason)
     details = failure_details(text) or [f"exited {result.returncode} without output"]
-    return Failure(cell.name, [*details, *server_details(server, offset)])
+    # After the client's own lines, which say whether it printed any.
+    stalls = "".join(f"{line}\n" for line in result.stalls)
+    with log.open("a", encoding="utf-8") as output:
+        _ = output.write(stalls)
+    print(stalls, end="", flush=True)
+    return Failure(cell.name, [*details, *result.stalls, *server_details(server, offset)])
 
 
 class Keychain:

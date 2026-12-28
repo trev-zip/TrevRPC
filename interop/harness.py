@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Protocol, cast
@@ -97,6 +97,185 @@ def parse_with_defaults(
     return args
 
 
+# --- /proc -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Stat:
+    """What /proc/PID/stat says about a process: its state, a letter (see proc_pid_stat(5)), its
+    parent and its process group, when it started, in clock ticks since boot, which tells it from
+    a later process with the same ID, the CPU time it has used, in seconds, its resident set, in
+    bytes, and how often it waited for a page to be read from disk, its major faults."""
+
+    state: str
+    ppid: int
+    pgrp: int
+    start: int
+    user: float
+    system: float
+    rss: int
+    major_faults: int
+
+
+class Proc:
+    """Reads processes from a /proc directory, a fake one in the tests."""
+
+    root: Path
+    ticks: int
+    page: int
+
+    def __init__(self, root: Path = Path("/proc")) -> None:
+        self.root = root
+        # /proc counts CPU time in clock ticks and the resident set in pages.
+        self.ticks = os.sysconf("SC_CLK_TCK")
+        self.page = os.sysconf("SC_PAGE_SIZE")
+
+    def available(self) -> bool:
+        return (self.root / "self" / "stat").exists()
+
+    def pids(self) -> set[int]:
+        try:
+            return {int(name) for name in os.listdir(self.root) if name.isdigit()}
+        except OSError:
+            return set()
+
+    def stat(self, pid: int) -> Stat | None:
+        """The process's stat, or None once it is gone."""
+        try:
+            text = (self.root / str(pid) / "stat").read_bytes().decode(errors="replace")
+        except OSError:
+            return None
+        # The command name, in parentheses, may hold spaces and parentheses itself: the fields
+        # after it start after the last one. They count from field 3, the state.
+        fields = text[text.rfind(")") + 2 :].split()
+        try:
+            return Stat(
+                state=fields[0],
+                ppid=int(fields[1]),
+                pgrp=int(fields[2]),
+                start=int(fields[19]),
+                user=int(fields[11]) / self.ticks,
+                system=int(fields[12]) / self.ticks,
+                rss=int(fields[21]) * self.page,
+                major_faults=int(fields[9]),
+            )
+        except IndexError, ValueError:
+            return None
+
+    def thread_states(self, pid: int) -> list[str]:
+        """The state of each of the process's threads, none once it is gone. Its own stat only has
+        its main thread's, which mostly waits while others work."""
+        states: list[str] = []
+        for path in (self.root / str(pid) / "task").glob("*/stat"):
+            with contextlib.suppress(OSError):
+                text = path.read_bytes().decode(errors="replace")
+                states += text[text.rfind(")") + 2 :].split()[:1]
+        return states
+
+    def cmdline(self, pid: int) -> list[str] | None:
+        """The process's command line, or None once it is gone or has none: a zombie, which has
+        exited and waits for its parent to reap it, has an empty one. A process that rewrote it,
+        as Chromium's zygote's children do, may hold its arguments in one string with spaces."""
+        try:
+            text = (self.root / str(pid) / "cmdline").read_bytes().decode(errors="replace")
+        except OSError:
+            return None
+        return text.replace("\0", " ").split() or None
+
+    def peak_rss(self, pid: int) -> int | None:
+        """The process's peak resident set (VmHWM) in bytes, or None once it is gone."""
+        try:
+            text = (self.root / str(pid) / "status").read_text(errors="replace")
+        except OSError:
+            return None
+        for line in text.splitlines():
+            if line.startswith("VmHWM:"):
+                parts = line.split()
+                try:
+                    return int(parts[1]) * 1024
+                except IndexError, ValueError:
+                    return None
+        return None
+
+    def stalls(self) -> dict[str, float]:
+        """How long, in seconds since boot, tasks of the machine waited for the CPU, memory and
+        I/O: the totals of /proc/pressure, as `cpu some` when at least one task did, and as
+        `memory full` when every task that could have run did. Empty where the kernel does not
+        count them."""
+        stalls: dict[str, float] = {}
+        for resource in ("cpu", "memory", "io"):
+            try:
+                text = (self.root / "pressure" / resource).read_text(encoding="ascii")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                kind, _, rest = line.partition(" ")
+                total = rest.rpartition("total=")[2]
+                if total.isdigit():
+                    stalls[f"{resource} {kind}"] = int(total) / 1e6
+        return stalls
+
+
+def descendants(stats: Mapping[int, Stat], ancestors: Collection[int]) -> dict[int, Stat]:
+    """The processes of `stats` that descend from the `ancestors`, by their parent process IDs,
+    whichever was listed first. The process group would miss some: Playwright gives a browser one
+    of its own."""
+    found: dict[int, Stat] = {}
+    pending = {pid: stat for pid, stat in stats.items() if pid not in ancestors}
+    while children := [
+        pid for pid, stat in pending.items() if stat.ppid in ancestors or stat.ppid in found
+    ]:
+        for pid in children:
+            found[pid] = pending.pop(pid)
+    return found
+
+
+class StallReport:
+    """Tells a command that failed or hung by itself from one that the machine kept from running.
+    Make it when the command starts: it says how much of the time since the machine's tasks were
+    stalled."""
+
+    proc: Proc
+    started: float
+    stalls: dict[str, float]
+
+    def __init__(self, proc: Proc | None = None, now: float | None = None) -> None:
+        self.proc = proc or Proc()
+        self.started = time.monotonic() if now is None else now
+        self.stalls = self.proc.stalls()
+
+    def processes(self, pgid: int) -> list[str]:
+        """What the processes of the command's group, and those they started, are doing and have
+        done, as far as /proc says."""
+        stats = {pid: stat for pid in self.proc.pids() if (stat := self.proc.stat(pid)) is not None}
+        group = {pid: stat for pid, stat in stats.items() if stat.pgrp == pgid}
+        group |= descendants(stats, group)
+        states = sorted(state for pid in group for state in self.proc.thread_states(pid))
+        if not states:
+            return []
+        counts = ", ".join(f"{states.count(state)} {state}" for state in dict.fromkeys(states))
+        cpu = sum(stat.user + stat.system for stat in group.values())
+        faults = sum(stat.major_faults for stat in group.values())
+        return [
+            f"threads of its {len(group)} process(es), by state: {counts}; they used {cpu:.2f}s of "
+            f"CPU time and waited for {faults} pages from disk"
+        ]
+
+    def machine(self, now: float | None = None) -> list[str]:
+        """How the machine fared since the command started, as far as /proc says."""
+        elapsed = (time.monotonic() if now is None else now) - self.started
+        after = self.proc.stalls()
+        shares = [
+            f"{name} {(after[name] - before) / elapsed:.0%}"
+            for name, before in self.stalls.items()
+            # Never counted for the whole machine, so it would read as if none stalled.
+            if name in after and name != "cpu full" and elapsed > 0
+        ]
+        if not shares:
+            return []
+        return [f"the machine's tasks were stalled meanwhile: {', '.join(shares)}"]
+
+
 # --- processes -------------------------------------------------------------------------------
 
 
@@ -125,10 +304,13 @@ def stop_group(
 
 @dataclass(frozen=True)
 class Completed:
-    """A finished command: its exit status, or None if its deadline passed, and its stdout."""
+    """A finished command: its exit status, or None if its deadline passed, its stdout, and what a
+    StallReport says, for the caller to print if the command failed: about its processes too if
+    its deadline passed, and only about the machine if they are gone."""
 
     returncode: int | None
     stdout: str
+    stalls: tuple[str, ...] = ()
 
 
 def run_with_deadline(
@@ -149,6 +331,7 @@ def run_with_deadline(
     was stopped if it was. `env` replaces the environment. `started` gets the command's process
     ID once it runs.
     """
+    report = StallReport()
     try:
         process = subprocess.Popen(
             command,
@@ -167,7 +350,8 @@ def run_with_deadline(
                 started(process.pid)
             ended, output = _read_for(process, timeout)
             if ended:
-                return Completed(process.returncode, output)
+                return Completed(process.returncode, output, tuple(report.machine()))
+            stalls = (*report.processes(process.pid), *report.machine())
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(process.pid, signal.SIGQUIT)
             # Reading on, so that a command writing to a captured stdout cannot block on it.
@@ -186,7 +370,7 @@ def run_with_deadline(
             signal_group(process.pid, signal.SIGKILL)
             if not ended:
                 _, output = _read_for(process, GROUP_POLL)
-            return Completed(None, output)
+            return Completed(None, output, stalls)
         finally:
             stop_group(process)
 

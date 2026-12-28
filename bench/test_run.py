@@ -15,11 +15,21 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar, cast, override
+from unittest import mock
 
 import run
 import tables
 import usage
-from harness import NamedCommand
+from harness import Completed, NamedCommand, Proc
+
+
+def setUpModule() -> None:
+    """Failed runs say how long the machine's tasks were stalled, which these tests don't check
+    unless they say so: it differs from run to run."""
+    stalls = mock.patch.object(Proc, "stalls", return_value={})
+    _ = stalls.start()
+    unittest.addModuleCleanup(stalls.stop)
+
 
 RESULT = {
     "scenario": "unary",
@@ -2157,6 +2167,40 @@ class RetryTest(unittest.TestCase):
                 self.assertEqual(1, cell.runs)
                 self.assertEqual(1, len(cell.runner.failures))
                 self.assertNotIn("retrying", cell.stderr)
+
+    def test_a_failed_run_says_how_the_machine_fared(self) -> None:
+        stalls = ("its threads: 1 D", "stalled")
+        some_failed = json.dumps({**RESULT, "errors": 1})
+        for returncode, stdout, reason in (
+            (None, "", "timed out after 80s (see {out}/cell.log)"),
+            (1, "", "exited 1 (see {out}/cell.log)"),
+            # Clients exit with 0 when only some of their calls failed.
+            (0, some_failed, "reported errors: " + some_failed),
+            (0, "nonsense", "printed an invalid result"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as out:
+                completed = Completed(returncode, stdout, stalls)
+                with mock.patch.object(run, "run_with_deadline", return_value=completed):
+                    [failure] = Cell(out).runner.failures
+
+                expected = reason.replace("{out}", out)
+                self.assertTrue(failure.details[0].startswith(expected), failure.details[0])
+                self.assertEqual(list(stalls), failure.details[1:])
+                self.assertEqual(
+                    "its threads: 1 D\nstalled\n", (Path(out) / "cell.log").read_text()
+                )
+
+    def test_a_passing_run_does_not_say_how_the_machine_fared(self) -> None:
+        completed = Completed(0, json.dumps(RESULT), ("stalled",))
+        with (
+            tempfile.TemporaryDirectory() as out,
+            mock.patch.object(run, "run_with_deadline", return_value=completed),
+        ):
+            cell = Cell(out)
+
+            self.assertIsNotNone(cell.result)
+            self.assertEqual([], cell.runner.failures)
+            self.assertEqual("", (Path(out) / "cell.log").read_text())
 
 
 class FakeServer(run.Server):

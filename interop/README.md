@@ -140,6 +140,31 @@ origin: it ignores `Alt-Svc` from a connection with certificate errors. Firefox
 does not use HTTP/3 with an overridden certificate, so both of its app lanes load
 over HTTP/2. Safari's app lanes do not assert a protocol.
 
+### A client that fails or times out
+
+What `run.py` reports of a failed client ends with how the machine fared, from `/proc` where there
+is one, and for a client it stopped at its deadline also with what the client was doing. It tells a
+client that fails by itself from one that the machine kept from running. A Node.js client whose
+cgroup had too little memory for it, on a machine that was fine otherwise, looked like this:
+
+```
+timed out after 30s
+threads of its 1 process(es), by state: 1 D, 6 S; they used 0.27s of CPU time and waited for 0 pages from disk
+the machine's tasks were stalled meanwhile: cpu some 4%, memory some 24%, memory full 20%, io some 0%, io full 0%
+```
+
+- The first line counts the threads of the client, and of every process it started, such as a
+  browser, by state when its time was up. `D` waits for the disk or for memory, `R` runs or waits
+  for the CPU, and `S` waits for something to happen.
+- The second is the share of the client's run for which at least one task of the whole machine
+  (`some`), or every one that had work to do (`full`), waited for a resource: Linux's
+  [pressure stall information](https://docs.kernel.org/accounting/psi.html).
+
+A client that hangs by itself has its threads in `S`, or some in `R` with much CPU time if it spins,
+on a machine with little pressure. A high `memory full`, or threads in `D` of a client that used next
+to no CPU time, point at a machine that ran out of memory: look at its kernel's log before the
+client's code.
+
 ## Service
 
 [`proto/interop.proto`](proto/interop.proto) defines `trevrpc.interop.v1.Echo`.

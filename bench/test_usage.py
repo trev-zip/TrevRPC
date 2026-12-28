@@ -80,8 +80,8 @@ class ProcTest(unittest.TestCase):
 
             stat = fake.proc.stat(7)
 
-        self.assertEqual(usage.Stat(ppid=1, start=1, user=1.5, system=0.25,
-                                    rss=8 * fake.proc.page), stat)  # fmt: skip
+        self.assertEqual(usage.Stat(state="S", ppid=1, pgrp=1, start=1, user=1.5, system=0.25,
+                                    rss=8 * fake.proc.page, major_faults=0), stat)  # fmt: skip
 
     def test_a_process_that_is_gone_has_no_stat(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

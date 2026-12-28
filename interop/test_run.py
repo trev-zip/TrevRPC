@@ -219,6 +219,33 @@ class RunCellTest(unittest.TestCase):
         assert isinstance(outcome, run.Failure)
         self.assertEqual(["fail unary: boom"], outcome.details[:1])
 
+    def test_a_failed_client_says_how_the_machine_fared(self) -> None:
+        for returncode, reason in ((None, "timed out after 120s"), (3, "exited 3 without output")):
+            completed = harness.Completed(returncode, "", ("its threads: 1 D", "stalled"))
+            with (
+                self.subTest(returncode=returncode),
+                mock.patch.object(run, "run_with_deadline", return_value=completed),
+            ):
+                self.assertEqual(
+                    run.Failure("node-to-rust", [reason, "its threads: 1 D", "stalled"]),
+                    self.run_cell(run.Cell("node-to-rust", [])),
+                )
+
+    def test_a_passing_client_does_not_say_how_the_machine_fared(self) -> None:
+        completed = harness.Completed(0, "", ("stalled",))
+        with (
+            tempfile.TemporaryDirectory() as out,
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            mock.patch.object(run, "run_with_deadline", return_value=completed),
+        ):
+            server = FakeServer("rust")
+            server.log = Path(out) / "server.log"
+            _ = server.log.write_text("", encoding="utf-8")
+            outcome = run.run_cell(run.Cell("go-to-rust", []), server, Path(out))
+
+        self.assertIsInstance(outcome, run.Passed)
+        self.assertNotIn("stalled", stdout.getvalue())
+
     def test_only_runtimes_that_may_skip_do(self) -> None:
         go_to_erlang = run.Cell("go-to-erlang", [], ("go", "erlang"))
         go_to_rust = run.Cell("go-to-rust", [], ("go", "rust"))

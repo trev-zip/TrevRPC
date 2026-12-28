@@ -70,6 +70,9 @@ server that does not exit within 10 seconds of the end of its cells gets `SIGQUI
 server prints every goroutine's stack, and the end of its log is printed. A client still running
 at its deadline, its warmup and duration plus 80 seconds, gets `SIGQUIT` too, and 5 seconds to print its goroutines to
 its log before the runner kills it and fails the run as timed out; a timed-out run is not retried.
+The log of a client that timed out or failed ends with how the machine fared, and of one that timed
+out also with what its threads were doing, which
+[interop/README.md](../interop/README.md#a-client-that-fails-or-times-out) explains.
 
 Timings depend on the machine and on whatever else is running; compare runs
 from the same machine only. `--repeat N` (default 1) runs each cell up to N

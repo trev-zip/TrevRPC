@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import override
 from unittest import mock
 
 import harness
@@ -81,13 +82,118 @@ def killpg_denied(pgid: int, signal_number: int) -> None:
     raise PermissionError(1, "Operation not permitted")
 
 
+class StallReportTest(unittest.TestCase):
+    """Reads a /proc directory that the tests write."""
+
+    @override
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root: Path = Path(directory.name)
+        self.proc: harness.Proc = harness.Proc(self.root)
+
+    def process(
+        self, pid: int, ppid: int, pgrp: int, threads: str, cpu: float = 0, faults: int = 0
+    ) -> None:
+        """Writes a process whose threads, the main one first, have the states THREADS."""
+        ticks = round(cpu * self.proc.ticks)
+        for index, state in enumerate(threads):
+            fields = [state, ppid, pgrp, 1, 0, -1, 0, 0, 0, faults, 0, ticks, 0, 0, 0, 20, 0, 1, 0,
+                      1, 0, 0]  # fmt: skip
+            text = f"{pid} (x) y) {' '.join(map(str, fields))}\n"
+            task = self.root / str(pid) / "task" / str(pid + index)
+            task.mkdir(parents=True)
+            _ = (task / "stat").write_text(text)
+            if index == 0:
+                _ = (self.root / str(pid) / "stat").write_text(text)
+
+    def pressure(self, resource: str, some: float, full: float) -> None:
+        (self.root / "pressure").mkdir(exist_ok=True)
+        _ = (self.root / "pressure" / resource).write_text(
+            "".join(
+                f"{kind} avg10=0.00 avg60=0.00 avg300=0.00 total={round(seconds * 1e6)}\n"
+                for kind, seconds in (("some", some), ("full", full))
+            )
+        )
+
+    def test_counts_the_threads_of_the_command_and_of_what_it_started(self) -> None:
+        self.process(10, 1, 10, "SRD", cpu=1.5, faults=20)
+        # Reparented to init once its parent exited, but still in the group.
+        self.process(20, 1, 10, "S")
+        # A browser in a group of its own, listed after its child.
+        self.process(41, 42, 42, "DD", cpu=0.25, faults=300)
+        self.process(42, 10, 42, "SD")
+        self.process(50, 1, 50, "R", cpu=100, faults=1000)
+
+        self.assertEqual(
+            ["threads of its 4 process(es), by state: 4 D, 1 R, 3 S; they used 1.75s of CPU time "
+             "and waited for 320 pages from disk"],
+            harness.StallReport(self.proc).processes(10),
+        )  # fmt: skip
+
+    def test_counts_only_the_stalls_since_the_command_started(self) -> None:
+        self.pressure("cpu", 1000, 0)
+        self.pressure("memory", 500, 400)
+        report = harness.StallReport(self.proc, now=0)
+        self.pressure("cpu", 1030, 0)
+        self.pressure("memory", 590, 460)
+
+        self.assertEqual(
+            ["the machine's tasks were stalled meanwhile: cpu some 25%, memory some 75%, "
+             "memory full 50%"],
+            report.machine(now=120),
+        )  # fmt: skip
+
+    def test_says_nothing_without_proc(self) -> None:
+        report = harness.StallReport(harness.Proc(self.root / "none"), now=0)
+
+        self.assertEqual([], report.processes(7))
+        self.assertEqual([], report.machine(now=120))
+
+
 class RunWithDeadlineTest(unittest.TestCase):
     def test_captures_stdout_and_status(self) -> None:
         result = harness.run_with_deadline(
             ["sh", "-c", "echo out; exit 3"], 10, stdout=subprocess.PIPE
         )
 
-        self.assertEqual(harness.Completed(3, "out\n"), result)
+        self.assertEqual((3, "out\n"), (result.returncode, result.stdout))
+
+    def test_says_what_the_command_was_doing_at_its_deadline(self) -> None:
+        proc = harness.Proc()
+        if not proc.available():
+            self.skipTest("no /proc")
+
+        def asleep(shell: int) -> None:
+            """Waits until the shell waits for the sleep it started, which sleeps, so that the
+            deadline finds them so however busy the machine is."""
+            limit = time.monotonic() + 60
+            while time.monotonic() < limit:
+                children = [
+                    pid
+                    for pid in proc.pids()
+                    if (stat := proc.stat(pid)) is not None and stat.ppid == shell
+                ]
+                if [proc.cmdline(pid) for pid in children] == [["sleep", "300"]] and all(
+                    proc.thread_states(pid) == ["S"] for pid in (shell, *children)
+                ):
+                    return
+                time.sleep(0.01)
+            self.fail("the shell and its sleep never slept")
+
+        result = harness.run_with_deadline(["sh", "-c", "sleep 300; true"], 0.1, started=asleep)
+
+        self.assertIsNone(result.returncode)
+        self.assertRegex(result.stalls[0], r"^threads of its 2 process\(es\), by state: 2 S; they ")
+
+    def test_says_how_the_machine_fared_however_the_command_ended(self) -> None:
+        with mock.patch.object(harness.StallReport, "machine", return_value=["stalled"]):
+            for status in (0, 3):
+                with self.subTest(status=status):
+                    self.assertEqual(
+                        harness.Completed(status, "", ("stalled",)),
+                        harness.run_with_deadline(["sh", "-c", f"exit {status}"], 60),
+                    )
 
     def test_stops_the_whole_process_group_at_the_deadline(self) -> None:
         # The grandchild inherits the pipe as its stdout, so the pipe ends only once every
@@ -163,7 +269,7 @@ class RunWithDeadlineTest(unittest.TestCase):
                 stdout=subprocess.PIPE,
             )
 
-        self.assertEqual(harness.Completed(None, "waiting\n"), result)
+        self.assertEqual((None, "waiting\n"), (result.returncode, result.stdout))
 
     def test_the_kill_grace_covers_every_process_of_the_group(self) -> None:
         # The leader exits on SIGTERM at once; what it started takes a while to clean up, and
