@@ -27,7 +27,7 @@ use crate::{
 };
 
 const EVENT_CAPACITY: usize = 32;
-const CLOSE_REASON: &[u8] = b"channel closed";
+pub const CLOSE_REASON: &[u8] = b"channel closed";
 /// The most that [`Channel::close_flushed`] waits.
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -189,9 +189,11 @@ impl ChannelConfig {
     /// [`Call::early_data`](super::Call::early_data) go early, as generated clients mark the
     /// methods with the `early_data` method option, and only unary and server-streaming ones
     /// without datagram messages, message streams or priority updates; the others wait for the
-    /// handshake. A resumed connection counts as ready once it can send early, and a call sent
-    /// early whose server rejects 0-RTT is sent again once the handshake completes: the server
-    /// never saw it.
+    /// handshake. A resumed connection counts as ready once it can send early, while the dial goes
+    /// on until a server answers, within the connect timeout. When another address or the TCP
+    /// fallback is answered first, that is the channel's next generation, and the calls without an
+    /// answer go there, those sent early once more. A call sent early whose server rejects 0-RTT is
+    /// sent again once the handshake completes: the server never saw it.
     /// Early data is not forward secret, and that includes connection metadata. `QMux` over TLS
     /// never sends early data.
     #[must_use]
@@ -297,7 +299,8 @@ impl ChannelConfig {
     /// [`Self::with_max_quic_connections`]). The default is one.
     ///
     /// With more than one, the channel dials them all in parallel when it connects, is ready once
-    /// they are up (a failed extra one does not hold it up), places each call on the one with the
+    /// they are up (a failed extra one does not hold it up, and with [`Self::with_early_data`] a
+    /// connection that resumes a session does not wait for them), places each call on the one with the
     /// fewest in flight, never closes them for being idle, and dials again when one is lost. It
     /// still grows beyond them, up to the maximum, as the call and byte rates and crowding streams
     /// ask. Every connection has its own congestion controller, so over a slow or lossy link they
@@ -338,6 +341,10 @@ impl ChannelConfig {
     /// connection the channel dials before it joins the least crowded one (see
     /// [`Self::with_max_quic_connections`]). Only a short round trip crowds a connection, where a
     /// handshake takes a few milliseconds, so the default is 100 ms; zero never waits.
+    ///
+    /// A channel that resumes a session with [`Self::with_early_data`] and has a minimum of several
+    /// connections waits as long for the others once one is answered, but at least 100 ms, and no
+    /// longer than until the TCP fallback starts.
     #[must_use]
     pub const fn with_quic_crowded_dial_wait(mut self, wait: Duration) -> Self {
         self.quic_crowded_dial_wait = wait;
@@ -599,8 +606,8 @@ pub enum ChannelEvent {
 /// The channel retains one Quinn endpoint for every redial, preserving the rustls TLS
 /// session-resumption cache. It awaits a complete handshake before becoming ready, unless
 /// [`ChannelConfig::with_early_data`] lets a resumed connection send the calls of methods that
-/// take it as 0-RTT early data; a call that went early and that the server rejected, and so
-/// never saw, is sent again on the same connection.
+/// take it as 0-RTT early data; a call that went early is sent again when the server rejected it,
+/// and so never saw it, or when another connection was answered before the one it went on.
 #[derive(Clone)]
 pub struct Channel {
     inner: Arc<Inner>,
@@ -700,7 +707,7 @@ impl Channel {
             quic_failed_at: Arc::default(),
             early_data: config.early_data,
         };
-        let transport = dialer.dial().await?;
+        let transport = dialer.dial_early().await?;
         let initial_state = ChannelState {
             phase: ChannelPhase::Ready,
             generation: 1,
@@ -789,10 +796,7 @@ impl Channel {
     /// like any lost connection.
     #[must_use]
     pub fn quic_connection(&self) -> Option<quinn::Connection> {
-        match self.snapshot().ok()? {
-            GenerationTransport::Quic(pool) => Some(pool.primary().clone()),
-            GenerationTransport::Qmux(_) => None,
-        }
+        self.quic_connections().into_iter().next()
     }
 
     /// Returns every QUIC connection the channel currently spreads its calls over, the
@@ -800,10 +804,9 @@ impl Channel {
     /// not ready or when connected over `QMux`. It is for diagnostics.
     #[must_use]
     pub fn quic_connections(&self) -> Vec<quinn::Connection> {
-        match self.snapshot() {
-            Ok(GenerationTransport::Quic(pool)) => pool.connections(),
-            _ => Vec::new(),
-        }
+        self.snapshot()
+            .map(|transport| transport.quic_connections())
+            .unwrap_or_default()
     }
 
     /// Returns whether a connection can currently be snapshotted for a new RPC.
@@ -1163,6 +1166,35 @@ impl Shared {
         Some(state.generation)
     }
 
+    /// Goes on with `winner`, the connection that was answered, in place of one that got 0-RTT calls
+    /// before. When it is `another` connection than that, it is a generation of its own. Returns
+    /// false once the channel is closed.
+    fn settle(&self, winner: GenerationTransport, another: bool) -> bool {
+        let kind = winner.kind();
+        let (lost, state) = {
+            let mut slot = self.slot.lock_unpoisoned();
+            if !matches!(slot.state.phase, ChannelPhase::Ready) {
+                return false;
+            }
+            slot.transport = Some(winner);
+            if !another {
+                return true;
+            }
+            let lost = slot.state.generation;
+            slot.state.generation = lost.saturating_add(1);
+            (lost, slot.state)
+        };
+        self.state_tx.send_replace(state);
+        let _ = self
+            .event_tx
+            .send(ChannelEvent::ConnectionLost { generation: lost });
+        let _ = self.event_tx.send(ChannelEvent::Ready {
+            generation: state.generation,
+            transport: kind,
+        });
+        true
+    }
+
     fn close(&self) -> (bool, Option<GenerationTransport>) {
         let (state, transport) = {
             let mut slot = self.slot.lock_unpoisoned();
@@ -1191,6 +1223,26 @@ async fn supervise(
 ) {
     let mut wanted = shared.wanted_tx.subscribe();
     loop {
+        // After a connection that nobody answered, the channel is ready only once somebody does.
+        let mut answered = true;
+        if let GenerationTransport::Early(early) = &transport {
+            let settled = tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                settled = early.settled() => settled,
+            };
+            match settled {
+                Ok(winner) => {
+                    if !shared.settle(winner.clone(), !early.is_kept_by(&winner)) {
+                        winner.close(CLOSE_REASON);
+                        return;
+                    }
+                    transport = winner;
+                }
+                // The generation has ended.
+                Err(_) => answered = false,
+            }
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => return,
@@ -1218,10 +1270,17 @@ async fn supervise(
                 attempt,
             });
 
+            let dial = async {
+                if answered {
+                    dialer.dial_early().await
+                } else {
+                    dialer.dial().await
+                }
+            };
             let connected = tokio::select! {
                 biased;
                 _ = shutdown.changed() => return,
-                connected = dialer.dial() => connected,
+                connected = dial => connected,
             };
             match connected {
                 Ok(new_transport) => {

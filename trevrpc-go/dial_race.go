@@ -115,16 +115,22 @@ func (r *racingConnector) race(parent context.Context) (connectAttempt, error) {
 	return connectAttempt{}, Unavailable("transport unavailable: " + errors.Join(errs...).Error())
 }
 
-// abandon closes whatever the remaining attempts connect.
+// abandon closes whatever the remaining attempts connect, but for a connection
+// that already has calls, which their earlyGeneration closes after the last.
 func abandon(results <-chan connectAttempt, pending int) {
 	if pending == 0 {
 		return
 	}
 	go func() {
 		for range pending {
-			if result := <-results; result.err == nil {
-				_ = result.generation.Close()
+			result := <-results
+			if result.err != nil {
+				continue
 			}
+			if early, ok := result.generation.(*streamGeneration); ok && early.owned {
+				continue
+			}
+			_ = result.generation.Close()
 		}
 	}()
 }

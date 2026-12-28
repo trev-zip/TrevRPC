@@ -85,28 +85,10 @@ impl QuicTransport {
         self
     }
 
-    /// Whether a call of `kind` goes as early data: while the handshake has yet to complete, a unary
-    /// or server-streaming call marked for it, whose request is complete when it is sent, without a
-    /// datagram flow or priority changes, which the connection could not carry again after a
-    /// rejection. Any other call waits here until the handshake completes.
-    async fn sends_early(&self, kind: RpcKind, info: &CallInfo) -> Result<bool> {
-        match &self.early {
-            Some(early) if early.pending() => {
-                let complete = match kind {
-                    RpcKind::Unary => true,
-                    RpcKind::ServerStreaming => {
-                        !info.delivery.uses_flow() && info.priority_changes.is_none()
-                    }
-                    _ => false,
-                };
-                if complete && info.early_data {
-                    return Ok(true);
-                }
-                early.completed().await?;
-                Ok(false)
-            }
-            _ => Ok(false),
-        }
+    /// Whether a call of `kind` goes as early data, as the handshake has yet to complete. The caller
+    /// holds back those that may not go early until it has.
+    fn sends_early(&self, kind: RpcKind, info: &CallInfo) -> bool {
+        may_go_early(kind, info) && self.early.as_ref().is_some_and(Handshake::pending)
     }
 
     /// Returns the established connection.
@@ -127,6 +109,18 @@ impl QuicTransport {
     pub fn connection_stats(&self) -> ConnectionStats {
         quic_connection_stats(&self.inner.connection)
     }
+}
+
+/// Whether a call of `kind` may go as early data: a unary or server-streaming call marked for it,
+/// whose request is complete when it is sent, without a datagram flow or priority changes, which a
+/// connection could not carry again.
+pub(crate) fn may_go_early(kind: RpcKind, info: &CallInfo) -> bool {
+    let complete = match kind {
+        RpcKind::Unary => true,
+        RpcKind::ServerStreaming => !info.delivery.uses_flow() && info.priority_changes.is_none(),
+        _ => false,
+    };
+    complete && info.early_data
 }
 
 /// The response of a call sent as early data. When it fails before its first frame because the
@@ -174,7 +168,7 @@ impl RpcTransport for QuicTransport {
         body: Vec<u8>,
         info: CallInfo,
     ) -> Result<ResponseEnvelope<Bytes>> {
-        if !self.sends_early(RpcKind::Unary, &info).await? {
+        if !self.sends_early(RpcKind::Unary, &info) {
             return self.inner.call_with_info(request, body, info).await;
         }
         // A rejection of 0-RTT discards the call before the server sees it, so the connection
@@ -208,7 +202,7 @@ impl StreamingRpcTransport for QuicTransport {
         request_body: BoxStream<Vec<u8>>,
         info: CallInfo,
     ) -> Result<BoxStream<ResponseFrame>> {
-        if !self.sends_early(request.rpc_kind(), &info).await? {
+        if !self.sends_early(request.rpc_kind(), &info) {
             return self
                 .inner
                 .streaming_call_with_info(request, request_body, info)

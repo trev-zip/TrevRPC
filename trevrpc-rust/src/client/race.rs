@@ -2,13 +2,17 @@
 //! fallback for networks that block UDP.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt as _, StreamExt as _};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::pool::QuicPool;
+use super::early::EarlyGeneration;
+use super::pool::{DEFAULT_CROWDED_DIAL_WAIT, QuicPool};
 use super::resolve::{Route, Target, happy_eyeballs, resolve_host};
 use super::{CallInfo, QmuxTransport, QuicTransport, RpcTransport, StreamingRpcTransport};
 use crate::compression::{CompressionConfig, StreamBudget};
@@ -44,14 +48,20 @@ pub enum GenerationTransport {
     /// One or more QUIC connections; see [`QuicPool`].
     Quic(QuicPool),
     Qmux(QmuxTransport),
+    /// A QUIC connection whose server has yet to answer, while the dial goes on.
+    Early(EarlyGeneration),
 }
 
 impl GenerationTransport {
     /// The transport's kind: [`TransportKind::Quic`] or [`TransportKind::Qmux`].
-    pub(crate) const fn kind(&self) -> TransportKind {
+    pub(crate) fn kind(&self) -> TransportKind {
         match self {
             Self::Quic(_) => TransportKind::Quic,
             Self::Qmux(_) => TransportKind::Qmux,
+            Self::Early(early) => match early.outcome() {
+                Some(Ok(winner)) => winner.kind(),
+                _ => TransportKind::Quic,
+            },
         }
     }
 
@@ -61,6 +71,10 @@ impl GenerationTransport {
         match self {
             Self::Quic(pool) => super::quic::quic_connection_stats(pool.primary()),
             Self::Qmux(transport) => transport.connection_stats(),
+            Self::Early(early) => match early.outcome() {
+                Some(Ok(winner)) => winner.connection_stats(),
+                _ => super::quic::quic_connection_stats(early.connection()),
+            },
         }
     }
 
@@ -70,6 +84,11 @@ impl GenerationTransport {
         match self {
             Self::Quic(pool) => pool.primary().close_reason().is_some(),
             Self::Qmux(transport) => transport.closed().now_or_never().is_some(),
+            Self::Early(early) => match early.outcome() {
+                Some(Ok(winner)) => winner.has_ended(),
+                Some(Err(_)) => true,
+                None => false,
+            },
         }
     }
 
@@ -82,6 +101,11 @@ impl GenerationTransport {
             Self::Qmux(transport) => {
                 transport.closed().await;
             }
+            Self::Early(early) => {
+                if let Ok(winner) = early.settled().await {
+                    Box::pin(winner.closed()).await;
+                }
+            }
         }
     }
 
@@ -89,6 +113,19 @@ impl GenerationTransport {
         match self {
             Self::Quic(pool) => pool.close(reason),
             Self::Qmux(transport) => transport.close(),
+            Self::Early(early) => early.close(reason),
+        }
+    }
+
+    /// Every QUIC connection of the generation, its own first.
+    pub(crate) fn quic_connections(&self) -> Vec<quinn::Connection> {
+        match self {
+            Self::Quic(pool) => pool.connections(),
+            Self::Qmux(_) => Vec::new(),
+            Self::Early(early) => match early.outcome() {
+                Some(Ok(winner)) => winner.quic_connections(),
+                _ => vec![early.connection().clone()],
+            },
         }
     }
 }
@@ -99,6 +136,7 @@ impl RpcTransport for GenerationTransport {
         match self {
             Self::Quic(transport) => transport.call(request, body).await,
             Self::Qmux(transport) => transport.call(request, body).await,
+            Self::Early(transport) => transport.call(request, body).await,
         }
     }
 
@@ -111,6 +149,7 @@ impl RpcTransport for GenerationTransport {
         match self {
             Self::Quic(transport) => transport.call_with_info(request, body, info).await,
             Self::Qmux(transport) => transport.call_with_info(request, body, info).await,
+            Self::Early(transport) => transport.call_with_info(request, body, info).await,
         }
     }
 }
@@ -125,6 +164,7 @@ impl StreamingRpcTransport for GenerationTransport {
         match self {
             Self::Quic(transport) => transport.streaming_call(request, request_body).await,
             Self::Qmux(transport) => transport.streaming_call(request, request_body).await,
+            Self::Early(transport) => transport.streaming_call(request, request_body).await,
         }
     }
 
@@ -143,6 +183,11 @@ impl StreamingRpcTransport for GenerationTransport {
                     .await
             }
             Self::Qmux(transport) => {
+                transport
+                    .streaming_call_with_info(request, request_body, info)
+                    .await
+            }
+            Self::Early(transport) => {
                 transport
                     .streaming_call_with_info(request, request_body, info)
                     .await
@@ -215,11 +260,37 @@ pub struct Dialer {
 }
 
 impl Dialer {
-    pub(crate) async fn dial(&self) -> Result<GenerationTransport> {
-        let Some(timeout) = self.connect_timeout else {
-            return self.dial_unbounded().await;
+    /// Connects, or returns a connection that can carry early data as soon as there is one, behind
+    /// which the dial goes on; see [`EarlyGeneration`].
+    pub(crate) async fn dial_early(&self) -> Result<GenerationTransport> {
+        if !self.early_data {
+            return self.dial().await;
+        }
+        let (early, first) = EarlySlot::new(self.connect_timeout);
+        let dialer = self.clone();
+        let mut dial = Box::pin(async move { dialer.dial_answered(&early).await });
+        let (quic, handshake) = tokio::select! {
+            biased;
+            connected = &mut dial => return connected,
+            Ok(first) = first => first,
         };
-        tokio::time::timeout(timeout, self.dial_unbounded())
+        Ok(GenerationTransport::Early(EarlyGeneration::new(
+            quic, handshake, dial,
+        )))
+    }
+
+    /// Connects to a server that answers.
+    pub(crate) async fn dial(&self) -> Result<GenerationTransport> {
+        self.dial_answered(&EarlySlot::default()).await
+    }
+
+    /// Connects to a server that answers, within the connect timeout. `early` takes the first
+    /// connection that can carry early data before that.
+    async fn dial_answered(&self, early: &EarlySlot) -> Result<GenerationTransport> {
+        let Some(timeout) = self.connect_timeout else {
+            return self.dial_unbounded(early).await;
+        };
+        tokio::time::timeout(timeout, self.dial_unbounded(early))
             .await
             .map_err(|_| {
                 Error::from(Status::unavailable(format!(
@@ -228,10 +299,10 @@ impl Dialer {
             })?
     }
 
-    async fn dial_unbounded(&self) -> Result<GenerationTransport> {
+    async fn dial_unbounded(&self, early: &EarlySlot) -> Result<GenerationTransport> {
         match (self.policy, &self.tcp) {
             (TransportPolicy::QuicOnly, _) | (TransportPolicy::Auto, None) => {
-                self.dial_quic(&self.target.resolve().await?).await
+                self.dial_quic(&self.target.resolve().await?, early).await
             }
             (TransportPolicy::TcpOnly, Some(tcp)) => {
                 let addrs = match tcp.resolve().await? {
@@ -249,7 +320,7 @@ impl Dialer {
                 if remembered.is_some_and(|failed| failed.elapsed() < self.reprobe_interval) {
                     return self.dial_tcp(tcp, &addrs).await;
                 }
-                let transport = self.race(tcp, &addrs).await?;
+                let transport = self.race(tcp, &addrs, early).await?;
                 *self.quic_failed_at.lock_unpoisoned() =
                     transport.kind().is_tcp_fallback().then(Instant::now);
                 Ok(transport)
@@ -259,8 +330,13 @@ impl Dialer {
 
     /// Starts QUIC, adds the TCP fallback once QUIC fails or the fallback delay passes, and
     /// returns the first to connect. Dropping the loser abandons its connection attempt.
-    async fn race(&self, tcp: &TcpDialer, addrs: &[SocketAddr]) -> Result<GenerationTransport> {
-        let quic = self.dial_quic(addrs);
+    async fn race(
+        &self,
+        tcp: &TcpDialer,
+        addrs: &[SocketAddr],
+        early: &EarlySlot,
+    ) -> Result<GenerationTransport> {
+        let quic = self.dial_quic(addrs, early);
         tokio::pin!(quic);
         let quic_error = tokio::select! {
             result = &mut quic => match result {
@@ -295,25 +371,69 @@ impl Dialer {
     /// Dials the generation's QUIC connections, the minimum of them in parallel, to the first of
     /// `addrs` to answer. The first to connect is the generation's own; the others join its pool,
     /// and those that fail are dialed again later.
-    async fn dial_quic(&self, addrs: &[SocketAddr]) -> Result<GenerationTransport> {
+    ///
+    /// It waits for all of them, unless `early` took one, whose calls wait meanwhile: then it waits
+    /// for the others only a little longer than for the first, and those that take longer join the
+    /// pool once they are answered. The one that `early` took is the generation's own if it is
+    /// answered by then, so that its calls stay.
+    async fn dial_quic(
+        &self,
+        addrs: &[SocketAddr],
+        early: &EarlySlot,
+    ) -> Result<GenerationTransport> {
         // One address keeps the minimum's dials parallel; with more, the first finds the address.
         let (dialer, mut connections) = if let [addr] = addrs {
             (self.to(*addr)?, Vec::new())
         } else {
             let (addr, transport) = happy_eyeballs(addrs, |addr| async move {
-                self.to(addr)?.dial_quic_transport().await
+                self.to(addr)?.dial_quic_transport(early).await
             })
             .await?;
             (self.to(addr)?, vec![transport])
         };
-        let dials = (connections.len()..self.min_quic_connections.max(1))
-            .map(|_| dialer.dial_quic_transport());
+        let mut dials: FuturesUnordered<QuicDial> = (connections.len()
+            ..self.min_quic_connections.max(1))
+            .map(|_| {
+                let (dialer, early) = (dialer.clone(), early.clone());
+                let dial: QuicDial =
+                    Box::pin(async move { dialer.dial_quic_transport(&early).await });
+                dial
+            })
+            .collect();
         let mut failure = None;
-        for result in futures_util::future::join_all(dials).await {
-            match result {
-                Ok(transport) => connections.push(transport),
-                Err(error) => failure = failure.or(Some(error)),
+        let mut until = None;
+        loop {
+            let next = if connections.is_empty() || early.taken().is_none() {
+                dials.next().await
+            } else {
+                let until = *until.get_or_insert_with(|| {
+                    let now = Instant::now();
+                    let started = early.started().unwrap_or(now);
+                    let fallback = started.checked_add(self.fallback_delay);
+                    siblings_until(
+                        now,
+                        self.quic_crowded_dial_wait,
+                        fallback.unwrap_or(now),
+                        early.deadline(),
+                    )
+                });
+                let Ok(next) = tokio::time::timeout_at(until, dials.next()).await else {
+                    break;
+                };
+                next
+            };
+            match next {
+                Some(Ok(transport)) => connections.push(transport),
+                Some(Err(error)) => failure = failure.or(Some(error)),
+                None => break,
             }
+        }
+        if let Some(taken) = early.taken()
+            && let Some(index) = connections
+                .iter()
+                .position(|transport| transport.connection().stable_id() == taken)
+        {
+            connections.swap(0, index);
         }
         let mut connections = connections.into_iter();
         let Some(primary) = connections.next() else {
@@ -327,11 +447,9 @@ impl Dialer {
                 endpoint: Some(endpoint.clone()),
             };
         }
-        Ok(GenerationTransport::Quic(QuicPool::new(
-            primary,
-            dialer,
-            connections,
-        )))
+        let pool = QuicPool::new(primary, dialer, connections);
+        pool.join(dials, early.deadline());
+        Ok(GenerationTransport::Quic(pool))
     }
 
     /// This dialer, pinned to `addr`: the connections a generation adds go where its first went.
@@ -345,8 +463,10 @@ impl Dialer {
         })
     }
 
-    /// Dials one QUIC connection, with the channel's settings, to a pinned dialer's address.
-    pub(crate) async fn dial_quic_transport(&self) -> Result<QuicTransport> {
+    /// Dials one QUIC connection, with the channel's settings, to a pinned dialer's address, and
+    /// waits until the server answered. `early` takes the connection before that if it can carry
+    /// early data.
+    pub(crate) async fn dial_quic_transport(&self, early: &EarlySlot) -> Result<QuicTransport> {
         let Target::Addr { endpoint, addr } = &self.target else {
             return Err(Error::from(Status::internal(
                 "a QUIC connection was dialed without an address",
@@ -356,23 +476,38 @@ impl Dialer {
             .connect(*addr, &self.server_name)
             .map_err(Error::transport)?;
         // A connection that resumes a session can send early data before its handshake.
-        let (connection, early) = if self.early_data {
+        let (connection, handshake) = if self.early_data {
             match connecting.into_0rtt() {
                 Ok(connection) => {
-                    let early = Handshake::new(&connection);
-                    (connection, Some(early))
+                    let handshake = Handshake::new(&connection);
+                    (connection, Some(handshake))
                 }
                 Err(connecting) => (connecting.await.map_err(Error::transport)?, None),
             }
         } else {
             (connecting.await.map_err(Error::transport)?, None)
         };
-        Ok(QuicTransport::new(connection)
-            .with_early_handshake(early)
+        let transport = QuicTransport::new(connection)
+            .with_early_handshake(handshake.clone())
             .with_max_frame_size(self.max_frame_size)
             .with_compression_config(self.compression.clone())
             .with_stream_budget(self.stream_budget.clone())
-            .with_connection_metadata(Arc::clone(&self.connection_metadata)))
+            .with_connection_metadata(Arc::clone(&self.connection_metadata));
+        let Some(handshake) = handshake else {
+            return Ok(transport);
+        };
+        if early.fill(&transport, &handshake) {
+            *self.route.lock_unpoisoned() = Route {
+                addr: *addr,
+                endpoint: Some(endpoint.clone()),
+            };
+        }
+        let answered = handshake.completed().await;
+        answered.map_err(|error| {
+            let reason = transport.connection().close_reason();
+            reason.map_or(error, Error::transport)
+        })?;
+        Ok(transport)
     }
 
     /// Connects `QMux` over TLS to the TCP listener, at its own addresses or else at `addrs`.
@@ -410,8 +545,114 @@ impl Dialer {
     }
 }
 
+/// A dial of one QUIC connection.
+pub type QuicDial = Pin<Box<dyn Future<Output = Result<QuicTransport>> + Send>>;
+
+type EarlySender = oneshot::Sender<(QuicTransport, Handshake)>;
+
+/// Takes the first connection of a dial that can carry early data, before its server has answered.
+/// The default takes none.
+#[derive(Clone, Default)]
+pub struct EarlySlot(Option<Arc<Slot>>);
+
+struct Slot {
+    sender: Mutex<Option<EarlySender>>,
+    /// The connection it took, by its stable ID.
+    taken: OnceLock<usize>,
+    started: Instant,
+    /// When the dial times out.
+    deadline: Option<Instant>,
+}
+
+impl EarlySlot {
+    /// For a dial that starts now and may take `timeout`.
+    fn new(timeout: Option<Duration>) -> (Self, oneshot::Receiver<(QuicTransport, Handshake)>) {
+        let (sender, first) = oneshot::channel();
+        let started = Instant::now();
+        let slot = Slot {
+            sender: Mutex::new(Some(sender)),
+            taken: OnceLock::new(),
+            started,
+            deadline: timeout.and_then(|timeout| started.checked_add(timeout)),
+        };
+        (Self(Some(Arc::new(slot))), first)
+    }
+
+    /// Returns whether it took the connection, as the first one.
+    fn fill(&self, transport: &QuicTransport, handshake: &Handshake) -> bool {
+        let Some(slot) = &self.0 else { return false };
+        let Some(sender) = slot.sender.lock_unpoisoned().take() else {
+            return false;
+        };
+        let id = transport.connection().stable_id();
+        slot.taken.get_or_init(|| id);
+        sender.send((transport.clone(), handshake.clone())).is_ok()
+    }
+
+    /// The stable ID of the connection it took.
+    fn taken(&self) -> Option<usize> {
+        self.0.as_ref()?.taken.get().copied()
+    }
+
+    fn started(&self) -> Option<Instant> {
+        Some(self.0.as_ref()?.started)
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.0.as_ref()?.deadline
+    }
+}
+
+/// Until when a dial whose first QUIC connection was answered at `now` waits for its other ones.
+///
+/// That is `wait`, for which streams wait for further connections too, but at least the default of
+/// that: the connection with early data may be answered right after another, and is then kept. It
+/// ends when the TCP `fallback` starts, which would otherwise win against a connection that was
+/// answered, unless that is within the default: on a path that slow, connecting over TCP takes
+/// longer. It leaves half of what is left until the dial's `deadline`.
+fn siblings_until(
+    now: Instant,
+    wait: Duration,
+    fallback: Instant,
+    deadline: Option<Instant>,
+) -> Instant {
+    let after = |wait| now.checked_add(wait).unwrap_or(fallback);
+    let until = after(wait)
+        .min(fallback)
+        .max(after(DEFAULT_CROWDED_DIAL_WAIT));
+    deadline.map_or(until, |deadline| {
+        until.min(after(deadline.duration_since(now).mul_f32(0.5)))
+    })
+}
+
 fn both_failed(quic: &Error, tcp: &Error) -> Error {
     Error::from(Status::unavailable(format!(
         "transport unavailable: QUIC: {quic}; QMux over TLS: {tcp}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_CROWDED_DIAL_WAIT, siblings_until};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn the_wait_for_siblings_is_bounded_on_both_sides() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let default = DEFAULT_CROWDED_DIAL_WAIT;
+        let wait = |wait, fallback, deadline: Option<Duration>| {
+            let deadline = deadline.map(|deadline| now + deadline);
+            siblings_until(now, wait, now + fallback, deadline) - now
+        };
+        // The setting counts between the default and the start of the fallback.
+        assert_eq!(wait(ms(200), ms(290), None), ms(200));
+        assert_eq!(wait(Duration::ZERO, ms(290), None), default);
+        assert_eq!(wait(Duration::from_secs(10), ms(290), None), ms(290));
+        // On a slow path the fallback starts first.
+        assert_eq!(wait(ms(200), Duration::ZERO, None), default);
+        // The dial still has time to end.
+        assert_eq!(wait(ms(200), ms(290), Some(ms(100))), ms(50));
+    }
 }

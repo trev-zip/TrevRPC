@@ -92,11 +92,13 @@ type DialOptions struct {
 	// replay early data, so only calls marked WithEarlyData go early, as
 	// generated clients mark the methods with the early_data method option,
 	// and only unary and server-streaming ones without datagram messages,
-	// message streams or priority updates; the others wait for the handshake. A resumed connection counts as ready once it can send early,
-	// and a call sent early whose server rejects 0-RTT is sent again once the
-	// handshake completes: the server never saw it. Early data is not forward
-	// secret, and that includes ConnectionMetadata. QMux over TLS never sends
-	// early data.
+	// message streams or priority updates; the others wait for the handshake.
+	// A resumed connection counts as ready once it can send early. When the
+	// TCP fallback is answered before it, its calls go there, those sent early
+	// once more. A call sent early whose server rejects 0-RTT is sent again
+	// once the handshake completes: the server never saw it. Early data is not
+	// forward secret, and that includes ConnectionMetadata. QMux over TLS never
+	// sends early data.
 	EarlyData bool
 }
 
@@ -116,13 +118,15 @@ const (
 // Dial connects to a TrevRPC server and returns a Channel that reconnects after
 // connection loss. addr is a host:port. By default QUIC is preferred and QMux
 // over TLS is the fallback; see DialOptions.Transport. The context applies
-// only to the initial dial; Close controls the Channel afterwards.
+// only to the initial dial, whose deadline with DialOptions.EarlyData also
+// bounds how long the server may take to answer; Close controls the Channel
+// afterwards.
 //
 // Each RPC uses exactly one connection generation and is never retried or
 // replayed, with one exception: with DialOptions.EarlyData, a call sent as
-// 0-RTT early data that the server rejected, and so never saw, is sent again
-// on the same connection once its handshake completes. Calls fail fast with
-// Unavailable while the channel is reconnecting.
+// 0-RTT early data is sent again when the server rejected it, and so never saw
+// it, or when the TCP fallback was answered before the connection that carried
+// it. Calls fail fast with Unavailable while the channel is reconnecting.
 func Dial(ctx context.Context, addr string, options DialOptions) (*Channel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, statusFromContextError(err)
@@ -182,6 +186,9 @@ func Dial(ctx context.Context, addr string, options DialOptions) (*Channel, erro
 		connector = qmuxConnector
 	default:
 		connector = newRacingConnector(quicConnector, qmuxConnector, options.FallbackDelay, options.ReprobeInterval)
+	}
+	if options.EarlyData && options.Transport != TransportTCPOnly {
+		connector = earlyConnector{connector}
 	}
 	channel, err := dialChannel(ctx, connector, options.OnEvent)
 	if err != nil {
@@ -255,7 +262,7 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 	default:
 		setDatagrams()
 	}
-	return &streamGeneration{
+	generation := &streamGeneration{
 		kind:   TransportQUIC,
 		client: client,
 		close: func() error {
@@ -270,7 +277,23 @@ func (c *quicConnector) Connect(ctx context.Context) (channelGeneration, error) 
 		err:   func() error { return context.Cause(conn.Context()) },
 		stats: quicConnStats{conn},
 		early: early,
-	}, nil
+	}
+	if early == nil {
+		return generation, nil
+	}
+	// Holding 0-RTT keys says nothing about whether the server can be reached,
+	// so the connection counts only once the server has answered.
+	generation.owned = offerEarly(ctx, generation)
+	if err := early.wait(ctx); err != nil {
+		if ctx.Err() == nil {
+			err = Unavailable("transport unavailable: " + context.Cause(conn.Context()).Error())
+		}
+		if !generation.owned {
+			_ = generation.Close()
+		}
+		return nil, err
+	}
+	return generation, nil
 }
 
 // testHookQUICDialed, when set by a test, runs once Connect has dialed a QUIC
@@ -291,6 +314,9 @@ type streamGeneration struct {
 	// early is the handshake of a QUIC connection that holds 0-RTT keys, nil
 	// for one that completed its handshake before it became the generation.
 	early *earlyHandshake
+	// owned is whether an earlyGeneration took the connection before its
+	// server answered, which then closes it.
+	owned bool
 }
 
 func (g *streamGeneration) call(ctx context.Context, request *wireRequest, message ProtoMessage) (frameStream, error) {

@@ -130,12 +130,11 @@ class ChannelOptions(TypedDict, total=False):
     the path can replay early data, so only the calls of methods with the `early_data` method
     option go early, and only unary and server-streaming ones without datagram messages, message
     streams or priority updates; the others wait for the handshake. A resumed connection counts
-    as ready once it can send early, so it skips the race with QMux over TLS; when its handshake
-    does not complete, it fails with its calls, and the next connection starts afresh, without the
-    session, racing QMux. When the server rejects early data, the calls go again as soon as the
-    handshake completes: the server never saw them. Early data is not
-    forward secret, and
-    that includes the connection metadata. QMux over TLS never sends early data."""
+    as ready once it can send early. When QMux over TLS or another address is answered before it,
+    its calls go there, those sent early once more. When the server rejects early data, the calls
+    go again as soon as the handshake completes: the server never saw them. Early data is not
+    forward secret, and that includes the connection metadata. QMux over TLS never sends early
+    data."""
     session: Session | None
     """A TLS session for the channel's first QUIC connection to resume, from another channel's
     `Channel.session`; `None` by default. It saves a round trip of the handshake,

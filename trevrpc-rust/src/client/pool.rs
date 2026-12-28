@@ -35,9 +35,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_core::Stream;
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use tokio::sync::{Notify, watch};
 
-use super::race::Dialer;
+use super::race::{Dialer, EarlySlot, QuicDial};
 use super::{CallInfo, QuicTransport, RpcTransport, StreamingRpcTransport};
 use crate::sync::RwLockExt as _;
 use crate::{BoxStream, ResponseEnvelope, ResponseFrame, Result, RpcRequest};
@@ -246,6 +248,60 @@ impl QuicPool {
         pool
     }
 
+    /// Adds the connections of `dials`, which are under way, as they are answered, until `deadline` or
+    /// the end of the generation, which abandon the rest. The pool dials no others meanwhile.
+    pub(crate) fn join(
+        &self,
+        mut dials: FuturesUnordered<QuicDial>,
+        deadline: Option<tokio::time::Instant>,
+    ) {
+        if dials.is_empty() || self.inner.dialing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pool = Arc::downgrade(&self.inner);
+        let ended = self.ended();
+        tokio::spawn(async move {
+            let timeout = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(timeout, ended);
+            loop {
+                let dialed = tokio::select! {
+                    biased;
+                    () = &mut ended => return,
+                    () = &mut timeout => None,
+                    dialed = dials.next() => dialed,
+                };
+                let Some(pool) = pool.upgrade() else { return };
+                match dialed {
+                    Some(Ok(transport)) => Pool::add(&pool, transport),
+                    // The next call dials it again.
+                    Some(Err(_)) => {}
+                    None => {
+                        pool.dialing.store(false, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Resolves once the generation ended: its own connection did, or nobody uses the pool any more.
+    /// What the pool still dials is abandoned then.
+    fn ended(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let primary = self.primary().clone();
+        let mut dropped = self.inner.dropped.subscribe();
+        async move {
+            tokio::select! {
+                _ = primary.closed() => {}
+                _ = dropped.wait_for(|dropped| *dropped) => {}
+            }
+        }
+    }
+
     /// Returns the generation's own connection.
     pub(crate) fn primary(&self) -> &quinn::Connection {
         self.inner.primary.connection()
@@ -353,9 +409,21 @@ impl QuicPool {
         self.inner.dial_in_flight.store(true, Ordering::Release);
         let pool_ref = Arc::downgrade(&self.inner);
         let dialer = self.inner.dialer.clone();
+        let ended = self.ended();
         tokio::spawn(async move {
             let pool = pool_ref.clone();
-            let result = dialer.dial_quic_transport().await;
+            let early = EarlySlot::default();
+            let result = tokio::select! {
+                biased;
+                () = ended => {
+                    if let Some(pool) = pool.upgrade() {
+                        pool.dial_in_flight.store(false, Ordering::Release);
+                        pool.dialed.notify_waiters();
+                    }
+                    return;
+                }
+                result = dialer.dial_quic_transport(&early) => result,
+            };
             let failed = result.is_err();
             match (result, pool.upgrade()) {
                 (Ok(transport), Some(pool)) => Pool::add(&pool, transport),

@@ -17,7 +17,7 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 
 ## Channels and Retries
 
-- Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)) or rejected the 0-RTT early data that carried it. See [Connection Lifecycle](Connection-Lifecycle.md).
+- Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)) or rejected the 0-RTT early data that carried it, or when another connection was answered before the one that carried it early. See [Connection Lifecycle](Connection-Lifecycle.md).
 - 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust, Erlang and Node.js servers and the Go, Rust, Erlang, Python, Kotlin, Swift and Node.js clients. The browser client never sends it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
 - The Python, Kotlin and Swift channels have no readiness events.
 

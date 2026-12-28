@@ -21,9 +21,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing_subscriber::layer::SubscriberExt as _;
-use trevrpc::client::{CallOptions, Channel, ChannelConfig};
+use trevrpc::client::{CallOptions, Channel, ChannelConfig, ChannelEvent};
 use trevrpc::server::{RequestContext, RouteOptions, Server, ServerOptions};
-use trevrpc::{BoxStream, RpcKind};
+use trevrpc::{BoxStream, RpcKind, TransportKind};
 
 use crate::greeter;
 use crate::support::{self, Serving, TestResult};
@@ -208,6 +208,8 @@ impl StoresServerSessions for ReusableSessions {
 /// Channels that trust one certificate and share one session cache.
 struct Client {
     config: ChannelConfig,
+    /// The TLS configuration of `quic`: only its own verifier's sessions resume.
+    tls: rustls::ClientConfig,
     quic: quinn::ClientConfig,
     sessions: Arc<CountedTickets>,
 }
@@ -220,9 +222,10 @@ fn client(cert: &CertificateDer<'static>) -> TestResult<Client> {
     });
     let mut tls = support::client_tls(cert, &[trevrpc::ALPN])?;
     tls.resumption = Resumption::store(Arc::<CountedTickets>::clone(&sessions));
-    let quic = config.quic_config(tls)?;
+    let quic = config.quic_config(tls.clone())?;
     Ok(Client {
         config,
+        tls,
         quic,
         sessions,
     })
@@ -476,6 +479,332 @@ async fn calls_the_server_rejected_are_sent_again() -> TestResult {
     channel.close();
     server.stop(TEST_TIMEOUT).await?;
     refusing.stop(TEST_TIMEOUT).await
+}
+
+/// A UDP address where nobody answers, as every one looks on a network that blocks UDP.
+async fn silence() -> TestResult<(UdpSocket, SocketAddr)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = socket.local_addr()?;
+    Ok((socket, addr))
+}
+
+/// A connection that resumes a session holds 0-RTT keys before the server answers, which must not
+/// keep the channel from falling back to TCP.
+#[tokio::test]
+async fn a_resumed_channel_falls_back_to_tcp_when_udp_is_blocked() -> TestResult {
+    let (server, counts) = serve(true).await?;
+    let mut client = client(&server.cert)?;
+    prime(&server, &client).await?;
+    let (_silent, blocked) = silence().await?;
+    client.config = client
+        .config
+        .with_tcp_fallback(support::client_tls(&server.cert, &[])?)
+        .with_tcp_addr(server.tcp);
+
+    let channel = connect(blocked, &client).await?;
+    let mut events = channel.subscribe_events();
+    calls_of_every_kind(&channel).await?;
+    // Once priming.
+    ensure_eq!(counts.safe(), 2);
+    ensure_eq!(counts.watch(), 1);
+    ensure_eq!(counts.unsafe_(), 1);
+    // The connection that was answered is a generation of its own.
+    ensure_eq!(
+        within!(TEST_TIMEOUT, events.recv())??,
+        ChannelEvent::ConnectionLost { generation: 1 }
+    );
+    ensure_eq!(
+        within!(TEST_TIMEOUT, events.recv())??,
+        ChannelEvent::Ready {
+            generation: 2,
+            transport: TransportKind::Qmux
+        }
+    );
+    ensure_eq!(channel.state().generation(), 2);
+    ensure_eq!(channel.transport(), Some(TransportKind::Qmux));
+    calls_of_every_kind(&channel).await?;
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// Makes one call that may go early, one that streams its responses, and one that may not, at once.
+async fn calls_of_every_kind(channel: &Channel) -> TestResult {
+    futures_util::try_join!(
+        call(channel.clone(), SAFE, true),
+        watch(channel.clone()),
+        call(channel.clone(), UNSAFE, false),
+    )?;
+    Ok(())
+}
+
+/// A client that keeps two QUIC connections.
+fn with_two_connections(mut client: Client) -> Client {
+    client.config = client
+        .config
+        .with_max_quic_connections(2)
+        .with_min_quic_connections(2);
+    client
+}
+
+/// Calls wait for one of the connections a channel keeps at least, not for all of them, and closing
+/// the channel abandons those that nobody answered.
+#[tokio::test]
+async fn an_answered_connection_does_not_wait_for_its_siblings() -> TestResult {
+    let (server, _) = serve(true).await?;
+    let mut client = with_two_connections(client(&server.cert)?);
+    prime(&server, &client).await?;
+    for timeout in [None, Some(Duration::from_millis(500))] {
+        if let Some(timeout) = timeout {
+            client.config = client.config.with_connect_timeout(timeout);
+        }
+        // Only one connection reaches the server.
+        let relay = Flows::relay(server.udp, |flow| {
+            if flow == 0 { Flow::Forward } else { Flow::Drop }
+        })
+        .await?;
+        let channel = connect(relay.addr, &client).await?;
+        calls_of_every_kind(&channel).await?;
+        // Past the connect timeout, the channel still has the connection that was answered.
+        let generation = channel.state().generation();
+        tokio::time::sleep(timeout.unwrap_or_default().saturating_mul(2)).await;
+        ensure!(channel.is_ready(), "the channel lost its connection");
+        ensure_eq!(channel.state().generation(), generation);
+        calls_of_every_kind(&channel).await?;
+        channel.close();
+        // Well before the other dial would time out by itself.
+        within!(TEST_TIMEOUT, channel.wait_idle())?;
+    }
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// The connection that carries early data stays the channel's own when another is answered before
+/// it, so that nothing is lost and no call runs twice.
+#[tokio::test]
+async fn a_sibling_that_is_answered_first_does_not_take_over() -> TestResult {
+    let (server, counts) = serve(true).await?;
+    let mut client = with_two_connections(client(&server.cert)?);
+    // Longer than the relay's delay on any machine.
+    client.config = client
+        .config
+        .with_quic_crowded_dial_wait(TEST_TIMEOUT)
+        .with_fallback_delay(TEST_TIMEOUT);
+    // Which of the two has the early data is not known, so each is late once.
+    for late in 0..2 {
+        prime(&server, &client).await?;
+        let (safe, watched) = (counts.safe(), counts.watch());
+        let relay = Flows::relay(server.udp, move |flow| {
+            if flow == late {
+                Flow::Delay(Duration::from_millis(50))
+            } else {
+                Flow::Forward
+            }
+        })
+        .await?;
+        let channel = connect(relay.addr, &client).await?;
+        let mut events = channel.subscribe_events();
+        calls_of_every_kind(&channel).await?;
+        until("both connections", || channel.quic_connections().len() == 2).await?;
+        ensure!(
+            events.try_recv().is_err(),
+            "the channel lost its connection"
+        );
+        ensure_eq!(channel.state().generation(), 1);
+        ensure_eq!(counts.safe(), safe + 1);
+        ensure_eq!(counts.watch(), watched + 1);
+        channel.close();
+    }
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A long wait for the other connections must not have the TCP fallback win against one that was
+/// answered.
+#[tokio::test]
+async fn an_answered_connection_wins_against_the_fallback() -> TestResult {
+    let (server, _) = serve(true).await?;
+    let mut client = with_two_connections(client(&server.cert)?);
+    prime(&server, &client).await?;
+    client.config = client
+        .config
+        .with_quic_crowded_dial_wait(TEST_TIMEOUT)
+        .with_fallback_delay(Duration::from_secs(1))
+        .with_tcp_fallback(support::client_tls(&server.cert, &[])?)
+        .with_tcp_addr(server.tcp);
+    let relay = Flows::relay(server.udp, |flow| {
+        if flow == 0 { Flow::Forward } else { Flow::Drop }
+    })
+    .await?;
+    let channel = connect(relay.addr, &client).await?;
+    calls_of_every_kind(&channel).await?;
+    ensure_eq!(channel.transport(), Some(TransportKind::Quic));
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// Closing a channel abandons the connections that its pool dials under load.
+#[tokio::test]
+async fn closing_a_channel_ends_the_dials_of_its_pool() -> TestResult {
+    let (server, _) = serve(false).await?;
+    let mut client = client(&server.cert)?;
+    client.config = ChannelConfig::new()
+        .with_max_quic_connections(2)
+        .with_quic_connection_call_rate(1);
+    let dials = Arc::new(AtomicUsize::new(0));
+    let relay = {
+        let dials = Arc::clone(&dials);
+        Flows::relay(server.udp, move |flow| {
+            dials.fetch_max(flow, Ordering::SeqCst);
+            if flow == 0 { Flow::Forward } else { Flow::Drop }
+        })
+        .await?
+    };
+    let channel = connect(relay.addr, &client).await?;
+    within!(TEST_TIMEOUT, async {
+        while dials.load(Ordering::SeqCst) == 0 {
+            let calls = (0..8).map(|_| call(channel.clone(), SAFE, false));
+            futures_util::future::try_join_all(calls).await?;
+        }
+        TestResult::Ok(())
+    })??;
+    ensure_eq!(channel.quic_connections().len(), 1);
+    channel.close();
+    // Well before the dial would time out by itself.
+    within!(TEST_TIMEOUT, channel.wait_idle())?;
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// The calls of a connection that ends before the server answered go to the TCP fallback too.
+#[tokio::test]
+async fn a_resumed_channel_falls_back_to_tcp_when_quic_is_refused() -> TestResult {
+    let (server, counts) = serve(true).await?;
+    let mut client = client(&server.cert)?;
+    prime(&server, &client).await?;
+    let (_, tls) = support::self_signed()?;
+    let refusing = quinn::Endpoint::server(
+        Server::new().quic_config(tls)?,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+    )?;
+    let addr = refusing.local_addr()?;
+    let refuse = tokio::spawn(async move {
+        while let Some(incoming) = refusing.accept().await {
+            incoming.refuse();
+        }
+    });
+    client.config = client
+        .config
+        // Only the refusal starts the fallback.
+        .with_fallback_delay(Duration::from_hours(1))
+        .with_tcp_fallback(support::client_tls(&server.cert, &[])?)
+        .with_tcp_addr(server.tcp);
+
+    let channel = connect(addr, &client).await?;
+    calls_of_every_kind(&channel).await?;
+    ensure_eq!(channel.transport(), Some(TransportKind::Qmux));
+    ensure_eq!(counts.unsafe_(), 1);
+    channel.close();
+    refuse.abort();
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A resumed connection to the first address of a host must not keep the channel from the others.
+#[tokio::test]
+async fn a_resumed_channel_tries_the_other_addresses_of_its_host() -> TestResult {
+    let (server, counts) = serve(true).await?;
+    let client = client(&server.cert)?;
+    prime(&server, &client).await?;
+    // Where localhost has an IPv6 address, nobody answers there.
+    let port = server.udp.port();
+    let _silent = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, port)).await;
+
+    let builder = Channel::builder(&format!("localhost:{port}"))?
+        .config(client.config.clone())
+        .tcp_fallback(false)
+        .tls(client.tls.clone());
+    let channel = within!(TEST_TIMEOUT, builder.connect())??;
+    calls_of_every_kind(&channel).await?;
+    ensure_eq!(channel.transport(), Some(TransportKind::Quic));
+    ensure!(
+        channel.remote_addr().is_ipv4(),
+        "connected to the silent address"
+    );
+    ensure_eq!(counts.unsafe_(), 1);
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// Calls `path` on `channel`, marked for early data when `early`, and returns the code it fails with.
+async fn failure(channel: Channel, path: &'static str, early: bool) -> TestResult<trevrpc::Code> {
+    let error = call(channel, path, early)
+        .await
+        .err()
+        .ok_or("the call succeeded")?;
+    let error = error
+        .downcast::<trevrpc::Error>()
+        .map_err(|error| format!("the call did not end: {error}"))?;
+    Ok(error.into_status().code())
+}
+
+#[tokio::test]
+async fn the_connect_timeout_bounds_a_resumed_connection() -> TestResult {
+    let (server, _) = serve(true).await?;
+    let mut client = client(&server.cert)?;
+    prime(&server, &client).await?;
+    let (_silent, blocked) = silence().await?;
+    client.config = client
+        .config
+        .with_connect_timeout(Duration::from_millis(200));
+
+    let channel = connect(blocked, &client).await?;
+    let mut events = channel.subscribe_events();
+    let (early, other) = tokio::join!(
+        failure(channel.clone(), SAFE, true),
+        failure(channel.clone(), UNSAFE, false),
+    );
+    ensure_eq!(early?, trevrpc::Code::Unavailable);
+    ensure_eq!(other?, trevrpc::Code::Unavailable);
+    // From then on the channel is ready only once somebody answers, whatever sessions it has left.
+    ensure_eq!(
+        within!(TEST_TIMEOUT, events.recv())??,
+        ChannelEvent::ConnectionLost { generation: 1 }
+    );
+    for attempt in 1..=2 {
+        ensure_eq!(
+            within!(TEST_TIMEOUT, events.recv())??,
+            ChannelEvent::ReconnectAttempt {
+                generation: 1,
+                attempt
+            }
+        );
+        ensure_eq!(
+            within!(TEST_TIMEOUT, events.recv())??,
+            ChannelEvent::ReconnectFailed {
+                generation: 1,
+                attempt
+            }
+        );
+    }
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn closing_a_channel_that_nobody_answered_ends_its_calls() -> TestResult {
+    let (server, _) = serve(true).await?;
+    let client = client(&server.cert)?;
+    prime(&server, &client).await?;
+    let (_silent, blocked) = silence().await?;
+
+    let channel = connect(blocked, &client).await?;
+    let mut early = Box::pin(failure(channel.clone(), SAFE, true));
+    let mut other = Box::pin(failure(channel.clone(), UNSAFE, false));
+    ensure!(
+        futures_util::poll!(early.as_mut()).is_pending()
+            && futures_util::poll!(other.as_mut()).is_pending(),
+        "a call ended without an answer"
+    );
+    channel.close();
+    ensure_eq!(early.await?, trevrpc::Code::Unavailable);
+    ensure_eq!(other.await?, trevrpc::Code::Unavailable);
+    server.stop(TEST_TIMEOUT).await
 }
 
 /// How many connections [`every_rejected_call_gets_its_response`] makes, with how many early calls
@@ -852,4 +1181,98 @@ fn varint(bytes: &[u8]) -> Option<(usize, usize)> {
         value = (value << 8) | u64::from(byte);
     }
     Some((usize::try_from(value).ok()?, len))
+}
+
+/// What a relay does with the first datagrams of a QUIC connection.
+enum Flow {
+    Forward,
+    Drop,
+    Delay(Duration),
+}
+
+/// Forwards the datagrams of a client's QUIC connections to a server, but does with those that start
+/// each connection, by its number from 0, what it is told.
+struct Flows {
+    addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Flows {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Flows {
+    async fn relay(
+        server: SocketAddr,
+        flow: impl Fn(usize) -> Flow + Send + 'static,
+    ) -> TestResult<Self> {
+        let front = UdpSocket::bind("127.0.0.1:0").await?;
+        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+        back.connect(server).await?;
+        let addr = front.local_addr()?;
+        let task = tokio::spawn(async move {
+            let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
+            // The connection IDs that the client made up for the server, one for each connection, and
+            // those that the server chose, which the client uses once it was answered.
+            let (mut started, mut answered) = (Vec::<Vec<u8>>::new(), Vec::<Vec<u8>>::new());
+            let mut client = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut up) => {
+                        let datagram = up.get(..n).unwrap_or_default();
+                        client = Some(from);
+                        let mut what = Flow::Forward;
+                        if let Some((destination, _)) = connection_ids(datagram)
+                            && !answered.iter().any(|id| id == destination)
+                        {
+                            let known = started.iter().position(|id| id == destination);
+                            what = flow(known.unwrap_or(started.len()));
+                            if known.is_none() {
+                                started.push(destination.to_vec());
+                            }
+                        }
+                        match what {
+                            Flow::Forward => { let _ = back.send(datagram).await; }
+                            Flow::Drop => {}
+                            Flow::Delay(delay) => {
+                                let (back, datagram) = (Arc::clone(&back), datagram.to_vec());
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(delay).await;
+                                    let _ = back.send(&datagram).await;
+                                });
+                            }
+                        }
+                    }
+                    Ok(n) = back.recv(&mut down) => {
+                        let datagram = down.get(..n).unwrap_or_default();
+                        if let Some((_, source)) = connection_ids(datagram) {
+                            answered.push(source.to_vec());
+                        }
+                        if let Some(client) = client {
+                            let _ = front.send_to(datagram, client).await;
+                        }
+                    }
+                    else => return,
+                }
+            }
+        });
+        Ok(Self { addr, task })
+    }
+}
+
+/// The destination and the source connection ID of a datagram whose first packet has a long header,
+/// as those before the handshake completes have.
+fn connection_ids(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&first, rest) = datagram.split_first()?;
+    if first & 0x80 == 0 {
+        return None;
+    }
+    let (_version, rest) = rest.split_at_checked(4)?;
+    let (&length, rest) = rest.split_first()?;
+    let (destination, rest) = rest.split_at_checked(length.into())?;
+    let (&length, rest) = rest.split_first()?;
+    let source = rest.get(..length.into())?;
+    Some((destination, source))
 }

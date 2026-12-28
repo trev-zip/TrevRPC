@@ -59,7 +59,7 @@ Go, Rust, Erlang, Python, Kotlin, Swift, and JavaScript channels use the same po
 | Swift      | `ChannelOptions.fallbackDelay`       | `ChannelOptions.reprobeInterval`       | `ChannelOptions.transport` (`.auto`, `.quic`, `.tcp`), and `tcpAddress` for another TCP listener            | `channel.transport` (`.quic` or `.qmux`)                    |
 | Kotlin     | `RpcChannelOptions.fallbackDelay`    | `RpcChannelOptions.reprobeInterval`    | `RpcChannelOptions.transport`: `AUTO`, `QUIC`, `QMUX`; `tcpAddress` names the TCP listener                  | `channel.transport` (`QUIC` or `QMUX`)                      |
 
-A call never moves between transports: like any other generation change, it fails and is not replayed. See [Connection Lifecycle](Connection-Lifecycle.md).
+A call never moves between transports: like any other generation change, it fails and is not replayed. Only the calls made before the server answered a connection that resumes a session with 0-RTT early data move to the transport that wins. See [Connection Lifecycle](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
 
 ## Which Transport Is in Use
 

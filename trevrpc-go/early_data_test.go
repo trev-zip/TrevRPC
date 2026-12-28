@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -56,7 +57,7 @@ func startEarlyServer(t *testing.T, pki testPKI, key [32]byte, earlyData bool) *
 	})
 	tlsConfig := pki.server.Clone()
 	tlsConfig.SetSessionTicketKeys([][32]byte{key})
-	s.listener = serveTestListener(t, server, ListenOptions{TLSConfig: tlsConfig, DisableTCP: true, EarlyData: earlyData})
+	s.listener = serveTestListener(t, server, ListenOptions{TLSConfig: tlsConfig, EarlyData: earlyData})
 	return s
 }
 
@@ -115,6 +116,9 @@ func channelEarly(t *testing.T, channel *Channel) *earlyHandshake {
 	generation, err := channel.currentGeneration()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if early, ok := generation.(*earlyGeneration); ok {
+		return early.first.early
 	}
 	return generation.(*streamGeneration).early
 }
@@ -630,4 +634,227 @@ func allZero(data []byte) bool {
 		}
 	}
 	return true
+}
+
+// silentAddr returns a UDP address where nobody answers, as every one looks on
+// a network that blocks UDP.
+func silentAddr(t *testing.T) string {
+	t.Helper()
+	silent, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	return silent.LocalAddr().String()
+}
+
+// A connection that resumes a session holds 0-RTT keys before the server
+// answers, which must not keep the channel from falling back to TCP.
+func TestResumedChannelFallsBackToTCPWhenUDPIsBlocked(t *testing.T) {
+	pki := newTestPKI(t)
+	server := startEarlyServer(t, pki, newTicketKey(t), true)
+	tlsConfig := earlyClientTLS(pki)
+	primeSession(t, server, tlsConfig)
+
+	events := make(chan ChannelEvent, 16)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	channel, err := testDial(ctx, silentAddr(t), DialOptions{
+		TLSConfig: tlsConfig, EarlyData: true, TCPAddr: server.listener.TCPAddr().String(),
+		OnEvent: func(event ChannelEvent) { events <- event },
+	})
+	// As callers do once Dial returned, while the dial goes on.
+	cancel()
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = channel.Close() })
+	safe := goCallEarly(channel, earlySafeMethod, WithEarlyData())
+	other := goCallEarly(channel, earlyUnsafeMethod)
+	awaitCall(t, "the early-data call", safe)
+	awaitCall(t, "the other call", other)
+	// Once priming.
+	if safe, unsafe := server.safe.Load(), server.unsafe.Load(); safe != 2 || unsafe != 1 {
+		t.Errorf("the methods ran %d and %d times, want 2 and 1", safe, unsafe)
+	}
+	// The connection that was answered is a generation of its own.
+	for _, want := range []ChannelEvent{
+		{Type: ChannelEventReady, Generation: 1, Transport: TransportQUIC},
+		{Type: ChannelEventDisconnected, Generation: 1},
+		{Type: ChannelEventReady, Generation: 2, Transport: TransportQMux},
+	} {
+		select {
+		case got := <-events:
+			if got.Type != want.Type || got.Generation != want.Generation || got.Transport != want.Transport {
+				t.Errorf("event %+v, want %+v", got, want)
+			}
+		case <-time.After(rpcTestTimeout):
+			t.Fatalf("no event %+v", want)
+		}
+	}
+	if got := channel.Transport(); got != TransportQMux {
+		t.Errorf("Transport() = %q, want %q", got, TransportQMux)
+	}
+	callEarly(t, channel, earlySafeMethod, WithEarlyData())
+	callEarly(t, channel, earlyUnsafeMethod)
+}
+
+// refusingAddr returns the address of a QUIC server that refuses every
+// connection.
+func refusingAddr(t *testing.T, pki testPKI) string {
+	t.Helper()
+	tlsConfig := pki.server.Clone()
+	tlsConfig.NextProtos = []string{ALPN}
+	listener, err := quic.ListenAddr("127.0.0.1:0", tlsConfig, &quic.Config{
+		GetConfigForClient: func(*quic.ClientInfo) (*quic.Config, error) { return nil, errors.New("refused") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener.Addr().String()
+}
+
+// The calls of a connection that fails before the server answered go to the
+// TCP fallback too. quic-go fails them before it reports that the connection
+// ended, so it takes several connections to meet every order.
+func TestResumedChannelFallsBackToTCPWhenQUICIsRefused(t *testing.T) {
+	pki := newTestPKI(t)
+	server := startEarlyServer(t, pki, newTicketKey(t), true)
+	addr := refusingAddr(t, pki)
+	for range 30 {
+		tlsConfig := earlyClientTLS(pki)
+		primeSession(t, server, tlsConfig)
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+		// Only the refusal starts the fallback.
+		channel, err := testDial(ctx, addr, DialOptions{
+			TLSConfig: tlsConfig, EarlyData: true, TCPAddr: server.listener.TCPAddr().String(), FallbackDelay: time.Hour,
+		})
+		cancel()
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		calls := make([]chan error, 8)
+		for i := range calls {
+			calls[i] = goCallEarly(channel, earlySafeMethod, WithEarlyData())
+		}
+		for _, call := range calls {
+			awaitCall(t, "the early-data call", call)
+		}
+		_ = channel.Close()
+	}
+}
+
+// A call that is closed while it waits for another connection ends, and is
+// not sent over that one.
+func TestCloseEndsACallThatMoves(t *testing.T) {
+	pki := newTestPKI(t)
+	server := startEarlyServer(t, pki, newTicketKey(t), true)
+	tlsConfig := earlyClientTLS(pki)
+	primeSession(t, server, tlsConfig)
+	// It takes TCP connections, and says nothing on them.
+	fallback, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fallback.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	// Only the end of the QUIC connection starts the fallback.
+	channel, err := testDial(ctx, silentAddr(t), DialOptions{
+		TLSConfig: tlsConfig, EarlyData: true, TCPAddr: fallback.Addr().String(), FallbackDelay: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = channel.Close() })
+	generation := channel.current.(*earlyGeneration)
+	call, err := ServerStreaming(context.Background(), channel, earlySafeMethod, &testMessage{}, newTestMessage, WithEarlyData())
+	if err != nil {
+		t.Fatalf("ServerStreaming: %v", err)
+	}
+	received := make(chan error, 1)
+	go func() {
+		_, err := call.Recv()
+		received <- err
+	}()
+	// The connection fails, which leaves the call nowhere to go yet.
+	_ = generation.first.Close()
+	eventually(t, "the call leaving the failed connection", func() bool {
+		generation.mu.Lock()
+		defer generation.mu.Unlock()
+		return generation.calls == 0
+	})
+	if !pending(received) {
+		t.Fatal("the call ended without an answer")
+	}
+	_ = call.Close()
+	select {
+	case err := <-received:
+		if err == nil {
+			t.Error("Recv succeeded")
+		}
+	case <-time.After(promptly):
+		t.Fatal("Recv did not end with the call")
+	}
+}
+
+func TestDialDeadlineBoundsResumedConnection(t *testing.T) {
+	pki := newTestPKI(t)
+	server := startEarlyServer(t, pki, newTicketKey(t), true)
+	tlsConfig := earlyClientTLS(pki)
+	primeSession(t, server, tlsConfig)
+
+	// Long enough for Dial to return on a busy machine, and well below promptly.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	channel, err := testDial(ctx, silentAddr(t), DialOptions{TLSConfig: tlsConfig, Transport: TransportQUICOnly, EarlyData: true})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = channel.Close() })
+	safe := goCallEarly(channel, earlySafeMethod, WithEarlyData())
+	other := goCallEarly(channel, earlyUnsafeMethod)
+	for name, done := range map[string]chan error{"the early-data call": safe, "the other call": other} {
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("%s succeeded", name)
+			}
+		case <-time.After(promptly):
+			t.Fatalf("%s did not end with the dial", name)
+		}
+	}
+	eventually(t, "the channel reconnecting", func() bool { return channel.State() == ChannelStateReconnecting })
+}
+
+func TestCloseEndsCallsNobodyAnswered(t *testing.T) {
+	pki := newTestPKI(t)
+	server := startEarlyServer(t, pki, newTicketKey(t), true)
+	tlsConfig := earlyClientTLS(pki)
+	primeSession(t, server, tlsConfig)
+
+	channel := dialEarly(t, silentAddr(t), tlsConfig)
+	safe := goCallEarly(channel, earlySafeMethod, WithEarlyData())
+	other := goCallEarly(channel, earlyUnsafeMethod)
+	eventually(t, "the early-data call going out", func() bool {
+		generation := channel.current.(*earlyGeneration)
+		generation.mu.Lock()
+		defer generation.mu.Unlock()
+		return generation.calls == 1
+	})
+	if !pending(safe) || !pending(other) {
+		t.Fatal("a call ended without an answer")
+	}
+	_ = channel.Close()
+	for name, done := range map[string]chan error{"the early-data call": safe, "the other call": other} {
+		select {
+		case err := <-done:
+			if StatusFromError(err).Code != CodeUnavailable {
+				t.Errorf("%s ended with %v, want Unavailable", name, err)
+			}
+		case <-time.After(promptly):
+			t.Fatalf("%s did not end with the channel", name)
+		}
+	}
 }

@@ -231,54 +231,75 @@ func (g *streamGeneration) earlyCall(ctx context.Context, request *wireRequest, 
 		retry := resend
 		return g.client.call(ctx, &retry, message)
 	}
-	return &earlyResponse{ctx: ctx, generation: g, request: resend, message: message, current: response}, nil
+	return &earlyResponse{resentResponse: resentResponse{current: response}, ctx: ctx, generation: g, request: resend, message: message}, nil
 }
 
 // earlyResponse is the response of a call sent as early data. When it fails
 // before delivering a frame because the server rejected 0-RTT, it sends the
 // call again and reads that call's response instead.
 type earlyResponse struct {
+	resentResponse
 	ctx        context.Context
 	generation *streamGeneration
 	request    wireRequest
 	message    ProtoMessage
-
-	mu        sync.Mutex
-	current   frameStream
-	closed    bool
-	delivered bool
-	resent    bool
-	// deadline is the read deadline set on the response, which a resent
-	// call's response takes over.
-	deadline time.Time
-}
-
-func (r *earlyResponse) stream() frameStream {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.current
+	// settled is whether the response is the one the call keeps: it delivered
+	// a frame, or the call was sent again.
+	settled bool
 }
 
 func (r *earlyResponse) Recv() (responseFrame, error) {
 	frame, err := r.stream().Recv()
 	if err == nil {
-		r.delivered = true
+		r.settled = true
 		return frame, nil
 	}
-	if r.delivered || r.resent || !rejectedEarly(err) || !r.generation.early.wasRejected(r.ctx) {
+	if r.settled || !rejectedEarly(err) || !r.generation.early.wasRejected(r.ctx) {
 		return frame, err
 	}
-	r.resent = true
+	r.settled = true
 	request := r.request
 	response, callErr := r.generation.client.call(r.ctx, &request, r.message)
 	if callErr != nil {
 		return responseFrame{}, callErr
 	}
+	if err := r.replace(response); err != nil {
+		return responseFrame{}, err
+	}
+	return response.Recv()
+}
+
+// resentResponse is the response of a call that may be sent again, whose
+// response then takes over.
+type resentResponse struct {
+	mu      sync.Mutex
+	current frameStream
+	closed  bool
+	// deadline is the read deadline set on the response, which a resent
+	// call's response takes over.
+	deadline time.Time
+}
+
+func (r *resentResponse) stream() frameStream {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.current
+}
+
+func (r *resentResponse) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
+// replace goes on with response, or closes it and fails when the call was
+// closed meanwhile.
+func (r *resentResponse) replace(response frameStream) error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		_ = response.Close()
-		return responseFrame{}, Cancelled("call closed")
+		return Cancelled("call closed")
 	}
 	r.current = response
 	deadline := r.deadline
@@ -288,10 +309,10 @@ func (r *earlyResponse) Recv() (responseFrame, error) {
 			_ = stream.SetReadDeadline(deadline)
 		}
 	}
-	return r.Recv()
+	return nil
 }
 
-func (r *earlyResponse) Close() error {
+func (r *resentResponse) Close() error {
 	r.mu.Lock()
 	r.closed = true
 	current := r.current
@@ -299,9 +320,9 @@ func (r *earlyResponse) Close() error {
 	return current.Close()
 }
 
-func (r *earlyResponse) trevrpcContextCancelsRecv() bool { return true }
+func (r *resentResponse) trevrpcContextCancelsRecv() bool { return true }
 
-func (r *earlyResponse) SetReadDeadline(deadline time.Time) error {
+func (r *resentResponse) SetReadDeadline(deadline time.Time) error {
 	r.mu.Lock()
 	r.deadline = deadline
 	r.mu.Unlock()
@@ -311,25 +332,25 @@ func (r *earlyResponse) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
-func (r *earlyResponse) updatePriority(priority callPriority) {
+func (r *resentResponse) updatePriority(priority callPriority) {
 	if stream, ok := r.stream().(interface{ updatePriority(callPriority) }); ok {
 		stream.updatePriority(priority)
 	}
 }
 
-func (r *earlyResponse) closePriorityUpdates() {
+func (r *resentResponse) closePriorityUpdates() {
 	if stream, ok := r.stream().(interface{ closePriorityUpdates() }); ok {
 		stream.closePriorityUpdates()
 	}
 }
 
-func (r *earlyResponse) endHeldRequest(afterStatus bool) {
+func (r *resentResponse) endHeldRequest(afterStatus bool) {
 	if stream, ok := r.stream().(interface{ endHeldRequest(bool) }); ok {
 		stream.endHeldRequest(afterStatus)
 	}
 }
 
-func (r *earlyResponse) supersedeRequests(filters []SupersedeFilter) {
+func (r *resentResponse) supersedeRequests(filters []SupersedeFilter) {
 	if stream, ok := r.stream().(interface{ supersedeRequests([]SupersedeFilter) }); ok {
 		stream.supersedeRequests(filters)
 	}

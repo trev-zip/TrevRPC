@@ -95,7 +95,8 @@ func defaultReconnectConfig() reconnectConfig {
 }
 
 // Channel maintains a TrevRPC connection and reconnects after connection loss.
-// Each RPC uses exactly one connection generation and is never retried or replayed.
+// Each RPC uses exactly one connection generation and is never retried or
+// replayed, but for calls sent as 0-RTT early data; see Dial.
 type Channel struct {
 	mu         sync.RWMutex
 	state      ChannelState
@@ -330,6 +331,26 @@ func newChannel(initial channelGeneration, connector channelConnector, clock rec
 func (c *Channel) run(generation channelGeneration, number uint64) {
 	defer close(c.workerDone)
 	for {
+		connector := c.connector
+		if early, ok := generation.(*earlyGeneration); ok {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-early.settled:
+			}
+			if early.err == nil {
+				settled, next := c.settle(early.winner, number, early.moved())
+				if !settled {
+					_ = early.winner.Close()
+					return
+				}
+				generation, number = early.winner, next
+			} else if early, ok := connector.(earlyConnector); ok {
+				// Nobody answered, so the channel is ready again only once
+				// somebody does.
+				connector = early.connector
+			}
+		}
 		select {
 		case <-c.ctx.Done():
 			return
@@ -345,7 +366,7 @@ func (c *Channel) run(generation channelGeneration, number uint64) {
 			if err := c.clock.Sleep(c.ctx, delay); err != nil {
 				return
 			}
-			next, err := c.connector.Connect(c.ctx)
+			next, err := connector.Connect(c.ctx)
 			if err == nil {
 				published, nextNumber := c.publish(next)
 				if !published {
@@ -384,6 +405,34 @@ func (c *Channel) beginReconnect(number uint64, err error) bool {
 		Err:        err,
 	})
 	return true
+}
+
+// settle goes on with winner, the connection that was answered, in place of
+// generation number, which got 0-RTT calls before. When winner is another
+// connection, it is a generation of its own. It returns the generation's
+// number, or false once the channel is closed.
+func (c *Channel) settle(winner channelGeneration, number uint64, another bool) (bool, uint64) {
+	c.mu.Lock()
+	if c.state == ChannelStateClosed {
+		c.mu.Unlock()
+		return false, 0
+	}
+	c.current = winner
+	if !another {
+		c.mu.Unlock()
+		return true, number
+	}
+	c.generation++
+	next := c.generation
+	c.mu.Unlock()
+	c.events.emit(ChannelEvent{
+		Type:       ChannelEventDisconnected,
+		State:      ChannelStateReady,
+		Generation: number,
+		Err:        Unavailable("transport unavailable: the server did not answer before another connection was made"),
+	})
+	c.events.emit(ChannelEvent{Type: ChannelEventReady, State: ChannelStateReady, Generation: next, Transport: winner.transportKind()})
+	return true, next
 }
 
 func (c *Channel) publish(generation channelGeneration) (bool, uint64) {
