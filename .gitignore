@@ -16,6 +16,12 @@ __pycache__/
 # the runtime of trevrpc-py, built for the checkout (trevrpc-rust/crates/trevrpc-pyo3)
 /trevrpc-py/src/trevrpc/_native.abi3.so
 
+# nim
+/trevrpc-nim/build/
+/trevrpc-nim/nimbledeps/
+nimble.develop
+nimble.paths
+
 # the Rust client's libraries for Android, put into trevrpc-kotlin's core for the checkout
 /trevrpc-kotlin/core/native/
 

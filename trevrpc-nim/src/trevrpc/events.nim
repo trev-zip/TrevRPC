@@ -20,8 +20,7 @@ type
     handling: Future[void].Raising([])
     handle: EventHandler
 
-  EventHandler* =
-    proc(queue: EventQueue, event: Event) {.nimcall, gcsafe, raises: [].}
+  EventHandler* = proc(queue: EventQueue, event: Event) {.nimcall, gcsafe, raises: [].}
 
   ConnectionStats* = object
     ## What the transport knows about a connection, and none for what it does not.
@@ -93,6 +92,7 @@ proc run(queue: EventQueue) {.async: (raises: []).} =
 proc wake(context: pointer) {.cdecl.} =
   ## Runs on the library's threads.
   discard cast[ThreadSignalPtr](context).fireSync()
+
 {.pop.}
 
 proc open*(queue: EventQueue, handle: EventHandler) {.raises: [RpcError].} =
@@ -141,15 +141,24 @@ proc status*(event: Event): Status =
     )
 
 proc toCount(value: uint64): Option[uint64] =
-  if value == unknown: none(uint64) else: some(value)
+  if value == unknown:
+    none(uint64)
+  else:
+    some(value)
 
 proc toDuration*(nanos: uint64): Option[Duration] =
-  if nanos == unknown: none(Duration) else: some(nanoseconds(int64(nanos)))
+  if nanos == unknown:
+    none(Duration)
+  else:
+    some(nanoseconds(int64(nanos)))
 
 proc toStats*(stats: FfiStats): ConnectionStats =
   ConnectionStats(
     transport:
-      if stats.transport == 0: none(Transport) else: some(Transport(stats.transport)),
+      if stats.transport == 0:
+        none(Transport)
+      else:
+        some(Transport(stats.transport)),
     smoothedRtt: stats.smoothed_rtt.toDuration,
     minRtt: stats.min_rtt.toDuration,
     latestRtt: stats.latest_rtt.toDuration,

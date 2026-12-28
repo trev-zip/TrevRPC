@@ -110,7 +110,10 @@ proc newTestServer(seen: Seen, options: ServerOptions): Server =
     doAssert call.trySend(@[]) == Ended
     return bytes(
       [
-        $info.transport, info.peer.get.host, $info.priority.get.urgency, $info.earlyData,
+        $info.transport,
+        info.peer.get.host,
+        $info.priority.get.urgency,
+        $info.earlyData,
         $(info.timeLeft.get > 50.seconds),
       ].join(" ")
     )
@@ -161,9 +164,8 @@ proc testUnary(channel: RpcChannel, seen: Seen) {.async.} =
 
   let status = expectError(ResourceExhausted, await channel.unary(Fail, @[]))
   doAssert status.message == "too much"
-  doAssert status.details == @[
-    StatusDetail(typeName: "test.v1.Detail", value: @[10'u8, 1, 0])
-  ]
+  doAssert status.details ==
+    @[StatusDetail(typeName: "test.v1.Detail", value: @[10'u8, 1, 0])]
   doAssert status.metadata.len == 2
   for key in ["raised", "set"]:
     doAssert (key, bytes("trailer")) in status.metadata
@@ -177,7 +179,9 @@ proc testUnary(channel: RpcChannel, seen: Seen) {.async.} =
 proc testConcurrent(channel: RpcChannel) {.async.} =
   var calls: seq[Future[Response].Raising([CancelledError, RpcError])]
   for index in 0 ..< 500:
-    calls.add channel.unary(Echo, bytes((if index mod 2 == 0: "slow" else: "") & $index))
+    calls.add channel.unary(
+      Echo, bytes((if index mod 2 == 0: "slow" else: "") & $index)
+    )
   for index, call in calls:
     doAssert (await call).body.text.endsWith($index)
 
@@ -223,21 +227,36 @@ proc testCancelled(channel: RpcChannel, seen: Seen) {.async.} =
   let before = seen.cancelled
   seen.failed = 0
   let slow = channel.unary(Slow, @[])
-  await until(proc(): bool = seen.waiting == 1)
+  await until(
+    proc(): bool =
+      seen.waiting == 1
+  )
   await slow.cancelAndWait()
-  await until(proc(): bool = seen.cancelled == before + 1)
+  await until(
+    proc(): bool =
+      seen.cancelled == before + 1
+  )
 
   let chat = channel.stream(Chat)
   doAssert await chat.send(bytes("wait"))
   doAssert (await chat.receive()).isSome
   chat.cancel()
-  await until(proc(): bool = seen.cancelled == before + 2)
+  await until(
+    proc(): bool =
+      seen.cancelled == before + 2
+  )
 
   # Long enough for the handler to start before.
   let late = channel.unary(Slow, @[], CallOptions(timeout: 2.seconds))
-  await until(proc(): bool = seen.waiting == 1)
+  await until(
+    proc(): bool =
+      seen.waiting == 1
+  )
   discard expectError(DeadlineExceeded, await late)
-  await until(proc(): bool = seen.cancelled == before + 3 and seen.waiting == 0)
+  await until(
+    proc(): bool =
+      seen.cancelled == before + 3 and seen.waiting == 0
+  )
 
   # Those that wait for a message, or for room.
   let receiving = channel.stream(Chat)
@@ -245,15 +264,24 @@ proc testCancelled(channel: RpcChannel, seen: Seen) {.async.} =
   doAssert (await receiving.receive()).isSome
   receiving.cancel()
   # They may hear first that the requests failed, or that the call takes no more.
-  await until(proc(): bool = seen.cancelled + seen.failed == before + 4)
+  await until(
+    proc(): bool =
+      seen.cancelled + seen.failed == before + 4
+  )
   let sending = channel.stream(Count, bytes("1000000000"))
   doAssert (await sending.receive()).isSome
   sending.cancel()
-  await until(proc(): bool = seen.cancelled + seen.failed == before + 5)
+  await until(
+    proc(): bool =
+      seen.cancelled + seen.failed == before + 5
+  )
   doAssert (await channel.unary(Echo, bytes("still"))).body == bytes("still")
 
 proc connect(
-    client: Client, server: Server, certificate: DevelopmentCertificate, transport = Quic
+    client: Client,
+    server: Server,
+    certificate: DevelopmentCertificate,
+    transport = Quic,
 ): Future[RpcChannel] {.async.} =
   let port = if transport == Qmux: server.tcpPort else: server.port
   return await client.connect(
@@ -318,7 +346,10 @@ proc testStop(
     before = seen.cancelled
     slow = channel.unary(Slow, @[])
     joined = server.join()
-  await until(proc(): bool = seen.waiting == 1)
+  await until(
+    proc(): bool =
+      seen.waiting == 1
+  )
   doAssert not joined.finished
   await server.stop()
   doAssert seen.waiting == 0 and seen.cancelled == before + 1

@@ -217,15 +217,18 @@ proc testConnect(client: Client, url, roots: string) {.async.} =
   discard expectError(InvalidArgument, await client.connect("http://localhost"))
   # Its certificate is signed by nobody else trusted.
   discard expectError(
-    Unavailable, await client.connect(url, ChannelOptions(serverName: "localhost", transport: Quic))
+    Unavailable,
+    await client.connect(url, ChannelOptions(serverName: "localhost", transport: Quic)),
   )
   # Nobody answers.
-  let connecting = client.connect("https://192.0.2.1:1", ChannelOptions(transport: Quic))
+  let connecting =
+    client.connect("https://192.0.2.1:1", ChannelOptions(transport: Quic))
   doAssert not await connecting.withTimeout(20.milliseconds)
   doAssert connecting.cancelled
 
   let channel = await client.connect(
-    url, ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic)
+    url,
+    ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic),
   )
   await channel.close()
   await channel.close()
@@ -252,7 +255,8 @@ proc testCloseWhileWoken(url, roots: string) {.async.} =
   for turns in 0 .. 4:
     let client = newClient()
     let channel = await client.connect(
-      url, ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic)
+      url,
+      ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic),
     )
     let call = channel.unary(Echo, message(turns))
     # Holds up the event loop until the library signals the answer, and leaves the signal for its next
@@ -297,7 +301,8 @@ proc main(url, roots: string) {.async.} =
   for _ in 1 .. 2:
     let client = newClient()
     let channel = await client.connect(
-      url, ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic)
+      url,
+      ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic),
     )
     await channel.testUnary()
     await channel.testMetadata()

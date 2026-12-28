@@ -10,7 +10,8 @@ type
   ServerCall* = ref object of Call
     ## A call as its handler has it. `receive` the requests that a client- or bidirectional-streaming
     ## one has, and `send` the responses that a server- or bidirectional-streaming one has.
-    request*: seq[byte] ## The encoded request message of a unary or server-streaming call.
+    request*: seq[byte]
+      ## The encoded request message of a unary or server-streaming call.
     metadata*: Metadata ## What the client sent with the call.
     trailers: Metadata
 
@@ -31,7 +32,8 @@ type
     rpcMethod: RpcMethod
     handler: Handler
 
-  ErrorHandler* = proc(call: ServerCall, error: ref CatchableError) {.gcsafe, raises: [].}
+  ErrorHandler* =
+    proc(call: ServerCall, error: ref CatchableError) {.gcsafe, raises: [].}
 
   Run = ref object
     ## A server from a start to its end. Whoever waits for something of it keeps this, as the server may
@@ -391,6 +393,7 @@ proc setCertificate*(
   if not server.raw.isNil:
     trevrpc_server_set_certificate(
       server.raw, server.id, certificate.view, privateKey.view
-    ).check("the server is stopped")
+    )
+      .check("the server is stopped")
   server.options.certificate = certificate
   server.options.privateKey = privateKey

@@ -9,7 +9,8 @@ export options, timer.Duration
 {.push raises: [], gcsafe.}
 
 type
-  Transport* = enum ## How a connection reaches its peer. A channel takes the first three.
+  Transport* = enum
+    ## How a connection reaches its peer. A channel takes the first three.
     Auto = 0 ## QUIC, and QMux over TLS on TCP where UDP is blocked.
     Quic = 1
     Qmux = 2 ## QMux over TLS on TCP.
@@ -36,10 +37,12 @@ type
     rootCertificates*: string ## PEM certificates to trust besides the Mozilla roots.
     onlyRootCertificates*: bool ## Whether to trust `rootCertificates` alone.
     transport*: Transport
-    tcpHost*: string ## Where the server listens on TCP, if not at the URL's host and port.
+    tcpHost*: string
+      ## Where the server listens on TCP, if not at the URL's host and port.
     tcpPort*: uint16
     connectTimeout*: Duration ## Bounds each connection attempt.
-    idleTimeout*: Duration ## After how long without a sign of the server a connection is lost.
+    idleTimeout*: Duration
+      ## After how long without a sign of the server a connection is lost.
     tcpUserTimeout*: Duration ## How long sent data may go unacknowledged on TCP.
     fallbackDelay*: Duration ## How long QUIC gets before TCP is tried next to it.
     reprobeInterval*: Duration ## How often a channel on TCP tries QUIC again.
@@ -65,7 +68,8 @@ type
       ## The certificate and those that signed it, and its key, in PEM.
     developmentCertificate*: DevelopmentCertificate ## Instead of those.
     http*: bool ## Whether to take calls over HTTP/3 and HTTP/2, for Cronet.
-    webTransport*: bool ## Whether to take calls over WebTransport and WebSocket, for browsers.
+    webTransport*: bool
+      ## Whether to take calls over WebTransport and WebSocket, for browsers.
     httpPath*: string ## The path that both are at, if not `/trevrpc`.
     allowedOrigins*: seq[string]
       ## The origins whose pages may call, such as `https://example.com`, besides the server's own.
@@ -79,7 +83,8 @@ type
     maxCallMessages*, maxCallBytes*: uint32 ## Of the requests of a call.
     requestTimeout*: Duration ## How long a client may take to send the start of a call.
     streamIdleTimeout*: Duration ## How long a streaming call may go without a message.
-    idleTimeout*: Duration ## After how long without a sign of the client a connection is lost.
+    idleTimeout*: Duration
+      ## After how long without a sign of the client a connection is lost.
     shutdownTimeout*: Duration ## How long stopping waits for connections to close.
     tcpUserTimeout*: Duration ## How long sent data may go unacknowledged on TCP.
     noMisdirectedRequestCheck*: bool
@@ -139,7 +144,11 @@ proc timeoutMs*(duration: Duration): uint32 =
   if duration == ZeroDuration or duration.isInfinite:
     return 0
   let whole = duration.nanoseconds div 1_000_000
-  let rounded = if duration.nanoseconds mod 1_000_000 > 0: whole + 1 else: whole
+  let rounded =
+    if duration.nanoseconds mod 1_000_000 > 0:
+      whole + 1
+    else:
+      whole
   uint32(clamp(rounded, 1, int64(uint32.high)))
 
 proc boundMs*(duration: Duration): uint32 =
@@ -164,7 +173,9 @@ proc view*(metadata: Metadata): seq[FfiMetadata] =
   ## Points at `metadata`, which must outlive it.
   result = newSeqOfCap[FfiMetadata](metadata.len)
   for index in 0 ..< metadata.len:
-    result.add FfiMetadata(key: metadata[index].key.view, value: metadata[index].value.view)
+    result.add FfiMetadata(
+      key: metadata[index].key.view, value: metadata[index].value.view
+    )
 
 proc newMethod*(
     path: string,

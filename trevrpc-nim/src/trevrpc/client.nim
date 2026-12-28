@@ -26,7 +26,8 @@ type
 
   StreamingCall* = ref object of Call
     ## A client-, server- or bidirectional-streaming call. `receive` until its end, or `cancel` it.
-    headers*: Metadata ## The response headers, which are there once a message is received.
+    headers*: Metadata
+      ## The response headers, which are there once a message is received.
 
   Response* = object ## What a unary call returned.
     body*: seq[byte]
@@ -125,7 +126,9 @@ proc startConnect(
     metadata_len: csize_t(metadata.len),
   )
   result = RpcChannel(client: client, changed: newAsyncEvent())
-  trevrpc_channel_connect(client.raw, addr native, addr result.handle).check(ChannelClosed)
+  trevrpc_channel_connect(client.raw, addr native, addr result.handle).check(
+    ChannelClosed
+  )
   # Its events are only handled once this returned to the event loop.
   client.channels[result.handle] = result
 
@@ -165,13 +168,16 @@ proc setMetadata*(channel: RpcChannel, metadata: Metadata) {.raises: [RpcError].
   let entries = metadata.view
   trevrpc_channel_set_metadata(
     channel.client.raw, channel.handle, entries.first, csize_t(entries.len)
-  ).check(ChannelClosed)
+  )
+    .check(ChannelClosed)
 
 proc stats*(channel: RpcChannel): ConnectionStats {.raises: [RpcError].} =
   ## What the transport knows about the channel's connection now.
   channel.client.checkOpen()
   var stats: FfiStats
-  trevrpc_channel_stats(channel.client.raw, channel.handle, addr stats).check(ChannelClosed)
+  trevrpc_channel_stats(channel.client.raw, channel.handle, addr stats).check(
+    ChannelClosed
+  )
   stats.toStats
 
 # Calls.
@@ -199,8 +205,14 @@ proc start(
     native.incremental = uint32(options.priority.get.incremental)
   call.init(client)
   trevrpc_call_start(
-    client.raw, channel.handle, rpcMethod.raw, request.view, addr native, addr call.handle
-  ).check(ChannelClosed)
+    client.raw,
+    channel.handle,
+    rpcMethod.raw,
+    request.view,
+    addr native,
+    addr call.handle,
+  )
+    .check(ChannelClosed)
   client.calls[call.handle] = call
 
 proc cancelCall(call: Call) =
@@ -208,7 +220,10 @@ proc cancelCall(call: Call) =
     discard trevrpc_call_cancel(call.queue.raw, call.handle)
 
 proc unary*(
-    channel: RpcChannel, rpcMethod: RpcMethod, request: seq[byte], options = CallOptions()
+    channel: RpcChannel,
+    rpcMethod: RpcMethod,
+    request: seq[byte],
+    options = CallOptions(),
 ): Future[Response] {.async: (raises: [CancelledError, RpcError]).} =
   ## Makes a unary call with an encoded message. Cancelling the future cancels the call.
   doAssert rpcMethod.kind == Unary, "not a unary method"
@@ -249,4 +264,7 @@ proc cancel*(call: StreamingCall) =
 
 proc trailers*(call: StreamingCall): Metadata =
   ## The trailing metadata, which is there once the call ended.
-  if call.ended.isSome: call.ended.get.metadata else: @[]
+  if call.ended.isSome:
+    call.ended.get.metadata
+  else:
+    @[]

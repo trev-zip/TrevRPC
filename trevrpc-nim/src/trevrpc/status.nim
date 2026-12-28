@@ -35,12 +35,14 @@ type
     metadata*: Metadata ## The trailing metadata.
     details*: seq[StatusDetail]
 
-  RpcError* = object of CatchableError
-    ## A call or a connection that failed.
+  RpcError* = object of CatchableError ## A call or a connection that failed.
     status*: Status
 
 func toStatusCode*(code: uint32): StatusCode =
-  if code <= uint32(high(StatusCode).ord): StatusCode(code) else: Unknown
+  if code <= uint32(high(StatusCode).ord):
+    StatusCode(code)
+  else:
+    Unknown
 
 proc newRpcError*(status: Status): ref RpcError =
   (ref RpcError)(msg: $status.code & ": " & status.message, status: status)

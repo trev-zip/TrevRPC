@@ -90,7 +90,9 @@ proc isOpen*(call: Call): bool =
   ## that is started again gives its handle to another.
   call.ended.isNone and not call.queue.raw.isNil
 
-proc trySend*(call: Call, message: openArray[byte], options = MessageOptions()): SendResult =
+proc trySend*(
+    call: Call, message: openArray[byte], options = MessageOptions()
+): SendResult =
   ## Sends an encoded message if the call has room now.
   if not call.isOpen:
     return Ended

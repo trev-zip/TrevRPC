@@ -43,7 +43,10 @@ proc pem*(certificate: DevelopmentCertificate): string {.raises: [RpcError].} =
     let capacity = csize_t(pem.len)
     check trevrpc_development_certificate_pem(
       certificate.raw,
-      if pem.len > 0: cast[ptr byte](addr pem[0]) else: nil,
+      if pem.len > 0:
+        cast[ptr byte](addr pem[0])
+      else:
+        nil,
       capacity,
       addr len,
     )

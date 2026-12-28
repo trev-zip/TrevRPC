@@ -32,6 +32,7 @@ type
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
   FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
   FfiMethod* {.importc: "TrevrpcMethod", header: header, incompleteStruct.} = object
+
   FfiDevelopmentCertificate* {.
     importc: "TrevrpcDevelopmentCertificate", header: header, incompleteStruct
   .} = object
@@ -222,10 +223,7 @@ proc trevrpc_call_receive*(
 
 proc trevrpc_messages_release*(messages: ptr FfiMessages)
 proc trevrpc_call_send*(
-  queue: ptr FfiQueue,
-  call: uint64,
-  message: FfiBytes,
-  options: ptr FfiMessageOptions,
+  queue: ptr FfiQueue, call: uint64, message: FfiBytes, options: ptr FfiMessageOptions
 ): FfiResult
 
 proc trevrpc_call_supersede*(
@@ -271,7 +269,10 @@ proc trevrpc_call_info*(
   queue: ptr FfiQueue, call: uint64, info: ptr FfiCallInfo
 ): FfiResult
 
-proc trevrpc_call_stats*(queue: ptr FfiQueue, call: uint64, stats: ptr FfiStats): FfiResult
+proc trevrpc_call_stats*(
+  queue: ptr FfiQueue, call: uint64, stats: ptr FfiStats
+): FfiResult
+
 proc trevrpc_call_send_headers*(
   queue: ptr FfiQueue, call: uint64, headers: ptr FfiMetadata, len: csize_t
 ): FfiResult
@@ -298,7 +299,10 @@ proc views*(texts: seq[string]): seq[FfiBytes] =
 
 proc first*[T](items: seq[T]): ptr T =
   ## Points at `items`, which must outlive it.
-  if items.len > 0: unsafeAddr items[0] else: nil
+  if items.len > 0:
+    unsafeAddr items[0]
+  else:
+    nil
 
 proc copy*(bytes: FfiBytes): seq[byte] =
   if bytes.len > 0:

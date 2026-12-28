@@ -69,7 +69,7 @@ It leaves out the cross builds that a release publishes: the Hex, npm, Maven, Py
 nix build .#trevrpc-cross
 ```
 
-In the checks, the libraries that the Erlang, Node.js, Kotlin, Python and Swift runtimes run on all come from one build of `trevrpc-rust` ([`trevrpc-rust/shared.nix`](trevrpc-rust/shared.nix)). A release takes them from `trevrpc-erlang-native`, `trevrpc-js-addon`, `trevrpc-kotlin-native`, `trevrpc-py-native` and `trevrpc-swift-native` instead, which `nix flake check` doesn't build, not even for its own platform. `.#trevrpc-cross` does, so build it after changing one of their `default.nix` too. The packages, such as `.#trevrpc-erlang-interop`, also have the released libraries, which are optimized for longer, so benchmark those.
+In the checks, the libraries that the Erlang, Node.js, Kotlin, Python, Swift and Nim runtimes run on all come from one build of `trevrpc-rust` ([`trevrpc-rust/shared.nix`](trevrpc-rust/shared.nix)). A release takes them from `trevrpc-erlang-native`, `trevrpc-js-addon`, `trevrpc-kotlin-native`, `trevrpc-py-native` and `trevrpc-swift-native` instead, which `nix flake check` doesn't build, not even for its own platform. `.#trevrpc-cross` does, so build it after changing one of their `default.nix` too. Nim's, `trevrpc-ffi`, is not released yet: build that one by itself. The packages, such as `.#trevrpc-erlang-interop`, also have the released libraries, which are optimized for longer, so benchmark those.
 
 The Go, Rust and rebar3 packages only build; their tests run in `test` checks of their own, such as `trevrpc-go-test`, `trevrpc-rust-test` and `trevrpc-erlang-test`, so that the interop and bench checks, which need only the executables, start without waiting for them. To run one:
 
