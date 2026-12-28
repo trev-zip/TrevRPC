@@ -3145,6 +3145,7 @@ dependencies = [
  "futures-util",
  "prost",
  "pyo3",
+ "pyo3-build-config",
  "rustls-native-certs",
  "tokio",
  "trev-quinn",

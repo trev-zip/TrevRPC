@@ -11,7 +11,7 @@
   licenseFile,
 }:
 let
-  inherit (stdenv.hostPlatform) isMinGW isMusl isDarwin;
+  inherit (stdenv.hostPlatform) isMinGW isMusl;
   # The tests run on the native build, and under Wine on the Windows one.
   tested = lib.systems.equals stdenv.buildPlatform stdenv.hostPlatform || isMinGW;
 
@@ -66,9 +66,7 @@ trev.libs.mkRustPackage (final: {
         "-Clink-arg=-Wl,--start-group,-l:libmcfgthread.a,-l:libgcc_eh.a,-l:libgcc.a"
         + ",-lmingwex,-lmsvcrt,-lntdll,-lkernel32,--end-group"
       )
-    ]
-    # Python provides its symbols when it loads the module.
-    ++ lib.optionals isDarwin [ "-Clink-arg=-Wl,-undefined,dynamic_lookup" ];
+    ];
 
   preBuild = linkShared;
   cargoArtifactsArgs.preBuild = linkShared;
