@@ -11,7 +11,10 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 3
+#define TREVRPC_ABI_VERSION 4
+
+// A number that is not known, or a time that has none.
+#define TREVRPC_UNKNOWN UINT64_MAX
 
 // What a function did.
 typedef enum TrevrpcResult {
@@ -33,23 +36,29 @@ typedef enum TrevrpcResult {
 
 // What happened.
 typedef enum TrevrpcEventKind {
-  // The channel connected and takes calls. It reconnects by itself from now on.
+  // The channel has a connection: the first, after which it takes calls, or one that replaces a
+  // lost one, which it does by itself.
   TREVRPC_EVENT_KIND_CHANNEL_CONNECTED = 1,
-  // The channel ended: `code` and `data` say why it could not connect, and `code` is 0 when it
+  // The channel ended: `code` and `text` say why it could not connect, and `code` is 0 when it
   // was closed. The last event of a channel, which every channel gets exactly once.
   TREVRPC_EVENT_KIND_CHANNEL_CLOSED = 2,
-  // The call received a message, `data`.
-  TREVRPC_EVENT_KIND_MESSAGE = 3,
+  // The call has response messages, which `trevrpc_call_receive` takes. The next event of this
+  // kind, and `CALL_ENDED`, only come after that.
+  TREVRPC_EVENT_KIND_READABLE = 3,
   // The call took messages again when this was queued, after a send that returned
   // `WOULD_BLOCK`. Sends since then may have filled it, so a send can be refused again, which
   // another of these follows.
   TREVRPC_EVENT_KIND_SEND_READY = 4,
-  // The call ended with the status `code`, whose message is `data`. The last event of a call,
-  // which every call gets exactly once.
+  // The call ended with the status `code`, whose message is `text`, and `trailers`. A unary call
+  // that succeeded has its response in `message`, and `headers`. The last event of a call, which
+  // every call gets exactly once.
   TREVRPC_EVENT_KIND_CALL_ENDED = 5,
-  // The server sent response headers, which `trevrpc_event_metadata` returns. It comes before
-  // the call's first message, and only when there are any.
+  // The server sent `headers`, on a streaming call. It comes before the call's first message, and
+  // only when there are any.
   TREVRPC_EVENT_KIND_HEADERS = 6,
+  // The channel lost its connection. It reconnects by itself, which `CHANNEL_CONNECTED` follows,
+  // and calls started meanwhile wait for that.
+  TREVRPC_EVENT_KIND_CHANNEL_DISCONNECTED = 7,
 } TrevrpcEventKind;
 
 // The congestion controller of a channel's QUIC connections, which decides how fast the client
@@ -72,34 +81,44 @@ typedef enum TrevrpcDelivery {
   TREVRPC_DELIVERY_UNRELIABLE = 2,
 } TrevrpcDelivery;
 
+// What a method's calls send and receive.
+typedef enum TrevrpcMethodKind {
+  // One message each way.
+  TREVRPC_METHOD_KIND_UNARY = 0,
+  // Messages to the server, and one back.
+  TREVRPC_METHOD_KIND_CLIENT_STREAMING = 1,
+  // One message to the server, and messages back.
+  TREVRPC_METHOD_KIND_SERVER_STREAMING = 2,
+  // Messages both ways, at the same time.
+  TREVRPC_METHOD_KIND_BIDIRECTIONAL_STREAMING = 3,
+} TrevrpcMethodKind;
+
+// The transports of a channel.
+typedef enum TrevrpcTransport {
+  // QUIC, and `QMux` over TLS on TCP where UDP is blocked. As the transport of a connection, that
+  // there is none.
+  TREVRPC_TRANSPORT_AUTO = 0,
+  TREVRPC_TRANSPORT_QUIC = 1,
+  // `QMux` over TLS on TCP.
+  TREVRPC_TRANSPORT_QMUX = 2,
+} TrevrpcTransport;
+
 // What keeps the data of an event alive.
-typedef struct TrevrpcBuffer TrevrpcBuffer;
+typedef struct TrevrpcEventBuffer TrevrpcEventBuffer;
 
-// A client: its threads, channels, calls and queued events. Every function that takes one may be
-// called from any thread, at the same time as others, except `trevrpc_runtime_free`.
+// What keeps messages alive.
+typedef struct TrevrpcMessagesBuffer TrevrpcMessagesBuffer;
+
+// A method, which any number of calls on any channel can be of.
+typedef struct TrevrpcMethod TrevrpcMethod;
+
+// A client: channels, calls and their events. Every function that takes one may be called from any
+// thread, at the same time as others, except `trevrpc_queue_free`. A program that has an event loop
+// on each of several threads gives each a queue of its own.
+typedef struct TrevrpcQueue TrevrpcQueue;
+
+// The network threads that carry the channels of its queues. A process needs only one.
 typedef struct TrevrpcRuntime TrevrpcRuntime;
-
-// Something that happened to a channel or a call. Release it with `trevrpc_event_release`.
-typedef struct TrevrpcEvent {
-  enum TrevrpcEventKind kind;
-  // The status code of `CHANNEL_CLOSED` and `CALL_ENDED`, numbered as gRPC's, otherwise 0.
-  uint32_t code;
-  // The channel or call.
-  uint64_t handle;
-  // The `user_data` of the channel's or call's options.
-  uint64_t user_data;
-  // The message or the status message, valid until the event is released, even after the
-  // runtime is freed. Null when it is empty.
-  const uint8_t *data;
-  size_t len;
-  // How many entries `trevrpc_event_metadata` returns: the response headers of HEADERS, and the
-  // trailing metadata of `CALL_ENDED`.
-  size_t metadata_len;
-  // How many status details `trevrpc_event_detail` returns.
-  size_t details_len;
-  // Private.
-  struct TrevrpcBuffer *buffer;
-} TrevrpcEvent;
 
 // Bytes the caller owns, which a function reads only until it returns. Text is UTF-8 and needs
 // no terminating zero. `data` may be null when `len` is 0.
@@ -108,12 +127,48 @@ typedef struct TrevrpcBytes {
   size_t len;
 } TrevrpcBytes;
 
-// A metadata entry. Its key is text, which may have ASCII letters, digits, '.', '_' and '-', and
-// is sent in lowercase.
+// An entry of metadata, or a status detail. The key of metadata is text, which may have ASCII letters,
+// digits, '.', '_' and '-', and is sent in lowercase. The key of a detail is the full protobuf name of
+// the encoded message that is its value.
 typedef struct TrevrpcMetadata {
   struct TrevrpcBytes key;
   struct TrevrpcBytes value;
 } TrevrpcMetadata;
+
+// Something that happened to a channel or a call. What it points to is valid until
+// `trevrpc_event_release`, even after the queue and the runtime are freed.
+typedef struct TrevrpcEvent {
+  enum TrevrpcEventKind kind;
+  // The status code of `CHANNEL_CLOSED` and `CALL_ENDED`, numbered as gRPC's, otherwise 0.
+  uint32_t code;
+  // The channel or call.
+  uint64_t handle;
+  // The `user_data` of the channel's or call's options.
+  uint64_t user_data;
+  // The status message, in UTF-8.
+  struct TrevrpcBytes text;
+  // The response of a unary call that succeeded.
+  struct TrevrpcBytes message;
+  // The response headers, of `HEADERS`, and of a unary call that succeeded.
+  const struct TrevrpcMetadata *headers;
+  size_t headers_len;
+  // The metadata of the status.
+  const struct TrevrpcMetadata *trailers;
+  size_t trailers_len;
+  // The details of the status.
+  const struct TrevrpcMetadata *details;
+  size_t details_len;
+  // Private.
+  struct TrevrpcEventBuffer *buffer;
+} TrevrpcEvent;
+
+// A zstd dictionary, in zstd's format, and the full protobuf names of the messages that it
+// compresses.
+typedef struct TrevrpcDictionary {
+  struct TrevrpcBytes data;
+  const struct TrevrpcBytes *messages;
+  size_t messages_len;
+} TrevrpcDictionary;
 
 // How to connect a channel. Zero every field that is not set.
 typedef struct TrevrpcChannelOptions {
@@ -123,12 +178,42 @@ typedef struct TrevrpcChannelOptions {
   struct TrevrpcBytes server_name;
   // PEM certificates to trust besides the Mozilla roots, or empty.
   struct TrevrpcBytes root_certificates;
-  // Bounds each connection attempt, or 0 for the default.
+  // Nonzero to trust `root_certificates` alone.
+  uint32_t only_root_certificates;
+  // A `TrevrpcTransport`.
+  uint32_t transport;
+  // Where the server listens on TCP, if that is not the URL's host and port. Both or neither.
+  struct TrevrpcBytes tcp_host;
+  uint32_t tcp_port;
+  // Bounds each connection attempt, or 0 for the default, as in the next four.
   uint32_t connect_timeout_ms;
-  // Nonzero to never fall back to TCP where UDP is blocked.
-  uint32_t quic_only;
+  // How long a connection hears nothing of its server before it counts as lost.
+  uint32_t idle_timeout_ms;
+  // How long sent data may go unacknowledged on TCP before the connection counts as lost.
+  uint32_t tcp_user_timeout_ms;
+  // How long QUIC gets before TCP is tried next to it.
+  uint32_t fallback_delay_ms;
+  // How often a channel that fell back to TCP tries QUIC again.
+  uint32_t reprobe_interval_ms;
   // A `TrevrpcCongestionControl`.
   uint32_t congestion_control;
+  // The least and the most QUIC connections that a busy channel spreads its calls over, or 0 for
+  // the default.
+  uint32_t min_quic_connections;
+  uint32_t max_quic_connections;
+  // The most bytes of a message, or 0 for the default, 4 MiB.
+  size_t max_message_size;
+  // The zstd level of the messages that methods compress, or 0 for the default, 1.
+  int32_t compression_level;
+  // Nonzero to not compress the fields that the schema marks for it.
+  uint32_t no_field_compression;
+  const struct TrevrpcDictionary *dictionaries;
+  size_t dictionaries_len;
+  // The most bytes that calls whose streams are compressed keep for that, or 0 for the default.
+  size_t stream_compression_memory;
+  // Nonzero for calls of methods that allow it to be sent a round trip early when the channel
+  // reconnects.
+  uint32_t early_data;
   // Metadata that joins every call's own, such as a token, and that each connection sends once.
   // `trevrpc_channel_set_metadata` changes it.
   const struct TrevrpcMetadata *metadata;
@@ -137,22 +222,89 @@ typedef struct TrevrpcChannelOptions {
   uint64_t user_data;
 } TrevrpcChannelOptions;
 
+// What the transport knows about a channel's connection, and `TREVRPC_UNKNOWN` for what it does
+// not. Times are in nanoseconds.
+typedef struct TrevrpcStats {
+  // A `TrevrpcTransport`, `AUTO` while the channel has no connection.
+  uint32_t transport;
+  uint64_t smoothed_rtt;
+  uint64_t min_rtt;
+  uint64_t latest_rtt;
+  uint64_t rtt_variation;
+  // In bytes.
+  uint64_t congestion_window;
+  uint64_t bytes_sent;
+  uint64_t packets_sent;
+  uint64_t bytes_lost;
+  uint64_t packets_lost;
+} TrevrpcStats;
+
+// What a method is, as its schema says. Zero every field that is not set.
+typedef struct TrevrpcMethodOptions {
+  // `/package.Service/Method`.
+  struct TrevrpcBytes path;
+  // A `TrevrpcMethodKind`.
+  uint32_t kind;
+  // The full protobuf names of the messages, by which the dictionaries of a channel are for them,
+  // or empty.
+  struct TrevrpcBytes request_type;
+  struct TrevrpcBytes response_type;
+  // A `TrevrpcDelivery` each, for the messages of a direction that streams them.
+  uint32_t request_delivery;
+  uint32_t response_delivery;
+  // Nonzero to compress the messages of a direction.
+  uint32_t compress_requests;
+  uint32_t compress_responses;
+  // Nonzero to compress the messages of a direction against the earlier ones of the call.
+  uint32_t compress_request_stream;
+  uint32_t compress_response_stream;
+  // Nonzero if a call may be sent early, which somebody on the path can repeat (see
+  // `TrevrpcChannelOptions`).
+  uint32_t early_data;
+} TrevrpcMethodOptions;
+
 // How to make a call. Zero every field that is not set.
 typedef struct TrevrpcCallOptions {
-  // `/package.Service/Method`.
-  struct TrevrpcBytes method;
-  // A `TrevrpcDelivery`, for the messages a bidirectional call sends.
-  uint32_t request_delivery;
-  // A `TrevrpcDelivery`, for the messages a bidirectional call receives.
-  uint32_t response_delivery;
   // The call's deadline from now, or 0 for none.
   uint32_t timeout_ms;
+  // Nonzero for the call to have the priority below among those of its connection.
+  uint32_t has_priority;
+  // From 0, the most urgent, to 7.
+  uint32_t urgency;
+  // Nonzero to share the connection with other calls as urgent instead of taking turns.
+  uint32_t incremental;
+  // Nonzero if `trevrpc_call_set_priority` will change the priority.
+  uint32_t priority_updates;
+  // Nonzero for the messages of a streaming call to say when they arrived.
+  uint32_t message_timing;
   // The call's metadata, which wins over the channel's for a key both have.
   const struct TrevrpcMetadata *metadata;
   size_t metadata_len;
   // Returned in the call's events.
   uint64_t user_data;
 } TrevrpcCallOptions;
+
+// A response message. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
+// unless the call has `message_timing`.
+typedef struct TrevrpcMessage {
+  // Null when it is empty.
+  struct TrevrpcBytes body;
+  uint64_t first_byte_at;
+  uint64_t last_byte_at;
+  // The bytes of the message as it was sent, compressed if it was.
+  size_t wire_size;
+  // The bytes that had arrived after it by `last_byte_at`.
+  size_t later_bytes;
+} TrevrpcMessage;
+
+// Response messages, in order. Release them with `trevrpc_messages_release`.
+typedef struct TrevrpcMessages {
+  // Null when there are none.
+  const struct TrevrpcMessage *items;
+  size_t len;
+  // Private.
+  struct TrevrpcMessagesBuffer *buffer;
+} TrevrpcMessages;
 
 // What a message is, for `trevrpc_call_supersede`. It stays with the client, and matters only to
 // messages on streams of their own: those of a DROPPABLE direction, and of an UNRELIABLE one that
@@ -176,12 +328,13 @@ extern "C" {
 // it first.
 uint32_t trevrpc_abi_version(void);
 
-// Creates a runtime with this many network threads, or one for 0. Returns null when the system
-// gives it no threads.
+// Creates a runtime with this many network threads. For 0, they are as many as the environment
+// variable `TREVRPC_WORKER_THREADS` says, or one. Returns null when the system gives it none.
 struct TrevrpcRuntime *trevrpc_runtime_new(uint32_t worker_threads);
 
-// Cancels every call, closes every channel and stops the runtime's threads. Waits up to 1.25
-// seconds, and usually far less. Events that were polled stay valid; the others are gone.
+// Stops the runtime's threads. Free its queues first: what they start afterwards ends at once.
+// Waits up to 1.25 seconds, and usually far less, for servers to hear that their channels closed
+// and for the threads to end.
 //
 // A host name lookup that the system holds up for longer keeps its thread until it returns, in
 // the library's code. So do not unload the library afterwards: that would crash the process.
@@ -192,87 +345,74 @@ struct TrevrpcRuntime *trevrpc_runtime_new(uint32_t worker_threads);
 // uses it afterwards.
 void trevrpc_runtime_free(struct TrevrpcRuntime *runtime);
 
-// Moves up to `capacity` queued events to `events`, and their number to `count`. Waits up to
-// `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame wants. Each
-// event is then the caller's to release.
-//
-// Events of one channel or call arrive in order. A call stops reading while about 64 of its
-// messages are not polled and released, which holds its server back. While one of its sends waits
-// for room, it reads on for the status that may have ended the call, up to 4096 messages or 16 MiB
-// more.
+// Creates a queue on the threads of `runtime`. Returns null when `runtime` is.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed. `events` has room for `capacity`
-// events, and `count` for a number.
-enum TrevrpcResult trevrpc_runtime_poll(const struct TrevrpcRuntime *runtime,
-                                        struct TrevrpcEvent *events,
-                                        size_t capacity,
-                                        uint32_t timeout_ms,
-                                        size_t *count);
+// `runtime` is null, or came from `trevrpc_runtime_new` and is not freed.
+struct TrevrpcQueue *trevrpc_queue_new(const struct TrevrpcRuntime *runtime);
 
-// Has the runtime call `wake` with `context` when an event arrives and none was queued, for an
+// Cancels the calls of a queue, closes its channels and frees it, without waiting for anything.
+// Events and messages that were taken stay valid; the others are gone.
+//
+// # Safety
+//
+// `queue` is null, or came from `trevrpc_queue_new` and no other function is using it, or uses it
+// afterwards.
+void trevrpc_queue_free(struct TrevrpcQueue *queue);
+
+// Moves up to `capacity` events to `events`, and their number to `count`: fewer mean that there are
+// no more. Waits up to `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame
+// wants. Each event is then the caller's to release.
+//
+// Events of one channel or call arrive in order.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `events` has room for `capacity` events,
+// and `count` for a number.
+enum TrevrpcResult trevrpc_queue_poll(const struct TrevrpcQueue *queue,
+                                      struct TrevrpcEvent *events,
+                                      size_t capacity,
+                                      uint32_t timeout_ms,
+                                      size_t *count);
+
+// Has the queue call `wake` with `context` when an event arrives and none was queued, for an
 // application that waits for other things too, in an event loop, and so cannot wait in
-// `trevrpc_runtime_poll`. Null calls nothing, as at first.
+// `trevrpc_queue_poll`. Null calls nothing, as at first.
 //
 // Once woken, poll until fewer events come than there was room for: `wake` is not called for
 // events that join others. It is called at once, on this thread, if there are events already, and
 // may be called when there are none any more.
 //
 // When this returns, the `wake` set before is not running and will not be called again. The same
-// is true of the last one when `trevrpc_runtime_free` returns.
+// is true of the last one when `trevrpc_queue_free` returns.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed. `wake` is null or a function that any
-// thread may call with `context`, which it does while it holds locks of the runtime. So `wake`
-// must be quick, call no function of this library and not wait for a thread that does: all it
-// should do is signal the event loop. It must not unwind either.
-enum TrevrpcResult trevrpc_runtime_set_wake(const struct TrevrpcRuntime *runtime,
-                                            void (*wake)(void *context),
-                                            void *context);
+// `queue` came from `trevrpc_queue_new` and is not freed. `wake` is null or a function that any
+// thread may call with `context`, which it does while it holds locks of the queue. So `wake` must
+// be quick, call no function of this library and not wait for a thread that does: all it should do
+// is signal the event loop. It must not unwind either.
+enum TrevrpcResult trevrpc_queue_set_wake(const struct TrevrpcQueue *queue,
+                                          void (*wake)(void *context),
+                                          void *context);
 
 // Frees the data of an event, and empties the event so that releasing it again does nothing.
 //
 // # Safety
 //
-// `event` is null or an event that `trevrpc_runtime_poll` wrote, of which no other copy was
-// released.
+// `event` is null or an event that `trevrpc_queue_poll` wrote, of which no other copy was released.
 void trevrpc_event_release(struct TrevrpcEvent *event);
-
-// Points `key` and `value` to the metadata entry `index` of an event, in no particular order,
-// until the event is released. Returns `INVALID_ARGUMENT` when it has no such entry.
-//
-// # Safety
-//
-// `event` is an event that `trevrpc_runtime_poll` wrote, and `key` and `value` have room for
-// bytes.
-enum TrevrpcResult trevrpc_event_metadata(const struct TrevrpcEvent *event,
-                                          size_t index,
-                                          struct TrevrpcBytes *key,
-                                          struct TrevrpcBytes *value);
-
-// Points `type_name` to the full protobuf name of the status detail `index` of an event, and
-// `value` to the encoded message, until the event is released. Returns `INVALID_ARGUMENT` when it
-// has no such detail.
-//
-// # Safety
-//
-// `event` is an event that `trevrpc_runtime_poll` wrote, and `type_name` and `value` have room
-// for bytes.
-enum TrevrpcResult trevrpc_event_detail(const struct TrevrpcEvent *event,
-                                        size_t index,
-                                        struct TrevrpcBytes *type_name,
-                                        struct TrevrpcBytes *value);
 
 // Starts connecting a channel, and writes its handle to `channel`. A `CHANNEL_CONNECTED` or
 // `CHANNEL_CLOSED` event follows.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed. `options` points to options whose
-// bytes are valid, and `channel` has room for a handle.
-enum TrevrpcResult trevrpc_channel_connect(const struct TrevrpcRuntime *runtime,
+// `queue` came from `trevrpc_queue_new` and is not freed. `options` points to options, and what it
+// points to is valid. `channel` has room for a handle.
+enum TrevrpcResult trevrpc_channel_connect(const struct TrevrpcQueue *queue,
                                            const struct TrevrpcChannelOptions *options,
                                            uint64_t *channel);
 
@@ -281,48 +421,90 @@ enum TrevrpcResult trevrpc_channel_connect(const struct TrevrpcRuntime *runtime,
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed. `metadata` points to `len` entries
-// whose bytes are valid.
-enum TrevrpcResult trevrpc_channel_set_metadata(const struct TrevrpcRuntime *runtime,
+// `queue` came from `trevrpc_queue_new` and is not freed. `metadata` points to `len` entries whose
+// bytes are valid.
+enum TrevrpcResult trevrpc_channel_set_metadata(const struct TrevrpcQueue *queue,
                                                 uint64_t channel,
                                                 const struct TrevrpcMetadata *metadata,
                                                 size_t len);
 
-// Closes a channel, or gives up connecting it. Its calls fail. A `CHANNEL_CLOSED` event follows.
+// Reads what the transport knows about a channel's connection into `stats`.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed.
-enum TrevrpcResult trevrpc_channel_close(const struct TrevrpcRuntime *runtime, uint64_t channel);
+// `queue` came from `trevrpc_queue_new` and is not freed. `stats` has room for them.
+enum TrevrpcResult trevrpc_channel_stats(const struct TrevrpcQueue *queue,
+                                         uint64_t channel,
+                                         struct TrevrpcStats *stats);
 
-// Starts a unary call that sends `request`, an encoded message, and writes its handle to `call`.
-// A `MESSAGE` event follows if it succeeds, and then `CALL_ENDED`.
+// Closes a channel, or gives up connecting it. Its calls end as cancelled. A `CHANNEL_CLOSED` event
+// follows.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed. `options` points to options whose
-// bytes are valid, as are those of `request`, and `call` has room for a handle.
-enum TrevrpcResult trevrpc_call_unary(const struct TrevrpcRuntime *runtime,
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_channel_close(const struct TrevrpcQueue *queue, uint64_t channel);
+
+// Describes a method once for all of its calls, and writes it to `method`.
+//
+// # Safety
+//
+// `options` points to options whose bytes are valid, and `method` has room for a pointer.
+enum TrevrpcResult trevrpc_method_new(const struct TrevrpcMethodOptions *options,
+                                      struct TrevrpcMethod **method);
+
+// Frees a method. Its calls go on.
+//
+// # Safety
+//
+// `method` is null, or came from `trevrpc_method_new` and no other function is using it, or uses it
+// afterwards.
+void trevrpc_method_free(struct TrevrpcMethod *method);
+
+// Starts a call, and writes its handle to `call`. `request` is the encoded message of a unary or
+// server-streaming one, and empty for the others. `options` may be null.
+//
+// A unary call has one event, `CALL_ENDED`, with its response. The others have `HEADERS`, `READABLE`
+// and `SEND_READY` events before that. One that sends messages takes the first once it opened: a send
+// before that is refused, and a `SEND_READY` event follows.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and `method` from `trevrpc_method_new`, and neither is
+// freed. The bytes of `request` are valid. `options` is null or points to options, and what it points
+// to is valid. `call` has room for a handle.
+enum TrevrpcResult trevrpc_call_start(const struct TrevrpcQueue *queue,
                                       uint64_t channel,
-                                      const struct TrevrpcCallOptions *options,
+                                      const struct TrevrpcMethod *method,
                                       struct TrevrpcBytes request,
+                                      const struct TrevrpcCallOptions *options,
                                       uint64_t *call);
 
-// Starts a bidirectional-streaming call, and writes its handle to `call`. It takes messages at
-// once. `MESSAGE` and `SEND_READY` events follow, and then `CALL_ENDED`.
+// Takes the response messages of a streaming call that arrived, all at once, and writes them to
+// `messages`: none, if none did. They are then the caller's to release, and the call says with a
+// `READABLE` event when there are more, or that it ended.
+//
+// A call reads up to 128 messages or 1 MiB ahead of this, and then holds its server back. So only
+// take messages when there is somebody to have them.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed. `options` points to options whose
-// bytes are valid, and `call` has room for a handle.
-enum TrevrpcResult trevrpc_call_bidi(const struct TrevrpcRuntime *runtime,
-                                     uint64_t channel,
-                                     const struct TrevrpcCallOptions *options,
-                                     uint64_t *call);
+// `queue` came from `trevrpc_queue_new` and is not freed. `messages` has room for them.
+enum TrevrpcResult trevrpc_call_receive(const struct TrevrpcQueue *queue,
+                                        uint64_t call,
+                                        struct TrevrpcMessages *messages);
 
-// Sends an encoded message on a bidirectional-streaming call. It copies the message and never
-// waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once the
-// call takes messages again. `options` may be null.
+// Frees messages, and empties `messages` so that releasing them again does nothing.
+//
+// # Safety
+//
+// `messages` is null or messages that `trevrpc_call_receive` wrote, of which no other copy was
+// released.
+void trevrpc_messages_release(struct TrevrpcMessages *messages);
+
+// Sends an encoded message on a client- or bidirectional-streaming call. It copies the message and
+// never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once
+// the call takes messages again. `options` may be null.
 //
 // Do not take `WOULD_BLOCK` for a sign of a slow network: seconds of messages may be on their way
 // before a call has no room. A game that sends state that each tick replaces should make it
@@ -330,9 +512,9 @@ enum TrevrpcResult trevrpc_call_bidi(const struct TrevrpcRuntime *runtime,
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed. The bytes of `message` are valid,
-// and `options` is null or points to options.
-enum TrevrpcResult trevrpc_call_send(const struct TrevrpcRuntime *runtime,
+// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `message` are valid, and
+// `options` is null or points to options.
+enum TrevrpcResult trevrpc_call_send(const struct TrevrpcQueue *queue,
                                      uint64_t call,
                                      struct TrevrpcBytes message,
                                      const struct TrevrpcMessageOptions *options);
@@ -350,27 +532,40 @@ enum TrevrpcResult trevrpc_call_send(const struct TrevrpcRuntime *runtime,
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed.
-enum TrevrpcResult trevrpc_call_supersede(const struct TrevrpcRuntime *runtime,
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_supersede(const struct TrevrpcQueue *queue,
                                           uint64_t call,
                                           uint64_t before_group,
                                           uint32_t from_layer);
 
-// Finishes the requests of a bidirectional-streaming call, after the messages it took. The
+// Changes the priority of a streaming call among those of its connection, which the call's options
+// say with `priority_updates`: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
+// to share the connection with calls as urgent instead of taking turns.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_set_priority(const struct TrevrpcQueue *queue,
+                                             uint64_t call,
+                                             uint32_t urgency,
+                                             uint32_t incremental);
+
+// Finishes the requests of a client- or bidirectional-streaming call, after the messages it took. The
 // server may still send.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed.
-enum TrevrpcResult trevrpc_call_finish(const struct TrevrpcRuntime *runtime, uint64_t call);
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_finish(const struct TrevrpcQueue *queue,
+                                       uint64_t call);
 
-// Cancels a call. Its `CALL_ENDED` event follows, with the code CANCELLED (1) unless the call
-// ended first, after the messages that were already queued.
+// Cancels a call, and drops the messages that were not taken. Its `CALL_ENDED` event follows, with
+// the code CANCELLED (1) unless the call ended first.
 //
 // # Safety
 //
-// `runtime` came from `trevrpc_runtime_new` and is not freed.
-enum TrevrpcResult trevrpc_call_cancel(const struct TrevrpcRuntime *runtime, uint64_t call);
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_cancel(const struct TrevrpcQueue *queue, uint64_t call);
 
 #ifdef __cplusplus
 }  // extern "C"

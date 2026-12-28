@@ -54,7 +54,9 @@ async fn c_client_calls_a_server() {
     for (name, args) in builds {
         let program = dir.path().join(name);
         compile(&source, &program, args);
-        let client = tokio::process::Command::new(&program);
+        let mut client = tokio::process::Command::new(&program);
+        // Cargo's own has an older build of the library first, if there is one.
+        client.env("LD_LIBRARY_PATH", &libraries);
         let (printed, seen) = support::run(client, dir.path()).await;
         println!("{name}: {printed}");
 

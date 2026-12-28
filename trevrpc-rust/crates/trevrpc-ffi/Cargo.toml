@@ -17,18 +17,21 @@ workspace = true
 
 [dependencies]
 bytes = "1"
-futures-util = "0.3"
-rustls-pki-types = "1"
-tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time"] }
+# For the rustls that trevrpc uses.
+quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "time"] }
 # By path alone: bumper ignores this crate, so it would leave a version here behind.
-trevrpc = { path = "../.." }
+trevrpc = { path = "../..", default-features = false, features = ["rind"] }
+trevrpc-binding = { path = "../trevrpc-binding" }
+# The roots that channels trust by default, as trevrpc's do.
+webpki-roots = "1"
 
 [dev-dependencies]
 # Checks that include/trevrpc.h is what the crate generates.
 cbindgen = { version = "0.29.4", default-features = false }
 # The same for the C# declarations, unity/Runtime/NativeMethods.g.cs.
 csbindgen = "1.9.8"
-quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
+futures-util = "0.3"
 tempfile = "3"
 tokio = { version = "1.48.0", features = ["macros", "process"] }
 trevrpc = { path = "../..", features = ["dev-certificate"] }

@@ -1,0 +1,666 @@
+//! A queue's channels and calls, addressed by handles, and what became of them.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use tokio::task::AbortHandle;
+use trevrpc::client::{CallOptions, Channel, ChannelPhase};
+use trevrpc::codec::RawMessage;
+use trevrpc::{
+    ConnectionStats, MessageOptions, Metadata, Priority, ResponseEnvelope, RpcKind, Status,
+    SupersedeFilter,
+};
+use trevrpc_binding::{
+    Closed, Connect, Event as Wait, Message, Method, Ready, Sent, Sessions, Stream, Taken,
+    connected, lock,
+};
+
+use crate::events::{EventQueue, Item, Waiter, WakeFunction};
+use crate::runtime::{Threads, Trust};
+use crate::{TrevrpcEventKind, TrevrpcResult};
+
+/// How a call that the application cancels ends.
+const CANCELLED: &str = "the call was cancelled";
+
+/// An event as the application gets it.
+pub struct Event {
+    pub kind: TrevrpcEventKind,
+    pub handle: u64,
+    pub user_data: u64,
+    /// How a channel or call ended.
+    pub status: Option<Status>,
+    /// The response of a unary call.
+    pub body: Bytes,
+    pub headers: Metadata,
+}
+
+impl Event {
+    fn new(kind: TrevrpcEventKind, handle: u64, user_data: u64) -> Self {
+        Self {
+            kind,
+            handle,
+            user_data,
+            status: None,
+            body: Bytes::new(),
+            headers: Metadata::new(),
+        }
+    }
+
+    fn ended(kind: TrevrpcEventKind, handle: u64, user_data: u64, status: Status) -> Self {
+        Self {
+            status: Some(status),
+            ..Self::new(kind, handle, user_data)
+        }
+    }
+}
+
+struct ChannelEntry {
+    /// The channel, once connected.
+    channel: Option<Channel>,
+    closed: Closed,
+    sessions: Arc<Sessions<Arc<EventQueue>>>,
+    /// The most bytes of a response message, if the channel says so.
+    max_message_size: Option<usize>,
+    task: AbortHandle,
+}
+
+struct Streaming {
+    stream: Stream<Arc<EventQueue>>,
+    user_data: u64,
+    /// When the call started, which the times of its messages count from.
+    started: Instant,
+    /// Whether the call says by itself when there are responses or it ended: an event of that is
+    /// waited for or queued. Otherwise the application has it, and `receive` starts over.
+    waiting: AtomicBool,
+    /// Whether a send was refused since the last `SEND_READY`.
+    refused: AtomicBool,
+    /// Whether the call takes no more requests: it has none, or they were finished.
+    finished: AtomicBool,
+    /// Whether the application cancelled the call, and so takes no more responses.
+    cancelled: AtomicBool,
+}
+
+impl Streaming {
+    /// Has the call say when `event` happened, or says so at once if it has.
+    fn wait(&self, events: &EventQueue, waiter: Waiter) {
+        if let Some(waiter) = self.stream.wait(waiter.event, waiter) {
+            events.push(Item::Call(waiter));
+        }
+    }
+
+    /// Has the call say again when there are responses or it ended, unless it does.
+    fn resume(&self, events: &EventQueue, call: u64) {
+        if !self.waiting.swap(true, Ordering::SeqCst) {
+            let event = Wait::Response;
+            self.wait(events, Waiter { call, event });
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Call {
+    Unary(AbortHandle),
+    Streaming(Arc<Streaming>),
+}
+
+#[derive(Default)]
+struct Handles {
+    last: u64,
+    channels: HashMap<u64, ChannelEntry>,
+    calls: HashMap<u64, Call>,
+}
+
+impl Handles {
+    /// A handle that was never used before, so that a stale one never names something else.
+    const fn next(&mut self) -> u64 {
+        // Never wraps: that takes centuries at a billion a second.
+        self.last = self.last.wrapping_add(1);
+        self.last
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    events: Arc<EventQueue>,
+    handles: Mutex<Handles>,
+}
+
+/// How to connect a channel.
+pub struct ConnectOptions {
+    pub connect: Connect,
+    pub trust: Trust,
+    pub max_message_size: Option<usize>,
+    pub user_data: u64,
+}
+
+pub struct Queue {
+    threads: Arc<Threads>,
+    shared: Arc<Shared>,
+}
+
+impl Queue {
+    pub fn new(threads: Arc<Threads>) -> Self {
+        Self {
+            threads,
+            shared: Arc::default(),
+        }
+    }
+
+    pub fn set_wake(&self, wake: Option<WakeFunction>) {
+        self.shared.events.set_wake(wake);
+    }
+
+    /// Takes up to `max` events, waiting up to `timeout` for the first. Fewer mean that there are no
+    /// more.
+    pub fn poll(&self, max: usize, timeout: Duration) -> Vec<Event> {
+        let started = Instant::now();
+        let mut events = Vec::new();
+        loop {
+            let room = max.saturating_sub(events.len());
+            let left = if events.is_empty() {
+                timeout.saturating_sub(started.elapsed())
+            } else {
+                Duration::ZERO
+            };
+            let items = self.shared.events.take(room, left);
+            let emptied = items.len() < room;
+            // Some come to nothing, such as room in a call that ended since.
+            events.extend(items.into_iter().filter_map(|item| self.event(item)));
+            if events.len() >= max || (emptied && (!events.is_empty() || left.is_zero())) {
+                return events;
+            }
+        }
+    }
+
+    /// The event that `item` is by now, if any.
+    fn event(&self, item: Item) -> Option<Event> {
+        match item {
+            Item::Channel {
+                kind,
+                channel,
+                user_data,
+            } => {
+                // Nothing comes after its end.
+                let open = lock(&self.shared.handles).channels.contains_key(&channel);
+                open.then(|| Event::new(kind, channel, user_data))
+            }
+            Item::Closed {
+                channel,
+                user_data,
+                status,
+            } => {
+                lock(&self.shared.handles).channels.remove(&channel);
+                let kind = TrevrpcEventKind::ChannelClosed;
+                Some(Event::ended(kind, channel, user_data, status))
+            }
+            Item::Unary {
+                call,
+                user_data,
+                result,
+            } => {
+                lock(&self.shared.handles).calls.remove(&call);
+                let kind = TrevrpcEventKind::CallEnded;
+                Some(match result {
+                    Ok(response) => {
+                        let (body, headers, trailers) = response.into_parts();
+                        let status = Status::ok().with_metadata(trailers);
+                        Event {
+                            body,
+                            headers,
+                            ..Event::ended(kind, call, user_data, status)
+                        }
+                    }
+                    Err(status) => Event::ended(kind, call, user_data, status),
+                })
+            }
+            Item::Call(waiter) => self.call_event(waiter),
+        }
+    }
+
+    fn call_event(&self, waiter: Waiter) -> Option<Event> {
+        let id = waiter.call;
+        let Ok(Call::Streaming(call)) = self.call(id) else {
+            // It ended, and its last event was taken.
+            return None;
+        };
+        let event = |kind| Event::new(kind, id, call.user_data);
+        match waiter.event {
+            Wait::Headers => {
+                let headers = call
+                    .stream
+                    .headers()
+                    .filter(|headers| !headers.is_empty())?;
+                Some(Event {
+                    headers,
+                    ..event(TrevrpcEventKind::Headers)
+                })
+            }
+            Wait::Send => {
+                call.refused.store(false, Ordering::SeqCst);
+                Some(event(TrevrpcEventKind::SendReady))
+            }
+            _ => {
+                if call.cancelled.load(Ordering::SeqCst) {
+                    // They are nobody's any more, and the end comes after them.
+                    let _ = call.stream.take();
+                }
+                match call.stream.ready() {
+                    Ready::Messages => {
+                        call.waiting.store(false, Ordering::SeqCst);
+                        Some(event(TrevrpcEventKind::Readable))
+                    }
+                    Ready::End(status) => {
+                        lock(&self.shared.handles).calls.remove(&id);
+                        let kind = TrevrpcEventKind::CallEnded;
+                        Some(Event::ended(kind, id, call.user_data, status))
+                    }
+                    Ready::Nothing => {
+                        // The application took them before it was told.
+                        call.wait(&self.shared.events, waiter);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn connect(&self, options: ConnectOptions) -> u64 {
+        // Held until the channel is in the table, which its task looks in.
+        let mut handles = lock(&self.shared.handles);
+        let id = handles.next();
+        let max_message_size = options.max_message_size;
+        let sessions = Sessions::new(Arc::clone(&self.shared.events), None);
+        let end = ChannelEnd {
+            shared: Arc::clone(&self.shared),
+            id,
+            user_data: options.user_data,
+            status: None,
+        };
+        let task = run_channel(options, Arc::clone(&sessions), end);
+        let task = self.threads.handle.spawn(task).abort_handle();
+        handles.channels.insert(
+            id,
+            ChannelEntry {
+                channel: None,
+                closed: Closed::default(),
+                sessions,
+                max_message_size,
+                task,
+            },
+        );
+        id
+    }
+
+    pub fn close_channel(&self, channel: u64) -> TrevrpcResult {
+        let Some(entry) = lock(&self.shared.handles).channels.remove(&channel) else {
+            return TrevrpcResult::Ended;
+        };
+        self.close(entry);
+        TrevrpcResult::Ok
+    }
+
+    fn close(&self, entry: ChannelEntry) {
+        // Before any call can end because of it.
+        entry.closed.close();
+        entry.sessions.close();
+        if let Some(channel) = entry.channel {
+            self.threads.close(&channel);
+        }
+        // Its ChannelEnd reports the end.
+        entry.task.abort();
+    }
+
+    fn channel(&self, channel: u64) -> Result<Channel, TrevrpcResult> {
+        let handles = lock(&self.shared.handles);
+        let entry = handles.channels.get(&channel).ok_or(TrevrpcResult::Ended)?;
+        entry.channel.clone().ok_or(TrevrpcResult::NotConnected)
+    }
+
+    pub fn set_metadata(&self, channel: u64, metadata: Metadata) -> TrevrpcResult {
+        match self.channel(channel) {
+            Ok(channel) => match channel.set_connection_metadata(metadata) {
+                Ok(()) => TrevrpcResult::Ok,
+                Err(_) => TrevrpcResult::InvalidArgument,
+            },
+            Err(result) => result,
+        }
+    }
+
+    /// The stats of a channel's connection, which are empty while it has none.
+    pub fn stats(&self, channel: u64) -> Result<ConnectionStats, TrevrpcResult> {
+        self.channel(channel)
+            .map(|channel| channel.connection_stats())
+    }
+
+    /// Starts a call. `request` is the message of a unary or server-streaming one.
+    pub fn start(
+        &self,
+        channel: u64,
+        method: Arc<Method>,
+        request: RawMessage,
+        mut options: CallOptions,
+        user_data: u64,
+    ) -> Result<u64, TrevrpcResult> {
+        // Held until the call is in the table, which its events are looked up in.
+        let mut handles = lock(&self.shared.handles);
+        let entry = handles.channels.get(&channel).ok_or(TrevrpcResult::Ended)?;
+        let channel = entry.channel.clone().ok_or(TrevrpcResult::NotConnected)?;
+        if let Some(size) = entry.max_message_size {
+            options = options.with_max_response_body_size(size);
+        }
+        let closed = entry.closed.clone();
+        let id = handles.next();
+        let call = if method.kind() == RpcKind::Unary {
+            let end = UnaryEnd {
+                events: Arc::clone(&self.shared.events),
+                call: id,
+                user_data,
+                result: None,
+            };
+            let task = run_unary(channel, closed, method, request, options, end);
+            Call::Unary(self.threads.handle.spawn(task).abort_handle())
+        } else {
+            let kind = method.kind();
+            let started = Instant::now();
+            let stream = Stream::start(
+                Arc::clone(&self.shared.events),
+                &self.threads.handle,
+                closed,
+                kind,
+                move |call| async move {
+                    let options = connected(&channel, options).await?;
+                    method.stream(&channel, request, options, call).await
+                },
+            );
+            let call = Streaming {
+                stream,
+                user_data,
+                started,
+                waiting: AtomicBool::new(false),
+                refused: AtomicBool::new(false),
+                finished: AtomicBool::new(kind == RpcKind::ServerStreaming),
+                cancelled: AtomicBool::new(false),
+            };
+            let event = Wait::Headers;
+            call.wait(&self.shared.events, Waiter { call: id, event });
+            call.resume(&self.shared.events, id);
+            Call::Streaming(Arc::new(call))
+        };
+        handles.calls.insert(id, call);
+        Ok(id)
+    }
+
+    fn call(&self, call: u64) -> Result<Call, TrevrpcResult> {
+        let handles = lock(&self.shared.handles);
+        handles
+            .calls
+            .get(&call)
+            .cloned()
+            .ok_or(TrevrpcResult::Ended)
+    }
+
+    /// The response messages of a streaming call that arrived, and when the call started.
+    pub fn receive(&self, id: u64) -> Result<(VecDeque<Message>, Instant), TrevrpcResult> {
+        let Call::Streaming(call) = self.call(id)? else {
+            return Err(TrevrpcResult::InvalidArgument);
+        };
+        let messages = match call.stream.take() {
+            Taken::Messages(messages) => messages,
+            // The end comes as an event.
+            Taken::Nothing | Taken::End(_) => VecDeque::new(),
+        };
+        call.resume(&self.shared.events, id);
+        Ok((messages, call.started))
+    }
+
+    pub fn send(&self, id: u64, body: &[u8], options: MessageOptions) -> TrevrpcResult {
+        let call = match self.call(id) {
+            Ok(Call::Streaming(call)) => call,
+            Ok(Call::Unary(_)) => return TrevrpcResult::Finished,
+            Err(result) => return result,
+        };
+        // The stream would refuse it as long as an earlier message waits for room.
+        if call.finished.load(Ordering::SeqCst) {
+            return call.sending_ended();
+        }
+        match call.stream.send(body, options) {
+            // How one that was taken fails is how the call ends.
+            Sent::Queued | Sent::Taken => TrevrpcResult::Ok,
+            Sent::Refused => {
+                if !call.refused.swap(true, Ordering::SeqCst) {
+                    let event = Wait::Send;
+                    call.wait(&self.shared.events, Waiter { call: id, event });
+                }
+                TrevrpcResult::WouldBlock
+            }
+            Sent::Failed(_) => call.sending_ended(),
+        }
+    }
+
+    pub fn finish(&self, call: u64) -> TrevrpcResult {
+        match self.call(call) {
+            Ok(Call::Unary(_)) => TrevrpcResult::Finished,
+            Ok(Call::Streaming(call)) => {
+                if call.stream.status().is_some() || call.finished.swap(true, Ordering::SeqCst) {
+                    return call.sending_ended();
+                }
+                call.stream.finish();
+                TrevrpcResult::Ok
+            }
+            Err(result) => result,
+        }
+    }
+
+    pub fn supersede(&self, call: u64, filters: &[SupersedeFilter]) -> TrevrpcResult {
+        self.with_open(call, |stream| stream.supersede(filters))
+    }
+
+    pub fn set_priority(&self, call: u64, priority: Priority) -> TrevrpcResult {
+        self.with_open(call, |stream| stream.set_priority(priority))
+    }
+
+    /// Runs `body` with a streaming call that has not ended. A unary one has nothing to change.
+    fn with_open(&self, call: u64, body: impl FnOnce(&Stream<Arc<EventQueue>>)) -> TrevrpcResult {
+        match self.call(call) {
+            Ok(Call::Unary(_)) => TrevrpcResult::Ok,
+            Ok(Call::Streaming(call)) => {
+                if call.stream.status().is_some() {
+                    return TrevrpcResult::Ended;
+                }
+                body(&call.stream);
+                TrevrpcResult::Ok
+            }
+            Err(result) => result,
+        }
+    }
+
+    pub fn cancel(&self, id: u64) -> TrevrpcResult {
+        match self.call(id) {
+            // Its UnaryEnd reports the end.
+            Ok(Call::Unary(task)) => task.abort(),
+            Ok(Call::Streaming(call)) => {
+                call.cancelled.store(true, Ordering::SeqCst);
+                call.stream.cancel(CANCELLED);
+                // The application may have the event that says there is something to receive, which
+                // it need not do any more.
+                call.resume(&self.shared.events, id);
+            }
+            Err(result) => return result,
+        }
+        TrevrpcResult::Ok
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Nobody can poll any more.
+        self.shared.events.set_wake(None);
+        let (channels, calls) = {
+            let mut handles = lock(&self.shared.handles);
+            (
+                std::mem::take(&mut handles.channels),
+                std::mem::take(&mut handles.calls),
+            )
+        };
+        for call in calls.into_values() {
+            match call {
+                Call::Unary(task) => task.abort(),
+                Call::Streaming(call) => {
+                    call.stream.cancel(CANCELLED);
+                }
+            }
+        }
+        for entry in channels.into_values() {
+            self.close(entry);
+        }
+    }
+}
+
+impl Streaming {
+    /// Why the call takes no more requests.
+    fn sending_ended(&self) -> TrevrpcResult {
+        if self.stream.status().is_none() && self.finished.load(Ordering::SeqCst) {
+            TrevrpcResult::Finished
+        } else {
+            TrevrpcResult::Ended
+        }
+    }
+}
+
+/// Reports the end of a channel once it is dropped, however its task ended.
+struct ChannelEnd {
+    shared: Arc<Shared>,
+    id: u64,
+    user_data: u64,
+    /// Why the channel could not connect.
+    status: Option<Status>,
+}
+
+impl ChannelEnd {
+    fn push(&self, kind: TrevrpcEventKind) {
+        self.shared.events.push(Item::Channel {
+            kind,
+            channel: self.id,
+            user_data: self.user_data,
+        });
+    }
+}
+
+impl Drop for ChannelEnd {
+    fn drop(&mut self) {
+        // It takes no lock of the queue, which may be held where a runtime that is gone drops the
+        // task it was just given.
+        let status = self.status.take().unwrap_or_else(|| {
+            if std::thread::panicking() {
+                Status::internal("the client panicked")
+            } else {
+                Status::ok()
+            }
+        });
+        self.shared.events.push(Item::Closed {
+            channel: self.id,
+            user_data: self.user_data,
+            status,
+        });
+    }
+}
+
+/// Connects a channel, and then says when it loses its connection and has one again, until it is
+/// closed.
+async fn run_channel(
+    options: ConnectOptions,
+    sessions: Arc<Sessions<Arc<EventQueue>>>,
+    mut end: ChannelEnd,
+) {
+    let ConnectOptions { connect, trust, .. } = options;
+    let connected = async {
+        let tls = trust.config()?;
+        connect.connect(tls, &sessions).await
+    };
+    let channel = match connected.await {
+        Ok(channel) => channel,
+        Err(error) => {
+            end.status = Some(error.into_status());
+            return;
+        }
+    };
+    let mut states = channel.subscribe_state();
+    {
+        let mut handles = lock(&end.shared.handles);
+        let Some(entry) = handles.channels.get_mut(&end.id) else {
+            // Closed while the connection attempt finished.
+            channel.close();
+            drop(handles);
+            return;
+        };
+        entry.channel = Some(channel);
+    }
+    end.push(TrevrpcEventKind::ChannelConnected);
+    let mut ready = true;
+    loop {
+        // A connection that is lost and replaced in between goes unnoticed, as it is of no use to
+        // hear of a loss that is over.
+        let phase = states.borrow_and_update().phase();
+        // The application closed it, which aborts this task.
+        if phase == ChannelPhase::Closed {
+            break;
+        }
+        let now = phase == ChannelPhase::Ready;
+        if now != ready {
+            ready = now;
+            end.push(if ready {
+                TrevrpcEventKind::ChannelConnected
+            } else {
+                TrevrpcEventKind::ChannelDisconnected
+            });
+        }
+        if states.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Reports the end of a unary call once it is dropped, however its task ended.
+struct UnaryEnd {
+    events: Arc<EventQueue>,
+    call: u64,
+    user_data: u64,
+    /// How the call ended, or `None` when it was cancelled.
+    result: Option<Result<ResponseEnvelope<Bytes>, Status>>,
+}
+
+impl Drop for UnaryEnd {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or_else(|| {
+            Err(if std::thread::panicking() {
+                Status::internal("the client panicked")
+            } else {
+                Status::cancelled(CANCELLED)
+            })
+        });
+        self.events.push(Item::Unary {
+            call: self.call,
+            user_data: self.user_data,
+            result,
+        });
+    }
+}
+
+async fn run_unary(
+    channel: Channel,
+    closed: Closed,
+    method: Arc<Method>,
+    request: RawMessage,
+    options: CallOptions,
+    mut end: UnaryEnd,
+) {
+    let result = async {
+        let options = connected(&channel, options).await?;
+        method.unary(&channel, request, options).await
+    };
+    let result = result.await.map_err(|error| closed.status(error));
+    end.result = Some(result);
+}
