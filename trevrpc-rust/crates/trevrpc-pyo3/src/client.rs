@@ -1,47 +1,28 @@
 //! Channels, method descriptors and unary calls.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use bytes::Bytes;
 use futures_util::FutureExt as _;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use tokio::runtime::Runtime;
-use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use trevrpc::client::{
-    Call, CallOptions, Channel, ChannelConfig, TransportPolicy, server_streaming, unary,
-};
-use trevrpc::client::{bidirectional_streaming, client_streaming};
-use trevrpc::codec::{Raw, RawMessage};
+use trevrpc::client::{CallOptions, Channel, ChannelConfig, TransportPolicy};
+use trevrpc::codec::RawMessage;
 use trevrpc::{
-    Code, CompressMessages, CompressStream, Compression, Delivery, Detail, Dictionary, Error,
-    Metadata, MethodDelivery, Priority, Status,
+    CompressMessages, CompressStream, Compression, Delivery, Detail, Dictionary, Error, Metadata,
+    MethodDelivery, Priority, RpcKind, Status,
 };
+use trevrpc_binding::{Closed, Connect, Sessions, bounded};
 
 use crate::reactor::{Queue, Reactor, Ready};
-use crate::runtime::{lock, runtime};
-use crate::stream::{Kind, Stream, epoch};
-use crate::tls::{Session, Sessions, Trust};
+use crate::runtime::runtime;
+use crate::stream::{Stream, epoch};
+use crate::tls::{Session, Trust};
 
 /// The most that closing a channel waits for its connections to say so.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// The one copy of a message type's name that lives as long as the process, which `trevrpc` wants
-/// since generated Rust passes literals. There are as many as the program has message types.
-fn intern(name: String) -> &'static str {
-    static NAMES: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-    let mut names = lock(&NAMES);
-    let names = names.get_or_insert_default();
-    if let Some(name) = names.get(name.as_str()) {
-        return name;
-    }
-    let name: &'static str = Box::leak(name.into_boxed_str());
-    names.insert(name);
-    name
-}
 
 fn seconds(value: f64) -> PyResult<Duration> {
     Duration::try_from_secs_f64(value).map_err(|error| PyValueError::new_err(error.to_string()))
@@ -56,20 +37,9 @@ fn delivery(value: u8) -> PyResult<Delivery> {
     }
 }
 
-pub struct MethodInfo {
-    path: String,
-    kind: Kind,
-    request: &'static str,
-    response: &'static str,
-    delivery: MethodDelivery,
-    compress: CompressMessages,
-    compress_stream: CompressStream,
-    early_data: bool,
-}
-
 /// A method's descriptor, made once per method so that a call passes one object.
 #[pyclass(frozen)]
-pub struct Method(Arc<MethodInfo>);
+pub struct Method(Arc<trevrpc_binding::Method>);
 
 #[pymethods]
 impl Method {
@@ -85,40 +55,25 @@ impl Method {
         compress_stream: (bool, bool),
         early_data: bool,
     ) -> PyResult<Self> {
-        Ok(Self(Arc::new(MethodInfo {
-            path,
-            kind: Kind::from_wire(kind)?,
-            request: intern(request),
-            response: intern(response),
-            delivery: MethodDelivery::new(
+        let kind = RpcKind::try_from(i32::from(kind))
+            .map_err(|_| PyValueError::new_err("not a method kind"))?;
+        let method = trevrpc_binding::Method::new(path, kind, request, response)
+            .with_delivery(MethodDelivery::new(
                 delivery(request_delivery)?,
                 delivery(response_delivery)?,
-            ),
-            compress: CompressMessages {
-                requests: compress.0,
-                responses: compress.1,
-            },
-            compress_stream: CompressStream {
-                requests: compress_stream.0,
-                responses: compress_stream.1,
-            },
-            early_data,
-        })))
-    }
-}
-
-impl MethodInfo {
-    fn prepare<'a, S>(&self, call: Call<'a, Channel, S>) -> Call<'a, Channel, S> {
-        let call = call
-            .default_delivery(self.delivery)
-            .message_types(self.request, self.response)
-            .compress(self.compress)
-            .compress_stream(self.compress_stream);
-        if self.early_data {
-            call.early_data()
-        } else {
-            call
-        }
+            ))
+            .with_compression(
+                CompressMessages {
+                    requests: compress.0,
+                    responses: compress.1,
+                },
+                CompressStream {
+                    requests: compress_stream.0,
+                    responses: compress_stream.1,
+                },
+            )
+            .with_early_data(early_data);
+        Ok(Self(Arc::new(method)))
     }
 }
 
@@ -157,46 +112,8 @@ async fn connected(channel: &Channel, options: CallOptions) -> Result<CallOption
     if let Some(connected) = channel.connected().now_or_never() {
         return connected.map(|()| options);
     }
-    let Some(timeout) = options.timeout() else {
-        channel.connected().await?;
-        return Ok(options);
-    };
-    let started = tokio::time::Instant::now();
-    tokio::time::timeout(timeout, channel.connected())
-        .await
-        .map_err(|_| Status::deadline_exceeded("deadline exceeded"))??;
-    Ok(options.with_timeout(timeout.saturating_sub(started.elapsed())))
-}
-
-/// Whether [`Client::close`] closed the channel.
-#[derive(Clone)]
-pub struct Closed(Arc<watch::Sender<bool>>);
-
-impl Closed {
-    fn new() -> Self {
-        Self(Arc::new(watch::channel(false).0))
-    }
-
-    /// The status of a call that ends with `error` now, on this side: `CANCELLED` when it lost its
-    /// connection to the channel being closed.
-    pub fn status(&self, error: Error) -> Status {
-        let status = error.into_status();
-        if status.code() == Code::Unavailable && *self.0.borrow() {
-            return Self::cancelled();
-        }
-        status
-    }
-
-    /// Resolves with the status of a call that the closing ends, once the channel is closed.
-    pub async fn ended(&self) -> Status {
-        // The sender is this one, so it cannot be gone.
-        let _ = self.0.subscribe().wait_for(|closed| *closed).await;
-        Self::cancelled()
-    }
-
-    fn cancelled() -> Status {
-        Status::cancelled("channel closed")
-    }
+    let ((), options) = bounded(options, channel.connected()).await?;
+    Ok(options)
 }
 
 /// Waits until each connection that was just closed has told its server so, so that the process may
@@ -254,7 +171,7 @@ pub fn retry_delay(detail: Vec<u8>) -> Option<f64> {
 pub struct Client {
     queue: Arc<Queue>,
     runtime: &'static Runtime,
-    sessions: Arc<Sessions>,
+    sessions: Arc<Sessions<Arc<Queue>>>,
     channel: Arc<OnceLock<Channel>>,
     closed: Closed,
 }
@@ -272,13 +189,13 @@ impl Client {
 impl Client {
     #[new]
     fn new(reactor: &Reactor, session: Option<Bound<'_, Session>>) -> PyResult<Self> {
-        let session = session.map(|session| session.get().clone());
+        let session = session.map(|session| session.get().0.clone());
         Ok(Self {
             queue: Arc::clone(&reactor.queue),
             runtime: runtime()?,
             sessions: Sessions::new(Arc::clone(&reactor.queue), session),
             channel: Arc::default(),
-            closed: Closed::new(),
+            closed: Closed::default(),
         })
     }
 
@@ -336,8 +253,13 @@ impl Client {
                 .map_err(|_| PyValueError::new_err("tcp_address is not an IP address and port"))?;
             config = config.with_tcp_addr(address);
         }
-        let connect_timeout = seconds(connect_timeout)?;
-        let quic_only = transport == "quic";
+        let connect = Connect {
+            address,
+            server_name,
+            timeout: seconds(connect_timeout)?,
+            config,
+            quic_only: transport == "quic",
+        };
         let trust = match roots {
             _ if !verify => Trust::Anyone,
             Some(roots) => Trust::Roots(roots),
@@ -345,7 +267,7 @@ impl Client {
         };
         let sessions = Arc::clone(&self.sessions);
         let connect = async move {
-            let mut tls = if trust == Trust::System {
+            let tls = if trust == Trust::System {
                 // It reads the system's store the first time.
                 tokio::task::spawn_blocking(|| trust.config())
                     .await
@@ -353,20 +275,7 @@ impl Client {
             } else {
                 trust.config()?
             };
-            if !quic_only {
-                // QMux over TLS resumes no sessions: a ticket from it is none for QUIC.
-                let mut tcp = tls.clone();
-                tcp.resumption = quinn::rustls::client::Resumption::disabled();
-                config = config.with_tcp_fallback(tcp);
-            }
-            tls.resumption = sessions.resumption();
-            let builder = Channel::builder(&address)?
-                .config(config)
-                .server_name(server_name)
-                .connect_timeout(connect_timeout)
-                .tcp_fallback(false)
-                .tls(tls);
-            Box::pin(builder.connect()).await
+            connect.connect(tls, &sessions).await
         };
         let queue = Arc::clone(&self.queue);
         let cell = Arc::clone(&self.channel);
@@ -387,7 +296,7 @@ impl Client {
     /// [`CLOSE_TIMEOUT`].
     fn close(&self, future: Py<PyAny>) {
         // Before any call can end because of it.
-        self.closed.0.send_replace(true);
+        self.closed.close();
         let mut closing = Vec::new();
         if let Some(channel) = self.channel.get() {
             closing = channel
@@ -402,7 +311,7 @@ impl Client {
                 .collect();
             channel.close();
         }
-        self.sessions.wake();
+        self.sessions.close();
         let queue = Arc::clone(&self.queue);
         self.runtime.spawn(async move {
             let _ = tokio::time::timeout(CLOSE_TIMEOUT, closes_sent(closing)).await;
@@ -412,18 +321,18 @@ impl Client {
 
     /// The TLS session the next QUIC connection resumes.
     fn session(&self) -> Option<Session> {
-        self.sessions.newest()
+        self.sessions.newest().map(Session)
     }
 
-    /// Resolves `future` once there is a session or the channel closed, or returns false when there
-    /// is a session already.
+    /// Resolves `future` once there is a session or the channel closed, or returns false when that
+    /// is so already.
     fn wait_session(&self, future: Py<PyAny>) -> bool {
-        self.sessions.wait(future)
+        self.sessions.wait(future).is_none()
     }
 
     /// Drops a future that `wait_session` took and nobody awaits any more.
     fn forget_session(&self, future: Py<PyAny>) {
-        self.sessions.forget(&future);
+        self.sessions.forget(|waiter| waiter.is(&future));
     }
 
     fn set_connection_metadata(&self, metadata: Metadata) {
@@ -510,8 +419,7 @@ impl Client {
         let task = self.runtime.spawn(async move {
             let result = async move {
                 let options = connected(&channel, options).await?;
-                let call = unary::<_, _, Bytes, _>(&channel, &method.path, &request, options, Raw);
-                method.prepare(call).with_response().await
+                method.unary(&channel, request, options).await
             }
             .await;
             queue.push(Ready::Unary(
@@ -545,53 +453,17 @@ impl Client {
         }
         let request = RawMessage::new(body.unwrap_or_default().to_vec());
         let method = Arc::clone(&method.0);
-        let kind = method.kind;
-        let queue = Arc::clone(&self.queue);
-        Ok(Stream::start(
-            queue,
+        let epoch = clock.map(|clock| epoch(&clock)).transpose()?;
+        let call = trevrpc_binding::Stream::start(
+            Arc::clone(&self.queue),
             self.runtime,
             self.closed.clone(),
-            kind,
-            clock.map(|clock| epoch(&clock)).transpose()?,
-            move |mut call| async move {
+            method.kind(),
+            move |call| async move {
                 let options = connected(&channel, options).await?;
-                call.bound(options.timeout());
-                match kind {
-                    Kind::ServerStreaming => {
-                        let opening = server_streaming::<_, _, Bytes, _>(
-                            &channel,
-                            &method.path,
-                            &request,
-                            options,
-                            Raw,
-                        );
-                        let response = method.prepare(opening).await?;
-                        call.read(response).await
-                    }
-                    Kind::ClientStreaming => {
-                        let opening = client_streaming::<_, RawMessage, Bytes, _>(
-                            &channel,
-                            &method.path,
-                            options,
-                            Raw,
-                        );
-                        let (sender, response) = method.prepare(opening).await?.split();
-                        call.opened(sender);
-                        call.read(response).await
-                    }
-                    Kind::Bidirectional => {
-                        let opening = bidirectional_streaming::<_, RawMessage, Bytes, _>(
-                            &channel,
-                            &method.path,
-                            options,
-                            Raw,
-                        );
-                        let (sender, response) = method.prepare(opening).await?.split();
-                        call.opened(sender);
-                        call.read(response).await
-                    }
-                }
+                method.stream(&channel, request, options, call).await
             },
-        ))
+        );
+        Ok(Stream::new(call, epoch))
     }
 }

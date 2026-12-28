@@ -34,6 +34,8 @@ trevrpc-erlang/interop/src/generated/** linguist-generated=true
 # Linguist: generated declarations of trevrpc-ffi's C ABI
 *.g.cs linguist-generated=true
 trevrpc-rust/crates/trevrpc-ffi/include/trevrpc.h linguist-generated=true
+# and of the one trevrpc-swift runs on
+trevrpc-rust/crates/trevrpc-swift/include/trevrpc_swift.h linguist-generated=true
 
 # Linguist: vendored copy of Buf's protovalidate rules
 interop/proto/buf/validate/validate.proto linguist-vendored=true

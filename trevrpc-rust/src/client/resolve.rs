@@ -6,8 +6,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt as _, StreamExt as _};
 
 use crate::sync::MutexExt as _;
 use crate::{Error, Result, Status};
@@ -52,6 +52,9 @@ impl HostTarget {
 
     /// The endpoint for `addr`'s address family. Binding fails where the family is unavailable,
     /// such as IPv6 in some sandboxes; it is tried again on the next dial.
+    ///
+    /// An endpoint stops for good when its socket fails, as iOS makes the sockets of an app it
+    /// suspended do, and another one takes its place.
     fn endpoint(&self, addr: SocketAddr) -> Result<quinn::Endpoint> {
         let (slot, local) = if addr.is_ipv4() {
             (&self.v4, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
@@ -59,7 +62,9 @@ impl HostTarget {
             (&self.v6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
         };
         let mut slot = slot.lock_unpoisoned();
-        if let Some(endpoint) = &*slot {
+        if let Some(endpoint) = &*slot
+            && !has_stopped(endpoint)
+        {
             return Ok(endpoint.clone());
         }
         let endpoint = crate::udp::client_endpoint(local).map_err(Error::transport)?;
@@ -68,6 +73,12 @@ impl HostTarget {
         drop(slot);
         Ok(endpoint)
     }
+}
+
+/// Whether the driver of `endpoint`, one that accepts no connections, is gone: only then does an
+/// accept on it end.
+fn has_stopped(endpoint: &quinn::Endpoint) -> bool {
+    endpoint.accept().now_or_never().is_some()
 }
 
 impl Target {
@@ -220,16 +231,105 @@ fn every_attempt_failed(mut failures: Vec<(SocketAddr, Error)>) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONNECTION_ATTEMPT_DELAY, happy_eyeballs, interleave};
+    use super::{CONNECTION_ATTEMPT_DELAY, HostTarget, happy_eyeballs, interleave};
     use crate::{Error, Status};
+    use std::io::{ErrorKind, IoSliceMut};
     use std::net::SocketAddr;
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::time::Instant;
 
     fn addr(text: &str) -> SocketAddr {
         text.parse()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)))
+    }
+
+    /// An endpoint whose driver ended, as one whose socket failed does, is replaced by the next
+    /// dial, and a running one is kept.
+    #[test]
+    fn a_stopped_endpoint_is_replaced() {
+        let tls = crate::crypto::client_config_builder()
+            .with_root_certificates(quinn::rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let quic = crate::client::ChannelConfig::new()
+            .quic_config(tls)
+            .unwrap();
+        let target = HostTarget::new("localhost".to_owned(), 1, quic);
+        let dialed = addr("127.0.0.1:1");
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+
+        // The driver ends with the runtime it runs on.
+        let stopped = runtime().block_on(async { target.endpoint(dialed).unwrap() });
+        let connect = |endpoint: &quinn::Endpoint| endpoint.connect(dialed, "localhost").map(drop);
+        assert_eq!(
+            connect(&stopped),
+            Err(quinn::ConnectError::EndpointStopping)
+        );
+
+        runtime().block_on(async {
+            let replaced = target.endpoint(dialed).unwrap();
+            assert_eq!(connect(&replaced), Ok(()));
+            let kept = target.endpoint(dialed).unwrap();
+            assert_eq!(kept.local_addr().unwrap(), replaced.local_addr().unwrap());
+        });
+    }
+
+    /// A socket that fails, as those of an app that iOS suspended do.
+    #[derive(Debug)]
+    struct FailedSocket;
+
+    impl quinn::UdpSender for FailedSocket {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            _transmit: &quinn::udp::Transmit<'_>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(ErrorKind::NotConnected.into()))
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for FailedSocket {
+        fn create_sender(&self) -> Pin<Box<dyn quinn::UdpSender>> {
+            Box::pin(Self)
+        }
+
+        fn poll_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(ErrorKind::NotConnected.into()))
+        }
+
+        fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            Ok(addr("127.0.0.1:1"))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_whose_socket_fails_stops() {
+        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            Box::new(FailedSocket),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !super::has_stopped(&endpoint) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the endpoint goes on without its socket");
     }
 
     #[test]

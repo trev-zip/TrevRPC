@@ -28,8 +28,9 @@ use crate::sync::MutexExt;
 ///   quinn, which has every field. Before the first round-trip time sample, the round-trip times are
 ///   the initial guess of RFC 9002.
 /// - The TCP fallbacks (`QMux` over TLS, HTTP/2 and `QMux` over `WebSocket`) read the kernel's
-///   `TCP_INFO` on Linux, which has no latest RTT sample. Elsewhere, and once their socket has
-///   closed, they report only the transport.
+///   `TCP_INFO` on Linux, which has no latest RTT sample, and `TCP_CONNECTION_INFO` on Apple's
+///   platforms, which has no minimum RTT, and the others in whole milliseconds. Elsewhere, and once
+///   their socket has closed, they report only the transport.
 ///
 /// On a server behind a trusted proxy (see [`crate::tcp::TcpFallback::trusted_proxies`]) the
 /// stats describe the connection from the proxy, not from the client.
@@ -121,7 +122,7 @@ struct SocketSlot {
     fd: Mutex<Option<i32>>,
 }
 
-/// Reads the stats of a TCP connection from its `TCP_INFO`.
+/// Reads the stats of a TCP connection from the kernel.
 #[derive(Clone, Debug)]
 pub(crate) struct TcpStats(Arc<SocketSlot>);
 
@@ -205,7 +206,7 @@ impl AsyncWrite for StatsStream {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod tcp_info {
     use std::os::fd::AsRawFd;
     use std::time::Duration;
@@ -213,90 +214,138 @@ mod tcp_info {
     use tokio::net::TcpStream;
 
     use super::ConnectionStats;
+    pub(super) use layout::read;
+    use layout::{LEN, OPTION};
 
-    /// The length of `struct tcp_info` up to `tcpi_bytes_retrans`, the last field read (Linux
-    /// 4.19). An older kernel fills in less, which the length it returns tells.
-    const LEN: usize = 216;
-
-    // `Option` for the platforms without `TCP_INFO`, whose `fd` returns `None`.
+    // `Option` for the platforms without such stats, whose `fd` returns `None`.
     #[allow(clippy::unnecessary_wraps)]
     pub(super) fn fd(stream: &TcpStream) -> Option<i32> {
         Some(stream.as_raw_fd())
     }
 
-    /// Reads the `TCP_INFO` of the socket `fd`, returning the buffer and how much of it the
-    /// kernel filled in.
-    #[allow(unsafe_code)]
-    fn getsockopt(fd: i32) -> Option<([u8; LEN], usize)> {
-        let mut info = [0_u8; LEN];
-        let mut len = libc::socklen_t::try_from(LEN).ok()?;
-        // SAFETY: `info` is valid for writes of `len` bytes, and the kernel copies at most `len`
-        // bytes into it, byte by byte, and stores the count in `len`. `fd` is the open socket:
-        // the caller holds the lock that the socket's stream clears before closing it.
-        let result = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_INFO,
-                info.as_mut_ptr().cast(),
-                &raw mut len,
-            )
-        };
-        if result != 0 {
-            return None;
+    /// What the kernel tells of a TCP connection: a C struct, and how much of it it filled in.
+    struct Info([u8; LEN], usize);
+
+    impl Info {
+        /// Reads it from the socket `fd`.
+        #[allow(unsafe_code)]
+        fn read(fd: i32) -> Option<Self> {
+            let mut info = [0_u8; LEN];
+            let mut len = libc::socklen_t::try_from(LEN).ok()?;
+            // SAFETY: `info` is valid for writes of `len` bytes, and the kernel copies at most `len`
+            // bytes into it, byte by byte, and stores the count in `len`. `fd` is the open socket:
+            // the caller holds the lock that the socket's stream clears before closing it.
+            let result = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    OPTION,
+                    info.as_mut_ptr().cast(),
+                    &raw mut len,
+                )
+            };
+            if result != 0 {
+                return None;
+            }
+            Some(Self(info, usize::try_from(len).ok()?.min(LEN)))
         }
-        Some((info, usize::try_from(len).ok()?.min(LEN)))
+
+        /// The `u32` at `offset`, or `None` when the kernel did not fill it in.
+        fn u32(&self, offset: usize) -> Option<u32> {
+            let bytes = self.0.get(offset..offset.checked_add(4)?.min(self.1))?;
+            Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+        }
+
+        /// The `u64` at `offset`, as [`Self::u32`] does.
+        fn u64(&self, offset: usize) -> Option<u64> {
+            let bytes = self.0.get(offset..offset.checked_add(8)?.min(self.1))?;
+            Some(u64::from_ne_bytes(bytes.try_into().ok()?))
+        }
     }
 
-    /// Returns the `u32` at `offset` of the first `len` bytes of `info`, or `None` when the
-    /// kernel did not fill it in.
-    fn u32_at(info: &[u8; LEN], len: usize, offset: usize) -> Option<u32> {
-        let bytes = info.get(offset..offset.checked_add(4)?.min(len))?;
-        Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+    #[cfg(target_os = "linux")]
+    mod layout {
+        use super::{ConnectionStats, Duration, Info};
+
+        pub(super) const OPTION: libc::c_int = libc::TCP_INFO;
+        /// The length of `struct tcp_info` up to `tcpi_bytes_retrans`, the last field read (Linux
+        /// 4.19). An older kernel fills in less, which the length it returns tells.
+        pub(super) const LEN: usize = 216;
+
+        // Offsets of the fields read, in `struct tcp_info` of `linux/tcp.h`.
+        const SND_MSS: usize = 16;
+        const RTT: usize = 68;
+        const RTTVAR: usize = 72;
+        const SND_CWND: usize = 80;
+        const TOTAL_RETRANS: usize = 100;
+        const SEGS_OUT: usize = 136;
+        const MIN_RTT: usize = 148;
+        const BYTES_SENT: usize = 200;
+        const BYTES_RETRANS: usize = 208;
+
+        pub(in super::super) fn read(fd: i32, stats: &mut ConnectionStats) {
+            let Some(info) = Info::read(fd) else {
+                return;
+            };
+            let micros = |offset| info.u32(offset).map(|us| Duration::from_micros(us.into()));
+            stats.smoothed_rtt = micros(RTT);
+            stats.rtt_variation = micros(RTTVAR);
+            stats.min_rtt = micros(MIN_RTT);
+            stats.congestion_window = info
+                .u32(SND_CWND)
+                .zip(info.u32(SND_MSS))
+                .map(|(cwnd, mss)| u64::from(cwnd).saturating_mul(mss.into()));
+            stats.bytes_sent = info.u64(BYTES_SENT);
+            stats.packets_sent = info.u32(SEGS_OUT).map(u64::from);
+            stats.bytes_lost = info.u64(BYTES_RETRANS);
+            stats.packets_lost = info.u32(TOTAL_RETRANS).map(u64::from);
+        }
     }
 
-    /// Returns the `u64` at `offset`, as [`u32_at`] does.
-    fn u64_at(info: &[u8; LEN], len: usize, offset: usize) -> Option<u64> {
-        let bytes = info.get(offset..offset.checked_add(8)?.min(len))?;
-        Some(u64::from_ne_bytes(bytes.try_into().ok()?))
-    }
+    #[cfg(target_vendor = "apple")]
+    mod layout {
+        use super::{ConnectionStats, Duration, Info};
 
-    // Offsets of the fields read, in `struct tcp_info` of `linux/tcp.h`.
-    const SND_MSS: usize = 16;
-    const RTT: usize = 68;
-    const RTTVAR: usize = 72;
-    const SND_CWND: usize = 80;
-    const TOTAL_RETRANS: usize = 100;
-    const SEGS_OUT: usize = 136;
-    const MIN_RTT: usize = 148;
-    const BYTES_SENT: usize = 200;
-    const BYTES_RETRANS: usize = 208;
+        pub(super) const OPTION: libc::c_int = libc::TCP_CONNECTION_INFO;
+        /// The length of `struct tcp_connection_info`.
+        pub(super) const LEN: usize = 112;
 
-    pub(super) fn read(fd: i32, stats: &mut ConnectionStats) {
-        let Some((info, len)) = getsockopt(fd) else {
-            return;
-        };
-        let micros = |offset| u32_at(&info, len, offset).map(|us| Duration::from_micros(us.into()));
-        stats.smoothed_rtt = micros(RTT);
-        stats.rtt_variation = micros(RTTVAR);
-        stats.min_rtt = micros(MIN_RTT);
-        stats.congestion_window = u32_at(&info, len, SND_CWND)
-            .zip(u32_at(&info, len, SND_MSS))
-            .map(|(cwnd, mss)| u64::from(cwnd).saturating_mul(mss.into()));
-        stats.bytes_sent = u64_at(&info, len, BYTES_SENT);
-        stats.packets_sent = u32_at(&info, len, SEGS_OUT).map(u64::from);
-        stats.bytes_lost = u64_at(&info, len, BYTES_RETRANS);
-        stats.packets_lost = u32_at(&info, len, TOTAL_RETRANS).map(u64::from);
+        // Offsets of the fields read, in `struct tcp_connection_info` of `netinet/tcp.h`. The one of
+        // the libc crate has its bit fields as words of their own, which moves what follows them.
+        const SND_CWND: usize = 24;
+        const RTTCUR: usize = 40;
+        const SRTT: usize = 44;
+        const RTTVAR: usize = 48;
+        const TXPACKETS: usize = 56;
+        const TXBYTES: usize = 64;
+        const TXRETRANSMITBYTES: usize = 72;
+        const TXRETRANSMITPACKETS: usize = 104;
+
+        /// The RTTs are in milliseconds and the window is in bytes. There is no minimum RTT.
+        pub(in super::super) fn read(fd: i32, stats: &mut ConnectionStats) {
+            let Some(info) = Info::read(fd) else {
+                return;
+            };
+            let millis = |offset| info.u32(offset).map(|ms| Duration::from_millis(ms.into()));
+            stats.smoothed_rtt = millis(SRTT);
+            stats.latest_rtt = millis(RTTCUR);
+            stats.rtt_variation = millis(RTTVAR);
+            stats.congestion_window = info.u32(SND_CWND).map(u64::from);
+            stats.bytes_sent = info.u64(TXBYTES);
+            stats.packets_sent = info.u64(TXPACKETS);
+            stats.bytes_lost = info.u64(TXRETRANSMITBYTES);
+            stats.packets_lost = info.u64(TXRETRANSMITPACKETS);
+        }
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 mod tcp_info {
     use tokio::net::TcpStream;
 
     use super::ConnectionStats;
 
-    /// Only Linux exposes the `TCP_INFO` the stats of a TCP connection come from.
+    /// Only Linux and Apple's platforms expose what the stats of a TCP connection come from.
     pub(super) const fn fd(_: &TcpStream) -> Option<i32> {
         None
     }
@@ -352,8 +401,30 @@ mod tests {
         assert_eq!(read(&stats), ConnectionStats::default());
     }
 
+    #[cfg(target_vendor = "apple")]
     #[tokio::test]
-    #[cfg_attr(target_os = "linux", ignore = "Linux reports TCP stats")]
+    async fn apple_tcp_stats_last_as_long_as_the_socket() {
+        let (server, stats, _client) = loopback().await;
+        let open = read(&stats);
+        // Exact, as a wrong offset would read something else.
+        assert_eq!(open.bytes_sent, Some(5), "{open:?}");
+        assert!((1..10).contains(&open.packets_sent.unwrap()), "{open:?}");
+        assert_eq!(open.bytes_lost, Some(0), "{open:?}");
+        assert_eq!(open.packets_lost, Some(0), "{open:?}");
+        assert!(open.congestion_window > Some(0), "{open:?}");
+        assert!(open.smoothed_rtt.is_some(), "{open:?}");
+        assert!(open.latest_rtt.is_some(), "{open:?}");
+        assert!(open.rtt_variation.is_some(), "{open:?}");
+        assert_eq!(open.min_rtt, None);
+        drop(server);
+        assert_eq!(read(&stats), ConnectionStats::default());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        any(target_os = "linux", target_vendor = "apple"),
+        ignore = "these platforms report TCP stats"
+    )]
     async fn tcp_stats_are_unknown_without_tcp_info() {
         let (_server, stats, _client) = loopback().await;
         assert_eq!(read(&stats), ConnectionStats::default());

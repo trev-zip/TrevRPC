@@ -10,13 +10,10 @@
 // TLS on the server's TCP listener (`tcp`), or QUIC with a QMux fallback (`auto`).
 
 import Foundation
-import Logging
 import SwiftProtobuf
 import Synchronization
 import TrevRPC
-import TrevRPCNIOQUIC
 import TrevRPCProtoValidate
-import TrevRPCQMux
 
 typealias EchoRequest = Trevrpc_Interop_V1_EchoRequest
 typealias LogRecord = Trevrpc_Interop_V1_LogRecord
@@ -32,6 +29,9 @@ struct Clients: Sendable {
     let channel: Channel
     /// Opens another channel with the same settings and these options.
     let newChannel: @Sendable (ChannelOptions) throws -> Channel
+    /// Opens a QUIC channel with early data: to the server, or with a session to resume, to the relay in
+    /// front of it. `nil` without `--early-addr`.
+    let newEarlyChannel: (@Sendable (Session?) throws -> Channel)?
     let echo: EchoClient
     let validated: Trevrpc_Interop_V1_ValidatedEchoClient
 }
@@ -452,7 +452,7 @@ struct Arguments {
     var expectTransport: String?
     var scenarios: Set<String>?
     var dictionary: String?
-    /// The relay's address for the scenario that sends early data. This client never does: it only accepts the flag.
+    /// The relay's address for the scenario that sends early data.
     var earlyAddr: String?
 }
 
@@ -495,12 +495,6 @@ func parseArguments() -> Arguments {
 @main
 struct Interop {
     static func main() async {
-        // swift-nio-quic logs every handshake step at info; the cell's log needs its problems.
-        LoggingSystem.bootstrap { label in
-            var handler = StreamLogHandler.standardError(label: label)
-            handler.logLevel = .warning
-            return handler
-        }
         // The load-benchmark client of bench/README.md, in Bench.swift.
         if CommandLine.arguments.dropFirst().first == "bench" {
             exit(await Bench.main(Array(CommandLine.arguments.dropFirst(2))))
@@ -512,14 +506,12 @@ struct Interop {
                 fail("client: unknown scenarios: \(unknown.sorted().joined(separator: ", "))", code: 2)
             }
         }
-        let quic = QUICDialer(serverName: args.serverName, trustRootsPath: args.ca)
-        let qmux = QMuxDialer(address: args.tcpAddr ?? args.addr, serverName: args.serverName, trustRootsPath: args.ca)
-        let dialer: any Dialer =
-            switch args.transport {
-            case "tcp": qmux
-            case "auto": FallbackDialer(primary: quic, fallback: qmux)
-            default: quic
-            }
+        let trustRoots: [UInt8]
+        do {
+            trustRoots = Array(try Data(contentsOf: URL(fileURLWithPath: args.ca)))
+        } catch {
+            fail("client: cannot read --ca: \(error)", code: 2)
+        }
         // Every channel holds compression settings, so it compresses without a dictionary and
         // stream-compresses, and with --dictionary, compresses Echo messages with it.
         let compression: Compression
@@ -533,10 +525,23 @@ struct Interop {
         } catch {
             fail("client: invalid --dictionary: \(error)", code: 2)
         }
+        let newChannelTo: @Sendable (String, ChannelOptions) throws -> Channel = { address, options in
+            var options = options
+            options.serverName = args.serverName
+            options.trustRoots = trustRoots
+            options.compression = options.compression ?? compression
+            return try Channel(address: address, options: options)
+        }
         let newChannel: @Sendable (ChannelOptions) throws -> Channel = { options in
             var options = options
-            options.compression = options.compression ?? compression
-            return try Channel(address: args.addr, dialer: dialer, options: options)
+            options.transport =
+                switch args.transport {
+                case "tcp": .tcp
+                case "auto": .auto
+                default: .quic
+                }
+            options.tcpAddress = args.tcpAddr
+            return try newChannelTo(args.addr, options)
         }
         let channel: Channel
         do {
@@ -548,9 +553,18 @@ struct Interop {
         if let expected = args.expectTransport, expected != channel.transport?.rawValue {
             fail("client: connected over \(channel.transport?.rawValue ?? "nothing"), expected \(expected)", code: 1)
         }
+        var newEarlyChannel: (@Sendable (Session?) throws -> Channel)?
+        if let earlyAddr = args.earlyAddr {
+            newEarlyChannel = { session in
+                try newChannelTo(
+                    session == nil ? args.addr : earlyAddr,
+                    ChannelOptions(transport: .quic, earlyData: true, session: session))
+            }
+        }
         let clients = Clients(
             channel: channel,
             newChannel: newChannel,
+            newEarlyChannel: newEarlyChannel,
             echo: EchoClient(channel),
             validated: Trevrpc_Interop_V1_ValidatedEchoClient(channel))
         var passed = true

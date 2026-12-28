@@ -62,10 +62,9 @@ export function Fallback() {
         handshake.
       </p>
       <p>
-        Most clients do this on their own. A Swift channel needs a{" "}
-        <code class="font-mono">FallbackDialer</code> for it, and a Rust one made with{" "}
+        Most clients do this on their own. A Rust channel made with{" "}
         <code class="font-mono">connect_with_config</code> needs{" "}
-        <code class="font-mono">with_tcp_fallback</code>.
+        <code class="font-mono">with_tcp_fallback</code> for it.
       </p>
       <p>
         Services, statuses and limits are the same over either: only the transport underneath

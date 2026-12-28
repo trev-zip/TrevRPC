@@ -1,0 +1,39 @@
+# TrevRPC's client behind the C ABI that trevrpc-swift runs on.
+[package]
+name = "trevrpc-swift"
+version = "1.14.1"
+edition = "2024"
+rust-version = "1.95.0"
+description = "The TrevRPC client as the runtime of the Swift package"
+license = "MIT"
+publish = false
+
+[lib]
+name = "trevrpc_swift"
+# Alone: with a Rust library beside it, cargo would leave out the whole-program optimization of the
+# release (see default.nix), and the library would be ten times the size.
+crate-type = ["staticlib"]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+# pthread_sigmask, against SIGPIPE.
+libc = "0.2.191"
+# For the rustls that trevrpc uses.
+quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
+# The system's trust: Security.framework on Apple's platforms, which knows the roots that a device's
+# owner or its MDM added, and the certificates that OpenSSL would find on Linux.
+rustls-platform-verifier = { version = "0.7.1", default-features = false }
+tokio = { version = "1.48.0", features = ["net", "rt-multi-thread", "sync", "time"] }
+# By path alone: this crate is only ever built from the workspace. Without the Mozilla roots, since
+# the system's are what counts.
+trevrpc = { path = "../..", default-features = false, features = ["rind"] }
+trevrpc-binding = { path = "../trevrpc-binding" }
+
+[dev-dependencies]
+# Checks that include/trevrpc_swift.h is what the crate generates.
+cbindgen = { version = "0.29.4", default-features = false }

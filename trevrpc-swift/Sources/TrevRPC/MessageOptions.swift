@@ -1,6 +1,8 @@
 // The tags of the messages a call sends on message streams, and the filters a supersede selects
 // them by. See Message Streams in the protocol specification.
 
+internal import TrevRPCNative
+
 /// The options of one request message of a droppable or unreliable direction: a tag, its group and
 /// layer, by which a supersede can abandon some of the unfinished messages instead of all of them
 /// (see ``SupersedeFilter``), and a priority of its own. They stay with the sender and are never
@@ -31,12 +33,8 @@ public struct MessageOptions: Sendable, Hashable {
     /// made while the message waits moves the messages without an urgency of their own, and never
     /// one with it.
     ///
-    /// It matters only to a message that goes on a message stream, on a transport that schedules
-    /// streams by priority. No Swift transport does: swift-nio-quic has no stream priorities, and
-    /// QMux, which schedules its streams, carries no message streams. The option is accepted and
-    /// checked there, and the stream's priority reaches `FlowTransport.openUnidirectionalStream(priority:)`
-    /// for a transport that can use it, but it has no effect today, as ``CallOptions/priority`` has
-    /// none on native QUIC. Datagrams have no priority.
+    /// It matters only to a message that goes on a message stream: datagrams, and the messages on the
+    /// call's own stream, ignore it.
     public var urgency: UInt8?
 
     public init(group: UInt64 = 0, layer: UInt8 = 0, urgency: UInt8? = nil) {
@@ -45,14 +43,9 @@ public struct MessageOptions: Sendable, Hashable {
         self.urgency = urgency
     }
 
-    /// The priority of the stream of a message sent with these options, for a call whose priority is
-    /// `call`: the call's, unless the message has an urgency of its own, which it takes with the
-    /// call's incremental flag. Nil for a message that takes the call's priority on a call without
-    /// one.
-    func streamPriority(call: Priority?) -> Priority? {
-        guard let urgency else { return call }
-        // A call without a priority ranks as incremental.
-        return Priority(urgency: UInt32(min(urgency, 7)), incremental: call?.incremental ?? true)
+    var native: TrvMessageOptions {
+        TrvMessageOptions(
+            group: group, layer: layer, has_urgency: urgency != nil, urgency: min(urgency ?? 0, 7))
     }
 }
 
@@ -78,23 +71,10 @@ public enum SupersedeFilter: Sendable, Hashable {
     /// layer of a video, decodable. `.fromLayer(0)` selects every message.
     case fromLayer(UInt8)
 
-    /// The highest group below which `filters` abandon every message, and the sender keeps dropping
-    /// messages below: that of its ``beforeGroup(_:)`` filters, or 0.
-    static func groupFloor(_ filters: [SupersedeFilter]) -> UInt64 {
-        filters.reduce(0) { floor, filter in
-            if case .beforeGroup(let group) = filter { max(floor, group) } else { floor }
-        }
-    }
-
-    /// Whether a supersede with `filters` abandons a message sent with `options`: any filter that
-    /// selects it does, and no filter selects every message.
-    static func select(_ filters: [SupersedeFilter], _ options: MessageOptions) -> Bool {
-        if filters.isEmpty { return true }
-        return filters.contains { filter in
-            switch filter {
-            case .beforeGroup(let group): options.group < group
-            case .fromLayer(let layer): options.layer >= layer
-            }
+    var native: TrvFilter {
+        switch self {
+        case .beforeGroup(let group): TrvFilter(layer: false, value: group)
+        case .fromLayer(let layer): TrvFilter(layer: true, value: UInt64(layer))
         }
     }
 }

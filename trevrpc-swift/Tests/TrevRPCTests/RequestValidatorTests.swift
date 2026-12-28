@@ -5,6 +5,7 @@ import Dispatch
 import Foundation
 import SwiftProtobuf
 import Synchronization
+import TestSupport
 import Testing
 
 @testable import TrevRPC
@@ -36,83 +37,58 @@ let rejectBad: ValidateFunc = { message, encoded throws(RPCError) in
     }
 }
 
-/// Answers the next call on `connection` with `response`, and returns the request messages it got.
-func answerNext(_ connection: FakeConnection, with response: String) async -> [String] {
-    let stream = await connection.accept()
-    _ = await stream.receiveFrame()
-    var received: [String] = []
-    while let frame = await stream.receiveFrame() {
-        received.append(try! Text(serializedBytes: frame.payload).value)
-    }
-    stream.send(0, encoded(response))
-    stream.send(3, status(), end: true)
-    return received
-}
+let badRequest = RPCError(.invalidArgument, "bad request", details: [StatusDetail(type: "test.Bad", value: [1])])
 
-@Suite struct RequestValidatorTests {
-    @Test func aRejectedUnaryRequestFailsTheCallWithoutOpeningAStream() async throws {
+@Suite(.timeLimit(.minutes(1))) struct RequestValidatorTests {
+    let server: TestServer
+
+    init() throws {
+        server = try TestServer()
+    }
+
+    @Test func aRejectedRequestFailsTheCallWithoutSendingIt() async throws {
         let validator = RejectingValidator()
-        let (channel, connection) = try makeChannel(ChannelOptions(validator: validator))
-        let error = await #expect(throws: RPCError.self) { try await channel.unary(unaryMethod, text("bad")) }
-        #expect(
-            error == RPCError(.invalidArgument, "bad request", details: [StatusDetail(type: "test.Bad", value: [1])]))
-        // The next call's stream is the first the server sees.
-        let server = Task { await answerNext(connection, with: "ok") }
-        #expect(try await channel.unary(unaryMethod, text("good")) == text("ok"))
-        #expect(await server.value == ["good"])
+        let channel = try server.channel(.quic, ChannelOptions(validator: validator))
+        #expect(await failure { try await channel.unary(Echo.unary, text("bad")) } == badRequest)
+        let stream = channel.serverStream(Echo.serverStream, text("bad"))
+        #expect(await failure { try await stream.receive() } == badRequest)
+        #expect(channel.transport == nil)
+        #expect(try await channel.unary(Echo.unary, text("good")) == text("good"))
+        #expect(try await server.seen().calls == ["Unary": 1])
         #expect(validator.asked.withLock { $0 } == [Text.protoMessageName: 1])
     }
 
-    @Test func aRejectedServerStreamingRequestFailsTheCall() async throws {
-        let (channel, _) = try makeChannel(ChannelOptions(validator: RejectingValidator()))
-        let call = channel.serverStream(serverStreamMethod, text("bad"))
-        let error = await #expect(throws: RPCError.self) { try await call.receive() }
-        #expect(error?.code == .invalidArgument && error?.message == "bad request")
-    }
-
     @Test func aRejectedStreamedRequestIsNotSentAndTheCallGoesOn() async throws {
-        let (channel, connection) = try makeChannel(ChannelOptions(validator: RejectingValidator()))
-        let call = channel.clientStream(clientStreamMethod)
-        let server = Task { await answerNext(connection, with: "done") }
-        try await call.send(text("a"))
-        let error = await #expect(throws: RPCError.self) { try await call.send(text("bad")) }
-        #expect(error?.code == .invalidArgument)
-        try await call.send(text("b"))
-        #expect(try await call.closeAndReceive() == text("done"))
-        #expect(await server.value == ["a", "b"])
-    }
-
-    @Test func aRejectedBidiRequestIsNotSent() async throws {
-        let (channel, connection) = try makeChannel(ChannelOptions(validator: RejectingValidator()))
-        let call = channel.bidiStream(bidiMethod)
-        let server = Task { await answerNext(connection, with: "done") }
-        await #expect(throws: RPCError.self) { try await call.send(text("bad")) }
-        try await call.send(text("a"))
-        await call.closeSend()
-        #expect(try await call.receive() == text("done"))
-        #expect(await server.value == ["a"])
+        let channel = try server.channel(.quic, ChannelOptions(validator: RejectingValidator()))
+        let upload = channel.clientStream(Echo.clientStream)
+        try await upload.send(text("a"))
+        #expect(await failure { try await upload.send(text("bad")) } == badRequest)
+        try await upload.send(text("b"))
+        #expect(try await upload.closeAndReceive() == text("ab"))
+        let bidi = channel.bidiStream(Echo.bidi)
+        #expect(await failure { try await bidi.send(text("bad")) } == badRequest)
+        try await bidi.send(text("a"))
+        #expect(try await bidi.receive() == text("a"))
     }
 
     @Test func aTypeTheValidatorCannotCheckFailsEveryCallAndIsAskedOnce() async throws {
         let validator = RejectingValidator { _ throws(RPCError) in throw RPCError(.internal, "no rules") }
-        let (channel, _) = try makeChannel(ChannelOptions(validator: validator))
+        let channel = try server.channel(.quic, ChannelOptions(validator: validator))
         for _ in 0..<2 {
-            let error = await #expect(throws: RPCError.self) { try await channel.unary(unaryMethod, text("good")) }
+            let error = await failure { try await channel.unary(Echo.unary, text("good")) }
             #expect(error == RPCError(.internal, "no rules"))
         }
-        let call = channel.clientStream(clientStreamMethod)
-        await #expect(throws: RPCError(.internal, "no rules")) { try await call.send(text("good")) }
-        call.cancel()
+        let call = channel.clientStream(Echo.clientStream)
+        #expect(
+            await failure { try await call.send(text("good")) } == RPCError(.internal, "no rules"))
         #expect(validator.asked.withLock { $0 } == [Text.protoMessageName: 1])
     }
 
     @Test func aTypeWithoutAFunctionIsNotCheckedAndIsAskedOnce() async throws {
         let validator = RejectingValidator { _ throws(RPCError) in nil }
-        let (channel, connection) = try makeChannel(ChannelOptions(validator: validator))
+        let channel = try server.channel(.quic, ChannelOptions(validator: validator))
         for _ in 0..<2 {
-            let server = Task { await answerNext(connection, with: "ok") }
-            #expect(try await channel.unary(unaryMethod, text("bad")) == text("ok"))
-            #expect(await server.value == ["bad"])
+            #expect(try await channel.unary(Echo.unary, text("bad")) == text("bad"))
         }
         #expect(validator.asked.withLock { $0 } == [Text.protoMessageName: 1])
     }
@@ -133,9 +109,9 @@ func answerNext(_ connection: FakeConnection, with response: String) async -> [S
         }
         let checker = MessageValidator(validator)
         onThreads(2) { _ in
-            #expect(throws: Never.self) { try checker.validate(text("a"), for: unaryMethod) }
+            #expect(throws: Never.self) { try checker.validate(text("a"), for: Echo.unary) }
         }
-        try? checker.validate(text("b"), for: unaryMethod)
+        try? checker.validate(text("b"), for: Echo.unary)
         #expect(validator.asked.withLock { $0 } == [Text.protoMessageName: 2])
         let ids = used.withLock { $0 }
         #expect(ids.count == 3)

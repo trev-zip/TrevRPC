@@ -851,7 +851,7 @@ With one worker, 64-byte unary calls and round trips gained 22% to 25%. With 4 K
 
 The cost is build time, above all when only your own code changed, since the whole program is optimized again at the end. Rebuilding only TrevRPC's own workspace took 49 seconds on 14 threads with the default profile, 69 with thin LTO and 226 with fat LTO and one codegen unit; from scratch it took 109, 117 and 274. `lto = "thin"` alone is a middle way: about a quarter to a half of the gain on small messages, for a little more time and about twice the CPU time in such a rebuild.
 
-TrevRPC's own builds, [the benchmarks'](Benchmarks.md#load-benchmarks) included, keep the default profile.
+TrevRPC's own executables, [the benchmarks'](Benchmarks.md#load-benchmarks) included, keep the default profile. The library inside the Swift package has fat LTO and one codegen unit, for its size: an application cannot choose the profile of a binary it downloads.
 
 ## Development
 

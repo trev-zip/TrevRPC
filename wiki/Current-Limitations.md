@@ -18,9 +18,9 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 ## Channels and Retries
 
 - Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)) or rejected the 0-RTT early data that carried it. See [Connection Lifecycle](Connection-Lifecycle.md).
-- 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust, Erlang and Node.js servers and the Go, Rust, Erlang, Python and Node.js clients. The Swift, browser and Kotlin clients never send it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
+- 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust, Erlang and Node.js servers and the Go, Rust, Erlang, Python, Swift and Node.js clients. The browser and Kotlin clients never send it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
 - Kotlin relies on Cronet for connection reuse and recovery, and Cronet decides when to use QUIC or fall back to HTTP/2.
-- The Swift channel opens a new connection when a call needs one, not in the background, and the Python and Swift channels have no readiness events.
+- The Python and Swift channels have no readiness events.
 
 ## Transport Notes
 
@@ -36,7 +36,7 @@ See [TCP Fallback](TCP-Fallback.md) for the design.
 - **Head-of-line blocking:** QMux and HTTP/2 run over one TCP connection, so packet loss stalls every RPC on it. QUIC streams are independent.
 - **No upgrade on a live connection:** a channel that fell back returns to QUIC only when it reconnects after the reprobe interval (5 minutes by default).
 - **Drafts may change:** QMux follows draft-ietf-quic-qmux-02 and draft-lcurley-qmux-websocket-00. The identifier `qmux-02.trevrpc-1` encodes the version, so a new draft is a new identifier.
-- **Some of it is opt-in:** a Rust server serves TCP only with `serve_with_tcp`, where Go and Erlang bind it by default; a Rust channel from `connect_with_config` falls back only with `with_tcp_fallback`, where `Channel::builder` does by default; and a Swift channel falls back only when its dialer is a `FallbackDialer`. The Rust `QmuxTransport` is a single connection without reconnection.
+- **Some of it is opt-in:** a Rust server serves TCP only with `serve_with_tcp`, where Go and Erlang bind it by default; and a Rust channel from `connect_with_config` falls back only with `with_tcp_fallback`, where `Channel::builder` does by default. The Rust `QmuxTransport` is a single connection without reconnection.
 - **JavaScript backpressure** polls `WebSocket.bufferedAmount` against a 1 MiB limit.
 - **No datagrams or unidirectional streams** on QMux. Unreliable methods are delivered reliably over QMux and HTTP/2.
 - **Kotlin** leaves HTTP/3 versus HTTP/2 to Cronet and has no TrevRPC-level transport control. Without a QUIC hint, Cronet uses HTTP/2 until a response's `Alt-Svc` advertises HTTP/3; build the engine with `addTrevRpcQuicHint` (see [QUIC discovery](Kotlin-Guide.md#cronet-notes)).
@@ -55,7 +55,7 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 - **JavaScript's Effect adapter** takes a call's requests as a `Stream` and has no `supersedeRequests`, so its calls cannot supersede their requests.
 - **Kotlin:** Cronet has no unidirectional streams, so Android clients keep every message on the call's stream.
-- **Order among a call's streams:** quinn and quic-go schedule the message streams of one priority in turns (quic-go sends a non-incremental call's oldest first), a browser sends the streams of one `sendOrder` in an order of its choosing, and swift-nio-quic has no stream priorities at all, so Swift's message streams do not take the call's priority either: a call's older message streams do not always go first.
+- **Order among a call's streams:** quinn and quic-go schedule the message streams of one priority in turns (quic-go sends a non-incremental call's oldest first), and a browser sends the streams of one `sendOrder` in an order of its choosing: a call's older message streams do not always go first.
 
 [Datagram messages](Protocol-and-Wire-Format.md#datagram-messages) for unreliable directions are used only on native QUIC and WebTransport. Everywhere else the same calls work, reliably, over the stream:
 
@@ -63,7 +63,7 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 - **HTTP/3 request streams:** RFC 9297 HTTP datagrams are not used, because no TrevRPC client speaks HTTP/3 with datagram support.
 - **Extension number:** `trevrpc.method` uses extension field `58247` from the in-house range and is not yet in protobuf's global extension registry.
 - **[Arrival timing](Connection-Lifecycle.md#message-arrival-timing):** JavaScript's Effect adapter, Kotlin's response flows (and so its generated clients), and the batch receives (`recvAvailable()` and `batches()` in JavaScript) return messages without their timing; only the timed receives of call objects and streams have it.
-- Runtimes expose how many request messages arrived as datagrams per call. Handlers and channels can also read the [stats of their connection](Connection-Lifecycle.md#connection-stats), but Kotlin's Cronet channel has only its transport (Cronet keeps no per-connection stats), Swift's QUIC channels have no counts of what they sent or lost (swift-nio-quic exposes none), browsers have no congestion window, and no runtime counts the datagrams it dropped.
+- Runtimes expose how many request messages arrived as datagrams per call. Handlers and channels can also read the [stats of their connection](Connection-Lifecycle.md#connection-stats), but Kotlin's Cronet channel has only its transport (Cronet keeps no per-connection stats), browsers have no congestion window, and no runtime counts the datagrams it dropped.
 
 ## Call Priority
 
@@ -71,10 +71,9 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 - **Go WebTransport** ignores it: webtransport-go has no stream priorities and hides the QUIC stream.
 - **JavaScript** gives a call's WebTransport stream its priority as the stream's `sendOrder`, which a browser may not honour. QMux over WebSocket does.
-- **Swift** over native QUIC only sends the priority, and its [priority updates](Protocol-and-Wire-Format.md#priority-updates), to the server: swift-nio-quic has no stream priorities, so its request streams take turns whatever their calls' priorities. Its QMux honours both parameters, and reschedules a call's stream when its priority changes.
 - **Kotlin** cannot schedule its request streams, which Cronet hides: the priority reaches the server in the REQUEST and as RFC 9218's `priority` request header, which Erlang's HTTP/3 server and Go's apply to the response stream as soon as the request arrives.
 - **HTTP/1.1 and HTTP/2** ignore it.
-- **A message's own urgency** (message options, for message streams) follows the same rules: it reorders message streams on native QUIC from Go, Rust and Erlang, and on WebTransport from Rust and from browsers that honour `sendOrder`, and does nothing from the Go server over WebTransport, nor from the Swift client, whose QUIC stack has no stream priorities. Datagrams have no priority anywhere.
+- **A message's own urgency** (message options, for message streams) follows the same rules: it reorders message streams on native QUIC, and on WebTransport from Rust and from browsers that honour `sendOrder`, and does nothing from the Go server over WebTransport. Datagrams have no priority anywhere.
 - The Kotlin client cannot change a call's priority while it runs: Cronet speaks the ordinary HTTP mapping, where the server's HTTP stack schedules the response, so it sends no [priority updates](Protocol-and-Wire-Format.md#priority-updates).
 - **Priority only reorders what a sender still holds.** A call that sends as fast as it can fills the link's own queue, which no sender can reorder, so it still delays the calls beside it at any urgency, and small messages already get the next turn without one: over a 20 ms round trip at 50 Mbit/s, a bulk server stream raises 64-byte paced echoes from 20 ms at p99 to 33 ms on Go's QUIC, at urgency 7 or not. Priority shows for larger messages, which a bulk call of the same priority shares the link with ([Benchmarks](Benchmarks.md#call-priority)).
 - **QMux over TLS** queues what TCP has accepted ahead of every call. Each runtime caps the unsent part at 16 KiB, but the data in flight still counts, so a bulk call adds about 30 ms at 50 Mbit/s whatever the priorities, against 9 ms on QUIC.
@@ -101,6 +100,7 @@ Response headers (sent before the first message) and trailing metadata (sent wit
 - Kotlin: the `onResponseHeaders` and `onResponseMetadata` fields of `CallOptions`, and `headers()` on `Client`'s call objects.
 - Python: the `on_response_headers` and `on_response_metadata` call options, and `headers()` and `status()` on streaming calls.
 - Swift: the `onResponseHeaders` and `onResponseMetadata` fields of `CallOptions`, and `headers()` and `status()` on streaming calls.
+- The Python and Swift clients report no response headers of a unary call that failed, only the metadata of its status.
 - Erlang: the `headers` and `trailers` of a unary call's result, `trevrpc_client:headers/1` and `{eof, Trailers}` on streams, and `trevrpc_call:send_headers/2` / `set_trailers/2` in handlers.
 
 ## Generator Limitations

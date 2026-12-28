@@ -113,13 +113,13 @@ with_server(Opts, Test) ->
     with_server(quic, Opts, Test).
 
 %% The same over `Transport`, `quic` or `tcp` (QMux over TLS). The
-%% channel's own options go under `channel`.
+%% channel's own options go under `channel`. With `relay => true`, the channel
+%% reaches the server through a trevrpc_test_early_relay, which Test gets as
+%% `relay`.
 with_server(Transport, Opts0, Test) ->
-    {ChannelOpts, Opts} =
-        case maps:take(channel, Opts0) of
-            {Taken, Rest} -> {Taken, Rest};
-            error -> {#{}, Opts0}
-        end,
+    ChannelOpts = maps:get(channel, Opts0, #{}),
+    Relayed = maps:get(relay, Opts0, false),
+    Opts = maps:without([channel, relay], Opts0),
     {ok, _} = application:ensure_all_started(trevrpc),
     Credentials = trevrpc_test_tls:credentials(),
     {ok, Server} = trevrpc_server:start(
@@ -140,9 +140,17 @@ with_server(Transport, Opts0, Test) ->
             tcp -> element(2, trevrpc_server:tcp_port(Server));
             quic -> Port
         end,
+    {ClientPort, Relays} =
+        case Relayed of
+            true ->
+                Relay = trevrpc_test_early_relay:start(Port),
+                {trevrpc_test_early_relay:port(Relay), #{relay => Relay}};
+            false ->
+                {Port, #{}}
+        end,
     {ok, Channel} = trevrpc_channel:start(ChannelOpts#{
         host => {127, 0, 0, 1},
-        port => Port,
+        port => ClientPort,
         tcp_port => TcpPort,
         transport => Transport,
         server_name => "localhost",
@@ -150,7 +158,7 @@ with_server(Transport, Opts0, Test) ->
     }),
     ok = trevrpc_channel:wait_until_ready(Channel, 30000),
     try
-        Test(#{server => Server, channel => Channel})
+        Test(Relays#{server => Server, channel => Channel})
     after
         trevrpc_channel:close(Channel),
         %% A test may have stopped it.
@@ -158,7 +166,55 @@ with_server(Transport, Opts0, Test) ->
             trevrpc_server:stop(Server)
         catch
             exit:_ -> ok
+        end,
+        maps:foreach(fun(relay, Used) -> trevrpc_test_early_relay:stop(Used) end, Relays)
+    end.
+
+%% Runs Test with a call that only the server's own deadline ends there, the
+%% relay that sees to it, and the call's timeout, which Test's waits for that
+%% end have to outlast. Client and server each time a call, and the
+%% client, which starts first, resets the stream at its deadline. So the relay
+%% holds that back from when the server has the call until Test releases it. If
+%% the client's deadline may have passed before the relay held, the attempt
+%% counts for nothing, and the next one has twice the time, up to 8 s.
+with_expiring_call(Opts, Test) ->
+    with_expiring_call(Opts, 1000, Test).
+
+with_expiring_call(_Opts, Timeout, _Test) when Timeout > 8000 ->
+    error(no_call_in_time);
+with_expiring_call(Opts, Timeout, Test) ->
+    Self = self(),
+    Ref = make_ref(),
+    Arrived = fun(_) ->
+        Self ! {Ref, arrived},
+        ok
+    end,
+    Interceptors = [Arrived | maps:get(interceptors, Opts, [])],
+    InTime = with_server(Opts#{interceptors => Interceptors, relay => true}, fun(
+        #{channel := Channel, relay := Relay}
+    ) ->
+        Start = erlang:monotonic_time(millisecond),
+        {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => Timeout}),
+        receive
+            {Ref, arrived} -> ok
+        after Timeout -> ok
+        end,
+        ok = trevrpc_test_early_relay:hold(Relay),
+        case erlang:monotonic_time(millisecond) - Start < Timeout of
+            true ->
+                Test(Call, Relay, Timeout),
+                true;
+            false ->
+                ok = trevrpc_test_early_relay:release(Relay),
+                false
         end
+    end),
+    case InTime of
+        true ->
+            ok;
+        false ->
+            trevrpc_test_support:flush(),
+            with_expiring_call(Opts, 2 * Timeout, Test)
     end.
 
 unary(Channel, Method) ->
@@ -180,9 +236,12 @@ recorder(Name) ->
     end.
 
 finished(Name) ->
+    finished(Name, 5000).
+
+finished(Name, Wait) ->
     receive
         {finished, Name, Finished} -> Finished
-    after 5000 -> error({no_finish, Name})
+    after Wait -> error({no_finish, Name})
     end.
 
 intercepted(Name) ->
@@ -206,7 +265,7 @@ nothing_more() ->
 hooks_test_() ->
     logger:set_primary_config(level, none),
     [
-        {Name, {timeout, 30, Test}}
+        {Name, {timeout, 60, Test}}
      || {Name, Test} <- [
             {"authorizer hides which methods exist", fun hides_methods/0},
             {"authorizer sees the call over QUIC", fun() -> authorizer_info(quic) end},
@@ -475,14 +534,12 @@ streamed_call() ->
     end).
 
 deadline() ->
-    with_server(#{interceptors => [recorder(a)]}, fun(#{channel := Channel}) ->
-        %% The client resets the stream only once it reads past the
-        %% deadline, so the server's deadline ends the call first.
-        {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 200}),
+    with_expiring_call(#{interceptors => [recorder(a)]}, fun(Call, Relay, Timeout) ->
         _ = intercepted(a),
-        #{status := Status, elapsed := Elapsed} = finished(a),
+        #{status := Status, elapsed := Elapsed} = finished(a, Timeout + 5000),
         ?assertEqual(deadline_exceeded, trevrpc_status:code(Status)),
-        ?assert(Elapsed >= 150000),
+        ?assert(Elapsed >= 750000),
+        ok = trevrpc_test_early_relay:release(Relay),
         ?assertMatch({error, #{code := deadline_exceeded}}, trevrpc_client:recv(Call))
     end).
 
@@ -766,6 +823,10 @@ event([trevrpc, server, call, Event], Measurements, Metadata, Test) ->
 
 %% A call's two events, checked to belong together.
 events() ->
+    events(5000).
+
+%% The same, for a call that may take `Wait` to end.
+events(Wait) ->
     {Measured, Meta} =
         receive
             {telemetry, start, M, Md} -> {M, Md}
@@ -777,7 +838,7 @@ events() ->
             ?assertEqual(Meta, maps:remove(status, Ended)),
             ?assert(maps:get(duration, Stopped) >= 0),
             {Measured, Meta, Stopped, maps:get(status, Ended)}
-    after 5000 -> error(no_stop)
+    after Wait -> error(no_stop)
     end.
 
 %% No other event came.
@@ -920,11 +981,11 @@ telemetry_malformed() ->
 %% The stop of a call that its deadline stopped is emitted once.
 telemetry_deadline() ->
     with_events(fun() ->
-        with_server(#{telemetry => true}, fun(#{channel := Channel}) ->
-            {ok, Call} = trevrpc_client:bidi(Channel, ?BIDI, #{timeout => 200}),
-            {_, #{kind := bidirectional_streaming}, Stop, Status} = events(),
+        with_expiring_call(#{telemetry => true}, fun(Call, Relay, Timeout) ->
+            {_, #{kind := bidirectional_streaming}, Stop, Status} = events(Timeout + 5000),
             ?assertMatch(#{code := deadline_exceeded}, Status),
             ?assertMatch(#{request_body_len := 0, response_body_len := 0}, Stop),
+            ok = trevrpc_test_early_relay:release(Relay),
             ?assertMatch({error, #{code := deadline_exceeded}}, trevrpc_client:recv(Call)),
             no_more_events()
         end)

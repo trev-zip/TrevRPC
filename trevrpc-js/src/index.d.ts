@@ -847,8 +847,8 @@ export type TransportKind = "webtransport" | "websocket" | "quic" | "qmux";
  * RTT sample or congestion window, and whose fields vary by browser: Chromium has them, Firefox
  * and Safari may not. Its `bytesSent` counts payload bytes, without retransmissions, unlike the
  * other runtimes' QUIC packet bytes. QMux over WebSocket, and a browser without `getStats()`,
- * report only the transport. In Node.js they come from the QUIC connection, or on Linux from the
- * kernel's TCP connection.
+ * report only the transport. In Node.js they come from the QUIC connection, or on Linux and macOS
+ * from the kernel's TCP connection.
  */
 export interface ConnectionStats {
   /** The transport of the connection, the same as `Channel.transport`. */

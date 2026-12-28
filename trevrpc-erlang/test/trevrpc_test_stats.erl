@@ -32,11 +32,11 @@ check(Stats, Transport) ->
     ],
     Stats.
 
-%% QUIC knows every field, TCP_INFO no latest RTT, and only Linux has it.
+%% QUIC knows every field, Linux's TCP_INFO no latest RTT, macOS's
+%% TCP_CONNECTION_INFO no minimum RTT, and other platforms nothing.
 known(Transport) ->
     Counters = [
         smoothed_rtt,
-        min_rtt,
         congestion_window,
         bytes_sent,
         packets_sent,
@@ -44,7 +44,8 @@ known(Transport) ->
         packets_lost
     ],
     case {lists:member(Transport, [quic, http3, webtransport]), os:type()} of
-        {true, _} -> [latest_rtt, rtt_variation | Counters];
-        {false, {unix, linux}} -> [rtt_variation | Counters];
+        {true, _} -> [min_rtt, latest_rtt, rtt_variation | Counters];
+        {false, {unix, linux}} -> [min_rtt, rtt_variation | Counters];
+        {false, {unix, darwin}} -> [latest_rtt, rtt_variation | Counters];
         {false, _} -> []
     end.

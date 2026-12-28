@@ -699,15 +699,17 @@ pub fn priority_test() {
 }
 
 /// Handlers and channels read the stats of their connection: Quinn's RTTs, congestion window, and packets and bytes sent and lost over QUIC,
-/// and TCP_INFO over QMux, where the platform has it.
+/// and the kernel's over QMux, where the platform has them.
 pub fn connection_stats_test() {
   use transport, ch <- both()
-  let known = case transport, has_tcp_info() {
+  let known = case transport, tcp_rtts() {
     channel.Quic, _ ->
       "quic smoothed_rtt min_rtt latest_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
-    _, True ->
-      "qmux smoothed_rtt min_rtt rtt_variation congestion_window bytes_sent packets_sent bytes_lost packets_lost"
-    _, False -> "qmux"
+    _, "" -> "qmux"
+    _, rtts ->
+      "qmux "
+      <> rtts
+      <> " congestion_window bytes_sent packets_sent bytes_lost packets_lost"
   }
   let assert Ok(client.Reply(message: HelloReply(message:, ..), ..)) =
     greeter_trevrpc.say_hello(ch, hello("stats"), client.options())
@@ -716,10 +718,10 @@ pub fn connection_stats_test() {
   known_fields(stats) |> should.equal(known)
 }
 
-/// Whether the platform reports the stats of TCP connections, which only
-/// Linux does.
-@external(erlang, "trevrpc_test_ffi", "has_tcp_info")
-fn has_tcp_info() -> Bool
+/// The RTTs that the platform reports of TCP connections, or none if it
+/// reports no stats of them.
+@external(erlang, "trevrpc_test_ffi", "tcp_rtts")
+fn tcp_rtts() -> String
 
 pub fn headers_test() {
   use _, ch <- both()

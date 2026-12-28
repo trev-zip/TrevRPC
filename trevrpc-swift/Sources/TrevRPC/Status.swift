@@ -1,6 +1,7 @@
 // Status codes, and the error that carries a call's non-OK status.
 
 public import SwiftProtobuf
+internal import TrevRPCNative
 
 /// Canonical status codes, numbered as gRPC's.
 public enum Code: UInt32, Sendable, Hashable, CaseIterable, CustomStringConvertible {
@@ -108,52 +109,13 @@ public struct RPCError: Error, Sendable, Hashable, CustomStringConvertible {
         try details.filter { $0.type == M.protoMessageName }.map { try M(serializedBytes: $0.value) }
     }
 
-    /// The call's error for any error that ended a step of it.
-    static func wrap(_ error: any Error) -> RPCError {
-        if let error = error as? RPCError {
-            return error
-        }
-        if error is CancellationError {
-            return RPCError(.cancelled, "call cancelled")
-        }
-        return RPCError(.internal, String(describing: error))
-    }
-
-    private static let maxDurationSeconds: Int64 = 315_576_000_000
-
     /// The `retry_delay` of an encoded `google.rpc.RetryInfo`.
     static func retryDelay(_ data: [UInt8]) -> Duration? {
-        do {
-            var duration: [UInt8] = []
-            var fields = ProtoReader(data)
-            while let field = try fields.next() {
-                if field.number == 1, case .bytes(let value) = field.value {
-                    duration = Array(value)
-                }
-            }
-            var seconds: Int64 = 0
-            var nanos: Int64 = 0
-            var durationFields = ProtoReader(duration)
-            while let field = try durationFields.next() {
-                guard case .varint(let value) = field.value else { continue }
-                switch field.number {
-                case 1: seconds = Int64(bitPattern: value)
-                case 2:
-                    // An int32 is sign-extended to 64 bits; anything outside its range is invalid.
-                    let signed = Int64(bitPattern: value)
-                    nanos = Int64(Int32.min)...Int64(Int32.max) ~= signed ? signed : Int64.max
-                default: break
-                }
-            }
-            guard -maxDurationSeconds...maxDurationSeconds ~= seconds,
-                -999_999_999...999_999_999 ~= nanos,
-                seconds >= 0, nanos >= 0
-            else {
-                return nil
-            }
-            return .seconds(seconds) + .nanoseconds(nanos)
-        } catch {
-            return nil
+        var seconds: UInt64 = 0
+        var nanoseconds: UInt32 = 0
+        let valid = data.withUnsafeBufferPointer { data in
+            trv_retry_delay(TrvSlice(data: data.baseAddress, len: data.count), &seconds, &nanoseconds)
         }
+        return valid ? .seconds(Int64(seconds)) + .nanoseconds(Int64(nanoseconds)) : nil
     }
 }

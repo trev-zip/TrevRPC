@@ -25,6 +25,8 @@ early_data_test_() ->
                 {timeout, 60, fresh(fun runs_only_opted_in_calls/0)}},
             {"calls the server rejected early are sent again",
                 {timeout, 60, fresh(fun rejected_calls_are_sent_again/0)}},
+            {"the relay keeps to the new client while the last one closes",
+                {timeout, 60, fresh(fun relay_keeps_new_client/0)}},
             {"a server without early data runs no call early",
                 {timeout, 60, fresh(fun server_without_early_data/0)}},
             {"a channel that has not connected has no session",
@@ -226,38 +228,59 @@ runs_only_opted_in_calls() ->
     end.
 
 %% Another server with the same certificate, which knows nothing of the
-%% session, does a full handshake, rejecting the early data. Each connection
-%% has one such call: with more, one can hang (#1348). On a single core even one
-%% does, about once in 40 runs of this module.
+%% session, does a full handshake, rejecting the early data.
 rejected_calls_are_sent_again() ->
     Credentials = trevrpc_test_tls:credentials(),
     Server = start_server(Credentials, true),
     Other = start_server(Credentials, true),
     {ok, OtherPort} = trevrpc_server:port(Other),
     try
-        lists:foreach(
-            fun({Method, Name, Request, Expected}) ->
-                with_resumed(
-                    Credentials,
-                    Server,
-                    fun(Relay) -> trevrpc_test_early_relay:retarget(Relay, OtherPort) end,
-                    fun(Channel, Relay) ->
-                        Call = spawn_call(Channel, Method, Request, #{early_data => true}),
-                        ok = trevrpc_test_early_relay:release(Relay),
-                        ?assertMatch({ok, Expected, _}, result(Call)),
-                        ?assertEqual(false, ran(Name)),
-                        no_more_runs(Channel)
-                    end
-                )
-            end,
-            [
-                {?SAFE, safe, <<"safe">>, <<"safe">>},
-                {?WATCH, watch, <<"watch">>, [<<"watch">>, <<"watch">>]}
-            ]
+        with_resumed(
+            Credentials,
+            Server,
+            fun(Relay) -> trevrpc_test_early_relay:retarget(Relay, OtherPort) end,
+            fun(Channel, Relay) ->
+                Safe = spawn_call(Channel, ?SAFE, <<"safe">>, #{early_data => true}),
+                Watch = spawn_call(Channel, ?WATCH, <<"watch">>, #{early_data => true}),
+                ok = trevrpc_test_early_relay:release(Relay),
+                ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
+                ?assertMatch({ok, [<<"watch">>, <<"watch">>], {eof, _}}, result(Watch)),
+                ?assertEqual(false, ran(safe)),
+                ?assertEqual(false, ran(watch)),
+                no_more_runs(Channel)
+            end
         )
     after
         trevrpc_server:stop(Server),
         trevrpc_server:stop(Other)
+    end.
+
+%% A connection that is closing may send its last packets after the first ones
+%% of the next connection, which the server's answers must still reach.
+relay_keeps_new_client() ->
+    Options = [binary, {ip, {127, 0, 0, 1}}, {active, false}],
+    [Server, Old, New] =
+        Sockets = [element(2, {ok, _} = gen_udp:open(0, Options)) || _ <- lists:seq(1, 3)],
+    {ok, ServerPort} = inet:port(Server),
+    Relay = trevrpc_test_early_relay:start(ServerPort),
+    %% Sends a datagram through the relay, and returns the port it came from.
+    Send = fun(Socket, Data) ->
+        ok = gen_udp:send(Socket, {127, 0, 0, 1}, trevrpc_test_early_relay:port(Relay), Data),
+        {ok, {_, Port, Data}} = gen_udp:recv(Server, 0, ?WAIT),
+        Port
+    end,
+    %% The headers of version 1's Initial packet and of a 1-RTT packet.
+    Initial = <<16#C0, 1:32, 0, 0, 0, 1, 0>>,
+    OneRtt = <<16#40, 0:64>>,
+    try
+        _ = Send(Old, Initial),
+        _ = Send(New, Initial),
+        Back = Send(Old, OneRtt),
+        ok = gen_udp:send(Server, {127, 0, 0, 1}, Back, <<"answer">>),
+        ?assertMatch({ok, {_, _, <<"answer">>}}, gen_udp:recv(New, 0, ?WAIT))
+    after
+        trevrpc_test_early_relay:stop(Relay),
+        lists:foreach(fun gen_udp:close/1, Sockets)
     end.
 
 %% Its tickets leave 0-RTT out, so its clients have no early data to send.

@@ -14,9 +14,10 @@ class ConnectionStats:
     Durations are in seconds, and a field the transport does not know is `None`.
 
     Over native QUIC they come from the QUIC connection, which has every field. Over QMux over TLS
-    they come from the kernel's `TCP_INFO` on Linux, which has every field but the latest RTT;
-    elsewhere, and once the socket has closed, only the transport is known. A channel that spreads
-    its calls over several QUIC connections reports its first.
+    they come from the kernel's `TCP_INFO` on Linux, which has every field but the latest RTT, and
+    `TCP_CONNECTION_INFO` on macOS, which has every field but the minimum RTT, in whole
+    milliseconds; elsewhere, and once the socket has closed, only the transport is known. A channel
+    that spreads its calls over several QUIC connections reports its first.
     """
 
     transport: Literal["quic", "qmux"]

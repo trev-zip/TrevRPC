@@ -362,8 +362,9 @@ impl ChannelConfig {
     }
 
     /// Sets how long data sent on the `QMux` over TLS connection may stay unacknowledged before
-    /// the kernel drops it (`TCP_USER_TIMEOUT`, on Linux and Android; elsewhere it is not set), so
-    /// that a server that vanishes is noticed: `QMux` restarts its idle timeout on every record
+    /// the kernel drops it, so that a server that vanishes is noticed (`TCP_USER_TIMEOUT` on Linux and
+    /// Android, and `TCP_RXT_CONNDROPTIME`, in whole seconds, on Apple's platforms; elsewhere it is
+    /// not set): `QMux` restarts its idle timeout on every record
     /// sent. The default is 30 seconds, the server's default connection idle timeout; `None` leaves
     /// it to the kernel.
     #[must_use]

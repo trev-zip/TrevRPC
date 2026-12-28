@@ -377,9 +377,9 @@ datagrams to each new connection until the client has sent its first 0-RTT packe
 client cannot complete the handshake before its call goes out, however long a busy machine stalls
 it, and then for another 500 ms, so that the server gets to the call before the handshake
 completes. It gives up on a client that sends no 0-RTT packet within 3 s, whose call then reports
-`0`. The Go, Rust, Erlang, Python and Node.js clients get a session ticket from a first connection to
-`--addr`, whose call reports `0`, and resume its session through the relay; the QMux and fallback lanes, which get no `--early-addr`, and the Swift,
-browser and Android clients, which never send 0-RTT (see
+`0`. The Go, Rust, Erlang, Python, Swift and Node.js clients get a session ticket from a first
+connection to `--addr`, whose call reports `0`, and resume its session through the relay; the QMux
+and fallback lanes, which get no `--early-addr`, and the browser and Android clients, which never send 0-RTT (see
 [TLS Resumption and 0-RTT](../wiki/Connection-Lifecycle.md#tls-resumption-and-0-rtt)), make the
 `late` call, which checks that a method that takes early data works on every transport and never
 claims early data it did not get.
@@ -516,10 +516,7 @@ scenario was skipped, fails.
 valid for 10 days. The server certificate has SANs `DNS:localhost` and
 `IP:127.0.0.1`, `CA:FALSE` (rustls rejects a CA certificate as a server identity)
 and the `serverAuth` extended key usage (macOS requires it of TLS server
-certificates). Native clients trust the CA (`--ca`): swift-certificates, which the
-Swift client verifies with over QUIC, rejects a self-signed certificate that is not
-a CA as a trust root, so the server certificate cannot be its own. Over QMux the
-Swift client verifies with swift-nio-ssl (BoringSSL), against the same CA. Browsers trust the
+certificates). Native clients trust the CA (`--ca`). Browsers trust the
 server certificate through WebTransport `serverCertificateHashes`, which
 requires ECDSA and at most 14 days validity. The WSS lanes cannot pin a hash, so
 Chromium and Firefox ignore certificate errors instead. Safari cannot, so with

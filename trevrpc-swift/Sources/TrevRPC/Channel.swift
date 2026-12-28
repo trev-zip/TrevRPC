@@ -1,10 +1,63 @@
 // Channels: a connection to one server, which generated clients make calls on.
 
 import SwiftProtobuf
-import Synchronization
+internal import TrevRPCNative
+
+/// Largest frame accepted or sent by default, in bytes.
+public let defaultMaxFrameSize = 4 * 1024 * 1024
+
+/// The transports a channel connects over.
+public enum TransportPolicy: Sendable, Hashable {
+    /// Native QUIC, and QMux over TLS on the server's TCP listener for networks that block UDP: it
+    /// joins the race when QUIC has not connected within ``ChannelOptions/fallbackDelay``, or failed.
+    case auto
+    /// Native QUIC only.
+    case quic
+    /// QMux over TLS only.
+    case tcp
+
+    fileprivate var native: TrvTransport {
+        switch self {
+        case .auto: TRV_TRANSPORT_AUTO
+        case .quic: TRV_TRANSPORT_QUIC
+        case .tcp: TRV_TRANSPORT_QMUX
+        }
+    }
+}
 
 /// How a channel connects.
 public struct ChannelOptions: Sendable {
+    /// The transports the channel connects over; ``TransportPolicy/auto`` by default.
+    public var transport: TransportPolicy
+    /// The name to verify the server's certificate against and to send as SNI; the host by default.
+    public var serverName: String?
+    /// PEM certificates to trust instead of whom the system trusts, which is the default: on Apple
+    /// platforms that includes the certificates the device's owner or its management added.
+    public var trustRoots: [UInt8]?
+    /// The server's TCP listener as `host:port`; the channel's address by default.
+    public var tcpAddress: String?
+    /// How long QUIC may take to connect before QMux over TLS races it; 300 ms by default.
+    public var fallbackDelay: Duration
+    /// How long reconnects keep using QMux over TLS after it won a race, before QUIC is tried again;
+    /// 5 minutes by default.
+    public var reprobeInterval: Duration
+    /// How long the server may stay silent before the client gives the connection up; 30 seconds by
+    /// default. The client sends keep-alives, so a connection to a server that is there stays open.
+    public var idleTimeout: Duration
+    /// How long data sent on a QMux over TLS connection may stay unacknowledged before the kernel
+    /// drops it, so that a server that vanished is noticed. `nil`, the default, is ``idleTimeout``;
+    /// zero leaves it to the kernel.
+    public var tcpUserTimeout: Duration?
+    /// Whether a QUIC connection that resumes a session sends calls as 0-RTT early data, a round trip
+    /// before its handshake completes; off by default. Anyone on the path can replay early data, so
+    /// only the calls of methods with the `early_data` option go early, and only without
+    /// datagrams, message streams or priority updates. It is not forward secret, and that includes
+    /// the connection metadata.
+    public var earlyData: Bool
+    /// A TLS session for the channel's first QUIC connection to resume, from another channel's
+    /// ``Channel/session``, which must be for the same server name and the same ``trustRoots``. Give
+    /// it to one channel only, as a server may accept a session once.
+    public var session: Session?
     /// Largest frame accepted or sent, in bytes; 4 MiB by default.
     public var maxFrameSize: Int
     /// How long a connection attempt may take; 10 seconds by default.
@@ -21,7 +74,7 @@ public struct ChannelOptions: Sendable {
     /// The memory, in bytes, that stream compression may hold for the channel's calls: about 350
     /// KiB for a direction it decodes and 585 KiB for one it compresses, and the requests an
     /// optimistic call keeps until the server answers, up to 1 MiB per call. Calls beyond it
-    /// compress per message. 96 MiB by default; a negative value turns stream compression and field
+    /// compress per message. 96 MiB by default; 0, or a negative value, turns stream compression and field
     /// compression off.
     public var streamCompressionMemory: Int
     /// Whether calls to `COMPRESSION_STREAM` methods also offer field compression, which encodes each
@@ -30,24 +83,24 @@ public struct ChannelOptions: Sendable {
     /// compresses holds, usually a few KiB, in steps of 32 KiB). Zstd is not needed. On by default.
     public var fieldCompression: Bool
     /// The most native QUIC connections the channel spreads its calls over while it works them hard
-    /// (see ``Channel``); half the processors online, from one to four, by default. One keeps a
-    /// single connection.
-    public var maxQUICConnections: Int
+    /// (see ``Channel``); by default as many as the device's processors make useful, up to four. One
+    /// keeps a single connection.
+    public var maxQUICConnections: Int?
     /// The QUIC connections the channel keeps open from the start and spreads every call over,
     /// whatever the load; 1 by default. Each brings its own congestion controller, which takes a
     /// larger share of a slow or lossy link than one connection would.
-    public var minQUICConnections: Int
+    public var minQUICConnections: Int?
     /// The calls per second, per connection, at which the channel spreads its calls and adds
     /// connections; 5,000 by default.
-    public var quicConnectionCallRate: Int
+    public var quicConnectionCallRate: Int?
     /// The bytes per second, per connection, at which the channel spreads its calls and adds
-    /// connections; 20 MB/s by default.
-    public var quicConnectionByteRate: Int
+    /// connections; 100 MB/s by default.
+    public var quicConnectionByteRate: Int?
     /// How long a streaming call that finds every connection crowded waits for the connection the
     /// channel dials; 100 ms by default, and zero never waits.
-    public var quicCrowdedDialWait: Duration
+    public var quicCrowdedDialWait: Duration?
     /// How long a connection the channel added may go unused before it closes; 30 s by default.
-    public var quicConnectionIdleTimeout: Duration
+    public var quicConnectionIdleTimeout: Duration?
     /// Checks every request message before it is sent, such as `TrevRPCProtoValidate`'s
     /// `ProtoValidateValidator()` for `buf.validate` rules. A request it rejects is not sent: a
     /// unary or server-streaming call fails with its error, and `send(_:)` of a client-streaming or
@@ -55,27 +108,42 @@ public struct ChannelOptions: Sendable {
     /// type's check the first time a call sends the type, in the task that starts the call, which
     /// waits for it. `nil` by default.
     public var validator: (any RequestValidator)?
-    /// Waits until a call's deadline on the continuous clock; tests replace it to pass deadlines
-    /// when they choose.
-    var deadlineSleep: @Sendable (ContinuousClock.Instant) async throws -> Void = { deadline in
-        try await Task.sleep(until: deadline, clock: .continuous)
-    }
 
     public init(
+        transport: TransportPolicy = .auto,
+        serverName: String? = nil,
+        trustRoots: [UInt8]? = nil,
+        tcpAddress: String? = nil,
+        fallbackDelay: Duration = .milliseconds(300),
+        reprobeInterval: Duration = .seconds(300),
+        idleTimeout: Duration = .seconds(30),
+        tcpUserTimeout: Duration? = nil,
+        earlyData: Bool = false,
+        session: Session? = nil,
         maxFrameSize: Int = defaultMaxFrameSize,
         connectTimeout: Duration = .seconds(10),
         connectionMetadata: Metadata = [:],
         compression: Compression? = nil,
         streamCompressionMemory: Int = defaultStreamCompressionMemory,
         fieldCompression: Bool = true,
-        maxQUICConnections: Int = defaultMaxQUICConnections(),
-        minQUICConnections: Int = 1,
-        quicConnectionCallRate: Int = defaultQUICConnectionCallRate,
-        quicConnectionByteRate: Int = defaultQUICConnectionByteRate,
-        quicCrowdedDialWait: Duration = defaultQUICCrowdedDialWait,
-        quicConnectionIdleTimeout: Duration = defaultQUICConnectionIdleTimeout,
+        maxQUICConnections: Int? = nil,
+        minQUICConnections: Int? = nil,
+        quicConnectionCallRate: Int? = nil,
+        quicConnectionByteRate: Int? = nil,
+        quicCrowdedDialWait: Duration? = nil,
+        quicConnectionIdleTimeout: Duration? = nil,
         validator: (any RequestValidator)? = nil
     ) {
+        self.transport = transport
+        self.serverName = serverName
+        self.trustRoots = trustRoots
+        self.tcpAddress = tcpAddress
+        self.fallbackDelay = fallbackDelay
+        self.reprobeInterval = reprobeInterval
+        self.idleTimeout = idleTimeout
+        self.tcpUserTimeout = tcpUserTimeout
+        self.earlyData = earlyData
+        self.session = session
         self.maxFrameSize = maxFrameSize
         self.connectTimeout = connectTimeout
         self.connectionMetadata = connectionMetadata
@@ -92,98 +160,165 @@ public struct ChannelOptions: Sendable {
     }
 }
 
-/// A connection to one server, opened when first needed and again after it fails. A call never
-/// moves between connections: one that was running when its connection failed fails too.
+/// A TLS session that a QUIC connection can resume, which saves a round trip of its handshake. It
+/// lives in memory only.
+public final class Session: Sendable {
+    let native: NativePointer
+    /// The server name the session is for.
+    public let serverName: String
+
+    fileprivate init(_ raw: OpaquePointer) {
+        native = NativePointer(raw: raw)
+        serverName = trv_session_server_name(raw).text
+    }
+
+    deinit {
+        trv_session_free(native.raw)
+    }
+}
+
+/// A connection to one server, opened when first needed, and again by itself after it fails. A call
+/// never moves between connections: one that was running when its connection failed fails too. A call
+/// made while the channel reconnects has it dial at once, and fails if that dial does.
 ///
 /// Over native QUIC, a channel that starts calls faster than ``ChannelOptions/quicConnectionCallRate``
 /// or moves bytes faster than ``ChannelOptions/quicConnectionByteRate`` spreads its calls over
-/// several connections, up to ``ChannelOptions/maxQUICConnections``: each connection runs on one
-/// event loop thread, which such a load saturates. Below both rates every call goes to the
-/// channel's own connection, and the others close once idle. Streaming calls stay on the
-/// connection they start on, so a connection whose streams could make round trips faster than the
-/// call rate counts as busy too: over loopback a few streams do, over a 20 ms round trip even 64 do
-/// not. QMux over TLS always uses one connection.
+/// several connections, up to ``ChannelOptions/maxQUICConnections``. Below both rates every call goes
+/// to the channel's own connection, and the others close once idle. Streaming calls stay on the
+/// connection they start on. QMux over TLS always uses one connection.
 ///
 /// Generated clients take a channel; its ``unary(_:_:options:)``, ``serverStream(_:_:options:)``,
-/// ``clientStream(_:options:)`` and ``bidiStream(_:options:)`` methods are what they call.
+/// ``clientStream(_:options:)`` and ``bidiStream(_:options:)`` methods are what they call. A streaming
+/// call keeps its channel; without calls or other references, it closes.
 public final class Channel: Sendable {
-    /// A connection and what the channel knows about it.
-    struct Connection: Sendable {
-        let transport: any ClientConnection
-        let metadataState: ConnectionMetadataState
-        /// The connection's flows, on a transport with datagrams and unidirectional streams.
-        let flows: FlowTable?
-        let compression = ConnectionCompression()
-    }
-
-    private struct State {
-        /// The current generation: the channel's own connection and those it spreads calls over.
-        var pool: ConnectionPool?
-        var dialing: Task<ConnectionPool, any Error>?
-        var closed = false
-    }
-
     let options: ChannelOptions
-    let connectionMetadata: ConnectionMetadataSource
-    let compression: Compression
-    /// The budget of stream compression, or `nil` when it is off.
-    let streamBudget: StreamBudget?
+    let native: NativePointer
     /// Checks request messages with ``ChannelOptions/validator``, if there is one.
     let validator: MessageValidator?
-    private let host: String
-    private let port: Int
-    private let dialer: any Dialer
-    private let poolSettings: PoolSettings
-    private let state = Mutex(State())
 
-    /// Creates a channel to `address`, the server's `host:port`, which connects through `dialer` at
-    /// the first call. Throws `INVALID_ARGUMENT` for an address or options it cannot use.
-    public init(address: String, dialer: any Dialer, options: ChannelOptions = ChannelOptions()) throws(RPCError) {
-        (host, port) = try parseAddress(address)
+    /// Creates a channel to `address`, the server's `host:port`, which connects at the first call.
+    /// Throws `INVALID_ARGUMENT` for an address or options it cannot use.
+    public init(address: String, options: ChannelOptions = ChannelOptions()) throws(RPCError) {
+        let (host, _) = try parseAddress(address)
         guard options.maxFrameSize > 0 else {
             throw RPCError(.invalidArgument, "maxFrameSize must be positive")
         }
-        self.dialer = dialer
+        let serverName = options.serverName ?? host
+        if let session = options.session, session.serverName != serverName {
+            // TLS 1.3 resumes only with the same server name.
+            throw RPCError(
+                .invalidArgument, "the session is for server name \(session.serverName), not \(serverName)")
+        }
+        let metadata = try normalizeMetadata(options.connectionMetadata)
         self.options = options
-        connectionMetadata = try ConnectionMetadataSource(options.connectionMetadata)
-        compression = options.compression ?? .standard
-        streamBudget = options.streamCompressionMemory < 0 ? nil : StreamBudget(limit: options.streamCompressionMemory)
-        poolSettings = PoolSettings(options)
         validator = options.validator.map(MessageValidator.init)
+        native = try Self.create(address, serverName, metadata, options)
     }
 
-    /// The current generation's own connection, while it is open.
-    private var current: Connection? {
-        guard let connection = state.withLock({ $0.pool?.primary.connection }), connection.transport.isOpen else {
-            return nil
+    private static func create(
+        _ address: String, _ serverName: String, _ metadata: Metadata, _ options: ChannelOptions
+    ) throws(RPCError) -> NativePointer {
+        var arena = Arena()
+        let (address, serverName) = (arena.add(address), arena.add(serverName))
+        let (tcpHost, tcpPort) = try options.tcpAddress.map(parseAddress) ?? ("", 0)
+        let tcp = arena.add(tcpHost)
+        let roots = options.trustRoots.map { arena.add($0) }
+        let userTimeout = options.tcpUserTimeout ?? options.idleTimeout
+        let compression = options.compression ?? .standard
+        func rate(_ perSecond: Int?) -> UInt64 {
+            perSecond.map { UInt64(max($0, 0)) } ?? .max
         }
-        return connection
+        var failure: OpaquePointer?
+        let raw = arena.withSlices { slice in
+            withEntries(metadata) { entries, count in
+                // Null for the system's.
+                withUnsafePointer(to: roots.map(slice) ?? TrvSlice(data: nil, len: 0)) { trusted in
+                    var native = TrvChannelOptions(
+                        address: slice(address),
+                        server_name: slice(serverName),
+                        roots: roots == nil ? nil : trusted,
+                        transport: UInt8(options.transport.native.rawValue),
+                        tcp_host: slice(tcp),
+                        tcp_port: UInt16(tcpPort),
+                        connect_timeout: options.connectTimeout.nanoseconds,
+                        idle_timeout: options.idleTimeout.nanoseconds,
+                        tcp_user_timeout: userTimeout > .zero ? userTimeout.nanoseconds : .max,
+                        fallback_delay: options.fallbackDelay.nanoseconds,
+                        reprobe_interval: options.reprobeInterval.nanoseconds,
+                        max_frame_size: options.maxFrameSize,
+                        max_quic_connections: options.maxQUICConnections.map { max($0, 1) } ?? 0,
+                        min_quic_connections: options.minQUICConnections.map { max($0, 1) } ?? 0,
+                        quic_connection_call_rate: rate(options.quicConnectionCallRate),
+                        quic_connection_byte_rate: rate(options.quicConnectionByteRate),
+                        quic_crowded_dial_wait: options.quicCrowdedDialWait?.nanoseconds ?? .max,
+                        quic_connection_idle_timeout: options.quicConnectionIdleTimeout?.nanoseconds ?? .max,
+                        compression: compression.native.raw,
+                        stream_compression_memory: max(options.streamCompressionMemory, 0),
+                        field_compression: options.fieldCompression,
+                        early_data: options.earlyData,
+                        session: options.session?.native.raw,
+                        metadata: entries,
+                        metadata_count: count)
+                    return trv_channel_new(&native, &failure)
+                }
+            }
+        }
+        withExtendedLifetime(compression) {}
+        guard let raw else { throw RPCError(taking: failure!) }
+        return NativePointer(raw: raw)
+    }
+
+    deinit {
+        trv_channel_free(native.raw)
     }
 
     /// The transport of the current connection, or `nil` while there is none.
     public var transport: TransportKind? {
-        current?.transport.kind
+        TransportKind(native: trv_channel_transport(native.raw))
     }
 
     /// A snapshot of the stats of the channel's own connection, read now: its round-trip time, congestion
     /// window and loss, as the client sees them (see ``ConnectionStats``), or `nil` while there is
-    /// none. It reads them on the connection's event loop, a few fields over QUIC or one getsockopt
-    /// call over QMux. Each read is a hop onto that event loop, which over QUIC is also the one that
-    /// carries every call's packets and can be the connection's bottleneck under load, so sample on a
-    /// timer rather than for every message.
-    public func connectionStats() async -> ConnectionStats? {
-        await current?.transport.connectionStats()
+    /// none. It reads a few counters, or makes one getsockopt call over QMux, so it is cheap enough to
+    /// call for every message.
+    public func connectionStats() -> ConnectionStats? {
+        var stats = TrvStats()
+        let transport = trv_channel_stats(native.raw, &stats)
+        return TransportKind(native: transport).map { ConnectionStats(transport: $0, native: stats) }
     }
 
-    /// The DATAGRAM frames the channel's own connection received, for diagnostics; `0` without one.
-    /// Calls with datagram messages always use that connection.
+    /// The DATAGRAM frames that the channel's open QUIC connections received, for diagnostics; `0`
+    /// without any.
     public var datagramsReceived: Int {
-        state.withLock { $0.pool }?.primary.connection.flows?.datagramsReceived ?? 0
+        Int(clamping: trv_channel_datagrams_received(native.raw))
     }
 
-    /// The open connections of the current generation, the channel's own first, for tests.
-    var connections: [Connection] {
-        state.withLock { $0.pool }?.connections.filter { $0.transport.isOpen } ?? []
+    /// The TLS session that the channel's next QUIC connection would resume, or `nil` before one
+    /// arrives, and after a new connection used it: the newest its connections received, or
+    /// ``ChannelOptions/session`` before the first connection used that. The server sends sessions after
+    /// the handshake, so one may arrive a little after the first response: ``waitForSession()`` waits
+    /// for it. Reading it does not use it up.
+    public var session: Session? {
+        trv_channel_session(native.raw).map { Session($0) }
+    }
+
+    /// The channel's ``session``, as soon as there is one. It does not connect, and a server may never
+    /// send one. Throws `CANCELLED` once the channel is closed without one, or the task is cancelled.
+    public func waitForSession() async throws(RPCError) -> Session {
+        while true {
+            if let session { return session }
+            if trv_channel_is_closed(native.raw) { throw RPCError(.cancelled, "channel closed") }
+            if Task.isCancelled { throw RPCError(.cancelled, "the wait for a session was cancelled") }
+            await withTaskCancellationHandler {
+                await waitForWake {
+                    trv_channel_wait_session(native.raw, $0, $1)
+                    // The handler may have run before the wait began.
+                    if Task.isCancelled { trv_channel_wake_sessions(native.raw) }
+                }
+            } onCancel: {
+                trv_channel_wake_sessions(native.raw)
+            }
+        }
     }
 
     /// Replaces the channel's connection metadata, for example when a token is refreshed; empty
@@ -191,128 +326,20 @@ public final class Channel: Sendable {
     /// offers until its server confirms it, and calls in flight keep theirs. Throws
     /// `INVALID_ARGUMENT` for metadata that breaks the limits of request metadata.
     public func setConnectionMetadata(_ metadata: Metadata) throws(RPCError) {
-        try connectionMetadata.set(metadata)
+        withEntries(try normalizeMetadata(metadata)) { entries, count in
+            trv_channel_set_metadata(native.raw, entries, count)
+        }
     }
 
     /// Connects now instead of at the first call; throws an `UNAVAILABLE` ``RPCError`` if the
     /// server cannot be reached.
     public func connect() async throws(RPCError) {
-        do {
-            _ = try await pool()
-        } catch {
-            throw streamFailure(error)
-        }
+        if let failure = await connectFailure({ trv_channel_connect(native.raw, $0, $1) }) { throw failure }
     }
 
-    /// Closes the connections; calls still running fail.
+    /// Closes the connections; calls still running fail with `CANCELLED`.
     public func close() {
-        let (pool, dialing) = state.withLock { state in
-            state.closed = true
-            defer {
-                state.pool = nil
-                state.dialing = nil
-            }
-            return (state.pool, state.dialing)
-        }
-        dialing?.cancel()
-        pool?.close()
-    }
-
-    deinit {
-        let (pool, dialing) = state.withLock { ($0.pool, $0.dialing) }
-        dialing?.cancel()
-        pool?.close()
-    }
-
-    /// Places a new call on a connection of the current generation, dialing one when there is
-    /// none; the call counts against it until it releases the lease. See `ConnectionPool.place`.
-    func place(streaming: Bool, primaryOnly: Bool) async throws -> ConnectionLease {
-        try await pool().place(streaming: streaming, primaryOnly: primaryOnly)
-    }
-
-    /// The current generation, dialing a new one when there is none or its own connection closed.
-    private func pool() async throws -> ConnectionPool {
-        enum Next {
-            case ready(ConnectionPool)
-            case dialing(Task<ConnectionPool, any Error>)
-        }
-        let (next, ended) = try state.withLock { state throws(RPCError) -> (Next, ConnectionPool?) in
-            if state.closed {
-                throw RPCError(.cancelled, "channel closed")
-            }
-            if let pool = state.pool, pool.primary.transport.isOpen {
-                return (.ready(pool), nil)
-            }
-            // A generation lives as long as its own connection.
-            let ended = state.pool
-            state.pool = nil
-            if let dialing = state.dialing {
-                return (.dialing(dialing), ended)
-            }
-            let dialing = Task { try await self.dial() }
-            state.dialing = dialing
-            return (.dialing(dialing), ended)
-        }
-        ended?.retire()
-        let dialing: Task<ConnectionPool, any Error>
-        switch next {
-        case .ready(let pool): return pool
-        case .dialing(let task): dialing = task
-        }
-        do {
-            return try await dialing.value
-        } catch {
-            state.withLock { state in
-                if state.dialing == dialing { state.dialing = nil }
-            }
-            throw error
-        }
-    }
-
-    /// Dials a new generation: its own connection, then the rest of its minimum.
-    private func dial() async throws -> ConnectionPool {
-        let target = DialTarget(host: host, port: port, maxFrameSize: options.maxFrameSize)
-        let connection = try await connection(to: target) { try await $0.connect(to: $1) }
-        let pool = ConnectionPool(primary: connection, settings: poolSettings) { [weak self] in
-            guard let self else { throw RPCError(.cancelled, "channel closed") }
-            return try await self.connection(to: target) { try await $0.connectAnother(to: $1) }
-        }
-        await pool.fillMinimum()
-        let closed = state.withLock { state -> Bool in
-            state.dialing = nil
-            if state.closed { return true }
-            state.pool = pool
-            return false
-        }
-        if closed {
-            pool.close()
-            throw RPCError(.cancelled, "channel closed")
-        }
-        return pool
-    }
-
-    /// Connects to `target` with `connect`, within the connect timeout.
-    private func connection(
-        to target: DialTarget,
-        _ connect: @escaping @Sendable (any Dialer, DialTarget) async throws -> any ClientConnection
-    ) async throws -> Connection {
-        let timeout = options.connectTimeout
-        let transport = try await withThrowingTaskGroup(of: (any ClientConnection)?.self) { group in
-            group.addTask { try await connect(self.dialer, target) }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                return nil
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next(), let transport = first else {
-                throw RPCError(
-                    .unavailable, "transport unavailable: no connection to \(self.host):\(self.port) within \(timeout)")
-            }
-            return transport
-        }
-        return Connection(
-            transport: transport, metadataState: ConnectionMetadataState(),
-            flows: transport.flowTransport.map(FlowTable.init))
+        trv_channel_close(native.raw)
     }
 
     // MARK: Calls, which generated clients make
@@ -323,11 +350,25 @@ public final class Channel: Sendable {
         _ method: MethodDescriptor<Request, Response>, _ request: Request, options: CallOptions = CallOptions()
     ) async throws(RPCError) -> Response {
         try checkKind(method.kind, .unary, method.path)
-        let first = try encode(request, validateFunc(for: method))
-        let core = CallCore(
-            channel: self, path: method.path, traits: CompressionTraits(method), options: options,
-            defaultPriority: method.priority, first: first)
-        return try deserialize(try await core.response())
+        let payload = try encode(request, validateFunc(for: method))
+        let settings = try CallSettings(
+            options, kind: .unary, defaultPriority: method.priority, channel: self.options)
+        try settings.check(payload)
+        // Checked here, since a call that was started may reach the server before it is cancelled.
+        if Task.isCancelled { throw RPCError(.cancelled, "call cancelled") }
+        let response = await unaryResponse { context, respond in
+            payload.withUnsafeBufferPointer { payload in
+                settings.withNative { options in
+                    trv_unary(
+                        native.raw, method.native.raw, TrvSlice(data: payload.baseAddress, len: payload.count),
+                        options, context, respond)
+                }
+            }
+        }
+        if let failure = response.failure { throw failure }
+        options.onResponseHeaders?(response.headers)
+        options.onResponseMetadata?(response.trailers)
+        return try response.body.decode()
     }
 
     /// Sends one request and returns the stream of responses.
@@ -343,33 +384,26 @@ public final class Channel: Sendable {
     public func clientStream<Request, Response>(
         _ method: MethodDescriptor<Request, Response>, options: CallOptions = CallOptions()
     ) -> ClientStreamingCall<Request, Response> {
-        ClientStreamingCall(start(method, .clientStreaming, options, first: nil), validate: validateFunc(for: method))
+        ClientStreamingCall(start(method, .clientStreaming, options), validate: validateFunc(for: method))
     }
 
     /// Starts a call that sends and receives streams of messages.
     public func bidiStream<Request, Response>(
         _ method: MethodDescriptor<Request, Response>, options: CallOptions = CallOptions()
     ) -> BidiStreamingCall<Request, Response> {
-        BidiStreamingCall(start(method, .bidiStreaming, options, first: nil), validate: validateFunc(for: method))
+        BidiStreamingCall(start(method, .bidiStreaming, options), validate: validateFunc(for: method))
     }
 
     private func start<Request, Response>(
         _ method: MethodDescriptor<Request, Response>, _ kind: MethodKind, _ options: CallOptions,
-        first: (() throws(RPCError) -> [UInt8])?
+        first: () throws(RPCError) -> [UInt8] = { [] }
     ) -> CallCore {
-        var encoded: [UInt8]?
-        var failure: RPCError?
-        do throws(RPCError) {
+        CallCore(
+            channel: self, method: method.native, kind: kind, defaultPriority: method.priority, options: options
+        ) { () throws(RPCError) in
             try checkKind(method.kind, kind, method.path)
-            encoded = try first?()
-        } catch {
-            failure = error
+            return try first()
         }
-        return CallCore(
-            channel: self, path: method.path, traits: CompressionTraits(method), options: options,
-            defaultPriority: method.priority, first: kind.streamsRequests ? nil : (encoded ?? []), failure: failure,
-            requestDelivery: method.requestDelivery,
-            responseDelivery: method.responseDelivery)
     }
 }
 
@@ -401,15 +435,6 @@ func encode(_ message: some SwiftProtobuf.Message, _ validate: ValidateFunc?) th
     let encoded = try serialize(message)
     try validate?(message, encoded)
     return encoded
-}
-
-/// A response message from its bytes.
-func deserialize<Response: SwiftProtobuf.Message>(_ payload: [UInt8]) throws(RPCError) -> Response {
-    do {
-        return try Response(serializedBytes: payload)
-    } catch {
-        throw RPCError(.internal, "failed to decode response message: \(error)")
-    }
 }
 
 /// Splits `host:port` or `[ipv6]:port`.

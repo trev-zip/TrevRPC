@@ -1,20 +1,36 @@
-# The Swift client: the TrevRPC library, its native QUIC transport over swift-nio-quic, the protoc
-# plugin, the TrevRPCGenerator build plugin that runs it, and the interop client, built for release
-# as an app would build them. The trevrpc-swift-test check runs the tests, which check the runtime
-# against the wire, QMux and zstd golden vectors and a scripted transport; the interop matrix checks
-# it against every server.
+# The Swift client: the TrevRPC library, on the static library that trevrpc-swift-native builds from
+# trevrpc-rust, the protoc plugin, the TrevRPCGenerator build plugin that runs it, and the interop
+# client, built for release as an app would build them. The trevrpc-swift-test check runs the tests
+# against a server; the interop matrix checks it against every server.
 {
   lib,
   stdenv,
   trev,
-  apple-sdk_27,
+  callPackage,
+  apple-sdk_15,
   protobuf,
-  qmuxGolden,
-  wireGolden,
-  zstdGolden,
-  fieldsGolden,
+  trevrpc-swift-native,
+  # Has the server that the tests call.
+  trevrpc-py-native,
 }:
 let
+  version = "1.14.1";
+
+  # The runtime where Package.swift looks for it. The dependencies are built with an empty one, so that
+  # a change to it does not build them again.
+  makeBundle = callPackage ./native { };
+  bundle = makeBundle {
+    inherit version;
+    natives = [ trevrpc-swift-native ];
+  };
+  stubBundle = makeBundle {
+    version = "0.0.0";
+    natives = [ ];
+  };
+  placeBundle = bundle: ''
+    cp -R --no-preserve=mode,timestamps ${bundle}/TrevRPCNative.artifactbundle .
+  '';
+
   # The products it installs, rather than every target: the TrevRPCGenerator plugin's protoc, which
   # swift-protobuf builds from source, is only for the plugin's own test target. protoc-gen-swift
   # comes from the swift-protobuf the runtime is built against, so that generated messages always
@@ -69,7 +85,7 @@ let
 in
 trev.libs.mkSwiftPackage (finalAttrs: {
   pname = "trevrpc-swift";
-  version = "1.14.1";
+  inherit version;
 
   # flake-release archives this source as the registry release, so it holds the README, the
   # license and the registry metadata too.
@@ -93,10 +109,10 @@ trev.libs.mkSwiftPackage (finalAttrs: {
   resolved = ./Package.resolved;
 
   inherit buildPhase;
+  preBuild = placeBundle bundle;
 
-  # swift-nio-quic's APIs are available from the 27 releases of Apple's platforms, which nixpkgs'
-  # default SDK predates.
-  buildInputs = lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_27 ];
+  # Synchronization is available from macOS 15 on.
+  buildInputs = lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_15 ];
 
   # The trevrpc-swift-test check runs testCommands.
   doCheck = false;
@@ -106,6 +122,7 @@ trev.libs.mkSwiftPackage (finalAttrs: {
   # the package's otherwise.
   swiftpmArtifactsArgs = {
     inherit buildPhase;
+    preBuild = placeBundle stubBundle;
     doCheck = true;
     checkPhase = ''
       runHook preCheck
@@ -122,13 +139,11 @@ trev.libs.mkSwiftPackage (finalAttrs: {
 
   passthru = {
     inherit testCommands;
+    inherit bundle stubBundle;
     # The test check's, rather than the package's, so that the dependency artifacts don't change
-    # with the golden vectors.
+    # with the server.
     testEnv = {
-      TREVRPC_WIRE_GOLDEN = "${wireGolden}";
-      TREVRPC_QMUX_GOLDEN = "${qmuxGolden}";
-      TREVRPC_ZSTD_GOLDEN = "${zstdGolden}";
-      TREVRPC_FIELDS_GOLDEN = "${fieldsGolden}";
+      TREVRPC_TEST_SERVER = "${trevrpc-py-native}/libexec/test_server";
     };
   };
 

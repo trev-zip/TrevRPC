@@ -1,9 +1,10 @@
 //! The tokio runtime every channel of the process shares.
 
 use std::io;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use tokio::runtime::{Builder, Runtime};
+use trevrpc_binding::{lock, worker_threads};
 
 /// The threads that carry every channel, unless `TREVRPC_WORKER_THREADS` says otherwise. The event
 /// loop's own thread is the limit long before they are.
@@ -24,21 +25,12 @@ pub fn runtime() -> io::Result<&'static Runtime> {
     {
         return Ok(runtime);
     }
-    let threads = std::env::var("TREVRPC_WORKER_THREADS")
-        .ok()
-        .and_then(|threads| threads.parse().ok())
-        .filter(|&threads| threads > 0)
-        .unwrap_or(WORKER_THREADS);
     let runtime = Builder::new_multi_thread()
-        .worker_threads(threads)
+        .worker_threads(worker_threads(WORKER_THREADS))
         .thread_name("trevrpc")
         .enable_all()
         .build()?;
     let runtime: &'static Runtime = Box::leak(Box::new(runtime));
     *current = Some((process, runtime));
     Ok(runtime)
-}
-
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

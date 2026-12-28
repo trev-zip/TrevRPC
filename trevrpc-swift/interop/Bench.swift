@@ -4,7 +4,7 @@
 //                                 [--server-name localhost] --transport quic|tcp --scenario <name> ...
 //
 // Every worker is a task on Swift's global concurrent executor, and the channels' connections run
-// on swift-nio's event loops, as in an app. It prints one JSON line and exits 0, or prints why it
+// on the client's own threads, as in an app. It prints one JSON line and exits 0, or prints why it
 // failed as the last line of stderr and exits 1: `could not connect: ...` when a channel did not
 // connect, and `no operation completed in the ...` when no operation finished inside the window and
 // no message moved there. Settings that do not make a cell exit 2. The connection stats count no
@@ -12,9 +12,7 @@
 
 import Foundation
 import TrevRPC
-import TrevRPCNIOQUIC
 import TrevRPCProtoValidate
-import TrevRPCQMux
 
 /// How long operations still running when the window ends get to finish before they are cancelled.
 let benchGrace = 10.0
@@ -45,6 +43,15 @@ enum Bench {
                 return 2
             }
         }
+        do {
+            options.trustRoots = Array(try Data(contentsOf: URL(fileURLWithPath: config.ca)))
+        } catch {
+            complain("bench: cannot read --ca: \(error)")
+            return 2
+        }
+        options.serverName = config.serverName
+        options.transport = config.transport == "tcp" ? .tcp : .quic
+        options.tcpAddress = config.tcpAddr
         config.applyConnections(to: &options)
         if config.clientValidation == "on" {
             options.validator = ProtoValidateValidator()
@@ -56,9 +63,9 @@ enum Bench {
         }
         let channels: [Channel]
         do {
-            // Every channel has a dialer, and so connections, of its own, as that many clients would.
-            channels = try (0..<config.connections).map { _ in
-                try Channel(address: config.addr, dialer: dialer(config), options: options)
+            // Every channel has connections of its own, as that many clients would.
+            channels = try (0..<config.connections).map { [options] _ in
+                try Channel(address: config.addr, options: options)
             }
         } catch {
             complain("bench: \(error)")
@@ -84,13 +91,6 @@ enum Bench {
             complain("bench: \(error)")
             return 1
         }
-    }
-
-    static func dialer(_ config: BenchConfig) -> any Dialer {
-        config.transport == "tcp"
-            ? QMuxDialer(
-                address: config.tcpAddr ?? config.addr, serverName: config.serverName, trustRootsPath: config.ca)
-            : QUICDialer(serverName: config.serverName, trustRootsPath: config.ca)
     }
 
     /// Runs the cell's workers over `clients` and returns its result line.

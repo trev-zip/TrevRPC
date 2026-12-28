@@ -56,8 +56,17 @@ jobs:
           echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
 
+      # The bundle a release would have, which the flake check built on Linux, from the binary cache,
+      # or else one built here.
+      - name: Place the runtime
+        run: |
+          build=(nix build --no-link --print-out-paths)
+          bundle=$("${build[@]}" .#packages.x86_64-linux.trevrpc-swift-release.bundle ||
+            "${build[@]}" .#trevrpc-swift.bundle)
+          cp -R "$bundle/TrevRPCNative.artifactbundle" trevrpc-swift/
+
       # For the simulator rather than macOS, as an app would build it: with no version in the
-      # triple, every package builds for its own minimum iOS version, TrevRPC's 27.
+      # triple, every package builds for its own minimum iOS version, TrevRPC's 18.
       - name: Build the Swift interop client
         run: |
           flags=(-c release --package-path trevrpc-swift --scratch-path "$RUNNER_TEMP/swift-build"

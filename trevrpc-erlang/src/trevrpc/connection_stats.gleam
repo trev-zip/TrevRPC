@@ -12,9 +12,10 @@ import trevrpc/transport.{type Transport}
 ///
 /// Native QUIC, HTTP/3 and WebTransport connections have every field. The TCP
 /// fallbacks (QMux over TLS, HTTP/2 and QMux over WebSocket) read the kernel's `TCP_INFO` on Linux,
-/// which has every field but the latest RTT, and counts the bytes and
-/// segments retransmitted as lost; elsewhere they report only the
-/// transport. On a server behind a trusted proxy the stats describe the
+/// which has every field but the latest RTT, and `TCP_CONNECTION_INFO` on
+/// macOS, which has every field but the minimum RTT, in whole milliseconds.
+/// Both count the bytes and segments retransmitted as lost; elsewhere they
+/// report only the transport. On a server behind a trusted proxy the stats describe the
 /// connection from the proxy, not from the client.
 pub type ConnectionStats {
   ConnectionStats(
