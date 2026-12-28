@@ -860,6 +860,51 @@ func TestTheSinkReleasesAStreamsPermitWhenTheCallTakesItsMessage(t *testing.T) {
 	}
 }
 
+func TestAStreamsMessageIsCountedBeforeTheCallCanTakeIt(t *testing.T) {
+	mux := meshWithStreams(t, true, newFakeUniStreams())
+	flow := receivingFlow(t, mux, 5, nil)
+	sink, in := flow.sink, flow.sink.intake.Load()
+	handler := HandlerContext{flow: flow}
+
+	// Holding the count's lock stops the push where it counts the stream. The
+	// call must not be able to take the message there.
+	in.permits <- struct{}{}
+	pushed := make(chan bool, 1)
+	in.mu.Lock()
+	go func() { pushed <- sink.pushStream([]byte("message"), arrival{}) }()
+	counting := waitUntil(func() bool { return mux.streamMessages.Load() == 1 })
+	takeable := false
+	if sink.mu.TryLock() {
+		takeable = sink.count > 0
+		sink.mu.Unlock()
+	}
+	in.mu.Unlock()
+	if !counting {
+		t.Fatal("the push did not get to counting the stream")
+	}
+	if takeable {
+		t.Fatal("the call can take the message before its stream is counted")
+	}
+	if !<-pushed {
+		t.Fatal("the message was not queued")
+	}
+	if got := takeMessage(t, sink); got != "message" {
+		t.Fatalf("message = %q", got)
+	}
+	if got := handler.RequestMessageStreams(); got != 1 {
+		t.Fatalf("counted %d streams after the call took the message, want 1", got)
+	}
+
+	// One that comes after the direction ended is dropped, and not counted.
+	sink.close()
+	if sink.pushStream([]byte("late"), arrival{}) {
+		t.Fatal("a message was queued after the direction ended")
+	}
+	if got := handler.RequestMessageStreams(); got != 1 {
+		t.Fatalf("counted %d streams after a dropped message, want 1", got)
+	}
+}
+
 func TestEndingTheDirectionStopsAStreamStalledInsideAFrame(t *testing.T) {
 	for name, end := range map[string]func(flow *datagramFlow){
 		"release":  func(flow *datagramFlow) { flow.release() },

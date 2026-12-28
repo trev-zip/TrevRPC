@@ -75,6 +75,8 @@ type messageStreamIntake struct {
 	done     chan struct{}
 	doneOnce sync.Once
 
+	// mu may be locked while the sink's lock is held, never the other way
+	// around.
 	mu sync.Mutex
 	// reading are the streams being read, which end() stops: one that holds
 	// a permit and waits for the rest of a frame the peer stalled on would
@@ -184,7 +186,8 @@ func (in *messageStreamIntake) awaitStreams(count uint64) <-chan struct{} {
 }
 
 // count counts one stream read to its end, and returns the channel to close
-// if it is the last one awaitStreams waits for.
+// if it is the last one awaitStreams waits for. The sink calls it with its lock
+// held.
 func (in *messageStreamIntake) count() chan struct{} {
 	in.mux.streamMessages.Add(1)
 	in.mu.Lock()

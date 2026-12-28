@@ -758,8 +758,8 @@ func (s *datagramSink) fits(datagrams, bytes, size int) bool {
 
 // pushStream queues the message of a message stream that was read to its end,
 // which arrived as arrived says, counts the stream, and reports whether the
-// message was queued. It is not
-// when the direction has ended. The caller holds one of the call's permits.
+// message was queued. It is not, and the stream is not counted, when the
+// direction has ended. The caller holds one of the call's permits.
 func (s *datagramSink) pushStream(message []byte, arrived arrival) bool {
 	s.mu.Lock()
 	if s.closed {
@@ -768,8 +768,10 @@ func (s *datagramSink) pushStream(message []byte, arrived arrival) bool {
 	}
 	s.queue[(s.head+s.count)%len(s.queue)] = sinkEntry{message: message, stream: true, arrival: arrived}
 	s.count++
-	s.mu.Unlock()
+	// The call that takes the message must find its stream counted, and it can
+	// take the message as soon as the lock is released.
 	reached := s.intake.Load().count()
+	s.mu.Unlock()
 	notify(s.wake)
 	if reached != nil {
 		close(reached)
