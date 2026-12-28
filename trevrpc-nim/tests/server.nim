@@ -375,19 +375,45 @@ proc testStops(certificate: DevelopmentCertificate) {.async.} =
   for turns in 0 .. 5:
     await server.start()
     let
+      joined = server.join()
       first = server.stop()
       starting = server.start()
     for _ in 0 ..< turns:
       await sleepAsync(ZeroDuration)
-    await server.stop()
+    let
+      second = server.stop()
+      # Begins as soon as that stopped, when the one before may not have heard yet that it was.
+      again = server.start()
+    await second
     doAssert first.finished
+    await joined
     # It listened before it was stopped, or did not get to.
     try:
       await starting
     except RpcError as error:
       doAssert error.status.code == Cancelled, error.msg
+    await again
+    await server.stop()
   # It would refuse to if it still ran.
   await server.start()
+
+  # One that fails to listen says why, though the next start begins before it is done.
+  let other = newServer(
+    ServerOptions(
+      address: "127.0.0.1", port: server.port, developmentCertificate: certificate
+    )
+  )
+  var starts = @[other.start()]
+  for _ in 0 ..< 5:
+    while not other.raw.isNil:
+      await sleepAsync(ZeroDuration)
+    starts.add other.start()
+  for starting in starts:
+    try:
+      await starting
+      doAssert false, "the port is taken"
+    except RpcError as error:
+      doAssert error.status.code == Unavailable, error.msg
   await server.stop()
 
 proc main() {.async.} =

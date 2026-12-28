@@ -33,14 +33,19 @@ type
 
   ErrorHandler* = proc(call: ServerCall, error: ref CatchableError) {.gcsafe, raises: [].}
 
+  Run = ref object
+    ## A server from a start to its end. Whoever waits for something of it keeps this, as the server may
+    ## have been started again when they go on.
+    listening: bool
+    ended: Option[Status]
+    changed: AsyncEvent
+
   Server* = ref object of CallQueue ## Takes calls. Register its handlers before `start`.
     options: ServerOptions
     routes: seq[Route]
     running: Table[uint64, Future[void].Raising([])] ## The handlers.
     id: uint64
-    listening: bool
-    ended: Option[Status]
-    changed: AsyncEvent
+    run: Run ## The last one.
     stopping: Future[void].Raising([]) ## Nil unless the server is being stopped.
     udpPort, tcpPort: uint16
     onError*: ErrorHandler
@@ -51,7 +56,7 @@ const CallOver = "the call is over"
 
 proc newServer*(options: ServerOptions): Server =
   ## A server that listens once it is started, on the event loop of the thread that starts it.
-  Server(options: options, changed: newAsyncEvent())
+  Server(options: options, run: Run(changed: newAsyncEvent()))
 
 proc handle*[F](
     server: Server,
@@ -160,11 +165,11 @@ proc handle(queue: EventQueue, event: Event) =
     discard trevrpc_server_ports(server.raw, server.id, addr udp, addr tcp)
     server.udpPort = uint16(udp)
     server.tcpPort = uint16(tcp)
-    server.listening = true
-    server.changed.fire()
+    server.run.listening = true
+    server.run.changed.fire()
   of evServerStopped:
-    server.ended = some(event.status)
-    server.changed.fire()
+    server.run.ended = some(event.status)
+    server.run.changed.fire()
   of evCallReceived:
     server.received(event)
   of evCallEnded:
@@ -291,20 +296,18 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     dictionaries_len: csize_t(views.dictionaries.len),
     stream_compression_memory: csize_t(options.streamCompressionMemory),
   )
-  server.listening = false
-  server.ended = none(Status)
   server.open(handle)
   # Its events are only handled once this returned to the event loop.
   trevrpc_server_start(server.raw, addr native, addr server.id).check("")
 
-proc stopped(server: Server) {.async: (raises: [CancelledError]).} =
-  while server.ended.isNone:
-    server.changed.clear()
-    await server.changed.wait()
+proc stopped(run: Run) {.async: (raises: [CancelledError]).} =
+  while run.ended.isNone:
+    run.changed.clear()
+    await run.changed.wait()
 
 proc stopOnce(server: Server) {.async: (raises: []).} =
   discard trevrpc_server_stop(server.raw, server.id)
-  await noCancel server.stopped()
+  await noCancel server.run.stopped()
   while server.running.len > 0:
     var running: seq[Future[void].Raising([])]
     for handling in server.running.values:
@@ -335,28 +338,33 @@ proc start*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
   while not server.stopping.isNil:
     await noCancel server.stopping
   doAssert server.raw.isNil, "the server was started already"
+  let run = Run(changed: newAsyncEvent())
+  server.run = run
   try:
     server.startServing()
-    while not server.listening and server.ended.isNone:
-      server.changed.clear()
-      await server.changed.wait()
+    while not run.listening and run.ended.isNone:
+      run.changed.clear()
+      await run.changed.wait()
   except CancelledError as error:
-    await server.stop()
+    if server.run == run:
+      await server.stop()
     raise error
   except RpcError as error:
     await server.closeQueue()
     raise error
-  if not server.listening:
-    await server.closeQueue()
-    if server.ended.get.code == Ok:
+  if not run.listening:
+    if server.run == run:
+      await server.closeQueue()
+    if run.ended.get.code == Ok:
       raise newRpcError(Cancelled, "the server was stopped")
-    raise newRpcError(server.ended.get)
+    raise newRpcError(run.ended.get)
 
 proc join*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
   ## Waits until the server ended, and raises why unless it was stopped.
-  await server.stopped()
-  if server.ended.get.code != Ok:
-    raise newRpcError(server.ended.get)
+  let run = server.run
+  await run.stopped()
+  if run.ended.get.code != Ok:
+    raise newRpcError(run.ended.get)
 
 proc port*(server: Server): uint16 =
   ## The UDP port of a server that was started.
