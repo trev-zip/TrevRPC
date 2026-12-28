@@ -565,11 +565,17 @@ static void test_wake(TrevrpcRuntime *runtime, uint64_t channel) {
     /* An event that is queued already wakes at once, and only whoever was set last. */
     signal.seen = wakes(&signal);
     CHECK(trevrpc_call_unary(runtime, channel, &options, request, &call) == TREVRPC_RESULT_OK);
-    wait_wake(&signal);
-    CHECK(trevrpc_runtime_set_wake(runtime, NULL, NULL) == TREVRPC_RESULT_OK);
-    int before = wakes(&signal);
-    CHECK(trevrpc_runtime_set_wake(runtime, wake, &late) == TREVRPC_RESULT_OK);
-    CHECK(wakes(&late) >= 1);
+    int before;
+    for (;;) {
+        wait_wake(&signal);
+        CHECK(trevrpc_runtime_set_wake(runtime, NULL, NULL) == TREVRPC_RESULT_OK);
+        before = wakes(&signal);
+        CHECK(trevrpc_runtime_set_wake(runtime, wake, &late) == TREVRPC_RESULT_OK);
+        if (wakes(&late) > 0) break;
+        /* The wake was a late one of the calls above, whose events were polled already. */
+        signal.seen = before;
+        CHECK(trevrpc_runtime_set_wake(runtime, wake, &signal) == TREVRPC_RESULT_OK);
+    }
     expect_echo(runtime, call, "wake");
     expect_end(runtime, call, 0);
     CHECK(wakes(&signal) == before);

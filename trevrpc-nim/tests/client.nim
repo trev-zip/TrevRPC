@@ -3,9 +3,11 @@
 ##
 ## usage: client URL ROOTS.pem
 
-import std/os
-import chronos
+import std/[importutils, os]
+import chronos, chronos/threadsync
 import trevrpc
+
+privateAccess(Client)
 
 const
   Unary = "/trevrpc.interop.v1.Echo/Unary"
@@ -158,8 +160,10 @@ proc testCloseWhileWoken(url, roots: string) {.async.} =
       url, ChannelOptions(serverName: "localhost", rootCertificates: roots, quicOnly: true)
     )
     let call = channel.unary(Unary, message(turns))
-    # Holds up the event loop, so that the answer is there in its next turn.
-    sleep(100)
+    # Holds up the event loop until the library signals the answer, and leaves the signal for its next
+    # turn.
+    doAssert client.signal.waitSync(10.seconds).get()
+    doAssert client.signal.fireSync().get()
     for _ in 1 .. turns:
       await sleepAsync(ZeroDuration)
     await client.close()
