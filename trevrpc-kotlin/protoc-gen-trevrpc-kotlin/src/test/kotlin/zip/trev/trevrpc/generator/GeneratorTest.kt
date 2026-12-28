@@ -85,8 +85,8 @@ class GeneratorTest {
         assertEquals("", response.error)
         val content = response.fileList.single().content
         assertEquals(2, Regex("fun fooBar\\(").findAll(content).count())
-        assertTrue(content.contains("NAMES_FOO_BAR_PATH"))
-        assertTrue(content.contains("NAMES_FOO__BAR_PATH"))
+        assertTrue(content.contains("NAMES_FOO_BAR_METHOD"))
+        assertTrue(content.contains("NAMES_FOO__BAR_METHOD"))
     }
 
     @Test
@@ -196,7 +196,7 @@ class GeneratorTest {
 
         assertDeterministicCollision(
             request(file),
-            "val collision.generated.A_B_C_PATH",
+            "val collision.generated.A_B_C_METHOD",
             "collision.A.B_C",
             "collision.A_B.C",
         )
@@ -575,12 +575,11 @@ class GeneratorTest {
         val docs = content.lines().filter { "The schema marks this method's" in it }
         // Upload, Watch, Track, Feed and Drops have one public function each, and each gets one KDoc block.
         assertEquals(5, docs.size, content)
-        assertEquals(1, docs.count { "requests unreliable." in it && "responses" !in it })
-        assertEquals(1, docs.count { "responses unreliable." in it && "requests" !in it })
-        assertEquals(1, docs.count { "requests and responses unreliable." in it })
-        assertEquals(1, docs.count { "requests droppable and responses unreliable." in it })
-        assertEquals(1, docs.count { "responses droppable." in it && "requests" !in it })
-        assertTrue(content.contains("Cronet has no"), content)
+        assertEquals(1, docs.count { "requests unreliable:" in it && "responses" !in it })
+        assertEquals(1, docs.count { "responses unreliable:" in it && "requests" !in it })
+        assertEquals(1, docs.count { "requests and responses unreliable:" in it })
+        assertEquals(1, docs.count { "requests droppable and responses unreliable:" in it })
+        assertEquals(1, docs.count { "responses droppable:" in it && "requests" !in it })
         // The KDoc sits directly above its function and never above the unmarked methods.
         val lines = content.lines()
         lines.forEachIndexed { index, line ->
@@ -709,15 +708,10 @@ class GeneratorTest {
         val response = generate(request(file))
 
         assertEquals("", response.error)
-        val calls =
-            response.fileList
-                .single()
-                .content
-                .lines()
-                .filter { "client." in it }
-                .associate { line -> Regex("SVC_(\\w+)_PATH").find(line)!!.groupValues[1] to line }
+        val methods = methods(response.fileList.single().content)
 
-        fun streams(method: String): String? = Regex("CompressStream\\.(\\w+)[,)]").find(calls.getValue(method))?.groupValues?.get(1)
+        fun streams(method: String): String? =
+            Regex("compressStream = zip\\.trev\\.trevrpc\\.CompressStream\\.(\\w+),").find(methods.getValue(method))?.groupValues?.get(1)
         assertEquals("BOTH", streams("BOTH"))
         assertEquals("REQUESTS", streams("UP"))
         assertEquals("RESPONSES", streams("DOWN"))
@@ -768,29 +762,23 @@ class GeneratorTest {
         val response = generate(request(file))
 
         assertEquals("", response.error)
-        val calls =
-            response.fileList
-                .single()
-                .content
-                .lines()
-                .filter { "client." in it }
-                .associate { line -> Regex("SVC_(\\w+)_PATH").find(line)!!.groupValues[1] to line }
+        val methods = methods(response.fileList.single().content)
 
         fun plain(method: String): String? =
-            Regex("compressMessages = zip\\.trev\\.trevrpc\\.CompressMessages\\.(\\w+)\\)")
-                .find(calls.getValue(method))
+            Regex("compressMessages = zip\\.trev\\.trevrpc\\.CompressMessages\\.(\\w+),")
+                .find(methods.getValue(method))
                 ?.groupValues
                 ?.get(1)
         assertEquals("BOTH", plain("GET"))
         assertEquals("RESPONSES", plain("LOGIN"))
         // COMPRESSION_STREAM includes COMPRESSION_MESSAGE, for the messages outside the stream context.
         assertEquals("BOTH", plain("STREAM"))
-        assertTrue("CompressStream.RESPONSES, compressMessages" in calls.getValue("STREAM"), calls.getValue("STREAM"))
+        assertTrue("CompressStream.RESPONSES" in methods.getValue("STREAM"), methods.getValue("STREAM"))
         assertEquals(null, plain("OFF"))
     }
 
     @Test
-    fun `passes the schema priority under the client's and the call's options`() {
+    fun `gives a method its schema priority`() {
         val file =
             collisionFile(
                 "api/priority.proto",
@@ -811,25 +799,11 @@ class GeneratorTest {
         val response = generate(request(file))
 
         assertEquals("", response.error)
-        val calls =
-            response.fileList
-                .single()
-                .content
-                .lines()
-                .filter { "client." in it }
-                .associate { line -> Regex("SVC_(\\w+)_PATH").find(line)!!.groupValues[1] to line }
-        assertTrue(
-            "defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 6, incremental = false)).options()" in
-                calls.getValue("BACKGROUND"),
-            calls.getValue("BACKGROUND"),
-        )
+        val methods = methods(response.fileList.single().content)
+        assertTrue("priority = zip.trev.trevrpc.Priority(urgency = 6, incremental = false)," in methods.getValue("BACKGROUND"))
         // An urgency left unset is 3.
-        assertTrue(
-            "defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 3, incremental = true)).options()" in
-                calls.getValue("SHARED"),
-            calls.getValue("SHARED"),
-        )
-        assertTrue("defaultCallOptions.options()" in calls.getValue("OFF"), calls.getValue("OFF"))
+        assertTrue("priority = zip.trev.trevrpc.Priority(urgency = 3, incremental = true)," in methods.getValue("SHARED"))
+        assertTrue("priority" !in methods.getValue("OFF"), methods.getValue("OFF"))
     }
 
     @Test
@@ -1200,7 +1174,9 @@ class GeneratorTest {
                 "wireTypes = ",
                 "parse = ",
                 "invalidArgument(",
-                "const val ",
+                "_METHOD: ",
+                " path = ",
+                " kind = ",
                 "suspend fun ",
                 " fun ",
                 "class ",
@@ -1211,6 +1187,15 @@ class GeneratorTest {
             )
     }
 }
+
+/** The descriptors of the methods of [service] in generated code, by their names. */
+private fun methods(
+    content: String,
+    service: String = "SVC",
+): Map<String, String> =
+    Regex("public val ${service}_(\\w+)_METHOD: .*?\n    \\)\n", RegexOption.DOT_MATCHES_ALL)
+        .findAll(content)
+        .associate { it.groupValues[1] to it.value }
 
 class GeneratedCodeCompilationTest {
     /**
@@ -1254,16 +1239,13 @@ class GeneratedCodeCompilationTest {
         fun documented(function: String): Boolean {
             val index = lines.indexOfFirst { it.startsWith("    public ") && it.contains("fun $function(") }
             check(index > 0) { "missing $function in\n$generated" }
-            return lines[index - 1] == "     */" && lines[index - 3].contains("Cronet has no")
+            return lines[index - 1] == "     */" && lines[index - 3].contains("The schema marks")
         }
         listOf("upload", "watch", "track", "feed").forEach { assertTrue(documented(it), it) }
         listOf("lookup", "plain", "compressed").forEach { assertFalse(documented(it), it) }
-        assertTrue(
-            lines.any {
-                "TRACKER_COMPRESSED_PATH" in it && "CompressStream.BOTH, compressMessages = zip.trev.trevrpc.CompressMessages.BOTH)" in it
-            },
-            generated,
-        )
+        val compressed = methods(generated, "TRACKER").getValue("COMPRESSED")
+        assertTrue("CompressStream.BOTH" in compressed && "CompressMessages.BOTH" in compressed, compressed)
+        assertTrue("requestDelivery = zip.trev.trevrpc.Delivery.UNRELIABLE" in methods(generated, "TRACKER").getValue("UPLOAD"))
     }
 
     /** The same schemas and fixtures compile with Java generated for protobuf-javalite and against it alone. */
@@ -1713,8 +1695,8 @@ class GeneratedCodeCompilationTest {
             ) {
                 val firstReply: Reply = client.fooBar(first)
                 val secondReply: Reply = client.fooBar(second)
-                val firstMethod: String = LEGAL_OVERLOADS_FOO_BAR_PATH
-                val secondMethod: String = LEGAL_OVERLOADS_FOO__BAR_PATH
+                val firstMethod: String = LEGAL_OVERLOADS_FOO_BAR_METHOD.path
+                val secondMethod: String = LEGAL_OVERLOADS_FOO__BAR_METHOD.path
             }
             """.trimIndent()
     }

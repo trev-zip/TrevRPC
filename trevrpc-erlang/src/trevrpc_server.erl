@@ -17,7 +17,7 @@ Routes = #{
 ```
 
 With `http => true`, the server also serves the HTTP mapping, for
-clients such as Cronet: a `POST` to the HTTP path (`http_path`,
+ordinary HTTP clients: a `POST` to the HTTP path (`http_path`,
 `/trevrpc` by default) over HTTP/3 on the UDP socket and over HTTP/2 on
 the TCP listener, for the requests that `http_admission` accepts (all of
 them by default).

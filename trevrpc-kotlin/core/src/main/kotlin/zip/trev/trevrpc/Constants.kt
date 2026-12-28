@@ -1,5 +1,6 @@
 package zip.trev.trevrpc
 
+/** The default size limit of a message, in bytes. */
 const val DEFAULT_MAX_FRAME_SIZE: Int = 4 * 1024 * 1024
 const val MAX_METADATA_ENTRIES: Int = 64
 const val MAX_METADATA_KEY_LENGTH: Int = 128

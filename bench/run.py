@@ -1126,41 +1126,14 @@ def relayed(flags: list[str], address: str) -> list[str]:
     return [*flags[:index], address, *flags[index + 1 :]]
 
 
-def native_transports(server: Server, client: str, tls: list[str]) -> list[tuple[str, list[str]]]:
-    """The flags that point a client at the server over each native transport. A TrevRPC client
-    needs the native QUIC and QMux ports, and a server that leaves one out fails the run. The
-    Android client calls over HTTP/3 for quic and HTTP/2 for tcp, so it gets those ports, which
-    only the Go server is sure to serve on the native ones, and skips the transport whose port the
-    server does not report."""
-    if client != ANDROID_CLIENT:
-        native = f"127.0.0.1:{server.port('native')}"
-        qmux = f"127.0.0.1:{server.port('qmux')}"
-        return [
-            ("quic", ["--addr", native, *tls]),
-            ("tcp", ["--addr", native, "--tcp-addr", qmux, *tls]),
-        ]
-    http3, http2 = (
-        None if server.missing(name) else f"127.0.0.1:{server.port(name)}"
-        for name in ("http3", "http2")
-    )
-    found: list[tuple[str, list[str]]] = []
-    for transport, port, address in (("quic", "http3", http3), ("tcp", "http2", http2)):
-        if address is None:
-            print(
-                f"skipping {client} over {transport} against {server.name}: the server does not "
-                f"serve {port}",
-                file=sys.stderr,
-                flush=True,
-            )
-            continue
-        # The client requires --addr even over tcp, where it calls --tcp-addr only.
-        flags = [
-            "--addr",
-            http3 or address,
-            *(["--tcp-addr", address] if transport == "tcp" else []),
-        ]
-        found.append((transport, [*flags, *tls]))
-    return found
+def native_transports(server: Server, tls: list[str]) -> list[tuple[str, list[str]]]:
+    """The flags that point a TrevRPC client at the server over each native transport."""
+    native = f"127.0.0.1:{server.port('native')}"
+    qmux = f"127.0.0.1:{server.port('qmux')}"
+    return [
+        ("quic", ["--addr", native, *tls]),
+        ("tcp", ["--addr", native, "--tcp-addr", qmux, *tls]),
+    ]
 
 
 # The congestion controllers that --congestion-control names, and the runtime it runs: Rust's, the
@@ -1740,9 +1713,7 @@ def execute(args: argparse.Namespace, work: Path, out: Path) -> Runner:
                     link.serve(server.ports.values())
                 for profile in profiles:
                     for client in clients:
-                        for transport, flags in native_transports(
-                            server, client.name, [*tls, *control_flags]
-                        ):
+                        for transport, flags in native_transports(server, [*tls, *control_flags]):
                             runner.run_matrix(
                                 client.name, spec.name, client.command, transport, flags, profile
                             )

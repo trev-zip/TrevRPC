@@ -4,10 +4,10 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import java.util.concurrent.atomic.AtomicInteger
 
 class ValidatorTest {
@@ -33,92 +33,49 @@ class ValidatorTest {
 
     private fun rejectingEmpty() = RejectingEmpty(detail)
 
-    /** Counts the streams [inner] opens, so tests can tell a rejected request opened none. */
-    private class CountingTransport(
-        private val inner: RpcTransport,
-    ) : RpcTransport by inner {
-        val opened = AtomicInteger()
-
-        override suspend fun openStream(
-            request: RpcRequest,
-            firstMessage: ByteArray?,
-            finishSend: Boolean,
-        ): RpcClientStream {
-            opened.incrementAndGet()
-            return inner.openStream(request, firstMessage, finishSend)
-        }
-    }
-
-    private fun transport(validator: RequestValidator) = CountingTransport(LoopbackTransport(MessageValidator(validator)))
+    private fun transport(validator: RequestValidator) = FakeTransport(MessageValidator(validator))
 
     @Test
-    fun `a unary or server-streaming request the validator rejects fails the call before a stream opens`() =
+    fun `a request the validator rejects is not sent`() =
         runBlocking {
             val validator = rejectingEmpty()
             val transport = transport(validator)
             val client = Client(transport)
 
-            assertEquals("u:x", client.unary("/test.Service/Unary", "x", strings, strings))
-            val unary =
-                assertThrows(TrevRpcException::class.java) { runBlocking { client.unary("/test.Service/Unary", "", strings, strings) } }
+            assertEquals("x", client.unary(Strings.unary, "x"))
+            val unary = assertThrows<TrevRpcException> { client.unary(Strings.unary, "") }
             assertEquals(Code.INVALID_ARGUMENT, unary.status.code)
             assertEquals("empty request", unary.status.message)
             assertEquals(listOf(detail), unary.status.details)
+            assertThrows<TrevRpcException> { client.serverStreaming(Strings.serverStream, "").toList() }
+            assertThrows<TrevRpcException> { client.openServerStreaming(Strings.serverStream, "") }
 
-            val streamed = client.serverStreaming("/test.Service/ServerStream", "", strings, strings)
-            val serverStreaming = assertThrows(TrevRpcException::class.java) { runBlocking { streamed.toList() } }
-            assertEquals(Code.INVALID_ARGUMENT, serverStreaming.status.code)
-            assertThrows(TrevRpcException::class.java) {
-                runBlocking { client.openServerStreaming("/test.Service/ServerStream", "", strings, strings) }
-            }
-            assertEquals(listOf("s-1", "s-2"), client.serverStreaming("/test.Service/ServerStream", "s", strings, strings).toList())
-
-            // Only the two valid calls reached the transport, and the validator was asked once for String.
-            assertEquals(2, transport.opened.get())
+            assertEquals(listOf("x"), transport.unaryRequests)
+            assertEquals(0, transport.streams.size)
+            // It was asked once for String.
             assertEquals(1, validator.asked.get())
         }
 
     @Test
-    fun `a streamed request the validator rejects fails its send and the call goes on`() =
+    fun `a call goes on after a streamed request the validator rejects`() =
         runBlocking {
-            val client = Client(transport(rejectingEmpty()))
-
-            val upload = client.openClientStreaming("/test.Service/ClientStream", strings, strings)
-            upload.send("a")
-            val rejected = assertThrows(TrevRpcException::class.java) { runBlocking { upload.send("") } }
-            assertEquals(Code.INVALID_ARGUMENT, rejected.status.code)
-            upload.send("b")
-            assertEquals("a,b", upload.receive())
-
-            val bidi = client.openBidirectionalStreaming("/test.Service/Bidi", strings, strings)
-            bidi.send("a")
-            assertEquals("echo:a", bidi.receive())
-            assertEquals(Code.INVALID_ARGUMENT, assertThrows(TrevRpcException::class.java) { runBlocking { bidi.send("") } }.status.code)
-            bidi.send("b")
-            assertEquals("echo:b", bidi.receive())
-            bidi.closeSend()
-            assertNull(bidi.receive())
+            val transport = transport(rejectingEmpty())
+            val call = Client(transport).openBidirectionalStreaming(Strings.bidirectional)
+            call.send("a")
+            assertEquals(Code.INVALID_ARGUMENT, assertThrows<TrevRpcException> { call.send("") }.status.code)
+            assertThrows<TrevRpcException> { call.sendAll(flowOf("b", "", "c")) }
+            call.send("d")
+            assertEquals(listOf("a", "b", "d"), transport.streams.single().sent)
         }
 
     @Test
     fun `the calls that send for the caller fail with the rejection`() =
         runBlocking {
             val client = Client(transport(rejectingEmpty()))
-
-            val upload =
-                assertThrows(TrevRpcException::class.java) {
-                    runBlocking { client.clientStreaming("/test.Service/ClientStream", flowOf("a", "", "b"), strings, strings) }
-                }
-            assertEquals(Code.INVALID_ARGUMENT, upload.status.code)
+            val upload = assertThrows<TrevRpcException> { client.clientStreaming(Strings.clientStream, flowOf("a", "", "b")) }
             assertEquals(listOf(detail), upload.status.details)
-
-            val bidi =
-                assertThrows(TrevRpcException::class.java) {
-                    runBlocking { client.bidirectionalStreaming("/test.Service/Bidi", flowOf("a", ""), strings, strings).toList() }
-                }
+            val bidi = assertThrows<TrevRpcException> { client.bidirectionalStreaming(Strings.bidirectional, flowOf("a", "")).toList() }
             assertEquals(Code.INVALID_ARGUMENT, bidi.status.code)
-
-            assertEquals("a,b", client.clientStreaming("/test.Service/ClientStream", flowOf("a", "b"), strings, strings))
         }
 
     @Test
@@ -168,16 +125,13 @@ class ValidatorTest {
             val transport = transport(validator)
             val client = Client(transport)
             repeat(2) {
-                val error =
-                    assertThrows(
-                        TrevRpcException::class.java,
-                    ) { runBlocking { client.unary("/test.Service/Unary", "x", strings, strings) } }
+                val error = assertThrows<TrevRpcException> { client.unary(Strings.unary, "x") }
                 assertEquals(Code.INTERNAL, error.status.code)
                 assertEquals("cannot validate java.lang.String: rule does not compile", error.status.message)
                 assertSame(cause, error.cause)
             }
             assertEquals(1, asked.get())
-            assertEquals(0, transport.opened.get())
+            assertEquals(0, transport.unaryRequests.size)
         }
 
     @Test
@@ -196,11 +150,4 @@ class ValidatorTest {
         repeat(2) { assertSame(unavailable, assertThrows(TrevRpcException::class.java) { messages.validate("x") }) }
         assertEquals(1, asked.get())
     }
-
-    @Test
-    fun `a transport without a validator sends every request`() =
-        runBlocking {
-            assertNull(LoopbackTransport().messageValidator)
-            assertEquals("u:", Client(LoopbackTransport()).unary("/test.Service/Unary", "", strings, strings))
-        }
 }

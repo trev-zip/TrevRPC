@@ -24,8 +24,23 @@ private val trevrpcCodec2: zip.trev.trevrpc.MessageCodec<generator.compat.overlo
         parse = generator.compat.overloads.SecondRequest::parseFrom,
     )
 
-public const val LEGAL_OVERLOADS_FOO_BAR_PATH: String = "/generator.compat.overloads.LegalOverloads/Foo_Bar"
-public const val LEGAL_OVERLOADS_FOO__BAR_PATH: String = "/generator.compat.overloads.LegalOverloads/Foo__Bar"
+/** `/generator.compat.overloads.LegalOverloads/Foo_Bar`. */
+public val LEGAL_OVERLOADS_FOO_BAR_METHOD: zip.trev.trevrpc.Method<generator.compat.overloads.FirstRequest, generator.compat.overloads.Reply> =
+    zip.trev.trevrpc.Method(
+        path = "/generator.compat.overloads.LegalOverloads/Foo_Bar",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
+
+/** `/generator.compat.overloads.LegalOverloads/Foo__Bar`. */
+public val LEGAL_OVERLOADS_FOO__BAR_METHOD: zip.trev.trevrpc.Method<generator.compat.overloads.SecondRequest, generator.compat.overloads.Reply> =
+    zip.trev.trevrpc.Method(
+        path = "/generator.compat.overloads.LegalOverloads/Foo__Bar",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec2,
+        response = trevrpcCodec1,
+    )
 
 public class LegalOverloadsClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -36,13 +51,11 @@ public class LegalOverloadsClient(
     public suspend fun fooBar(
         request: generator.compat.overloads.FirstRequest,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): generator.compat.overloads.Reply =
-        client.unary(LEGAL_OVERLOADS_FOO_BAR_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat.overloads.Reply = client.unary(LEGAL_OVERLOADS_FOO_BAR_METHOD, request, defaultCallOptions.options())
 
     public suspend fun fooBar(
         request: generator.compat.overloads.SecondRequest,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): generator.compat.overloads.Reply =
-        client.unary(LEGAL_OVERLOADS_FOO__BAR_PATH, request, trevrpcCodec2, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat.overloads.Reply = client.unary(LEGAL_OVERLOADS_FOO__BAR_METHOD, request, defaultCallOptions.options())
 
 }

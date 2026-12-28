@@ -14,12 +14,16 @@ private val trevrpcCodec2: custom.rpc.MessageCodec<example.`class`.ApiTypes.Resu
         messageType = "api.Result",
         wireTypes = custom.rpc.ProtobufWireTypes(),
         parse = example.`class`.ApiTypes.Result::parseFrom,
-public const val WHEN_WHEN_PATH: String = "/api.When/When"
-public const val WHEN_NESTED_PATH: String = "/api.When/Nested"
+public val WHEN_WHEN_METHOD: custom.rpc.Method<shared.`when`.Result, example.`class`.ApiTypes.Envelope.Result> =
+        path = "/api.When/When",
+        kind = custom.rpc.RpcKind.UNARY,
+public val WHEN_NESTED_METHOD: custom.rpc.Method<example.`class`.ApiTypes.Result, shared.`when`.Result> =
+        path = "/api.When/Nested",
+        kind = custom.rpc.RpcKind.UNARY,
 public class WhenClient(
     public suspend fun `when`(
         options: custom.rpc.CallOptions.() -> custom.rpc.CallOptions = { this },
-        client.unary(WHEN_WHEN_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): example.`class`.ApiTypes.Envelope.Result = client.unary(WHEN_WHEN_METHOD, request, defaultCallOptions.options())
     public suspend fun nested(
         options: custom.rpc.CallOptions.() -> custom.rpc.CallOptions = { this },
-        client.unary(WHEN_NESTED_PATH, request, trevrpcCodec2, trevrpcCodec0, defaultCallOptions.options())
+    ): shared.`when`.Result = client.unary(WHEN_NESTED_METHOD, request, defaultCallOptions.options())

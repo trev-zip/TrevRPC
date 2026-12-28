@@ -34,7 +34,7 @@ jobs:
           niks3_url: https://niks3.trev.zip
           shell: android
 
-      # One step runs every server over HTTP/3 and then HTTP/2, so every run happens even after one
+      # One step runs every server over QUIC and then QMux over TLS, so every run happens even after one
       # fails, and the step fails if any did (see the script for the timeouts and cleanup).
       - name: Run Android interop
         env:

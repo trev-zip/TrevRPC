@@ -6,9 +6,8 @@ import { band, Section } from "../section";
 import { createFallbackScene } from "./scene";
 
 const fallbacks = [
-  { client: "Go, Rust, Erlang, Python, Swift", primary: "QUIC", fallback: "QMux over TLS" },
+  { client: "Go, Rust, Erlang, Python, Kotlin, Swift", primary: "QUIC", fallback: "QMux over TLS" },
   { client: "Browsers", primary: "WebTransport", fallback: "QMux over WebSocket" },
-  { client: "Android", primary: "HTTP/3", fallback: "HTTP/2" },
 ];
 
 export function Fallback() {
@@ -57,9 +56,8 @@ export function Fallback() {
     >
       <p>
         QUIC runs over UDP, which some networks block or throttle. TrevRPC's clients start QUIC
-        first and, if it isn't ready 300 ms later, race a TCP fallback beside it; on Android, Cronet
-        makes that choice. Whichever connects first carries the calls. The hollow ball is the
-        handshake.
+        first and, if it isn't ready 300 ms later, race a TCP fallback beside it. Whichever connects
+        first carries the calls. The hollow ball is the handshake.
       </p>
       <p>
         Most clients do this on their own. A Rust channel made with{" "}

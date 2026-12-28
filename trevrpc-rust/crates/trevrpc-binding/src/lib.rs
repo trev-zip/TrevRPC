@@ -6,15 +6,19 @@
 
 mod ahead;
 mod channel;
+mod lazy;
 mod method;
 mod server;
 mod stream;
 mod tls;
+mod unary;
+mod waiters;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use ahead::{Message, Ready, Taken};
-pub use channel::{Closed, Connect, bounded, close, connected};
+pub use channel::{Closed, Connect, bounded, connected};
+pub use lazy::LazyChannel;
 pub use method::Method;
 pub use server::{
     Cancelled, Dispatched, Handler, Incoming, Limit, Listen, ListenError, Listening, Requests,
@@ -22,6 +26,8 @@ pub use server::{
 };
 pub use stream::{Event, Reading, Sent, Stream};
 pub use tls::{Configs, Identity, Session, Sessions, add_roots, certificates, private_key};
+pub use unary::{Done, UnaryResult};
+pub use waiters::Waiters;
 
 /// How a binding wakes those who wait for something to happen.
 pub trait Wake: Send + Sync + 'static {
@@ -72,5 +78,23 @@ pub fn block_sigpipe() {
             libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
             libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod testing {
+    use std::sync::OnceLock;
+
+    use tokio::runtime::{Builder, Runtime};
+
+    pub fn runtime() -> &'static Runtime {
+        static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+        RUNTIME.get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime")
+        })
     }
 }

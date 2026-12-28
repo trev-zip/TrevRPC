@@ -86,7 +86,7 @@ class UsageTest {
             val config =
                 BenchConfig(
                     scenario = "unary",
-                    transport = "http3",
+                    transport = "quic",
                     size = 64,
                     concurrency = 1,
                     durationSeconds = 0.1,
@@ -114,7 +114,7 @@ class UsageTest {
     fun aRunWithoutAReaderOrAReadingReportsNoUsage() =
         runTest {
             val clock = clock()
-            val config = BenchConfig(scenario = "unary", transport = "http3", durationSeconds = 0.1, warmupSeconds = 0.0)
+            val config = BenchConfig(scenario = "unary", transport = "quic", durationSeconds = 0.1, warmupSeconds = 0.0)
             val failing =
                 object : UsageReader {
                     override val ticksPerSecond = 100L

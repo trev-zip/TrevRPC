@@ -149,32 +149,32 @@ internal open class FakeEcho(
 class BenchConfigTest {
     @Test
     fun parsesArgumentsAndDefaults() {
-        val arguments = mapOf("scenario" to "paced", "transport" to "http2", "rate" to "25", "slow-us" to "68000")
+        val arguments = mapOf("scenario" to "paced", "transport" to "qmux", "rate" to "25", "slow-us" to "68000")
         val config = BenchConfig.parse(arguments::get)
 
-        assertEquals(BenchConfig(scenario = "paced", transport = "http2", rate = 25.0, slowMicros = 68_000), config)
+        assertEquals(BenchConfig(scenario = "paced", transport = "qmux", rate = 25.0, slowMicros = 68_000), config)
         assertTrue(config.paced)
     }
 
     @Test
     fun parsesThePauseOfBurstStream() {
-        val arguments = mapOf("scenario" to "burst-stream", "transport" to "http3", "pause" to "0.25", "messages" to "8")
+        val arguments = mapOf("scenario" to "burst-stream", "transport" to "quic", "pause" to "0.25", "messages" to "8")
         val config = BenchConfig.parse(arguments::get)
 
-        assertEquals(BenchConfig(scenario = "burst-stream", transport = "http3", messages = 8, pauseSeconds = 0.25), config)
+        assertEquals(BenchConfig(scenario = "burst-stream", transport = "quic", messages = 8, pauseSeconds = 0.25), config)
         assertTrue(config.burst)
-        assertEquals(1.0, BenchConfig.parse(mapOf("scenario" to "burst-stream", "transport" to "http2")::get).pauseSeconds)
+        assertEquals(1.0, BenchConfig.parse(mapOf("scenario" to "burst-stream", "transport" to "qmux")::get).pauseSeconds)
         assertEquals(0.0, BenchConfig.parse(arguments.plus("pause" to "0")::get).pauseSeconds)
     }
 
     @Test
     fun parsesTheRulesOfTheValidationScenariosAndWhetherTheClientChecksThem() {
-        val arguments = mapOf("scenario" to "validation-unary", "transport" to "http3", "validation" to "cel", "client-validation" to "on")
+        val arguments = mapOf("scenario" to "validation-unary", "transport" to "quic", "validation" to "cel", "client-validation" to "on")
         val config = BenchConfig.parse(arguments::get)
 
-        assertEquals(BenchConfig(scenario = "validation-unary", transport = "http3", validation = "cel", clientValidation = true), config)
+        assertEquals(BenchConfig(scenario = "validation-unary", transport = "quic", validation = "cel", clientValidation = true), config)
         assertTrue(config.validated)
-        val plain = BenchConfig.parse(mapOf("scenario" to "validation-client-stream", "transport" to "http3")::get)
+        val plain = BenchConfig.parse(mapOf("scenario" to "validation-client-stream", "transport" to "quic")::get)
         assertEquals("none" to false, plain.validation to plain.clientValidation)
         assertEquals(false, BenchConfig.parse(arguments.plus("client-validation" to "off")::get).clientValidation)
     }
@@ -183,28 +183,28 @@ class BenchConfigTest {
     fun rejectsInvalidArguments() {
         assertThrows<IllegalArgumentException> { BenchConfig.parse(mapOf("scenario" to "unary")::get) }
         assertThrows<IllegalArgumentException> {
-            BenchConfig.parse(mapOf("scenario" to "unreliable-paced", "transport" to "http3")::get)
+            BenchConfig.parse(mapOf("scenario" to "live-droppable", "transport" to "quic")::get)
         }
         assertThrows<IllegalArgumentException> {
-            BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "http3", "size" to "big")::get)
+            BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "quic", "size" to "big")::get)
         }
         assertThrows<IllegalArgumentException> {
-            BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "http3", "metadata-size" to "8193")::get)
+            BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "quic", "metadata-size" to "8193")::get)
         }
         // The rules and the client's check apply to the validation scenarios only.
         for (extra in listOf("validation" to "cel", "client-validation" to "on")) {
             assertThrows<IllegalArgumentException>(extra.toString()) {
-                BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "http3", extra)::get)
+                BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "quic", extra)::get)
             }
         }
         for (extra in listOf("validation" to "all", "client-validation" to "yes")) {
             assertThrows<IllegalArgumentException>(extra.toString()) {
-                BenchConfig.parse(mapOf("scenario" to "validation-unary", "transport" to "http3", extra)::get)
+                BenchConfig.parse(mapOf("scenario" to "validation-unary", "transport" to "quic", extra)::get)
             }
         }
         for (pause in listOf("-1", "Infinity", "NaN", "soon", "86401", "1e10")) {
             assertThrows<IllegalArgumentException>(pause) {
-                BenchConfig.parse(mapOf("scenario" to "burst-stream", "transport" to "http3", "pause" to pause)::get)
+                BenchConfig.parse(mapOf("scenario" to "burst-stream", "transport" to "quic", "pause" to pause)::get)
             }
         }
     }
@@ -271,7 +271,7 @@ class OperationLoopTest {
             assertEquals(0, tally.latencies.size)
             assertEquals(30, tally.messages)
             assertEquals(listOf(10L, 10L, 10L), tally.timeline.toList())
-            val config = BenchConfig(scenario = "server-stream", transport = "http3", durationSeconds = 0.3)
+            val config = BenchConfig(scenario = "server-stream", transport = "quic", durationSeconds = 0.3)
             val json = summarize(config, Measured(window, listOf(tally)), 0)
             assertTrue(json.contains(""""ops":0,"msgs":30,"""), json)
             assertTrue(!json.contains("latency_us"), json)
@@ -317,7 +317,7 @@ class MeasureTest {
             val config =
                 BenchConfig(
                     scenario = "unary",
-                    transport = "http3",
+                    transport = "quic",
                     size = 1024,
                     concurrency = 2,
                     durationSeconds = 0.1,
@@ -334,7 +334,7 @@ class MeasureTest {
             // Finishing in [50, 150) ms: ten 10 ms calls, at 50 to 140, and five 20 ms calls, at 60
             // to 140, including those that started before the window.
             assertEquals(
-                """{"scenario":"unary","transport":"http3","size":1024,"metadata_size":0,""" +
+                """{"scenario":"unary","transport":"quic","size":1024,"metadata_size":0,""" +
                     """"metadata_scope":"call","concurrency":2,"connections":1,"duration_s":0.1,""" +
                     """"window_start_unix_us":1790000000050000,""" +
                     """"ops":15,"msgs":15,"errors":0,"ops_per_sec":150.0,"msgs_per_sec":150.0,""" +
@@ -355,7 +355,7 @@ class MeasureTest {
                 val config =
                     BenchConfig(
                         scenario = "validation-unary",
-                        transport = "http3",
+                        transport = "quic",
                         durationSeconds = 0.1,
                         warmupSeconds = 0.0,
                         validation = "standard",
@@ -366,7 +366,7 @@ class MeasureTest {
 
                 assertTrue(json.endsWith(""","validation":"standard","client_validation":"$echoed"}"""), json)
             }
-            val unary = BenchConfig(scenario = "unary", transport = "http3", durationSeconds = 0.1, warmupSeconds = 0.0)
+            val unary = BenchConfig(scenario = "unary", transport = "quic", durationSeconds = 0.1, warmupSeconds = 0.0)
             val json = summarize(unary, measure(unary, listOf(OperationLoop(Scripted(listOf(10)), clock)), clock), 0)
             assertTrue("validation" !in json, json)
         }
@@ -375,7 +375,7 @@ class MeasureTest {
     fun cancelsWorkersAfterTheGracePeriod() =
         runTest {
             val clock = clock()
-            val config = BenchConfig(scenario = "unary", transport = "http3", durationSeconds = 0.1, warmupSeconds = 0.0)
+            val config = BenchConfig(scenario = "unary", transport = "quic", durationSeconds = 0.1, warmupSeconds = 0.0)
             val stuck = Scripted(listOf(10, 60_000))
 
             val measured = measure(config, listOf(OperationLoop(stuck, clock)), clock)
@@ -389,7 +389,7 @@ class MeasureTest {
     fun failsWhenNoOperationCompleted() =
         runTest {
             val clock = clock()
-            val config = BenchConfig(scenario = "unary", transport = "http3", durationSeconds = 0.01, warmupSeconds = 0.0)
+            val config = BenchConfig(scenario = "unary", transport = "quic", durationSeconds = 0.01, warmupSeconds = 0.0)
 
             val measured = measure(config, listOf(OperationLoop(Scripted(listOf(-1)), clock)), clock)
             val error = assertThrows<BenchException> { summarize(config, measured, 0) }
@@ -447,7 +447,7 @@ class ScenariosTest {
                 )
             val messages = mutableListOf<String>()
             for (scenario in VALIDATION_SCENARIOS) {
-                val config = BenchConfig(scenario = scenario, transport = "http3", size = 8, messages = 3, validation = "cel")
+                val config = BenchConfig(scenario = scenario, transport = "quic", size = 8, messages = 3, validation = "cel")
                 val workload =
                     workloads(config, FakeEcho(), this, clock) { message ->
                         messages += message
@@ -483,7 +483,7 @@ class ScenariosTest {
             val clock = clock()
             val echo = FakeEcho()
             for (scenario in listOf("server-stream", "client-stream")) {
-                val config = BenchConfig(scenario = scenario, transport = "http3", size = 8, messages = 3)
+                val config = BenchConfig(scenario = scenario, transport = "quic", size = 8, messages = 3)
                 val operation = (workloads(config, echo, this, clock).single() as OperationLoop)
                 val window = Window(0, 20 * MS)
                 val tally = Tally(window)
@@ -569,7 +569,7 @@ class ScenariosTest {
     fun burstStreamKeepsItsStreamAndChecksTheEchoesOfEachBurst() =
         runTest {
             val clock = clock()
-            val config = BenchConfig(scenario = "burst-stream", transport = "http3", size = 8, messages = 3, pauseSeconds = 0.05)
+            val config = BenchConfig(scenario = "burst-stream", transport = "quic", size = 8, messages = 3, pauseSeconds = 0.05)
             coroutineScope {
                 val workload = workloads(config, FakeEcho(), this, clock).single()
                 assertTrue(workload is BurstWorkload)
@@ -812,7 +812,7 @@ class BurstWorkloadTest {
             assertEquals(listOf(4L, 0L, 4L), tally.timeline.toList())
 
             val config =
-                BenchConfig(scenario = "burst-stream", transport = "http3", size = 64, durationSeconds = 0.3, pauseSeconds = 0.1)
+                BenchConfig(scenario = "burst-stream", transport = "quic", size = 64, durationSeconds = 0.3, pauseSeconds = 0.1)
             val json = summarize(config, Measured(window, listOf(tally)), 0)
             assertTrue(json.contains(""""ops":2,"msgs":8,"errors":1,"ops_per_sec":${2 / 0.3},"msgs_per_sec":${8 / 0.07},"""), json)
             assertTrue(json.contains(""""bytes_per_sec":${8 / 0.07 * 64},"""), json)
@@ -827,7 +827,7 @@ class BurstWorkloadTest {
             val config =
                 BenchConfig(
                     scenario = "burst-stream",
-                    transport = "http3",
+                    transport = "quic",
                     concurrency = 2,
                     messages = 4,
                     durationSeconds = 0.1,
@@ -846,7 +846,7 @@ class BurstWorkloadTest {
     fun withoutBurstsInTheWindowMsgsPerSecondIsZero() {
         val window = Window(0, 100 * MS)
         val tally = Tally(window).apply { latencies.add(5 * MS) }
-        val config = BenchConfig(scenario = "burst-stream", transport = "http3", durationSeconds = 0.1)
+        val config = BenchConfig(scenario = "burst-stream", transport = "quic", durationSeconds = 0.1)
 
         val json = summarize(config, Measured(window, listOf(tally)), 0)
 

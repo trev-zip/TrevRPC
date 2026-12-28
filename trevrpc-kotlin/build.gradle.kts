@@ -130,7 +130,7 @@ val updateGradleDependencyState =
     }
 
 // Libraries compile at the oldest supported Kotlin so applications on that compiler can consume them.
-listOf("core", "transport-cronet", "protovalidate", "protovalidate-javalite").forEach { moduleName ->
+listOf("core", "protovalidate", "protovalidate-javalite").forEach { moduleName ->
     project(":$moduleName") {
         pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
             extensions.configure<KotlinJvmProjectExtension> {
@@ -148,11 +148,10 @@ listOf("core", "transport-cronet", "protovalidate", "protovalidate-javalite").fo
 val stagingRepository = layout.buildDirectory.dir("staging-repository")
 val publishableModules =
     linkedMapOf(
-        "core" to ("TrevRPC Kotlin Core" to "Coroutine-first RPC runtime and protobuf framing for TrevRPC."),
-        "transport-cronet" to
+        "core" to
             (
-                "TrevRPC Kotlin Cronet Transport" to
-                    "JVM 17 Cronet HTTP/3 API adapter with application-owned provider resources."
+                "TrevRPC Kotlin Core" to
+                    "Coroutine-first TrevRPC client for Android, over QUIC with a TCP fallback."
             ),
         "protoc-gen-trevrpc-kotlin" to
             (
@@ -347,5 +346,6 @@ gradle.projectsEvaluated {
     // The own-version modules set their versions in their build scripts, which run after this one.
     tasks.named<Exec>("verifyStagedMavenRepository") {
         ownVersionModules.forEach { args("--own-version", "$it=${project(":$it").version}") }
+        if (project(":core").file("native").exists()) args("--native-libraries")
     }
 }

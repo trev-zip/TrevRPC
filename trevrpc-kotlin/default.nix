@@ -10,28 +10,44 @@
   protobuf,
   python3,
   openssl,
+  runCommand,
   runtimeShell,
   stdenvNoCC,
   interopHarness,
   interopProto,
   trevrpcProto,
-  wireGolden,
   zstdGolden,
-  fieldsGolden,
+  trevrpc-kotlin-native,
+  trevrpc-py-native,
 }:
 let
   # The files outside trevrpc-kotlin/ that the Gradle build reads: the license it packages, the
-  # golden vectors core's tests and the interop app load, and the protos it generates code from.
-  # The interop app's update script runs core's tests as well, so both packages take this set.
+  # golden vectors the interop app loads, and the protos it generates code from.
   sharedSources = lib.fileset.unions [
     licenseFile
-    wireGolden
     zstdGolden
-    fieldsGolden
     interopHarness
     interopProto
     trevrpcProto
   ];
+
+  # The Rust client's libraries for Android, which core's JAR packages, build where the NDK runs. The
+  # checks leave them out, as every other cross build: theirs has only the library of this machine.
+  hasAndroidLibraries =
+    trevrpc-kotlin-native ? android && stdenvNoCC.hostPlatform.system == "x86_64-linux";
+
+  # A source with those libraries in core/native, where core's build looks for them: a release
+  # publishes from the source alone.
+  withLibraries =
+    source:
+    if hasAndroidLibraries then
+      runCommand "source" { } ''
+        cp -R --no-preserve=mode ${source} "$out"
+        chmod +x "$out/trevrpc-kotlin/gradlew"
+        cp -R ${trevrpc-kotlin-native.android} "$out/trevrpc-kotlin/core/native"
+      ''
+    else
+      source;
 
   gradleWrapperLines = lib.splitString "\n" (
     builtins.readFile ./gradle/wrapper/gradle-wrapper.properties
@@ -75,8 +91,8 @@ let
     }).wrapped;
 
   # SDK for compiling the Android interop app, for the dev shell and for
-  # `nix run .#update-kotlin-deps`: the platform and build tools the Gradle build needs. The app has
-  # no native code, so it leaves out CMake, which androidenv adds by default on x86_64.
+  # `nix run .#update-kotlin-deps`: the platform and build tools the Gradle build needs. The build
+  # compiles no native code, so it leaves out CMake, which androidenv adds by default on x86_64.
   androidSdk =
     (androidenv.composeAndroidPackages {
       platformVersions = [ "37.0" ];
@@ -104,7 +120,7 @@ let
 
   # The interop app and its instrumented test, which the flake check builds.
   interopAndroidApks = callPackage ./interop-android {
-    inherit androidSdk sharedSources;
+    inherit androidSdk sharedSources withLibraries;
     gradle_9 = gradle9;
   };
 
@@ -145,14 +161,16 @@ stdenvNoCC.mkDerivation (final: {
     };
   };
 
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      sharedSources
-      # The flake's checks of the package, which the build doesn't read.
-      (lib.fileset.difference ./. ./checks.nix)
-    ];
-  };
+  src = withLibraries (
+    lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        sharedSources
+        # The flake's checks of the package, which the build doesn't read.
+        (lib.fileset.difference ./. ./checks.nix)
+      ];
+    }
+  );
   sourceRoot = "${final.src.name}/trevrpc-kotlin";
 
   nativeBuildInputs = [
@@ -170,6 +188,12 @@ stdenvNoCC.mkDerivation (final: {
     bwrapFlags = ''--ro-bind "$PWD" "$PWD" --dir /bin --symlink ${runtimeShell} /bin/sh'';
   };
   __darwinAllowLocalNetworking = true;
+
+  env = {
+    # The library for this machine, and the server that core's tests call.
+    TREVRPC_JNI_LIBRARY = "${trevrpc-kotlin-native}/lib/libtrevrpc_jni${stdenvNoCC.hostPlatform.extensions.sharedLibrary}";
+    TREVRPC_TEST_SERVER = "${trevrpc-py-native}/libexec/test_server";
+  };
 
   # Both caches start empty in every build, and Dokka's tasks discard the configuration cache.
   gradleFlags = [
@@ -191,7 +215,6 @@ stdenvNoCC.mkDerivation (final: {
       updateGradleDependencyState \
       stageMavenRepository \
       :core:test \
-      :transport-cronet:test \
       :protoc-gen-trevrpc-kotlin:test \
       :protovalidate:test \
       :protovalidate-javalite:test
@@ -204,16 +227,16 @@ stdenvNoCC.mkDerivation (final: {
   # covered on every platform, not only where the emulator can run.
   postCheck = ''
     python3 -I -m unittest discover -s interop-android
+    # The tests that call a server skip without one, which must not pass here.
+    grep -q '<testsuite .* skipped="0"' core/build/test-results/test/TEST-zip.trev.trevrpc.RpcChannelTest.xml
   '';
 
   installPhase = ''
     runHook preInstall
     mkdir -p $out/bin $out/share/java $out/share/maven $out/share/trevrpc-kotlin
     cp -R build/staging-repository/. $out/share/maven/
-    for module in core transport-cronet; do
-      cp build/staging-repository/zip/trev/trevrpc/$module/${final.version}/$module-${final.version}.jar \
-        $out/share/java/
-    done
+    cp build/staging-repository/zip/trev/trevrpc/core/${final.version}/core-${final.version}.jar \
+      $out/share/java/
     cp -R protoc-gen-trevrpc-kotlin/build/install/protoc-gen-trevrpc-kotlin \
       $out/share/trevrpc-kotlin/protoc-gen-trevrpc-kotlin
     makeWrapper \
@@ -234,7 +257,6 @@ stdenvNoCC.mkDerivation (final: {
       exit 1
     fi
     test -f "$out/share/java/core-${final.version}.jar"
-    test -f "$out/share/java/transport-cronet-${final.version}.jar"
     test -d "$out/share/maven/zip/trev/trevrpc/protovalidate/${final.passthru.protovalidate.version}"
     test -d "$out/share/maven/zip/trev/trevrpc/protovalidate-javalite/${final.passthru.protovalidate-javalite.version}"
     test -x "$out/bin/protoc-gen-trevrpc-kotlin"
@@ -252,8 +274,10 @@ stdenvNoCC.mkDerivation (final: {
       fromSource
       binaryBytecode
     ];
+    # The source has no place in the repository of its own, so this says which tag it is released to.
+    releaseNamespace = "trevrpc-kotlin";
     mainProgram = "protoc-gen-trevrpc-kotlin";
-    description = "Kotlin TrevRPC client runtime, Cronet HTTP/3 transport, and protobuf generator";
+    description = "Kotlin TrevRPC client runtime for Android, and protobuf generator";
     homepage = "https://trev.zip/llc/TrevRPC";
     downloadPage = "https://trev.zip/llc/TrevRPC/releases";
     changelog = "https://trev.zip/llc/TrevRPC/releases/tag/trevrpc-kotlin/v${final.version}";

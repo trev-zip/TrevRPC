@@ -3080,6 +3080,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "trevrpc-jni"
+version = "1.14.1"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "jni",
+ "tokio",
+ "trev-quinn",
+ "trevrpc",
+ "trevrpc-binding",
+]
+
+[[package]]
 name = "trevrpc-napi"
 version = "1.14.1"
 dependencies = [

@@ -14,7 +14,6 @@ dependencyResolutionManagement {
             filter {
                 includeGroupByRegex("androidx\\..*")
                 includeGroupByRegex("com\\.android(\\..*)?")
-                includeGroup("org.chromium.net")
             }
         }
         mavenCentral()
@@ -25,7 +24,6 @@ rootProject.name = "trevrpc-kotlin"
 
 include(
     "core",
-    "transport-cronet",
     "protoc-gen-trevrpc-kotlin",
     // Released at versions of their own, from their own directories; see the root build script.
     "protovalidate",

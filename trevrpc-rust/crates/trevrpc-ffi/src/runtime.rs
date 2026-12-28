@@ -62,7 +62,7 @@ impl Threads {
         // A thread of the runtime does it, which closing connections wants. This one cannot enter the
         // runtime when the process exits: the data that takes is gone then.
         let channel = channel.clone();
-        self.finish(async move { trevrpc_binding::close(&channel).await });
+        self.finish(async move { channel.close_flushed().await });
     }
 
     /// Leaves `server`, which was told to stop, to itself. Freeing the runtime waits for it, but no

@@ -15,6 +15,7 @@ import kotlinx.coroutines.yield
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
+import trevrpc.interop.v1.UnreliableEchoClient
 import trevrpc.interop.v1.ValidationBenchClient
 import trevrpc.interop.v1.ValidationBenchOuterClass.BenchRequest
 import trevrpc.interop.v1.ValidationBenchOuterClass.CelBenchRequest
@@ -38,12 +39,17 @@ interface EchoCalls {
     suspend fun clientStream(requests: Flow<EchoRequest>): EchoResponse
 
     fun bidi(requests: Flow<EchoRequest>): Flow<EchoResponse>
+
+    /** `UnreliableEcho.Bidi`, whose messages may travel as datagrams. */
+    fun unreliableBidi(requests: Flow<EchoRequest>): Flow<EchoResponse> = bidi(requests)
 }
 
-/** The calls of a generated client, as an app makes them. */
-fun EchoClient.calls(): EchoCalls {
-    val client = this
-    return object : EchoCalls {
+/** The calls of the generated clients, as an app makes them. */
+fun calls(
+    client: EchoClient,
+    unreliable: UnreliableEchoClient,
+): EchoCalls =
+    object : EchoCalls {
         override suspend fun unary(request: EchoRequest) = client.unary(request)
 
         override fun serverStream(request: EchoRequest) = client.serverStream(request)
@@ -51,8 +57,9 @@ fun EchoClient.calls(): EchoCalls {
         override suspend fun clientStream(requests: Flow<EchoRequest>) = client.clientStream(requests)
 
         override fun bidi(requests: Flow<EchoRequest>) = client.bidi(requests)
+
+        override fun unreliableBidi(requests: Flow<EchoRequest>) = unreliable.bidi(requests)
     }
-}
 
 /**
  * The `ValidationBench` calls of one rule set: its unary and client-streaming methods, as the
@@ -146,7 +153,12 @@ fun workloads(
     return List(config.concurrency) { worker ->
         when {
             config.paced -> {
-                PacedWorkload(echo::bidi, message, (1e9 / config.rate).roundToLong(), clock)
+                PacedWorkload(
+                    if (config.scenario == "paced") echo::bidi else echo::unreliableBidi,
+                    message,
+                    (1e9 / config.rate).roundToLong(),
+                    clock,
+                )
             }
 
             config.burst -> {

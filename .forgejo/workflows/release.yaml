@@ -176,6 +176,8 @@ jobs:
           MAVEN_CENTRAL_SIGNING_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           MAVEN_CENTRAL_SIGNING_PASSWORD: ${{ secrets.GPG_PASSWORD }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
+          # core carries the Rust client's libraries for Android, cross-compiled here, which the source
+          # that Nix makes for the package has in core/native.
           # protovalidate and protovalidate-javalite, which keep their own versions, go out from their
           # own directories after the core their POMs require; the root's release leaves them out (see
           # ownVersionModules in its build.gradle.kts).

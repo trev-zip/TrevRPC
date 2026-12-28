@@ -294,9 +294,9 @@ func (l *Listener) stopAccepting() error {
 //
 // HTTP/2 connections are the exception to a prompt return: net/http sends
 // them GOAWAY and, once their streams have ended, leaves each open for up to
-// a second for the client to close it, within GracefulShutdownTimeout. Cronet
-// closes the connection as soon as GOAWAY arrives with no streams open; other
-// HTTP/2 clients, such as Go's, may keep Serve waiting for that second. QUIC,
+// a second for the client to close it, within GracefulShutdownTimeout. Some
+// clients close the connection as soon as GOAWAY arrives with no streams open;
+// others, such as Go's, may keep Serve waiting for that second. QUIC,
 // QMux and WebSocket connections close once their RPCs have ended.
 //
 // The contexts of handlers, interceptors and authorizers carry the values of

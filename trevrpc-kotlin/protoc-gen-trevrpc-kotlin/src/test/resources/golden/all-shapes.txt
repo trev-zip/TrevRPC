@@ -9,24 +9,30 @@ private val trevrpcCodec1: zip.trev.trevrpc.MessageCodec<example.generated.Hello
         messageType = "hello.v1.HelloReply",
         wireTypes = zip.trev.trevrpc.ProtobufWireTypes(),
         parse = example.generated.HelloReply::parseFrom,
-public const val GREETER_SAY_HELLO_PATH: String = "/hello.v1.Greeter/SayHello"
-public const val GREETER_LOTS_OF_REPLIES_PATH: String = "/hello.v1.Greeter/LotsOfReplies"
-public const val GREETER_LOTS_OF_GREETINGS_PATH: String = "/hello.v1.Greeter/LotsOfGreetings"
-public const val GREETER_BIDI_HELLO_PATH: String = "/hello.v1.Greeter/BidiHello"
+public val GREETER_SAY_HELLO_METHOD: zip.trev.trevrpc.Method<example.generated.HelloRequest, example.generated.HelloReply> =
+        path = "/hello.v1.Greeter/SayHello",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+public val GREETER_LOTS_OF_REPLIES_METHOD: zip.trev.trevrpc.Method<example.generated.HelloRequest, example.generated.HelloReply> =
+        path = "/hello.v1.Greeter/LotsOfReplies",
+        kind = zip.trev.trevrpc.RpcKind.SERVER_STREAMING,
+public val GREETER_LOTS_OF_GREETINGS_METHOD: zip.trev.trevrpc.Method<example.generated.HelloRequest, example.generated.HelloReply> =
+        path = "/hello.v1.Greeter/LotsOfGreetings",
+        kind = zip.trev.trevrpc.RpcKind.CLIENT_STREAMING,
+public val GREETER_BIDI_HELLO_METHOD: zip.trev.trevrpc.Method<example.generated.HelloRequest, example.generated.HelloReply> =
+        path = "/hello.v1.Greeter/BidiHello",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
 public class GreeterClient(
     public suspend fun sayHello(
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-        client.unary(GREETER_SAY_HELLO_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): example.generated.HelloReply = client.unary(GREETER_SAY_HELLO_METHOD, request, defaultCallOptions.options())
     public fun lotsOfReplies(
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<example.generated.HelloReply> =
-        client.serverStreaming(GREETER_LOTS_OF_REPLIES_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): Flow<example.generated.HelloReply> = client.serverStreaming(GREETER_LOTS_OF_REPLIES_METHOD, request, defaultCallOptions.options())
     public suspend fun lotsOfGreetings(
         requests: Flow<example.generated.HelloRequest>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-        client.clientStreaming(GREETER_LOTS_OF_GREETINGS_PATH, requests, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): example.generated.HelloReply = client.clientStreaming(GREETER_LOTS_OF_GREETINGS_METHOD, requests, defaultCallOptions.options())
     public fun bidiHello(
         requests: Flow<example.generated.HelloRequest>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<example.generated.HelloReply> =
-        client.bidirectionalStreaming(GREETER_BIDI_HELLO_PATH, requests, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): Flow<example.generated.HelloReply> = client.bidirectionalStreaming(GREETER_BIDI_HELLO_METHOD, requests, defaultCallOptions.options())

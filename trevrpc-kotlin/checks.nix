@@ -16,7 +16,8 @@
     '';
   };
 
-  # The Android interop app and test APKs, which the android workflow runs on an emulator. The check
+  # The Android interop app and test APKs, without the Rust client's libraries, which are cross-built.
+  # The android workflow runs those that have them on an emulator. The check
   # leaves out the runner, whose emulator SDK has a system image that takes minutes to unpack after
   # every nixpkgs update.
   interop-android = self.packages.${stdenv.hostPlatform.system}.trevrpc-kotlin.interopAndroidApks;

@@ -54,27 +54,221 @@ private val trevrpcCodec6: zip.trev.trevrpc.MessageCodec<com.example.opts.Secret
         parse = com.example.opts.Secret::parseFrom,
     )
 
-public const val OPTS_DROPPABLE_PATH: String = "/opts.Opts/Droppable"
-public const val OPTS_BOTH_DROPPABLE_PATH: String = "/opts.Opts/BothDroppable"
-public const val OPTS_ONLY_REQUESTS_PATH: String = "/opts.Opts/OnlyRequests"
-public const val OPTS_ONLY_RESPONSES_PATH: String = "/opts.Opts/OnlyResponses"
-public const val OPTS_RELIABLE_EXPLICITLY_PATH: String = "/opts.Opts/ReliableExplicitly"
-public const val OPTS_STREAM_COMPRESSED_PATH: String = "/opts.Opts/StreamCompressed"
-public const val OPTS_STREAM_BOTH_PATH: String = "/opts.Opts/StreamBoth"
-public const val OPTS_STREAM_CLIENT_PATH: String = "/opts.Opts/StreamClient"
-public const val OPTS_STREAM_SERVER_PATH: String = "/opts.Opts/StreamServer"
-public const val OPTS_STREAM_REDACTED_PATH: String = "/opts.Opts/StreamRedacted"
-public const val OPTS_STREAM_DROPPABLE_PATH: String = "/opts.Opts/StreamDroppable"
-public const val OPTS_MESSAGE_PATH: String = "/opts.Opts/Message"
-public const val OPTS_MESSAGE_BOTH_PATH: String = "/opts.Opts/MessageBoth"
-public const val OPTS_MESSAGE_REDACTED_PATH: String = "/opts.Opts/MessageRedacted"
-public const val OPTS_UNSPECIFIED_PATH: String = "/opts.Opts/Unspecified"
-public const val OPTS_URGENT_PATH: String = "/opts.Opts/Urgent"
-public const val OPTS_DEFAULT_URGENCY_PATH: String = "/opts.Opts/DefaultUrgency"
-public const val OPTS_INCREMENTAL_PATH: String = "/opts.Opts/Incremental"
-public const val OPTS_MERGED_PATH: String = "/opts.Opts/Merged"
-public const val OPTS_EVERYTHING_PATH: String = "/opts.Opts/Everything"
-public const val OPTS_NOTHING_PATH: String = "/opts.Opts/Nothing"
+/** `/opts.Opts/Droppable`. */
+public val OPTS_DROPPABLE_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Droppable",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        requestDelivery = zip.trev.trevrpc.Delivery.DROPPABLE,
+        responseDelivery = zip.trev.trevrpc.Delivery.UNRELIABLE,
+    )
+
+/** `/opts.Opts/BothDroppable`. */
+public val OPTS_BOTH_DROPPABLE_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/BothDroppable",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        requestDelivery = zip.trev.trevrpc.Delivery.DROPPABLE,
+        responseDelivery = zip.trev.trevrpc.Delivery.DROPPABLE,
+    )
+
+/** `/opts.Opts/OnlyRequests`. */
+public val OPTS_ONLY_REQUESTS_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/OnlyRequests",
+        kind = zip.trev.trevrpc.RpcKind.CLIENT_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        requestDelivery = zip.trev.trevrpc.Delivery.UNRELIABLE,
+    )
+
+/** `/opts.Opts/OnlyResponses`. */
+public val OPTS_ONLY_RESPONSES_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/OnlyResponses",
+        kind = zip.trev.trevrpc.RpcKind.SERVER_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        responseDelivery = zip.trev.trevrpc.Delivery.DROPPABLE,
+    )
+
+/** `/opts.Opts/ReliableExplicitly`. */
+public val OPTS_RELIABLE_EXPLICITLY_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/ReliableExplicitly",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
+
+/** `/opts.Opts/StreamCompressed`. */
+public val OPTS_STREAM_COMPRESSED_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.HoldsSecret> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/StreamCompressed",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+        compressMessages = zip.trev.trevrpc.CompressMessages.REQUESTS,
+        compressStream = zip.trev.trevrpc.CompressStream.REQUESTS,
+    )
+
+/** `/opts.Opts/StreamBoth`. */
+public val OPTS_STREAM_BOTH_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.RecursiveClean> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/StreamBoth",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec2,
+        compressMessages = zip.trev.trevrpc.CompressMessages.BOTH,
+        compressStream = zip.trev.trevrpc.CompressStream.BOTH,
+    )
+
+/** `/opts.Opts/StreamClient`. */
+public val OPTS_STREAM_CLIENT_METHOD: zip.trev.trevrpc.Method<com.example.opts.Recursive, com.example.opts.RecursiveClean> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/StreamClient",
+        kind = zip.trev.trevrpc.RpcKind.CLIENT_STREAMING,
+        request = trevrpcCodec3,
+        response = trevrpcCodec2,
+        compressMessages = zip.trev.trevrpc.CompressMessages.RESPONSES,
+    )
+
+/** `/opts.Opts/StreamServer`. */
+public val OPTS_STREAM_SERVER_METHOD: zip.trev.trevrpc.Method<com.example.opts.RecursiveClean, com.example.opts.RecursiveClean> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/StreamServer",
+        kind = zip.trev.trevrpc.RpcKind.SERVER_STREAMING,
+        request = trevrpcCodec2,
+        response = trevrpcCodec2,
+        compressMessages = zip.trev.trevrpc.CompressMessages.BOTH,
+        compressStream = zip.trev.trevrpc.CompressStream.RESPONSES,
+    )
+
+/** `/opts.Opts/StreamRedacted`. */
+public val OPTS_STREAM_REDACTED_METHOD: zip.trev.trevrpc.Method<com.example.opts.Recursive.Deeper, com.example.opts.MapHolder> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/StreamRedacted",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec4,
+        response = trevrpcCodec5,
+    )
+
+/** `/opts.Opts/StreamDroppable`. */
+public val OPTS_STREAM_DROPPABLE_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/StreamDroppable",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        requestDelivery = zip.trev.trevrpc.Delivery.DROPPABLE,
+        compressMessages = zip.trev.trevrpc.CompressMessages.BOTH,
+        compressStream = zip.trev.trevrpc.CompressStream.RESPONSES,
+    )
+
+/** `/opts.Opts/Message`. */
+public val OPTS_MESSAGE_METHOD: zip.trev.trevrpc.Method<com.example.opts.MapHolder, com.example.opts.RecursiveClean> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Message",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec5,
+        response = trevrpcCodec2,
+        compressMessages = zip.trev.trevrpc.CompressMessages.RESPONSES,
+    )
+
+/** `/opts.Opts/MessageBoth`. */
+public val OPTS_MESSAGE_BOTH_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/MessageBoth",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        compressMessages = zip.trev.trevrpc.CompressMessages.BOTH,
+    )
+
+/** `/opts.Opts/MessageRedacted`. */
+public val OPTS_MESSAGE_REDACTED_METHOD: zip.trev.trevrpc.Method<com.example.opts.Secret, com.example.opts.Secret> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/MessageRedacted",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec6,
+        response = trevrpcCodec6,
+    )
+
+/** `/opts.Opts/Unspecified`. */
+public val OPTS_UNSPECIFIED_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Unspecified",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
+
+/** `/opts.Opts/Urgent`. */
+public val OPTS_URGENT_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Urgent",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        priority = zip.trev.trevrpc.Priority(urgency = 0, incremental = true),
+    )
+
+/** `/opts.Opts/DefaultUrgency`. */
+public val OPTS_DEFAULT_URGENCY_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/DefaultUrgency",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        priority = zip.trev.trevrpc.Priority(urgency = 3, incremental = false),
+    )
+
+/** `/opts.Opts/Incremental`. */
+public val OPTS_INCREMENTAL_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Incremental",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        priority = zip.trev.trevrpc.Priority(urgency = 3, incremental = true),
+    )
+
+/** `/opts.Opts/Merged`. */
+public val OPTS_MERGED_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Merged",
+        kind = zip.trev.trevrpc.RpcKind.SERVER_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        responseDelivery = zip.trev.trevrpc.Delivery.UNRELIABLE,
+        compressMessages = zip.trev.trevrpc.CompressMessages.BOTH,
+        priority = zip.trev.trevrpc.Priority(urgency = 5, incremental = true),
+    )
+
+/** `/opts.Opts/Everything`. */
+public val OPTS_EVERYTHING_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Secret> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Everything",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec6,
+        requestDelivery = zip.trev.trevrpc.Delivery.UNRELIABLE,
+        compressMessages = zip.trev.trevrpc.CompressMessages.REQUESTS,
+        priority = zip.trev.trevrpc.Priority(urgency = 7, incremental = false),
+    )
+
+/** `/opts.Opts/Nothing`. */
+public val OPTS_NOTHING_METHOD: zip.trev.trevrpc.Method<com.example.opts.Plain, com.example.opts.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.Opts/Nothing",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class OptsClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -83,162 +277,149 @@ public class OptsClient(
     private val client: zip.trev.trevrpc.Client = zip.trev.trevrpc.Client(transport)
 
     /**
-     * The schema marks this method's requests droppable and responses unreliable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's requests droppable and responses unreliable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public fun droppable(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Plain> =
-        client.bidirectionalStreaming(OPTS_DROPPABLE_PATH, requests, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): Flow<com.example.opts.Plain> = client.bidirectionalStreaming(OPTS_DROPPABLE_METHOD, requests, defaultCallOptions.options())
 
     /**
-     * The schema marks this method's requests and responses droppable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's requests and responses droppable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public fun bothDroppable(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Plain> =
-        client.bidirectionalStreaming(OPTS_BOTH_DROPPABLE_PATH, requests, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): Flow<com.example.opts.Plain> = client.bidirectionalStreaming(OPTS_BOTH_DROPPABLE_METHOD, requests, defaultCallOptions.options())
 
     /**
-     * The schema marks this method's requests unreliable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's requests unreliable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public suspend fun onlyRequests(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Plain =
-        client.clientStreaming(OPTS_ONLY_REQUESTS_PATH, requests, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): com.example.opts.Plain = client.clientStreaming(OPTS_ONLY_REQUESTS_METHOD, requests, defaultCallOptions.options())
 
     /**
-     * The schema marks this method's responses droppable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's responses droppable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public fun onlyResponses(
         request: com.example.opts.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Plain> =
-        client.serverStreaming(OPTS_ONLY_RESPONSES_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): Flow<com.example.opts.Plain> = client.serverStreaming(OPTS_ONLY_RESPONSES_METHOD, request, defaultCallOptions.options())
 
     public fun reliableExplicitly(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Plain> =
-        client.bidirectionalStreaming(OPTS_RELIABLE_EXPLICITLY_PATH, requests, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): Flow<com.example.opts.Plain> = client.bidirectionalStreaming(OPTS_RELIABLE_EXPLICITLY_METHOD, requests, defaultCallOptions.options())
 
     public fun streamCompressed(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.HoldsSecret> =
-        client.bidirectionalStreaming(OPTS_STREAM_COMPRESSED_PATH, requests, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options(), zip.trev.trevrpc.CompressStream.REQUESTS, compressMessages = zip.trev.trevrpc.CompressMessages.REQUESTS)
+    ): Flow<com.example.opts.HoldsSecret> = client.bidirectionalStreaming(OPTS_STREAM_COMPRESSED_METHOD, requests, defaultCallOptions.options())
 
     public fun streamBoth(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.RecursiveClean> =
-        client.bidirectionalStreaming(OPTS_STREAM_BOTH_PATH, requests, trevrpcCodec0, trevrpcCodec2, defaultCallOptions.options(), zip.trev.trevrpc.CompressStream.BOTH, compressMessages = zip.trev.trevrpc.CompressMessages.BOTH)
+    ): Flow<com.example.opts.RecursiveClean> = client.bidirectionalStreaming(OPTS_STREAM_BOTH_METHOD, requests, defaultCallOptions.options())
 
     public suspend fun streamClient(
         requests: Flow<com.example.opts.Recursive>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.RecursiveClean =
-        client.clientStreaming(OPTS_STREAM_CLIENT_PATH, requests, trevrpcCodec3, trevrpcCodec2, defaultCallOptions.options(), compressMessages = zip.trev.trevrpc.CompressMessages.RESPONSES)
+    ): com.example.opts.RecursiveClean = client.clientStreaming(OPTS_STREAM_CLIENT_METHOD, requests, defaultCallOptions.options())
 
     public fun streamServer(
         request: com.example.opts.RecursiveClean,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.RecursiveClean> =
-        client.serverStreaming(OPTS_STREAM_SERVER_PATH, request, trevrpcCodec2, trevrpcCodec2, defaultCallOptions.options(), zip.trev.trevrpc.CompressStream.RESPONSES, compressMessages = zip.trev.trevrpc.CompressMessages.BOTH)
+    ): Flow<com.example.opts.RecursiveClean> = client.serverStreaming(OPTS_STREAM_SERVER_METHOD, request, defaultCallOptions.options())
 
     public fun streamRedacted(
         requests: Flow<com.example.opts.Recursive.Deeper>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.MapHolder> =
-        client.bidirectionalStreaming(OPTS_STREAM_REDACTED_PATH, requests, trevrpcCodec4, trevrpcCodec5, defaultCallOptions.options())
+    ): Flow<com.example.opts.MapHolder> = client.bidirectionalStreaming(OPTS_STREAM_REDACTED_METHOD, requests, defaultCallOptions.options())
 
     /**
-     * The schema marks this method's requests droppable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's requests droppable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public fun streamDroppable(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Plain> =
-        client.bidirectionalStreaming(OPTS_STREAM_DROPPABLE_PATH, requests, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options(), zip.trev.trevrpc.CompressStream.RESPONSES, compressMessages = zip.trev.trevrpc.CompressMessages.BOTH)
+    ): Flow<com.example.opts.Plain> = client.bidirectionalStreaming(OPTS_STREAM_DROPPABLE_METHOD, requests, defaultCallOptions.options())
 
     public suspend fun message(
         request: com.example.opts.MapHolder,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.RecursiveClean =
-        client.unary(OPTS_MESSAGE_PATH, request, trevrpcCodec5, trevrpcCodec2, defaultCallOptions.options(), compressMessages = zip.trev.trevrpc.CompressMessages.RESPONSES)
+    ): com.example.opts.RecursiveClean = client.unary(OPTS_MESSAGE_METHOD, request, defaultCallOptions.options())
 
     public suspend fun messageBoth(
         request: com.example.opts.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Plain =
-        client.unary(OPTS_MESSAGE_BOTH_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options(), compressMessages = zip.trev.trevrpc.CompressMessages.BOTH)
+    ): com.example.opts.Plain = client.unary(OPTS_MESSAGE_BOTH_METHOD, request, defaultCallOptions.options())
 
     public suspend fun messageRedacted(
         request: com.example.opts.Secret,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Secret =
-        client.unary(OPTS_MESSAGE_REDACTED_PATH, request, trevrpcCodec6, trevrpcCodec6, defaultCallOptions.options())
+    ): com.example.opts.Secret = client.unary(OPTS_MESSAGE_REDACTED_METHOD, request, defaultCallOptions.options())
 
     public suspend fun unspecified(
         request: com.example.opts.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Plain =
-        client.unary(OPTS_UNSPECIFIED_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): com.example.opts.Plain = client.unary(OPTS_UNSPECIFIED_METHOD, request, defaultCallOptions.options())
 
     public suspend fun urgent(
         request: com.example.opts.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Plain =
-        client.unary(OPTS_URGENT_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 0, incremental = true)).options())
+    ): com.example.opts.Plain = client.unary(OPTS_URGENT_METHOD, request, defaultCallOptions.options())
 
     public suspend fun defaultUrgency(
         request: com.example.opts.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Plain =
-        client.unary(OPTS_DEFAULT_URGENCY_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 3, incremental = false)).options())
+    ): com.example.opts.Plain = client.unary(OPTS_DEFAULT_URGENCY_METHOD, request, defaultCallOptions.options())
 
     public fun incremental(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Plain> =
-        client.bidirectionalStreaming(OPTS_INCREMENTAL_PATH, requests, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 3, incremental = true)).options())
+    ): Flow<com.example.opts.Plain> = client.bidirectionalStreaming(OPTS_INCREMENTAL_METHOD, requests, defaultCallOptions.options())
 
     /**
-     * The schema marks this method's responses unreliable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's responses unreliable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public fun merged(
         request: com.example.opts.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Plain> =
-        client.serverStreaming(OPTS_MERGED_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 5, incremental = true)).options(), compressMessages = zip.trev.trevrpc.CompressMessages.BOTH)
+    ): Flow<com.example.opts.Plain> = client.serverStreaming(OPTS_MERGED_METHOD, request, defaultCallOptions.options())
 
     /**
-     * The schema marks this method's requests unreliable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's requests unreliable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public fun everything(
         requests: Flow<com.example.opts.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<com.example.opts.Secret> =
-        client.bidirectionalStreaming(OPTS_EVERYTHING_PATH, requests, trevrpcCodec0, trevrpcCodec6, defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 7, incremental = false)).options(), compressMessages = zip.trev.trevrpc.CompressMessages.REQUESTS)
+    ): Flow<com.example.opts.Secret> = client.bidirectionalStreaming(OPTS_EVERYTHING_METHOD, requests, defaultCallOptions.options())
 
     public suspend fun nothing(
         request: com.example.opts.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Plain =
-        client.unary(OPTS_NOTHING_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): com.example.opts.Plain = client.unary(OPTS_NOTHING_METHOD, request, defaultCallOptions.options())
 
 }
 
-public const val MORE_AGAIN_PATH: String = "/opts.More/Again"
+/** `/opts.More/Again`. */
+public val MORE_AGAIN_METHOD: zip.trev.trevrpc.Method<com.example.opts.HoldsSecret, com.example.opts.Recursive> =
+    zip.trev.trevrpc.Method(
+        path = "/opts.More/Again",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec1,
+        response = trevrpcCodec3,
+        priority = zip.trev.trevrpc.Priority(urgency = 2, incremental = false),
+    )
 
 public class MoreClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -249,7 +430,6 @@ public class MoreClient(
     public suspend fun again(
         request: com.example.opts.HoldsSecret,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.example.opts.Recursive =
-        client.unary(MORE_AGAIN_PATH, request, trevrpcCodec1, trevrpcCodec3, defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 2, incremental = false)).options())
+    ): com.example.opts.Recursive = client.unary(MORE_AGAIN_METHOD, request, defaultCallOptions.options())
 
 }

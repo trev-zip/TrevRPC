@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -250,10 +251,12 @@ func (c *DevelopmentCertificate) generate(presentFrom time.Time) (*developmentCe
 	notBefore := presentFrom.Add(-developmentCertificateBackdate)
 	template := &x509.Certificate{
 		SerialNumber: serial,
-		NotBefore:    notBefore,
-		NotAfter:     notBefore.Add(developmentCertificateLifetime),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		// X.509 wants the issuer's name, and Java reads no certificate without one.
+		Subject:     pkix.Name{CommonName: "TrevRPC development"},
+		NotBefore:   notBefore,
+		NotAfter:    notBefore.Add(developmentCertificateLifetime),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	for _, host := range c.hosts {
 		if ip := net.ParseIP(host); ip != nil {

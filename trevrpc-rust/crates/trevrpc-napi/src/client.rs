@@ -32,9 +32,6 @@ use crate::flow::{Credit, poll_stream};
 use crate::runtime::{lock, runtime};
 use crate::tls::{Trust, Verify};
 
-/// The most that closing a channel waits for its connections to say so.
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
-
 /// How many reliable messages, and bytes, of a call may wait for the ones before them before the
 /// next send waits. Messages that newer ones may supersede do not wait here, where they would not be
 /// found.
@@ -245,25 +242,6 @@ async fn watch(channel: Channel, queue: Arc<Queue>, id: i64) {
     });
 }
 
-/// Waits until each connection that was just closed has told its server so, so that the process may
-/// exit. quinn sends that at once, and then keeps the connection for a while to answer late
-/// packets, which nobody has to wait for. It does not say when it sent it, but a closed connection
-/// sends nothing else, so it is there once `datagrams`, the number sent before the close, grew.
-async fn closes_sent(connections: Vec<(quinn::Connection, u64)>) {
-    for (connection, datagrams) in connections {
-        let mut turns = 0_u32;
-        while connection.stats().udp_tx.datagrams <= datagrams {
-            // It usually takes a few turns of another thread.
-            if turns < 100 {
-                turns = turns.saturating_add(1);
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-    }
-}
-
 /// A channel to a server, for as long as it has the connection it made. bridge.js numbers it.
 #[napi]
 pub struct NativeChannel {
@@ -376,27 +354,16 @@ impl NativeChannel {
         Ok(())
     }
 
-    /// Closes the channel, and ends operation `id` once the server was told, or could not be for
-    /// [`CLOSE_TIMEOUT`].
+    /// Closes the channel, and ends operation `id` once the server was told, or could not be (see
+    /// [`Channel::close_flushed`]).
     #[napi]
     pub fn close(&self, id: i64) {
-        let mut closing = Vec::new();
-        if let Some(channel) = self.channel.get() {
-            closing = channel
-                .quic_connections()
-                .into_iter()
-                // One that ended before says nothing more.
-                .filter(|connection| connection.close_reason().is_none())
-                .map(|connection| {
-                    let datagrams = connection.stats().udp_tx.datagrams;
-                    (connection, datagrams)
-                })
-                .collect();
-            channel.close();
-        }
+        let flushed = self.channel.get().map(Channel::close_flushed);
         let queue = Arc::clone(&self.queue);
         self.runtime.spawn(async move {
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, closes_sent(closing)).await;
+            if let Some(flushed) = flushed {
+                flushed.await;
+            }
             queue.push(Event::Done { id, values: [0, 0] });
         });
     }

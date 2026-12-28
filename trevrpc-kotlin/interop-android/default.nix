@@ -9,18 +9,21 @@
   runtimeShell,
   sharedSources,
   stdenvNoCC,
+  withLibraries,
 }:
 stdenvNoCC.mkDerivation (final: {
   pname = "trevrpc-kotlin-interop-android-apks";
   version = "1.14.1";
 
-  src = lib.fileset.toSource {
-    root = ../../.;
-    fileset = lib.fileset.unions [
-      sharedSources
-      ../.
-    ];
-  };
+  src = withLibraries (
+    lib.fileset.toSource {
+      root = ../../.;
+      fileset = lib.fileset.unions [
+        sharedSources
+        ../.
+      ];
+    }
+  );
   sourceRoot = "${final.src.name}/trevrpc-kotlin";
 
   nativeBuildInputs = [
@@ -44,14 +47,13 @@ stdenvNoCC.mkDerivation (final: {
     "-Dorg.gradle.project.android.aapt2FromMavenOverride=${androidSdk}/libexec/android-sdk/build-tools/37.0.0/aapt2"
     "-PtrevrpcAndroidInterop=true"
   ];
-  # The release and zstd builds are minified with R8 to check the shrinker rules core ships for
-  # zstd-jni, with and without it; neither is installed. The host tests cover the load benchmark's
-  # measuring.
+  # The release build is minified with R8 to check the shrinker rules core ships; it is not
+  # installed. The host tests cover the load benchmark's measuring.
   gradleBuildTask = [
     ":interop-android:assembleDebug"
     ":interop-android:assembleDebugAndroidTest"
     ":interop-android:assembleRelease"
-    ":interop-android:verifyZstdShrinking"
+    ":interop-android:verifyShrinking"
     ":interop-android:testDebugUnitTest"
   ];
   gradleUpdateScript = ''
@@ -63,12 +65,11 @@ stdenvNoCC.mkDerivation (final: {
       updateGradleDependencyState \
       stageMavenRepository \
       :core:test \
-      :transport-cronet:test \
       :protoc-gen-trevrpc-kotlin:test \
       :interop-android:assembleDebug \
       :interop-android:assembleDebugAndroidTest \
       :interop-android:assembleRelease \
-      :interop-android:verifyZstdShrinking \
+      :interop-android:verifyShrinking \
       :interop-android:testDebugUnitTest
   '';
 
@@ -88,14 +89,14 @@ stdenvNoCC.mkDerivation (final: {
       "$share/test.apk"
     cp interop-android/run.py interop-android/bench.py "$share/"
     # run.py imports the shared harness from ../../interop, as in the checkout.
-    install -Dm644 ../interop/harness.py $out/share/interop/harness.py
+    install -Dm644 -t $out/share/interop ../interop/harness.py ../interop/relay.py
     runHook postInstall
   '';
 
   # The app's host tests run with the build above, its other tests are instrumented and need an
   # emulator, and the parent package already runs every other host test, so the Gradle check is
-  # skipped. doCheck stays on so this is the same derivation as the flake check, and the android
-  # workflow and the flake check share one cached build.
+  # skipped. doCheck stays on, as mkChecks turns it on for the flake check. That one still is another
+  # derivation than the android workflow's, which has the Rust client's libraries for Android.
   doCheck = true;
   dontUseGradleCheck = true;
 

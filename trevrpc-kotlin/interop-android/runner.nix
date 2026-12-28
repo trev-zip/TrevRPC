@@ -46,7 +46,7 @@ stdenvNoCC.mkDerivation {
   '';
 
   meta = {
-    description = "Runs the TrevRPC interop scenarios from an Android emulator over Cronet HTTP/3";
+    description = "Runs the TrevRPC interop scenarios from an Android emulator";
     license = lib.licenses.mit;
     # The emulator needs KVM and an x86_64 host.
     platforms = [ "x86_64-linux" ];

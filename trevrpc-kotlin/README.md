@@ -1,6 +1,6 @@
 # trevrpc-kotlin
 
-The Kotlin client for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2. It is client-only and targets Android: calls are `POST /trevrpc` over HTTP/3 through [Cronet](https://developer.android.com/develop/connectivity/cronet), and when UDP is blocked Cronet falls back to HTTP/2 over TCP on its own, so there is nothing to configure. Servers are written in Go, Rust, or Erlang.
+The Kotlin client for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2. It is client-only and targets Android: coroutines and `Flow` on top of the [Rust client](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust), which `core` carries as a native library. Calls go over native QUIC, with QMux over TLS where UDP is blocked. Servers are written in Go, Rust, Erlang, or Node.js.
 
 > **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version are
 > compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
@@ -14,8 +14,7 @@ Published to Maven Central under the group `zip.trev.trevrpc`.
 
 | Package                                                                                                                    | Install                                                               | Purpose                                                                                                       |
 | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| [`zip.trev.trevrpc:core`](https://central.sonatype.com/artifact/zip.trev.trevrpc/core)                                     | `implementation("zip.trev.trevrpc:core:<version>")`                   | Client runtime: calls, framing, metadata, status, wire codec                                                  |
-| [`zip.trev.trevrpc:transport-cronet`](https://central.sonatype.com/artifact/zip.trev.trevrpc/transport-cronet)             | `implementation("zip.trev.trevrpc:transport-cronet:<version>")`       | `CronetRpcChannel`, the Cronet HTTP/3 transport                                                               |
+| [`zip.trev.trevrpc:core`](https://central.sonatype.com/artifact/zip.trev.trevrpc/core)                                     | `implementation("zip.trev.trevrpc:core:<version>")`                   | Client runtime: channels, calls, metadata, status                                                             |
 | [`protoc-gen-trevrpc-kotlin`](https://central.sonatype.com/artifact/zip.trev.trevrpc/protoc-gen-trevrpc-kotlin)            | `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21`          | `protoc` plugin: one client class per service                                                                 |
 | [`zip.trev.trevrpc:protovalidate`](https://central.sonatype.com/artifact/zip.trev.trevrpc/protovalidate)                   | `implementation("zip.trev.trevrpc:protovalidate:<version>")`          | [protovalidate](https://github.com/bufbuild/protovalidate) request validation, for protobuf-java messages     |
 | [`zip.trev.trevrpc:protovalidate-javalite`](https://central.sonatype.com/artifact/zip.trev.trevrpc/protovalidate-javalite) | `implementation("zip.trev.trevrpc:protovalidate-javalite:<version>")` | [protovalidate](https://github.com/bufbuild/protovalidate) request validation, for protobuf-javalite messages |
@@ -26,7 +25,7 @@ The plugin is an executable JAR with its dependencies that runs with `java -jar`
 
 `protovalidate` and `protovalidate-javalite` have versions of their own. `protovalidate` needs protobuf-java, since protovalidate-java reads messages through their descriptors, which protobuf-javalite messages lack; Android apps, which usually generate protobuf-javalite messages, use `protovalidate-javalite`, with rules compiled when the messages are generated. The two have the same API, built for each runtime; see [`protovalidate`](protovalidate) and [`protovalidate-javalite`](protovalidate-javalite).
 
-Compression calls zstd-jni, which `core` doesn't depend on either; an application that configures compression adds it. Field compression, which encodes the messages of methods that allow stream compression field by field against the call's earlier ones, is written in plain Kotlin and needs no zstd-jni: it is on by default, even without compression settings, and `CronetTransportOptions(fieldCompression = false)` turns it off. It shares `streamCompressionMemory`, and a budget of 0 turns both off. `core`'s JAR carries an R8 and ProGuard rule (`META-INF/proguard/trevrpc-core.pro`), which both apply on their own, so an application can shrink with R8 with or without zstd-jni. With it, an Android application that shrinks needs zstd-jni 1.6.0-2 or later, whose AAR carries the rules that keep what zstd-jni's native code looks up by name; earlier versions carry none, so R8 strips or renames fields such as `nativePtr` and compression fails at run time. zstd-jni's JAR carries no rules, so a JVM application that shrinks zstd-jni adds them itself, from the AAR's `proguard.txt`.
+`core`'s JAR has the Rust client for each of Android's ABIs (`lib/<abi>/libtrevrpc_jni.so`), the R8 rules it needs, and the licenses of what it contains. It needs `minSdk` 24, and the application declares the permissions `INTERNET` and, for `followNetwork`, `ACCESS_NETWORK_STATE`.
 
 ## Example
 
@@ -42,70 +41,46 @@ protoc \
 
 The plugin reads proto2, proto3 and editions files up to edition 2024, and names the Java classes of each as protoc's Java generator does; see [Editions](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide#editions).
 
-Open a Cronet channel and call the generated client:
+Open a channel and call the generated client:
 
 ```kotlin
-// The QUIC hint makes Cronet use HTTP/3 from the first call instead of HTTP/2 until it sees Alt-Svc.
-val origin = "https://rpc.example.com"
-val engine = CronetEngine.Builder(context).enableQuic(true).addTrevRpcQuicHint(origin).build()
-val executor = Executors.newSingleThreadExecutor()
-val channel = CronetRpcChannel.create(engine, origin, executor)
+val channel = RpcChannel("https://rpc.example.com")
+// Moves the connection when the device changes networks.
+channel.followNetwork(context)
 val client = GreeterClient(channel, CallOptions(timeout = 10.seconds))
 
 val reply = client.sayHello(HelloRequest.newBuilder().setName("TrevRPC").build())
 
-// A successful close proves every call has settled; only then release the engine and executor.
 channel.close()
-engine.shutdown()
-executor.shutdown()
 ```
-
-### HTTP/3 or HTTP/2
-
-Cronet falls back to HTTP/2 without telling the application, so a call can report which HTTP version its response arrived over, as an `HttpProtocol` (`HTTP3` or `HTTP2`; `transportName` is `http3` or `http2`). Every call is its own Cronet stream and Cronet can keep older streams on HTTP/3 while it opens new ones on HTTP/2, so the protocol belongs to the call:
-
-```kotlin
-// Unary and flow calls: a callback in the call options, which runs once, before onResponseHeaders.
-client.sayHello(request) { copy(onProtocol = { protocol -> log("over ${protocol.transportName}") }) }
-
-// Call objects, which `Client.openServerStreaming` and its siblings return: null until the
-// response begins, and for a call that fails before it does.
-val call = rpcClient.openServerStreaming(path, request, requestCodec, responseCodec)
-call.headers()
-call.protocol
-
-// The channel: the protocol of the most recent response, which a new call may not share.
-channel.protocol
-```
-
-`CronetRpcChannel.create` returns a `CronetChannel`, an `RpcChannel` with the `protocol` property and `connectionStats()`, which carries only that protocol, since Cronet has no per-connection stats. All three are null when Cronet reports a protocol other than `quic/1+spdy/3` (what its bidirectional streams report for HTTP/3), `h3`, an `h3-*` draft, or `h2`.
-
-### Message arrival timing
-
-A client that adapts to how fast the network delivers can ask a server-streaming or bidirectional call when each response message arrived. Open the call with `CallOptions(messageTiming = true)` and read it with `receiveTimed()`, which returns the message with a `MessageTiming`, or null at the end of the stream like `receive()`:
-
-```kotlin
-val call = rpcClient.openServerStreaming(path, request, requestCodec, responseCodec, CallOptions(messageTiming = true))
-val timed = call.receiveTimed() ?: return
-val timing = timed.timing!! // null on a call opened without messageTiming
-// Estimated bytes per second, when the message took more than one read: later bytes over the time from the first read to the last.
-val rate = timing.laterBytes * 1e9 / (timing.lastByteAt - timing.firstByteAt)
-```
-
-The times are `System.nanoTime()` values: when Cronet completed the read that brought the first and the last byte of the message's frame (`wireSize` bytes, header included and compressed if the message was, of which `laterBytes` arrived after the first read). Unlike the other runtimes, this client reads ahead of the caller on every call, so the times are those of the arrival, until a caller that falls far behind fills the read-ahead (four undecoded reads and eight decoded frames) and squeezes them together. Over HTTP/2, Cronet holds a read for about a millisecond while data keeps arriving, so the times are that much coarser. Cronet has no datagrams or message streams, so every message is on the call's stream. Generated clients return flows of plain messages, which carry no timing; use the call objects.
 
 ## Documentation
 
-The [Kotlin guide](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide) covers generating a client, the Cronet channel, calls and streams, headers and metadata, ending a call early, call options, compression, and Cronet notes. The rest of the [wiki](https://trev.zip/llc/TrevRPC/wiki) covers the transports, the protocol, compression, and operations.
+The [Kotlin guide](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide) covers generating a client, channels, trust, changing networks, calls and streams, headers and metadata, ending a call early, call options, droppable and unreliable messages, and compression. The rest of the [wiki](https://trev.zip/llc/TrevRPC/wiki) covers the transports, the protocol, compression, and operations.
 
 ## Development
 
 ```shell
 cd trevrpc-kotlin
-./gradlew check                    # core, transport, and generator tests
+./gradlew check                    # core and generator tests
 ./gradlew verifyStagedMavenRepository   # stage and verify the published artifacts
 ktlint "**/src/**/*.kt" "**/*.gradle.kts"  # lint and format check
 python3 -I -m unittest discover -s interop-android
+```
+
+`core`'s tests call a server of `trevrpc-rust` through the native library, and are skipped unless `TREVRPC_JNI_LIBRARY` and `TREVRPC_TEST_SERVER` name both. From the repository's root:
+
+```shell
+(cd trevrpc-rust && cargo build --release -p trevrpc-jni && cargo build --release -p trevrpc-pyo3 --features test-server)
+export TREVRPC_JNI_LIBRARY=$PWD/trevrpc-rust/target/release/libtrevrpc_jni.so
+export TREVRPC_TEST_SERVER=$PWD/trevrpc-rust/target/release/test_server
+(cd trevrpc-kotlin && ./gradlew :core:test)
+```
+
+The native methods are in [`trevrpc-rust/crates/trevrpc-jni`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-jni). The Nix package builds the libraries for Android from it, with the NDK. To build an app from the checkout, put them where `core`'s JAR takes them from:
+
+```shell
+cp -R --no-preserve=mode "$(nix build --no-link --print-out-paths .#trevrpc-kotlin-native.android)" trevrpc-kotlin/core/native
 ```
 
 ### Interop tests
@@ -119,14 +94,14 @@ nix shell .#trevrpc-kotlin.interopAndroid .#trevrpc-go-interop --command \
   --output out/interop --work-dir /var/tmp/interop
 ```
 
-`--transport http3` (the default) runs the scenarios over HTTP/3. `--transport http2` runs them with Cronet's QUIC disabled, as on a network that blocks UDP, to exercise the HTTP/2 mapping on the server's TCP listener. The `android` workflow runs both for each server.
+`--transport quic` (the default) runs the scenarios over native QUIC, and `--transport tcp` over QMux over TLS, as on a network that blocks UDP. The `android` workflow runs both for each server.
 
-The scenarios run on the debug build. The app's two minified builds check `core`'s shrinker rules, and the Nix package builds both: `release` leaves out zstd-jni, as an application without compression does, so R8 fails on `core`'s references to it without the rules; `zstd` adds it, and `:interop-android:verifyZstdShrinking` checks in R8's output that zstd-jni's rules kept what its native code looks up, under its own name.
+The scenarios run on the debug build. The app's `release` build is minified, and `:interop-android:verifyShrinking` checks in R8's output that `core`'s rules kept what the native library looks up by name.
 
 The runner generates a certificate for `10.0.2.2` (the emulator's alias for the host), trusts it in the emulator's system store, turns the emulator's Wi-Fi off and waits until mobile data is its default network and reaches the host, so no network change interrupts the scenarios, and runs the server command with `server --cert <pem> --key <pem> --host 0.0.0.0 --dictionary <file>`. It prints `ok <name>` or `fail <name>: <reason>` per scenario and exits 0 only if every scenario passed and the server exited 0 once its stdin closed.
 
 Several runs can share a host. Each run starts its own adb server on a free port, which does not scan for emulators and so knows only the emulator that registers with it, and the emulator picks a free console port itself.
 
-The scenarios' class is `EchoScenarioTest`, which the runner names. The test APK also holds `BenchTest`, the load benchmark's Android client: `trevrpc-kotlin.benchAndroid` wraps `interop-android/bench.py` as `trevrpc-bench-android`, the [bench client contract](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#client) on a phone or emulator that adb reaches, which `bench/run.py --remote` runs to check the access network profiles on real networks (see [Real networks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#real-networks)). It installs the APKs unless the device has them, runs one cell over Cronet with `am instrument -e class zip.trev.trevrpc.interop.BenchTest`, and prints the result line `BenchTest` reports as its `trevrpc-bench` status. It runs the `repeat` payload and, in `unary`, `server-stream`, `client-stream` and `bidi`, the `structured` one (log records as typed fields, which the Go server echoes), and reports `payload_bytes` for either; the `records` payload and compression stay out. `trevrpc-kotlin.benchAndroidEmulator` is the same client with the emulator SDK, whose `emulator` subcommand boots an emulator inside the network namespace of `bench/run.py --android-emulator`, reusing the interop runner's `Emulator`, so the client runs over the emulated link (see [Android emulator](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#android-emulator)). The measuring, in `src/main/kotlin/zip/trev/trevrpc/interop/bench`, is plain Kotlin, which the host tests in `src/test` cover with virtual time; the Nix package runs them with `:interop-android:testDebugUnitTest`.
+The scenarios' class is `EchoScenarioTest`, which the runner names. `NetworkSwitchTest`, which is run by hand, reports what losing Wi-Fi and getting it back does to a stream. The test APK also holds `BenchTest`, the load benchmark's Android client: `trevrpc-kotlin.benchAndroid` wraps `interop-android/bench.py` as `trevrpc-bench-android`, the [bench client contract](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#client) on a phone or emulator that adb reaches, which `bench/run.py --remote` runs to check the access network profiles on real networks (see [Real networks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#real-networks)). It installs the APKs unless the device has them, runs one cell with `am instrument -e class zip.trev.trevrpc.interop.BenchTest`, and prints the result line `BenchTest` reports as its `trevrpc-bench` status. It runs the `repeat` payload and, in `unary`, `server-stream`, `client-stream` and `bidi`, the `structured` one (log records as typed fields, which the Go server echoes), and reports `payload_bytes` for either; the `records` payload and compression stay out. `trevrpc-kotlin.benchAndroidEmulator` is the same client with the emulator SDK, whose `emulator` subcommand boots an emulator inside the network namespace of `bench/run.py --android-emulator`, reusing the interop runner's `Emulator`, so the client runs over the emulated link (see [Android emulator](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#android-emulator)). The measuring, in `src/main/kotlin/zip/trev/trevrpc/interop/bench`, is plain Kotlin, which the host tests in `src/test` cover with virtual time; the Nix package runs them with `:interop-android:testDebugUnitTest`.
 
 See [Local Development](https://trev.zip/llc/TrevRPC/wiki/Local-Development) for the repository-wide checks.

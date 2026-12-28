@@ -266,7 +266,11 @@ fn generate(hosts: &[String], present_from: SystemTime) -> Result<Arc<Generated>
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(failed)?;
     // Names that parse as IP addresses become IP address names.
     let mut params = rcgen::CertificateParams::new(hosts.to_vec()).map_err(failed)?;
+    // X.509 wants the issuer's name, and Java reads no certificate without one.
     params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "TrevRPC development");
     params.not_before = not_before.into();
     params.not_after = not_after.into();
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];

@@ -54,10 +54,41 @@ private val trevrpcCodec6: zip.trev.trevrpc.MessageCodec<example.editions.v2024.
         parse = example.editions.v2024.ServiceProto.Nested::parseFrom,
     )
 
-public const val LATEST_ECHO_PATH: String = "/editions.v2024.Latest/Echo"
-public const val LATEST_WATCH_PATH: String = "/editions.v2024.Latest/Watch"
-public const val LATEST_SHARE_PATH: String = "/editions.v2024.Latest/Share"
-public const val LATEST_NEST_PATH: String = "/editions.v2024.Latest/Nest"
+/** `/editions.v2024.Latest/Echo`. */
+public val LATEST_ECHO_METHOD: zip.trev.trevrpc.Method<example.editions.v2024.Outer.Inner, example.editions.v2023.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2024.Latest/Echo",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
+
+/** `/editions.v2024.Latest/Watch`. */
+public val LATEST_WATCH_METHOD: zip.trev.trevrpc.Method<example.editions.v2024.Outer, example.editions.v2023.Envelope> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2024.Latest/Watch",
+        kind = zip.trev.trevrpc.RpcKind.SERVER_STREAMING,
+        request = trevrpcCodec2,
+        response = trevrpcCodec3,
+    )
+
+/** `/editions.v2024.Latest/Share`. */
+public val LATEST_SHARE_METHOD: zip.trev.trevrpc.Method<example.editions.v2024.Shared, example.editions.v2024.Private> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2024.Latest/Share",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec4,
+        response = trevrpcCodec5,
+    )
+
+/** `/editions.v2024.Latest/Nest`. */
+public val LATEST_NEST_METHOD: zip.trev.trevrpc.Method<example.editions.v2024.ServiceProto.Nested, example.editions.v2024.ServiceProto.Nested> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2024.Latest/Nest",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec6,
+        response = trevrpcCodec6,
+    )
 
 public class LatestClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -68,25 +99,21 @@ public class LatestClient(
     public suspend fun echo(
         request: example.editions.v2024.Outer.Inner,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): example.editions.v2023.Plain =
-        client.unary(LATEST_ECHO_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): example.editions.v2023.Plain = client.unary(LATEST_ECHO_METHOD, request, defaultCallOptions.options())
 
     public fun watch(
         request: example.editions.v2024.Outer,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<example.editions.v2023.Envelope> =
-        client.serverStreaming(LATEST_WATCH_PATH, request, trevrpcCodec2, trevrpcCodec3, defaultCallOptions.options())
+    ): Flow<example.editions.v2023.Envelope> = client.serverStreaming(LATEST_WATCH_METHOD, request, defaultCallOptions.options())
 
     public suspend fun share(
         request: example.editions.v2024.Shared,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): example.editions.v2024.Private =
-        client.unary(LATEST_SHARE_PATH, request, trevrpcCodec4, trevrpcCodec5, defaultCallOptions.options())
+    ): example.editions.v2024.Private = client.unary(LATEST_SHARE_METHOD, request, defaultCallOptions.options())
 
     public suspend fun nest(
         request: example.editions.v2024.ServiceProto.Nested,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): example.editions.v2024.ServiceProto.Nested =
-        client.unary(LATEST_NEST_PATH, request, trevrpcCodec6, trevrpcCodec6, defaultCallOptions.options())
+    ): example.editions.v2024.ServiceProto.Nested = client.unary(LATEST_NEST_METHOD, request, defaultCallOptions.options())
 
 }

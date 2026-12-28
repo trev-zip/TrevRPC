@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The load benchmark's Android client: runs one cell from a phone or emulator over Cronet.
+"""The load benchmark's Android client: runs one cell from a phone or emulator.
 
     trevrpc-bench-android install
     trevrpc-bench-android emulator --ca <cert.pem> --work-dir DIR --output DIR [--system-image ID]
@@ -17,19 +17,18 @@ it installs the interop app and its test APK on the device adb reaches (`ANDROID
 of several) unless the same APKs are already there, runs the instrumented `BenchTest` with the
 cell's arguments, and prints the result line it reports. `install` only installs them, which
 takes a while over USB the first time, so that no cell's deadline has to cover it.
-`--transport quic` calls over HTTP/3 and `tcp` over HTTP/2 with Cronet's QUIC off, and the
-result names them `http3` and `http2`.
+`--transport quic` calls over QUIC and `tcp` over QMux over TLS, which the result names `quic` and
+`qmux`.
 
-Cronet trusts what the device trusts, which is why `--ca` is accepted but not used: the server
+The client trusts what the device trusts, which is why `--ca` is accepted but not used: the server
 needs a certificate the device trusts without root, such as one from ACME on a public host, and the
 client connects to `https://<server-name>:<port>`, so `--addr` must name the same host. The client
-runs the scenarios unary, server-stream, client-stream, bidi, paced, burst-stream,
-validation-unary and validation-client-stream (unreliable-paced would be paced again: Cronet has no
-datagrams; the live scenarios measure message streams, which it has none of), one connection,
-and no compression, and refuses other cells with exit status 2. The payload is `repeat`, or
-`structured` (log records as typed fields) in unary, server-stream, client-stream and bidi, whose
-requests and responses carry it; the `records` payload, which is for compression, is refused. It
-reports `payload_bytes`, but no `wire_bytes_per_msg`: Cronet exposes no connection byte counts.
+runs the scenarios unary, server-stream, client-stream, bidi, paced, unreliable-paced, burst-stream,
+validation-unary and validation-client-stream, one connection, and no compression, and refuses other
+cells with exit status 2. The payload is `repeat`, or `structured` (log records as typed fields) in
+unary, server-stream, client-stream and bidi, whose requests and responses carry it; the `records`
+payload, which is for compression, is refused. It reports `payload_bytes`, but no
+`wire_bytes_per_msg`.
 It reports what the app's process used in the window as `client_usage`, from `/proc/self`, since
 the host cannot measure it.
 With `--client-validation on`, the validation scenarios check each request against its rules with
@@ -45,7 +44,7 @@ address's host, without checking it against `--server-name`: the certificate mus
 the alias. It needs the emulator SDK and KVM, which `trevrpc-kotlin.benchAndroidEmulator` brings.
 
 When the cell fails, the last line of stderr says why, as for every bench client: `could not
-connect` when the server did not answer, or not over the transport asked for, and `no operation
+connect` when the server did not answer, and `no operation
 completed` when no operation finished in the window.
 """
 
@@ -114,6 +113,7 @@ SCENARIOS = (
     "client-stream",
     "bidi",
     "paced",
+    "unreliable-paced",
     "burst-stream",
     "validation-unary",
     "validation-client-stream",
@@ -129,8 +129,8 @@ VALIDATIONS = ("none", "standard", "cel")
 CLIENT_VALIDATIONS = ("off", "on")
 # The longest --pause, as the client takes it: a day, far longer than any window.
 MAX_PAUSE = 86400.0
-# Cronet's protocol for each of the contract's transports.
-TRANSPORTS = {"quic": "http3", "tcp": "http2"}
+# What the result calls each of the contract's transports.
+TRANSPORTS = {"quic": "quic", "tcp": "qmux"}
 # Where the digests of the installed APKs are kept on the device, so that a run installs them only
 # when they changed.
 INSTALLED = "/data/local/tmp/trevrpc-bench-apks"
@@ -138,7 +138,7 @@ INSTALLED = "/data/local/tmp/trevrpc-bench-apks"
 # its log keeps moving (run.install).
 INSTALL_TIMEOUT = 180
 # How long the instrumentation may take on top of the warmup and the window: starting the test
-# process and Cronet, connecting, the 10 s the last operations get to finish, and closing.
+# process and the client, connecting, the 10 s the last operations get to finish, and closing.
 INSTRUMENTATION_SLACK = 40
 # The prefix of the reason of a failure that BenchTest checked for, which the reason leaves out.
 BENCH_EXCEPTION = "zip.trev.trevrpc.interop.bench.BenchException: "

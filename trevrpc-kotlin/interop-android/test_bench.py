@@ -19,7 +19,7 @@ import run
 
 import bench
 
-RESULT = '{"scenario":"unary","transport":"http3","ops":10}'
+RESULT = '{"scenario":"unary","transport":"quic","ops":10}'
 
 PASSED = textwrap.dedent(
     f"""\
@@ -75,7 +75,7 @@ class CellTest(unittest.TestCase):
         self.assertEqual(bench.BENCH_CLASS, pairs["class"])
         self.assertEqual("bench.example.com", pairs["host"])
         self.assertEqual("4433", pairs["port"])
-        self.assertEqual("http3", pairs["transport"])
+        self.assertEqual("quic", pairs["transport"])
         self.assertEqual("1024", pairs["size"])
         self.assertEqual("64", pairs["concurrency"])
         self.assertEqual("3", pairs["warmup"])
@@ -104,14 +104,14 @@ class CellTest(unittest.TestCase):
 
         self.assertEqual("0.0", arguments[arguments.index("pause") + 1])
 
-    def test_tcp_calls_over_http2_at_the_tcp_address(self) -> None:
+    def test_tcp_calls_over_qmux_at_the_tcp_address(self) -> None:
         args = bench.parse_args(
             bench_args("--transport", "tcp", "--tcp-addr", "bench.example.com:443")
         )
 
         cell = bench.cell(args)
 
-        self.assertEqual(("http2", 443), (cell.transport, cell.port))
+        self.assertEqual(("qmux", 443), (cell.transport, cell.port))
 
     def test_takes_bracketed_ipv6_addresses(self) -> None:
         self.assertEqual(("2001:db8::1", 4433), bench.split_address("[2001:db8::1]:4433"))
@@ -172,7 +172,7 @@ class CellTest(unittest.TestCase):
 
     def test_refuses_cells_it_does_not_run(self) -> None:
         for extra in (
-            ["--scenario", "unreliable-paced"],
+            ["--scenario", "live-droppable"],
             ["--validation", "cel"],
             ["--client-validation", "on"],
             ["--scenario", "live", "--rate", "60"],
@@ -194,10 +194,10 @@ class CellTest(unittest.TestCase):
     def test_main_refuses_with_status_2(self) -> None:
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            status = bench.main(bench_args("--scenario", "unreliable-paced"))
+            status = bench.main(bench_args("--scenario", "live-droppable"))
 
         self.assertEqual(2, status)
-        self.assertIn("does not run the unreliable-paced scenario", stderr.getvalue())
+        self.assertIn("does not run the live-droppable scenario", stderr.getvalue())
 
     def test_main_refuses_the_live_scenarios_by_name_with_status_2(self) -> None:
         for scenario in (

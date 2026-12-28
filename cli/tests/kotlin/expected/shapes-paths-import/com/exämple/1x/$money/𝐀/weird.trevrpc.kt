@@ -10,7 +10,14 @@ private val trevrpcCodec0: zip.trev.trevrpc.MessageCodec<com.exämple.`1x`.`$mon
         parse = com.exämple.`1x`.`$money`.`𝐀`.``.Odd::parseFrom,
     )
 
-public const val WEIRD_ECHO_PATH: String = "/weird.Weird/Echo"
+/** `/weird.Weird/Echo`. */
+public val WEIRD_ECHO_METHOD: zip.trev.trevrpc.Method<com.exämple.`1x`.`$money`.`𝐀`.``.Odd, com.exämple.`1x`.`$money`.`𝐀`.``.Odd> =
+    zip.trev.trevrpc.Method(
+        path = "/weird.Weird/Echo",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class WeirdClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -21,7 +28,6 @@ public class WeirdClient(
     public suspend fun echo(
         request: com.exämple.`1x`.`$money`.`𝐀`.``.Odd,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): com.exämple.`1x`.`$money`.`𝐀`.``.Odd =
-        client.unary(WEIRD_ECHO_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): com.exämple.`1x`.`$money`.`𝐀`.``.Odd = client.unary(WEIRD_ECHO_METHOD, request, defaultCallOptions.options())
 
 }

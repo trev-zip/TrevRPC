@@ -243,12 +243,16 @@ class ArgumentsTest(unittest.TestCase):
 class InstrumentationArgumentsTest(unittest.TestCase):
     def test_passes_the_scenarios_a_server_lists(self) -> None:
         server = ["-e", "class", run.SCENARIO_CLASS, "-e", "host", run.EMULATOR_HOST]
-        server += ["-e", "port", "4433", "-e", "transport", "http3"]
+        server += ["-e", "port", "4433", "-e", "transport", "quic"]
 
-        self.assertEqual(server, run.instrumentation_arguments(4433, "http3", None))
+        self.assertEqual(server, run.instrumentation_arguments(4433, "quic", None))
         self.assertEqual(
             [*server, "-e", "scenarios", "unary,bidi"],
-            run.instrumentation_arguments(4433, "http3", ["unary", "bidi"]),
+            run.instrumentation_arguments(4433, "quic", ["unary", "bidi"]),
+        )
+        self.assertEqual(
+            [*server, "-e", "early-port", "4434"],
+            run.instrumentation_arguments(4433, "quic", None, 4434),
         )
 
 
@@ -265,7 +269,7 @@ class StartServerTest(unittest.TestCase):
     def test_appends_tls_and_host_flags_and_reads_ports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            command = fake_server(root, '{"native":1,"http3":4434,"webtransport":1,"http2":4436}')
+            command = fake_server(root, '{"native":4434,"http3":1,"webtransport":1,"qmux":4436}')
             certificate = run.Certificate(root / "server.pem", root / "server.key", root / "ca.pem")
 
             dictionary = root / "interop.dict"
@@ -273,8 +277,8 @@ class StartServerTest(unittest.TestCase):
             problem = server.stop()
 
             self.assertIsNone(problem)
-            self.assertEqual(4434, server.port("http3"))
-            self.assertEqual(4436, server.port("http2"))
+            self.assertEqual(4434, server.port("native"))
+            self.assertEqual(4436, server.port("qmux"))
             self.assertEqual(
                 f"server --cert {certificate.cert} --key {certificate.key} --host 0.0.0.0"
                 + f" --dictionary {dictionary}",
@@ -284,7 +288,7 @@ class StartServerTest(unittest.TestCase):
     def test_reads_the_scenarios_a_server_lists(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            command = fake_server(root, '{"http3":4434,"http2":4436,"scenarios":["unary"]}')
+            command = fake_server(root, '{"native":4434,"qmux":4436,"scenarios":["unary"]}')
             certificate = run.Certificate(root / "server.pem", root / "server.key", root / "ca.pem")
 
             server = run.start_server(command, certificate, "0.0.0.0", root / "interop.dict", root)
@@ -295,10 +299,10 @@ class StartServerTest(unittest.TestCase):
     def test_requires_a_port_for_every_transport(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            command = fake_server(root, '{"native":1,"http3":4434}')
+            command = fake_server(root, '{"native":4434,"http3":1}')
             certificate = run.Certificate(root / "server.pem", root / "server.key", root / "ca.pem")
 
-            with self.assertRaisesRegex(run.RunnerError, "'http2'"):
+            with self.assertRaisesRegex(run.RunnerError, "'qmux'"):
                 _ = run.start_server(command, certificate, "0.0.0.0", root / "interop.dict", root)
 
 

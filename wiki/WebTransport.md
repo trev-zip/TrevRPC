@@ -8,14 +8,14 @@ WebTransport support is transport support only; it does not make TrevRPC compati
 
 ## Support
 
-| Side                                     | Support                                                                                                                                                    |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Browser client (JS)                      | Chromium, Firefox, and Safari with the Go, Rust, and Erlang servers, over WebTransport with QMux over WebSocket as the fallback                            |
-| Safari                                   | WebTransport and the WebSocket fallback with the Go, Rust, and Erlang servers, tested by the `safari` CI workflow.                                         |
-| Go server                                | Opt-in: `ServerOptions.EnableWebTransport` (WebTransport over HTTP/3, and QMux over WebSocket on the TCP listener)                                         |
-| Rust server                              | Opt-in: `ServerOptions::with_webtransport_enabled(true)`; admission is checked on every CONNECT and WebSocket upgrade                                      |
-| Erlang server                            | Opt-in: `webtransport => true`, with `webtransport_admission`; see the [Erlang Guide](Erlang-Guide.md#browsers). Tested with Chromium, Firefox, and Safari |
-| Go, Rust, Erlang, Kotlin, Python clients | None; they use native QUIC or HTTP/3                                                                                                                       |
+| Side                                            | Support                                                                                                                                                    |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Browser client (JS)                             | Chromium, Firefox, and Safari with the Go, Rust, and Erlang servers, over WebTransport with QMux over WebSocket as the fallback                            |
+| Safari                                          | WebTransport and the WebSocket fallback with the Go, Rust, and Erlang servers, tested by the `safari` CI workflow.                                         |
+| Go server                                       | Opt-in: `ServerOptions.EnableWebTransport` (WebTransport over HTTP/3, and QMux over WebSocket on the TCP listener)                                         |
+| Rust server                                     | Opt-in: `ServerOptions::with_webtransport_enabled(true)`; admission is checked on every CONNECT and WebSocket upgrade                                      |
+| Erlang server                                   | Opt-in: `webtransport => true`, with `webtransport_admission`; see the [Erlang Guide](Erlang-Guide.md#browsers). Tested with Chromium, Firefox, and Safari |
+| Go, Rust, Erlang, Python, Kotlin, Swift clients | None; they use native QUIC                                                                                                                                 |
 
 ## Wire Model
 

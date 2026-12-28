@@ -16,7 +16,7 @@ Generate the messages for protobuf-java (`--java_out` without `lite:`) with `buf
 import zip.trev.trevrpc.protovalidate.ProtovalidateValidator
 import zip.trev.trevrpc.protovalidate.violations
 
-val channel = CronetRpcChannel.create(engine, origin, executor, CronetTransportOptions(validator = ProtovalidateValidator()))
+val channel = RpcChannel("https://rpc.example.com", RpcChannelOptions(validator = ProtovalidateValidator()))
 val users = UsersClient(channel)
 
 try {

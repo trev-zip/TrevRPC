@@ -410,7 +410,7 @@ private fun validateDeclarations(
                 reserveProperty(
                     packageName,
                     packagePrefix,
-                    method.pathConstant(service),
+                    method.methodConstant(service),
                     methodSymbol,
                     reservations,
                 )
@@ -596,7 +596,7 @@ private data class Method(
     /** The wire method path `/package.Service/Method`. */
     fun path(service: Service): String = "/${service.fullProtoName}/$protoName"
 
-    fun pathConstant(service: Service): String = "${service.constantPrefix}_${constantName}_PATH"
+    fun methodConstant(service: Service): String = "${service.constantPrefix}_${constantName}_METHOD"
 }
 
 private data class Service(
@@ -761,7 +761,7 @@ private enum class Delivery(
 /**
  * The `(trevrpc.method)` option of a method: how its streamed directions are delivered, its
  * `trevrpc.Compression` value, its default priority, if it sets one, and whether it takes early
- * data, which the generator only checks: Cronet manages 0-RTT itself.
+ * data.
  */
 private data class TrevRpcMethodOptions(
     val requestDelivery: Delivery = Delivery.RELIABLE,
@@ -855,19 +855,53 @@ private fun StringBuilder.generateService(
     service: Service,
     codecNames: Map<String, String>,
 ) {
-    for (method in service.methods) {
-        appendLine(
-            "public const val ${method.pathConstant(service)}: String = ${method.path(service).quote()}",
-        )
+    for (method in service.methods) generateMethod(runtime, service, method, codecNames)
+    generateClient(runtime, service)
+}
+
+/** The descriptor of [method], which the client and hand-written calls pass to the runtime. */
+private fun StringBuilder.generateMethod(
+    runtime: String,
+    service: Service,
+    method: Method,
+    codecNames: Map<String, String>,
+) {
+    val kind =
+        when {
+            method.clientStreaming && method.serverStreaming -> "BIDIRECTIONAL_STREAMING"
+            method.clientStreaming -> "CLIENT_STREAMING"
+            method.serverStreaming -> "SERVER_STREAMING"
+            else -> "UNARY"
+        }
+    val options = method.options
+    val compressMessages = directions(method.compressPlainRequests, method.compressPlainResponses)
+    val compressStream = directions(method.compressRequests, method.compressResponses)
+    appendLine("/** `${method.path(service)}`. */")
+    appendLine("public val ${method.methodConstant(service)}: $runtime.Method<${method.input.kotlinType}, ${method.output.kotlinType}> =")
+    appendLine("    $runtime.Method(")
+    appendLine("        path = ${method.path(service).quote()},")
+    appendLine("        kind = $runtime.RpcKind.$kind,")
+    appendLine("        request = ${checkNotNull(codecNames[method.input.protoName])},")
+    appendLine("        response = ${checkNotNull(codecNames[method.output.protoName])},")
+    if (options.requestDelivery != Delivery.RELIABLE) {
+        appendLine("        requestDelivery = $runtime.Delivery.${options.requestDelivery},")
     }
+    if (options.responseDelivery != Delivery.RELIABLE) {
+        appendLine("        responseDelivery = $runtime.Delivery.${options.responseDelivery},")
+    }
+    if (compressMessages != null) appendLine("        compressMessages = $runtime.CompressMessages.$compressMessages,")
+    if (compressStream != null) appendLine("        compressStream = $runtime.CompressStream.$compressStream,")
+    options.priority?.let {
+        appendLine("        priority = $runtime.Priority(urgency = ${it.urgency}, incremental = ${it.incremental}),")
+    }
+    if (options.earlyData) appendLine("        earlyData = true,")
+    appendLine("    )")
     appendLine()
-    generateClient(runtime, service, codecNames)
 }
 
 private fun StringBuilder.generateClient(
     runtime: String,
     service: Service,
-    codecNames: Map<String, String>,
 ) {
     appendLine("public class ${kotlinIdent(service.clientName)}(")
     appendLine("    transport: $runtime.RpcTransport,")
@@ -876,7 +910,7 @@ private fun StringBuilder.generateClient(
     appendLine("    private val client: $runtime.Client = $runtime.Client(transport)")
     appendLine()
     for (method in service.methods) {
-        generateClientMethod(runtime, service, method, codecNames)
+        generateClientMethod(runtime, service, method)
     }
     appendLine("}")
 }
@@ -885,53 +919,36 @@ private fun StringBuilder.generateClientMethod(
     runtime: String,
     service: Service,
     method: Method,
-    codecNames: Map<String, String>,
 ) {
-    val pathConstant = method.pathConstant(service)
-    val inputCodec = checkNotNull(codecNames[method.input.protoName])
-    val outputCodec = checkNotNull(codecNames[method.output.protoName])
+    val constant = method.methodConstant(service)
     val input = method.input.kotlinType
     val output = method.output.kotlinType
-    // The schema's priority applies under the client's defaults and the call's options.
-    val defaults =
-        method.options.priority?.let {
-            "defaultCallOptions.withDefaultPriority($runtime.Priority(urgency = ${it.urgency}, incremental = ${it.incremental}))"
-        } ?: "defaultCallOptions"
     val (signature, call) =
         when {
             method.clientStreaming && method.serverStreaming -> {
                 "public fun ${method.kotlinName}(\n        requests: Flow<$input>," to
-                    "): Flow<$output> =\n        client.bidirectionalStreaming($pathConstant, requests, $inputCodec, $outputCodec, $defaults.options())"
+                    "): Flow<$output> = client.bidirectionalStreaming($constant, requests"
             }
 
             method.clientStreaming -> {
                 "public suspend fun ${method.kotlinName}(\n        requests: Flow<$input>," to
-                    "): $output =\n        client.clientStreaming($pathConstant, requests, $inputCodec, $outputCodec, $defaults.options())"
+                    "): $output = client.clientStreaming($constant, requests"
             }
 
             method.serverStreaming -> {
                 "public fun ${method.kotlinName}(\n        request: $input," to
-                    "): Flow<$output> =\n        client.serverStreaming($pathConstant, request, $inputCodec, $outputCodec, $defaults.options())"
+                    "): Flow<$output> = client.serverStreaming($constant, request"
             }
 
             else -> {
                 "public suspend fun ${method.kotlinName}(\n        request: $input," to
-                    "): $output =\n        client.unary($pathConstant, request, $inputCodec, $outputCodec, $defaults.options())"
+                    "): $output = client.unary($constant, request"
             }
         }
-    val compressStream = directions(method.compressRequests, method.compressResponses)
-    val compressPlain = directions(method.compressPlainRequests, method.compressPlainResponses)
-    // The method's compression goes after the options, as the runtime's last arguments.
-    val compression =
-        listOfNotNull(
-            compressStream?.let { "$runtime.CompressStream.$it" },
-            compressPlain?.let { "compressMessages = $runtime.CompressMessages.$it" },
-        )
-    val start = length
+    if (method.options.anyDelivery) documentDelivery(method)
     appendLine("    $signature")
     appendLine("        options: $runtime.CallOptions.() -> $runtime.CallOptions = { this },")
-    appendLine(if (compression.isEmpty()) "    $call" else "    ${call.removeSuffix(")")}, ${compression.joinToString(", ")})")
-    if (method.options.anyDelivery) documentDelivery(method, start)
+    appendLine("    $call, defaultCallOptions.options())")
     appendLine()
 }
 
@@ -947,42 +964,23 @@ private fun directions(
         else -> null
     }
 
-/**
- * Inserts a KDoc block before each public function generated since [start]. The schema marks the
- * method's messages droppable or unreliable, but Cronet exposes no datagrams and no unidirectional
- * streams, so every message travels reliably and in order on the call's stream.
- */
-private fun StringBuilder.documentDelivery(
-    method: Method,
-    start: Int,
-) {
+/** Says what the schema's delivery of [method]'s messages means for whoever calls it. */
+private fun StringBuilder.documentDelivery(method: Method) {
     val requests = method.options.requestDelivery
     val responses = method.options.responseDelivery
     val marking =
-        when {
-            requests != Delivery.RELIABLE && requests == responses -> {
-                "requests and responses ${requests.schemaName}"
-            }
-
-            else -> {
-                listOfNotNull(
-                    "requests ${requests.schemaName}".takeIf { requests != Delivery.RELIABLE },
-                    "responses ${responses.schemaName}".takeIf { responses != Delivery.RELIABLE },
-                ).joinToString(" and ")
-            }
+        if (requests == responses) {
+            "requests and responses ${requests.schemaName}"
+        } else {
+            listOfNotNull(
+                "requests ${requests.schemaName}".takeIf { requests != Delivery.RELIABLE },
+                "responses ${responses.schemaName}".takeIf { responses != Delivery.RELIABLE },
+            ).joinToString(" and ")
         }
-    val generated = substring(start)
-    setLength(start)
-    for (line in generated.lineSequence()) {
-        if (line.startsWith("    public suspend fun ") || line.startsWith("    public fun ")) {
-            appendLine("    /**")
-            appendLine("     * The schema marks this method's $marking. Cronet has no datagrams and no")
-            appendLine("     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.")
-            appendLine("     */")
-        }
-        append(line).append('\n')
-    }
-    setLength(length - 1)
+    appendLine("    /**")
+    appendLine("     * The schema marks this method's $marking: over QUIC they may arrive in any order, and")
+    appendLine("     * some may not arrive.")
+    appendLine("     */")
 }
 
 /**

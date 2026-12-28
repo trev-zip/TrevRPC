@@ -17,7 +17,14 @@ private val trevrpcCodec1: zip.trev.trevrpc.MessageCodec<example.editions.v2023.
         parse = example.editions.v2023.nested.NestedOuterClass.Holder.Nested::parseFrom,
     )
 
-public const val NESTED_API_GET_PATH: String = "/editions.v2023.NestedApi/Get"
+/** `/editions.v2023.NestedApi/Get`. */
+public val NESTED_API_GET_METHOD: zip.trev.trevrpc.Method<example.editions.v2023.nested.NestedOuterClass.Holder, example.editions.v2023.nested.NestedOuterClass.Holder.Nested> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2023.NestedApi/Get",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
 
 public class NestedApiClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -28,7 +35,6 @@ public class NestedApiClient(
     public suspend fun `get`(
         request: example.editions.v2023.nested.NestedOuterClass.Holder,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): example.editions.v2023.nested.NestedOuterClass.Holder.Nested =
-        client.unary(NESTED_API_GET_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): example.editions.v2023.nested.NestedOuterClass.Holder.Nested = client.unary(NESTED_API_GET_METHOD, request, defaultCallOptions.options())
 
 }

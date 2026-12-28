@@ -8,7 +8,14 @@ private val trevrpcCodec0: zip.trev.trevrpc.MessageCodec<NoPackage.Bare> =
         parse = NoPackage.Bare::parseFrom,
     )
 
-public const val LONELY_ECHO_PATH: String = "/Lonely/Echo"
+/** `/Lonely/Echo`. */
+public val LONELY_ECHO_METHOD: zip.trev.trevrpc.Method<NoPackage.Bare, NoPackage.Bare> =
+    zip.trev.trevrpc.Method(
+        path = "/Lonely/Echo",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class LonelyClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -19,7 +26,6 @@ public class LonelyClient(
     public suspend fun echo(
         request: NoPackage.Bare,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): NoPackage.Bare =
-        client.unary(LONELY_ECHO_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): NoPackage.Bare = client.unary(LONELY_ECHO_METHOD, request, defaultCallOptions.options())
 
 }

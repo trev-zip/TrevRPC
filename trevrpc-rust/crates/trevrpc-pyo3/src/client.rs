@@ -13,7 +13,7 @@ use trevrpc::{
     CompressMessages, CompressStream, Compression, Delivery, Detail, Dictionary, Error, Metadata,
     MethodDelivery, Priority, RpcKind, Status,
 };
-use trevrpc_binding::{Closed, Connect, Sessions, close, connected};
+use trevrpc_binding::{Closed, Connect, Sessions, connected};
 
 use crate::reactor::{Queue, Reactor, Ready};
 use crate::runtime::runtime;
@@ -260,16 +260,17 @@ impl Client {
         Ok(Cancel(task.abort_handle()))
     }
 
-    /// Closes the channel, and resolves `future` once it told the server, or could not for a while.
+    /// Closes the channel, and resolves `future` once it told the server, or could not (see
+    /// [`Channel::close_flushed`]).
     fn close(&self, future: Py<PyAny>) {
         // Before any call can end because of it.
         self.closed.close();
-        let told = self.channel.get().map(close);
+        let flushed = self.channel.get().map(Channel::close_flushed);
         self.sessions.close();
         let queue = Arc::clone(&self.queue);
         self.runtime.spawn(async move {
-            if let Some(told) = told {
-                told.await;
+            if let Some(flushed) = flushed {
+                flushed.await;
             }
             queue.push(Ready::Done(future, None));
         });

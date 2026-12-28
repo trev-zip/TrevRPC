@@ -73,16 +73,16 @@ messages as QUIC datagrams.
 Servers are written in Go, Rust, Erlang, or JavaScript for Node.js. Clients prefer QUIC and fall back to TCP for networks that block UDP
 and browsers without WebTransport.
 
-| runtime                                         | server                                                    | client       | client fallback                     |
-| ----------------------------------------------- | --------------------------------------------------------- | ------------ | ----------------------------------- |
-| [Go](trevrpc-go)                                | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [Rust](trevrpc-rust)                            | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [JavaScript](trevrpc-js) (browsers)             | —                                                         | WebTransport | QMux over WebSocket                 |
-| [JavaScript](trevrpc-js) (Node.js)              | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [Kotlin](trevrpc-kotlin) (Android)              | —                                                         | HTTP/3       | HTTP/2 (Cronet's built-in fallback) |
-| [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS                       |
-| [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS                       |
-| [Swift](trevrpc-swift) (iOS, early)             | —                                                         | native QUIC  | QMux over TLS                       |
+| runtime                                         | server                                                    | client       | client fallback     |
+| ----------------------------------------------- | --------------------------------------------------------- | ------------ | ------------------- |
+| [Go](trevrpc-go)                                | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [Rust](trevrpc-rust)                            | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [JavaScript](trevrpc-js) (browsers)             | —                                                         | WebTransport | QMux over WebSocket |
+| [JavaScript](trevrpc-js) (Node.js)              | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [Kotlin](trevrpc-kotlin) (Android)              | —                                                         | native QUIC  | QMux over TLS       |
+| [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS       |
+| [Swift](trevrpc-swift) (iOS, early)             | —                                                         | native QUIC  | QMux over TLS       |
 
 The browser client is supported on Chromium, Firefox, and Safari with every server. See
 [TCP fallback](https://trev.zip/llc/TrevRPC/wiki/TCP-Fallback) for how the fallbacks are served and chosen.
@@ -118,7 +118,6 @@ func (greeterService) SayHello(_ context.Context, r *greeter.HelloRequest) (*gre
 
 server := trevrpc.NewServer()
 options := server.Options()
-options.EnableHTTP = true         // HTTP/3 and HTTP/2, for Android
 options.EnableWebTransport = true // WebTransport and QMux over WebSocket, for browsers
 options.WebTransportAdmission = trevrpc.SameOriginAdmission("https://example.com")
 server.SetOptions(options)
@@ -157,7 +156,6 @@ impl greeter::Greeter for GreeterService {
 let mut server = trevrpc::server::Server::new();
 server.set_options(
     trevrpc::server::ServerOptions::new()
-        .with_http_enabled(true) // HTTP/3 and HTTP/2, for Android
         .with_webtransport_enabled(true) // WebTransport and QMux over WebSocket, for browsers
         .with_webtransport_allowed_origins(["https://example.com"]),
 );
@@ -200,8 +198,6 @@ say_hello(#{name := Name}, _Call) ->
     port => 50051,
     certfile => "cert.pem",
     keyfile => "key.pem",
-    % HTTP/3 and HTTP/2, for Android
-    http => true,
     % WebTransport and QMux over WebSocket, for browsers
     webtransport => true,
     webtransport_admission => trevrpc_admission:same_origin([<<"https://example.com">>]),
@@ -226,8 +222,6 @@ let routes =
 let config =
   server.Config(
     ..server.config(50_051, "cert.pem", "key.pem", routes),
-    // HTTP/3 and HTTP/2, for Android
-    http: True,
     // WebTransport and QMux over WebSocket, for browsers
     webtransport: True,
     webtransport_origins: ["https://example.com"],
@@ -254,8 +248,6 @@ end
     port: 50051,
     certfile: ~c"cert.pem",
     keyfile: ~c"key.pem",
-    # HTTP/3 and HTTP/2, for Android
-    http: true,
     # WebTransport and QMux over WebSocket, for browsers
     webtransport: true,
     webtransport_admission: :trevrpc_admission.same_origin(["https://example.com"]),
@@ -324,10 +316,9 @@ const reply = await client.sayHello({ name: "TrevRPC" });
 <summary>Kotlin (Android)</summary>
 
 ```kotlin
-// HTTP/3 through Cronet, falling back to HTTP/2.
-val origin = "https://example.com:50051"
-val engine = CronetEngine.Builder(context).enableQuic(true).addTrevRpcQuicHint(origin).build()
-val channel = CronetRpcChannel.create(engine, origin, Executors.newSingleThreadExecutor())
+// QUIC, falling back to QMux over TLS.
+val channel = RpcChannel("https://example.com:50051")
+channel.followNetwork(context)
 
 val client = GreeterClient(channel, CallOptions(timeout = 5.seconds))
 val reply = client.sayHello(HelloRequest.newBuilder().setName("TrevRPC").build())
@@ -397,15 +388,15 @@ covers code generation, and the runtime guides cover streaming calls and the res
 Each runtime has a library and a `protoc` plugin that generates code from your services. JavaScript's generates
 the messages and service descriptors of protobuf-es, with faster message codecs.
 
-| runtime                                          | library                                                         | code generation                                                                                             |
-| ------------------------------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| [Go](trevrpc-go#packages)                        | `go get trev.zip/llc/trevrpc/trevrpc-go`                        | `protoc-gen-trevrpc-go`                                                                                     |
-| [Rust](trevrpc-rust#packages)                    | `cargo add trevrpc`                                             | `trevrpc-build` in a build script, or `protoc-gen-trevrpc-rust`                                             |
-| [JavaScript](trevrpc-js#packages)                | `npm install @trevrpc/client @bufbuild/protobuf`                | `@trevrpc/protoc-gen-trevrpc-js` (protobuf-es's code with message codecs), or protobuf-es's `protoc-gen-es` |
-| [Kotlin](trevrpc-kotlin#packages)                | `zip.trev.trevrpc:core` and `zip.trev.trevrpc:transport-cronet` | `protoc-gen-trevrpc-kotlin`                                                                                 |
-| [Erlang, Gleam, Elixir](trevrpc-erlang#packages) | `trevrpc` on Hex                                                | `protoc-gen-trevrpc-erlang`, `protoc-gen-trevrpc-gleam`, `protoc-gen-trevrpc-elixir`                        |
-| [Python](trevrpc-py#installing)                  | `pip install trevrpc`                                           | protobuf-py's `protoc-gen-py`, and `protoc-gen-trevrpc-py`                                                  |
-| [Swift](trevrpc-swift#installing)                | `trevrpc-swift` from `github.com/trev-zip/trevrpc-swift`        | the `TrevRPCGenerator` build plugin, or `protoc-gen-trevrpc-swift`                                          |
+| runtime                                          | library                                                  | code generation                                                                                             |
+| ------------------------------------------------ | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [Go](trevrpc-go#packages)                        | `go get trev.zip/llc/trevrpc/trevrpc-go`                 | `protoc-gen-trevrpc-go`                                                                                     |
+| [Rust](trevrpc-rust#packages)                    | `cargo add trevrpc`                                      | `trevrpc-build` in a build script, or `protoc-gen-trevrpc-rust`                                             |
+| [JavaScript](trevrpc-js#packages)                | `npm install @trevrpc/client @bufbuild/protobuf`         | `@trevrpc/protoc-gen-trevrpc-js` (protobuf-es's code with message codecs), or protobuf-es's `protoc-gen-es` |
+| [Kotlin](trevrpc-kotlin#packages)                | `zip.trev.trevrpc:core`                                  | `protoc-gen-trevrpc-kotlin`                                                                                 |
+| [Erlang, Gleam, Elixir](trevrpc-erlang#packages) | `trevrpc` on Hex                                         | `protoc-gen-trevrpc-erlang`, `protoc-gen-trevrpc-gleam`, `protoc-gen-trevrpc-elixir`                        |
+| [Python](trevrpc-py#installing)                  | `pip install trevrpc`                                    | protobuf-py's `protoc-gen-py`, and `protoc-gen-trevrpc-py`                                                  |
+| [Swift](trevrpc-swift#installing)                | `trevrpc-swift` from `github.com/trev-zip/trevrpc-swift` | the `TrevRPCGenerator` build plugin, or `protoc-gen-trevrpc-swift`                                          |
 
 Each runtime's README lists every package it publishes, with how to install it, including the add-ons for
 OpenTelemetry, request validation, and Effect.

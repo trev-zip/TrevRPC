@@ -17,7 +17,14 @@ private val trevrpcCodec1: c.d.MessageCodec<generator.compat._multi_leading> =
         parse = generator.compat._multi_leading::parseFrom,
     )
 
-public const val MULTIPLE_NAMING_NESTED_PATH: String = "/generator.compat.multiple.MultipleNaming/Nested"
+/** `/generator.compat.multiple.MultipleNaming/Nested`. */
+public val MULTIPLE_NAMING_NESTED_METHOD: c.d.Method<generator.compat.multi_snake_name._nested_Mixed, generator.compat._multi_leading> =
+    c.d.Method(
+        path = "/generator.compat.multiple.MultipleNaming/Nested",
+        kind = c.d.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
 
 public class MultipleNamingClient(
     transport: c.d.RpcTransport,
@@ -28,7 +35,6 @@ public class MultipleNamingClient(
     public suspend fun nested(
         request: generator.compat.multi_snake_name._nested_Mixed,
         options: c.d.CallOptions.() -> c.d.CallOptions = { this },
-    ): generator.compat._multi_leading =
-        client.unary(MULTIPLE_NAMING_NESTED_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat._multi_leading = client.unary(MULTIPLE_NAMING_NESTED_METHOD, request, defaultCallOptions.options())
 
 }

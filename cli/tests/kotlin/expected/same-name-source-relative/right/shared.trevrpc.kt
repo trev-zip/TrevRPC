@@ -17,7 +17,14 @@ private val trevrpcCodec1: zip.trev.trevrpc.MessageCodec<generator.compat.shared
         parse = generator.compat.shared.RightReply::parseFrom,
     )
 
-public const val RIGHT_API_CALL_PATH: String = "/generator.compat.right.RightApi/Call"
+/** `/generator.compat.right.RightApi/Call`. */
+public val RIGHT_API_CALL_METHOD: zip.trev.trevrpc.Method<generator.compat.shared.RightRequest, generator.compat.shared.RightReply> =
+    zip.trev.trevrpc.Method(
+        path = "/generator.compat.right.RightApi/Call",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
 
 public class RightApiClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -28,7 +35,6 @@ public class RightApiClient(
     public suspend fun call(
         request: generator.compat.shared.RightRequest,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): generator.compat.shared.RightReply =
-        client.unary(RIGHT_API_CALL_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat.shared.RightReply = client.unary(RIGHT_API_CALL_METHOD, request, defaultCallOptions.options())
 
 }

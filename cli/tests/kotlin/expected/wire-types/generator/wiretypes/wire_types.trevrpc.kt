@@ -10,7 +10,14 @@ private val trevrpcCodec0: zip.trev.trevrpc.MessageCodec<generator.wiretypes.Eve
         parse = generator.wiretypes.Everything::parseFrom,
     )
 
-public const val WIRE_TYPES_ECHO_PATH: String = "/generator.wiretypes.WireTypes/Echo"
+/** `/generator.wiretypes.WireTypes/Echo`. */
+public val WIRE_TYPES_ECHO_METHOD: zip.trev.trevrpc.Method<generator.wiretypes.Everything, generator.wiretypes.Everything> =
+    zip.trev.trevrpc.Method(
+        path = "/generator.wiretypes.WireTypes/Echo",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class WireTypesClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -21,7 +28,6 @@ public class WireTypesClient(
     public suspend fun echo(
         request: generator.wiretypes.Everything,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): generator.wiretypes.Everything =
-        client.unary(WIRE_TYPES_ECHO_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): generator.wiretypes.Everything = client.unary(WIRE_TYPES_ECHO_METHOD, request, defaultCallOptions.options())
 
 }

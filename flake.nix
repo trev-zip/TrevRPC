@@ -42,10 +42,15 @@
         zstdGolden = ./testdata/zstd-golden-vectors.txt;
         trevrpcProto = ./proto;
         licenseFile = ./LICENSE;
+        interopProto = ./interop/proto;
+        interopHarness = pkgs.lib.fileset.unions [
+          ./interop/harness.py
+          ./interop/relay.py
+        ];
 
         # The packages that run on trevrpc-rust, through a library that trevrpc-erlang-native,
-        # trevrpc-js-addon, trevrpc-py-native or trevrpc-swift-native has in `packages`, which are all
-        # packages.
+        # trevrpc-js-addon, trevrpc-kotlin-native, trevrpc-py-native or trevrpc-swift-native has in
+        # `packages`, which are all packages.
         runtimePackages = packages: {
           trevrpc-erlang = erlang.callPackage ./trevrpc-erlang {
             inherit zstdGolden trevrpcProto;
@@ -74,6 +79,18 @@
           # for the addon.
           trevrpc-js-interop-node = pkgs.callPackage ./trevrpc-js/interop-node {
             inherit (packages) trevrpc-js trevrpc-js-native;
+          };
+
+          trevrpc-kotlin = pkgs.callPackage ./trevrpc-kotlin {
+            # trevrpc-py-native has the server that its tests call.
+            inherit (packages) trevrpc-kotlin-native trevrpc-py-native;
+            inherit
+              zstdGolden
+              interopProto
+              interopHarness
+              trevrpcProto
+              licenseFile
+              ;
           };
 
           trevrpc-py = pkgs.callPackage ./trevrpc-py {
@@ -141,6 +158,7 @@
           // pkgs.lib.mapAttrs replace {
             trevrpc-erlang-native = shared.erlang;
             trevrpc-js-addon = shared.javascript;
+            trevrpc-kotlin-native = shared.kotlin;
             trevrpc-py-native = shared.python;
             trevrpc-swift-native = shared.swift;
           }
@@ -249,16 +267,19 @@
             ];
           };
 
-          # The Android interop harness and every server, for the android workflow, as the checks
-          # built them. The shell is only offered where the harness builds.
+          # The Android interop harness, with the Rust client's libraries for Android, and every
+          # server, as the checks built them, for the android workflow. The shell is only offered
+          # where the harness builds.
           android = pkgs.mkShell {
-            packages = with checked; [
-              trevrpc-kotlin.interopAndroid
+            packages = [
+              self.packages.${system}.trevrpc-kotlin.interopAndroid
+            ]
+            ++ (with checked; [
               trevrpc-erlang-interop
               trevrpc-go-interop
               trevrpc-rust
-            ];
-            meta.platforms = checked.trevrpc-kotlin.interopAndroid.meta.platforms;
+            ]);
+            meta.platforms = self.packages.${system}.trevrpc-kotlin.interopAndroid.meta.platforms;
           };
 
           # The interop runner and every server, for the safari and ios workflows on macOS, as the
@@ -527,8 +548,6 @@
             wireGolden = ./testdata/wire-golden-vectors.txt;
             qmuxGolden = ./testdata/qmux-golden-vectors.txt;
             fieldsGolden = ./testdata/fields-golden-vectors.txt;
-            interopProto = ./interop/proto;
-            interopHarness = ./interop/harness.py;
             # The sources of the crates the rust release job publishes (see nix/crate-source.nix).
             crateSource = pkgs.callPackage ./nix/crate-source.nix { inherit licenseFile; };
 
@@ -684,16 +703,9 @@
             };
 
             # kotlin / android
-            trevrpc-kotlin = pkgs.callPackage ./trevrpc-kotlin {
-              inherit
-                wireGolden
-                zstdGolden
-                fieldsGolden
-                interopProto
-                interopHarness
-                trevrpcProto
-                licenseFile
-                ;
+            # The native library of trevrpc-kotlin, on trevrpc-rust.
+            trevrpc-kotlin-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-jni {
+              inherit licenseFile;
             };
 
             # python
@@ -765,12 +777,14 @@
                   trevrpc-cli-pypi
                   trevrpc-erlang-platforms
                   trevrpc-js-native
+                  trevrpc-kotlin
                   trevrpc-py-wheels
                   trevrpc-swift-release
                   ;
                 packages = [
                   trevrpc-cli-npm
                   trevrpc-cli-pypi
+                  trevrpc-kotlin
                   trevrpc-py-wheels
                   trevrpc-swift-release
                 ]

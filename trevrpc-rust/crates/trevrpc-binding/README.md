@@ -1,13 +1,14 @@
 # trevrpc-binding
 
-What the runtimes of the Python client ([`trevrpc-pyo3`](../trevrpc-pyo3)), the Swift client ([`trevrpc-swift`](../trevrpc-swift)), Node.js ([`trevrpc-napi`](../trevrpc-napi)), Erlang ([`trevrpc-nif`](../trevrpc-nif)) and the C ABI for others ([`trevrpc-ffi`](../trevrpc-ffi)) share. It is not published: they are only built from this workspace.
+What the runtimes of the Python client ([`trevrpc-pyo3`](../trevrpc-pyo3)), the Kotlin client ([`trevrpc-jni`](../trevrpc-jni)), the Swift client ([`trevrpc-swift`](../trevrpc-swift)), Node.js ([`trevrpc-napi`](../trevrpc-napi)), Erlang ([`trevrpc-nif`](../trevrpc-nif)) and the C ABI for others ([`trevrpc-ffi`](../trevrpc-ffi)) share. It is not published: they are only built from this workspace.
 
 For the clients, of which those of Node.js and Erlang have their own code still:
 
 - **Streaming calls:** a task that reads the responses ahead, and the state that the other language's threads take them from and hand their requests to.
 - **Method descriptors,** and how a call is made with one.
-- **Channels:** connecting with one TLS configuration for QUIC and for TCP, closing them so that the server hears of it, and how calls end then.
-- **TLS sessions** that a channel's next connection resumes, and the configurations that channels with the same trust share.
+- **Channels:** one that connects when it is first needed (Kotlin and Swift), connecting with one TLS configuration for QUIC and for TCP, and how calls end when their channel closes.
+- **Unary calls** that say how they ended exactly once, however they do.
+- **TLS sessions** that a channel's next connection resumes, and the configurations that channels with the same trust share. Kotlin's channels keep sessions in their own way: they share one store of sessions for many servers.
 
 For the servers of Node.js, Erlang and the C ABI:
 
@@ -16,4 +17,4 @@ For the servers of Node.js, Erlang and the C ABI:
 - **Reading requests ahead,** as clients do responses.
 - **The certificate a server presents,** which can be replaced while it runs.
 
-A binding says how to wake whoever waits, with the `Wake` trait: Python resolves futures through its event loop's queue, Swift resumes continuations, and the C ABI queues events. No lock of this crate is held while it does. The rest of a binding turns values into the other language's.
+A binding says how to wake whoever waits, with the `Wake` trait: Python resolves futures through its event loop's queue, Kotlin calls back into the JVM, Swift resumes continuations, and the C ABI queues events. No lock of this crate is held while it does. The rest of a binding turns values into the other language's.

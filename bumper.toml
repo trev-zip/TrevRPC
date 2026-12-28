@@ -59,6 +59,7 @@ packages = [
   "trevrpc-rust/crates/protoc-gen-trevrpc-rust",
   "trevrpc-rust/crates/trevrpc-build",
   "trevrpc-rust/crates/trevrpc-interop",
+  "trevrpc-rust/crates/trevrpc-jni",
   "trevrpc-rust/crates/trevrpc-napi",
   "trevrpc-rust/crates/trevrpc-nif",
   "trevrpc-rust/crates/trevrpc-pyo3",

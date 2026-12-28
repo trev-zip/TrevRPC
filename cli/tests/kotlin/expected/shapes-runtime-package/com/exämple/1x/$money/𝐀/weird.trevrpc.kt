@@ -10,7 +10,14 @@ private val trevrpcCodec0: com.example.`in`.rpc.MessageCodec<com.exämple.`1x`.`
         parse = com.exämple.`1x`.`$money`.`𝐀`.``.Odd::parseFrom,
     )
 
-public const val WEIRD_ECHO_PATH: String = "/weird.Weird/Echo"
+/** `/weird.Weird/Echo`. */
+public val WEIRD_ECHO_METHOD: com.example.`in`.rpc.Method<com.exämple.`1x`.`$money`.`𝐀`.``.Odd, com.exämple.`1x`.`$money`.`𝐀`.``.Odd> =
+    com.example.`in`.rpc.Method(
+        path = "/weird.Weird/Echo",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class WeirdClient(
     transport: com.example.`in`.rpc.RpcTransport,
@@ -21,7 +28,6 @@ public class WeirdClient(
     public suspend fun echo(
         request: com.exämple.`1x`.`$money`.`𝐀`.``.Odd,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): com.exämple.`1x`.`$money`.`𝐀`.``.Odd =
-        client.unary(WEIRD_ECHO_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): com.exämple.`1x`.`$money`.`𝐀`.``.Odd = client.unary(WEIRD_ECHO_METHOD, request, defaultCallOptions.options())
 
 }
