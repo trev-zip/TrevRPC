@@ -368,6 +368,28 @@ proc testKept(client: Client, certificate: DevelopmentCertificate) {.async.} =
       await stopping
     await channel.close()
 
+proc testStops(certificate: DevelopmentCertificate) {.async.} =
+  ## Whoever asks last wins, however stops and starts overlap.
+  let server =
+    newServer(ServerOptions(address: "127.0.0.1", developmentCertificate: certificate))
+  for turns in 0 .. 5:
+    await server.start()
+    let
+      first = server.stop()
+      starting = server.start()
+    for _ in 0 ..< turns:
+      await sleepAsync(ZeroDuration)
+    await server.stop()
+    doAssert first.finished
+    # It listened before it was stopped, or did not get to.
+    try:
+      await starting
+    except RpcError as error:
+      doAssert error.status.code == Cancelled, error.msg
+  # It would refuse to if it still ran.
+  await server.start()
+  await server.stop()
+
 proc main() {.async.} =
   let certificate = newDevelopmentCertificate()
   doAssert certificate.pem.startsWith("-----BEGIN CERTIFICATE-----")
@@ -396,6 +418,7 @@ proc main() {.async.} =
     await client.testStop(server, certificate, seen)
     seen.errors.setLen(0)
   await client.testKept(certificate)
+  await testStops(certificate)
   await client.close()
   echo "ok"
 

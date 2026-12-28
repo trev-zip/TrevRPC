@@ -261,13 +261,10 @@ impl Drop for CallCompletion {
 /// The status that stands for a call a cancellation ended, which is not sent: the peer, the
 /// deadline or the server ended the call, so there is no one to tell.
 fn cancelled_status(source: Option<CancellationSource>) -> Status {
-    match source {
-        Some(CancellationSource::Deadline) => Status::deadline_exceeded("RPC deadline exceeded"),
-        Some(CancellationSource::PeerReset) => Status::cancelled("RPC cancelled by the peer"),
-        Some(CancellationSource::ConnectionLost) => Status::unavailable("connection lost"),
-        Some(CancellationSource::ServerShutdown) => Status::unavailable("server is shutting down"),
-        None => Status::cancelled("RPC cancelled"),
-    }
+    source.map_or_else(
+        || Status::cancelled("RPC cancelled"),
+        CancellationSource::status,
+    )
 }
 
 /// Reports a finished call to the metrics and runs the finish functions of its interceptors, the

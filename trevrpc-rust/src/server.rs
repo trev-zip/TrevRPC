@@ -337,13 +337,14 @@ pub enum CancellationSource {
 }
 
 impl CancellationSource {
-    /// How the request stream of a call that this cancelled fails.
-    fn status(self) -> Status {
+    /// The status that stands for a call that this cancelled, and that its request stream fails
+    /// with.
+    pub(crate) fn status(self) -> Status {
         match self {
             Self::Deadline => Status::deadline_exceeded("RPC deadline exceeded"),
-            Self::PeerReset => Status::cancelled("the client cancelled the RPC"),
-            Self::ConnectionLost => Status::unavailable("the connection was lost"),
-            Self::ServerShutdown => Status::unavailable("the server is shutting down"),
+            Self::PeerReset => Status::cancelled("RPC cancelled by the peer"),
+            Self::ConnectionLost => Status::unavailable("connection lost"),
+            Self::ServerShutdown => Status::unavailable("server is shutting down"),
         }
     }
 }
