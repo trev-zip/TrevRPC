@@ -304,6 +304,10 @@ proc first*[T](items: seq[T]): ptr T =
   else:
     nil
 
+template content*(bytes: FfiBytes): openArray[byte] =
+  ## What it points at, without a copy. `bytes` is a variable, since it is evaluated twice.
+  toOpenArray(cast[ptr UncheckedArray[byte]](bytes.data), 0, int(bytes.len) - 1)
+
 proc copy*(bytes: FfiBytes): seq[byte] =
   if bytes.len > 0:
     result = newSeqUninit[byte](int(bytes.len))

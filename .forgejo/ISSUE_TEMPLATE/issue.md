@@ -25,6 +25,7 @@ An issue that spans several gets all of them (e.g. go + rust).
   trevrpc-py/      Python client, protoc-gen-trevrpc-py        python
   interop/, bench/ Python harnesses                            python
   trevrpc-swift/   Swift (iOS) client                          swift
+  trevrpc-nim/     Nim client and server                       nim
   *.nix            flake, packaging, checks                    nix
   .forgejo/workflows/, .github/workflows/  CI                  actions
   vulnerabilities                                              security

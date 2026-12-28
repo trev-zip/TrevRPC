@@ -21,7 +21,7 @@ type
     ended: Option[Status]
     changed: AsyncEvent
 
-  UnaryCall = ref object of Call
+  UnaryCall* = ref object of Call ## Private.
     response: Response
 
   StreamingCall* = ref object of Call
@@ -199,10 +199,11 @@ proc start(
     metadata: metadata.first,
     metadata_len: csize_t(metadata.len),
   )
-  if options.priority.isSome:
+  let priority = if options.priority.isSome: options.priority else: rpcMethod.priority
+  if priority.isSome:
     native.has_priority = 1
-    native.urgency = options.priority.get.urgency
-    native.incremental = uint32(options.priority.get.incremental)
+    native.urgency = priority.get.urgency
+    native.incremental = uint32(priority.get.incremental)
   call.init(client)
   trevrpc_call_start(
     client.raw,
@@ -219,16 +220,20 @@ proc cancelCall(call: Call) =
   if call.isOpen:
     discard trevrpc_call_cancel(call.queue.raw, call.handle)
 
-proc unary*(
+proc startUnary*(
     channel: RpcChannel,
     rpcMethod: RpcMethod,
-    request: seq[byte],
-    options = CallOptions(),
-): Future[Response] {.async: (raises: [CancelledError, RpcError]).} =
-  ## Makes a unary call with an encoded message. Cancelling the future cancels the call.
+    request: openArray[byte],
+    options: CallOptions,
+): UnaryCall {.raises: [RpcError].} =
   doAssert rpcMethod.kind == Unary, "not a unary method"
-  let call = UnaryCall()
-  channel.start(call, rpcMethod, request, options)
+  result = UnaryCall()
+  channel.start(result, rpcMethod, request, options)
+
+proc answer*(
+    call: UnaryCall
+): Future[Response] {.async: (raises: [CancelledError, RpcError]).} =
+  ## Waits for the response. Cancelling the future cancels the call.
   try:
     while call.ended.isNone:
       call.changed.clear()
@@ -240,6 +245,18 @@ proc unary*(
     raise newRpcError(call.ended.get)
   result = move(call.response)
   result.trailers = move(call.ended.get.metadata)
+
+proc unary*(
+    channel: RpcChannel,
+    rpcMethod: RpcMethod,
+    request: seq[byte],
+    options = CallOptions(),
+): Future[Response] {.async: (raises: [CancelledError, RpcError], raw: true).} =
+  ## Makes a unary call with an encoded message. Cancelling the future cancels the call.
+  try:
+    channel.startUnary(rpcMethod, request, options).answer
+  except RpcError as error:
+    failed[Response](error)
 
 proc stream*(
     channel: RpcChannel,

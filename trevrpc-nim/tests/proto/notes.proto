@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package notes.v1;
+
+import "google/protobuf/empty.proto";
+import "trevrpc/options.proto";
+
+// Keeps notes.
+service Notes {
+  // Reads a note.
+  rpc Get(GetRequest) returns (Note) {
+    option (trevrpc.method) = {
+      early_data: true
+      priority: {
+        urgency: 1
+        incremental: true
+      }
+    };
+  }
+  rpc Add(stream Note) returns (Added);
+  rpc List(google.protobuf.Empty) returns (stream Note) {
+    option (trevrpc.method) = {compression: COMPRESSION_STREAM};
+  }
+  rpc Sync(stream Note) returns (stream Note) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+}
+
+message GetRequest {
+  uint32 id = 1;
+}
+
+message Note {
+  uint32 id = 1;
+  string text = 2;
+}
+
+message Added {
+  repeated uint32 ids = 1;
+}

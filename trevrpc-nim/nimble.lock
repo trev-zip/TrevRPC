@@ -83,6 +83,18 @@
       "checksums": {
         "sha1": "9399c2664ead862fefef8b75a6956e5f5f68d5ab"
       }
+    },
+    "protobuf_nim": {
+      "version": "#bca0398cd3cd735df62d6f68dd8cda493d423ce4",
+      "vcsRevision": "bca0398cd3cd735df62d6f68dd8cda493d423ce4",
+      "url": "https://trev.zip/llc/protobuf-nim",
+      "downloadMethod": "git",
+      "dependencies": [
+        "nim"
+      ],
+      "checksums": {
+        "sha1": "ab4ad107ac9f7c29f9fcce31728a5430e4d162f7"
+      }
     }
   },
   "tasks": {}

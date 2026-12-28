@@ -29,13 +29,15 @@ task test, "compile the tests, as debug and as release builds, and run them":
   let dir = thisDir() / "build"
   for mode in ["debug", "release"]:
     # With how many calls the server must have seen finish their requests at least.
-    for (name, finished) in [("client", 6), ("server", 0)]:
+    for (name, finished) in [
+      ("client", 6), ("server", 0), ("services", 0), ("schema", 0)
+    ]:
       let program = dir / mode / name
       exec "nim c --hints:off -d:" & mode & " --nimcache:" &
         quoteShell(program & "-cache") & " -o:" & quoteShell(program) & " " &
         quoteShell(thisDir() / "tests" / name & ".nim")
       echo mode, " ", name
-      # The server's test calls itself. It only gets the time limit, and must print no errors.
+      # The others do not call that server. They only get the time limit, and must print no errors.
       exec quoteShell(testClient) & " --finished=" & $finished & " " &
         quoteShell(program)
 
