@@ -1,7 +1,6 @@
 //! Streaming calls: a task that reads the responses ahead, and the state it shares with the other
 //! language's threads.
 
-use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
@@ -9,66 +8,37 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::Stream as _;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use trevrpc::client::{RequestSender, ResponseStream};
 use trevrpc::codec::{Raw, RawMessage};
-use trevrpc::{
-    Error, MessageOptions, MessageTiming, Metadata, Priority, RpcKind, Status, SupersedeFilter,
-};
+use trevrpc::{Error, MessageOptions, Metadata, Priority, RpcKind, Status, SupersedeFilter};
 
+use crate::ahead::{Ahead, Message, Ready, Room, Taken, poll_batch};
 use crate::channel::Closed;
 use crate::{Wake, lock};
 
-/// How far a call reads ahead of its caller: up to this many messages, or this many bytes and what
-/// is left of one message. The caller takes all of them at once, so more messages mean fewer trips
-/// between the two languages.
-const READ_AHEAD_MESSAGES: usize = 128;
-const READ_AHEAD_BYTES: usize = 1 << 20;
-/// The most messages handed over at once, so that a fast server's first ones do not wait.
-const BATCH: usize = 32;
-
-/// A response message, and when it arrived in a call that asked for it.
-pub type Message = (Bytes, Option<MessageTiming>);
-
 /// The response side of a call.
 struct Responses<T> {
-    messages: VecDeque<Message>,
-    bytes: usize,
+    /// The messages, and how the call ended.
+    ahead: Ahead,
     headers: Option<Metadata>,
-    /// How the call ended, which follows the queued messages.
-    end: Option<Status>,
     /// Who waits for a message or the end, for the headers, and for the end.
     receivers: Vec<T>,
     header_waiters: Vec<T>,
     end_waiters: Vec<T>,
-    /// The reading task, while it waits for room.
-    reader: Option<Waker>,
 }
 
 impl<T> Default for Responses<T> {
     fn default() -> Self {
         Self {
-            messages: VecDeque::new(),
-            bytes: 0,
+            ahead: Ahead::default(),
             headers: None,
-            end: None,
             receivers: Vec::new(),
             header_waiters: Vec::new(),
             end_waiters: Vec::new(),
-            reader: None,
         }
-    }
-}
-
-impl<T> Responses<T> {
-    /// How many messages and bytes more may be read ahead, unless either is none.
-    fn room(&self) -> Option<(usize, usize)> {
-        let messages = READ_AHEAD_MESSAGES.saturating_sub(self.messages.len());
-        let bytes = READ_AHEAD_BYTES.saturating_sub(self.bytes);
-        (messages > 0 && bytes > 0).then_some((messages, bytes))
     }
 }
 
@@ -120,7 +90,7 @@ fn after_end(end: Status) -> Status {
 impl<W: Wake> Shared<W> {
     /// What a send that failed with `error` reports: how the call ended, when that is known.
     fn send_status(&self, error: Error) -> Status {
-        let end = lock(&self.responses).end.clone();
+        let end = lock(&self.responses).ahead.end.clone();
         end.filter(|status| !status.is_ok())
             .unwrap_or_else(|| self.closed.status(error))
     }
@@ -129,12 +99,12 @@ impl<W: Wake> Shared<W> {
     fn end(&self, status: Status, clear: bool) -> bool {
         let waiters = {
             let mut responses = lock(&self.responses);
-            if responses.end.is_some() {
+            if responses.ahead.end.is_some() {
                 return false;
             }
-            responses.end = Some(status);
+            responses.ahead.end = Some(status);
             if clear {
-                responses.messages.clear();
+                responses.ahead.clear();
             }
             let mut waiters = std::mem::take(&mut responses.receivers);
             waiters.append(&mut responses.header_waiters);
@@ -154,13 +124,6 @@ pub struct Reading<W: Wake> {
     updates: mpsc::UnboundedReceiver<Priority>,
     /// The call's deadline.
     deadline: Option<tokio::time::Instant>,
-}
-
-/// What reading some responses ended with.
-enum Read {
-    /// More may come.
-    Messages,
-    End(Status),
 }
 
 impl<W: Wake> Reading<W> {
@@ -189,13 +152,10 @@ impl<W: Wake> Reading<W> {
     /// Waits until more may be read ahead, and returns how many messages and bytes. The response
     /// stream sees neither a priority change, the deadline nor the channel closing while nobody
     /// reads it, so this passes the changes to `set_priority`, and fails for the others.
-    async fn room(
-        &mut self,
-        mut set_priority: impl FnMut(Priority),
-    ) -> Result<(usize, usize), Error> {
+    async fn room(&mut self, mut set_priority: impl FnMut(Priority)) -> Result<Room, Error> {
         let (shared, updates) = (&self.shared, &mut self.updates);
         // Usually there is, and reading passes on the changes too.
-        let room = lock(&shared.responses).room();
+        let room = lock(&shared.responses).ahead.room();
         if let Some(room) = room {
             return Ok(room);
         }
@@ -203,12 +163,7 @@ impl<W: Wake> Reading<W> {
             while let Poll::Ready(Some(priority)) = updates.poll_recv(cx) {
                 set_priority(priority);
             }
-            let mut responses = lock(&shared.responses);
-            if let Some(room) = responses.room() {
-                return Poll::Ready(room);
-            }
-            responses.reader = Some(cx.waker().clone());
-            Poll::Pending
+            lock(&shared.responses).ahead.poll_room(cx)
         });
         let room = async {
             tokio::select! {
@@ -249,35 +204,14 @@ impl<W: Wake> Reading<W> {
         let mut response = response.timed();
         let mut batch = Vec::new();
         loop {
-            let (messages, bytes) = self
+            let room = self
                 .room(|priority| response.get_mut().set_priority(priority))
                 .await?;
-            let mut batch_bytes = 0_usize;
-            let read = poll_fn(|cx| {
+            let end = poll_fn(|cx| {
                 while let Poll::Ready(Some(priority)) = self.updates.poll_recv(cx) {
                     response.get_mut().set_priority(priority);
                 }
-                loop {
-                    match Pin::new(&mut response).poll_next(cx) {
-                        Poll::Ready(Some(Ok(message))) => {
-                            batch_bytes = batch_bytes.saturating_add(message.0.len());
-                            batch.push(message);
-                            if batch.len() >= messages.min(BATCH) || batch_bytes >= bytes {
-                                return Poll::Ready(Ok(Read::Messages));
-                            }
-                        }
-                        Poll::Ready(Some(Err(error))) => {
-                            let ended = ended(response.get_mut(), error);
-                            return Poll::Ready(ended.map(Read::End));
-                        }
-                        Poll::Ready(None) => {
-                            let status = response.get_mut().terminal_status().cloned();
-                            return Poll::Ready(Ok(Read::End(status.unwrap_or_else(Status::ok))));
-                        }
-                        Poll::Pending if batch.is_empty() => return Poll::Pending,
-                        Poll::Pending => return Poll::Ready(Ok(Read::Messages)),
-                    }
-                }
+                poll_batch(&mut response, cx, &mut batch, room, |message| message)
             })
             .await;
             received = received.saturating_add(batch.len());
@@ -285,7 +219,15 @@ impl<W: Wake> Reading<W> {
                 return Err(Status::internal("more than one response message").into());
             }
             self.received(&mut batch);
-            if let Read::End(status) = read? {
+            if let Some(end) = end {
+                let response = response.get_mut();
+                let status = match end {
+                    Ok(()) => response
+                        .terminal_status()
+                        .cloned()
+                        .unwrap_or_else(Status::ok),
+                    Err(error) => ended(response, error)?,
+                };
                 if one && received != 1 && status.is_ok() {
                     return Err(Status::internal("OK status without a response message").into());
                 }
@@ -300,14 +242,8 @@ impl<W: Wake> Reading<W> {
         }
         let waiters = {
             let mut responses = lock(&self.shared.responses);
-            if responses.end.is_some() {
-                // Cancelled while this task ran, and it is aborted only once it waits.
-                batch.clear();
-                return;
-            }
-            let bytes = batch.iter().map(|(body, _)| body.len()).sum::<usize>();
-            responses.bytes = responses.bytes.saturating_add(bytes);
-            responses.messages.extend(batch.drain(..));
+            // Nothing, if it was cancelled while this task ran, which is aborted only once it waits.
+            responses.ahead.add(batch);
             std::mem::take(&mut responses.receivers)
         };
         self.shared.wake.wake(waiters);
@@ -441,24 +377,6 @@ impl<W: Wake> Stream<W> {
     }
 }
 
-/// What [`Stream::take`] found.
-pub enum Taken {
-    /// Nothing yet.
-    Nothing,
-    /// Every response read so far.
-    Messages(VecDeque<Message>),
-    /// How the call ended, after the last response.
-    End(Status),
-}
-
-/// What [`Stream::take`] would find.
-pub enum Ready {
-    Nothing,
-    Messages,
-    /// How the call ended, whose responses were all taken.
-    End(Status),
-}
-
 /// What a wait is for.
 #[derive(Clone, Copy)]
 pub enum Event {
@@ -488,33 +406,19 @@ pub enum Sent {
 
 impl<W: Wake> Stream<W> {
     /// Takes every response read so far, or how the call ended after the last of them.
+    #[must_use]
     pub fn take(&self) -> Taken {
-        let (messages, reader) = {
-            let mut responses = lock(&self.shared.responses);
-            if responses.messages.is_empty() {
-                // Read under the same lock: messages that arrive later come before a later end.
-                return responses.end.clone().map_or(Taken::Nothing, Taken::End);
-            }
-            responses.bytes = 0;
-            (
-                std::mem::take(&mut responses.messages),
-                responses.reader.take(),
-            )
-        };
+        let (taken, reader) = lock(&self.shared.responses).ahead.take();
         if let Some(reader) = reader {
             reader.wake();
         }
-        Taken::Messages(messages)
+        taken
     }
 
     /// What [`Self::take`] would find now, which leaves it there.
     #[must_use]
     pub fn ready(&self) -> Ready {
-        let responses = lock(&self.shared.responses);
-        if !responses.messages.is_empty() {
-            return Ready::Messages;
-        }
-        responses.end.clone().map_or(Ready::Nothing, Ready::End)
+        lock(&self.shared.responses).ahead.ready()
     }
 
     /// The response headers, once known.
@@ -526,13 +430,13 @@ impl<W: Wake> Stream<W> {
     /// The status the call ended with, once it has.
     #[must_use]
     pub fn status(&self) -> Option<Status> {
-        lock(&self.shared.responses).end.clone()
+        lock(&self.shared.responses).ahead.end.clone()
     }
 
     /// Whether the call stopped reading, as nobody took what it read ahead. For tests.
     #[must_use]
     pub fn is_paused(&self) -> bool {
-        lock(&self.shared.responses).reader.is_some()
+        lock(&self.shared.responses).ahead.is_paused()
     }
 
     /// Whether a message that was taken still waits for room. For tests.
@@ -564,12 +468,11 @@ impl<W: Wake> Stream<W> {
 
     fn wait_response(&self, event: Event, waiter: W::Waiter) -> Option<W::Waiter> {
         let mut responses = lock(&self.shared.responses);
-        let over = responses.end.is_some()
-            || match event {
-                Event::Response => !responses.messages.is_empty(),
-                Event::Headers => responses.headers.is_some(),
-                _ => false,
-            };
+        let over = match event {
+            Event::Response => responses.ahead.is_ready(),
+            Event::Headers => responses.headers.is_some() || responses.ahead.end.is_some(),
+            _ => responses.ahead.end.is_some(),
+        };
         if over {
             return Some(waiter);
         }
@@ -596,7 +499,7 @@ impl<W: Wake> Stream<W> {
         requests.waiters.push(waiter);
         drop(requests);
         // The call may have ended before the waiter joined those that its end wakes.
-        if lock(&self.shared.responses).end.is_some() {
+        if lock(&self.shared.responses).ahead.end.is_some() {
             let waiters = std::mem::take(&mut lock(&self.shared.requests).waiters);
             self.shared.wake.wake(waiters);
         }
@@ -738,8 +641,9 @@ mod tests {
     use tokio::runtime::{Builder, Runtime};
     use trevrpc::{Code, RpcKind, Status};
 
-    use super::{BATCH, Event, READ_AHEAD_MESSAGES, Reading, Sending, Stream, Taken, Taking};
-    use crate::{Closed, Wake, lock};
+    use super::{Event, Reading, Sending, Stream, Taking};
+    use crate::ahead::{BATCH, MESSAGES};
+    use crate::{Closed, Taken, Wake, lock};
 
     /// Tells a test that a waiter was woken.
     struct Wakes;
@@ -875,7 +779,7 @@ mod tests {
                 Taken::Messages(messages) => messages.len(),
                 Taken::Nothing | Taken::End(_) => 0,
             };
-            assert_eq!(taken, READ_AHEAD_MESSAGES);
+            assert_eq!(taken, MESSAGES);
         }
         call.cancel("done");
     }

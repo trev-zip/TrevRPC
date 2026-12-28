@@ -2,29 +2,27 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustler::{Atom, Encoder, Env, Error, LocalPid, Monitor, NifResult, ResourceArc, Term};
-use tokio::sync::oneshot;
 use trevrpc::fallback::HttpFallback;
 use trevrpc::server::{
     AddressValidation, AdmissionHeader, HttpAdmission, HttpAdmissionRequest, RouteOptions, Server,
     ServerOptions, WebTransportAdmission, WebTransportAdmissionRequest,
 };
-use trevrpc::tcp::{self, IpPrefix, TcpFallback};
-use trevrpc::udp::{self, QuicEndpoint, SocketClosing};
-use trevrpc::{
-    BoxStream, CompressMessages, CompressStream, Delivery, MethodDelivery, RpcKind, Status,
-};
+use trevrpc::tcp::IpPrefix;
+use trevrpc::{CompressMessages, CompressStream, Delivery, MethodDelivery, RpcKind};
 
-use crate::call::{Dispatched, Dispatchers, Responses};
+use trevrpc_binding::{Listen, Stop, TcpPort, listen, route};
+
+use crate::call::{Dispatchers, dispatch};
 use crate::hooks::{ErlangAuthorizer, Finishes, Telemetry, admission};
 use crate::http::{Fallback, protocol};
 use crate::runtime;
 use crate::term::{
     Failure, atoms, binary, compression, congestion_control, decode_priority, encode_addr, intern,
-    limit, lock, option, optional, optional_term, send, text, timeout,
+    limit, option, optional, optional_term, send, text, timeout,
 };
 use crate::tls::{Credentials, Development, certified_key};
 
@@ -79,30 +77,17 @@ pub const fn delivery(modes: u32) -> MethodDelivery {
 
 pub struct RunningServer {
     pub dispatchers: Arc<Dispatchers>,
-    /// Stops the server once dropped or sent to.
-    stop: Mutex<Option<oneshot::Sender<()>>>,
+    stop: Stop,
 }
 
 #[rustler::resource_impl]
 impl rustler::Resource for RunningServer {
     /// The server's process is gone, which stopped the server unless it was killed.
     fn down<'a>(&'a self, _env: Env<'a>, _owner: LocalPid, _monitor: Monitor) {
-        self.stop();
+        self.stop.stop();
     }
 }
 
-impl RunningServer {
-    fn stop(&self) {
-        self.dispatchers.stop();
-        let stop = lock(&self.stop).take();
-        if let Some(stop) = stop {
-            let _ = stop.send(());
-        }
-    }
-}
-
-/// How long a stopped server waits for its UDP socket to close.
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a new server tries a port in use: a server that was killed may be about to stop.
 const BIND_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -113,10 +98,11 @@ type Route<'a> = (Term<'a>, u8, Term<'a>, u32, Term<'a>);
 fn register(
     server: &mut Server,
     dispatchers: &Arc<Dispatchers>,
+    stop: &Stop,
     index: usize,
-    route: Route<'_>,
+    method: Route<'_>,
 ) -> NifResult<()> {
-    let (path, kind, types, modes, priority) = route;
+    let (path, kind, types, modes, priority) = method;
     let path = text(path)?;
     let mut options = RouteOptions::new()
         .with_compress(compress(modes))
@@ -131,44 +117,16 @@ fn register(
     if modes & modes::EARLY_DATA != 0 {
         options = options.with_early_data();
     }
-    let dispatchers = Arc::clone(dispatchers);
+    let (dispatchers, stopping) = (Arc::clone(dispatchers), stop.stopping());
     let kind = match kind {
-        0 => {
-            server.route_with_options(path, options, move |context, body| {
-                let call = Dispatched::new(&dispatchers, index, context, Some(body), None);
-                async move { Ok(call.end().await?.unwrap_or_default()) }
-            });
-            return Ok(());
-        }
+        0 => RpcKind::Unary,
         1 => RpcKind::ClientStreaming,
         2 => RpcKind::ServerStreaming,
         3 => RpcKind::BidirectionalStreaming,
         _ => return Err(Error::BadArg),
     };
-    let streams_requests = !matches!(kind, RpcKind::ServerStreaming);
-    // The runtime times the response once it has begun, which it has not while the handler may
-    // still send headers. A client-streaming handler has no response to send until its last one.
-    let idle_timeout = server
-        .options()
-        .stream_idle_timeout()
-        .filter(|_| !matches!(kind, RpcKind::ClientStreaming));
-    server.route_streaming_with_options(path, kind, options, move |context, body, requests| {
-        let (body, requests) = if streams_requests {
-            (None, Some(requests))
-        } else {
-            (Some(body), None)
-        };
-        let dispatched = Dispatched::new(&dispatchers, index, context, body, requests);
-        async move {
-            match idle_timeout {
-                None => dispatched.started().await,
-                Some(timeout) => tokio::time::timeout(timeout, dispatched.started())
-                    .await
-                    .map_err(|_| Status::unavailable("response stream idle timeout"))?,
-            }
-            let responses: BoxStream<Vec<u8>> = Box::pin(Responses::new(dispatched));
-            Ok(responses)
-        }
+    route(server, path, kind, options, move |incoming| {
+        dispatch(&dispatchers, Arc::clone(&stopping), index, incoming)
     });
     Ok(())
 }
@@ -326,16 +284,6 @@ fn encode_admission<'a>(
         .encode(env)
 }
 
-/// Where a server listens.
-struct Addresses {
-    quic: SocketAddr,
-    /// The TCP listener's port, `None` for the UDP socket's if it is free.
-    tcp_port: Option<u16>,
-    tcp: bool,
-    udp_proxies: Vec<IpPrefix>,
-    tcp_proxies: Vec<IpPrefix>,
-}
-
 /// The networks of an option, as strings.
 fn prefixes(options: Term<'_>, name: Atom) -> NifResult<Vec<IpPrefix>> {
     option::<Vec<Term<'_>>>(options, name)?
@@ -345,74 +293,22 @@ fn prefixes(options: Term<'_>, name: Atom) -> NifResult<Vec<IpPrefix>> {
         .collect()
 }
 
-fn addresses(options: Term<'_>) -> NifResult<Addresses> {
+/// Where a server listens.
+fn addresses(options: Term<'_>) -> NifResult<Listen> {
     let ip = text(option(options, atoms::ip())?.ok_or(Error::BadArg)?)?;
     let ip: IpAddr = ip.parse().map_err(|_| Error::BadArg)?;
-    Ok(Addresses {
-        quic: SocketAddr::new(ip, option(options, atoms::port())?.unwrap_or(0)),
-        tcp_port: option(options, atoms::tcp_port())?,
-        tcp: option(options, atoms::tcp())?.unwrap_or(true),
+    let tcp = if option(options, atoms::tcp())?.unwrap_or(true) {
+        // Without one, nobody asked for the UDP socket's port in particular.
+        option(options, atoms::tcp_port())?.map_or(TcpPort::SameOrAny, TcpPort::Port)
+    } else {
+        TcpPort::None
+    };
+    Ok(Listen {
+        address: SocketAddr::new(ip, option(options, atoms::port())?.unwrap_or(0)),
+        tcp,
         udp_proxies: prefixes(options, atoms::trusted_udp_proxies())?,
         tcp_proxies: prefixes(options, atoms::trusted_tcp_proxies())?,
-    })
-}
-
-struct Listening {
-    server: Server,
-    endpoint: QuicEndpoint,
-    tcp: Option<TcpFallback>,
-    ports: (u16, Option<u16>),
-}
-
-/// Binds with `bind`, which is tried again for a while when the port is in use, as by a server that
-/// just stopped.
-async fn bind<T>(bind: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    udp::bind_retrying(BIND_TIMEOUT, std::future::pending(), bind).await
-}
-
-async fn listen(
-    server: Server,
-    addresses: Addresses,
-    credentials: &Credentials,
-) -> Result<Listening, Failure> {
-    let config = server.quic_config(credentials.server_config(false))?;
-    let endpoint = bind(|| {
-        QuicEndpoint::server(
-            config.clone(),
-            addresses.quic,
-            addresses.udp_proxies.iter().copied(),
-        )
-    })
-    .await?;
-    let udp = endpoint.endpoint().local_addr()?.port();
-    if !addresses.tcp {
-        return Ok(Listening {
-            server,
-            endpoint,
-            tcp: None,
-            ports: (udp, None),
-        });
-    }
-    let ip = addresses.quic.ip();
-    let listener = if let Some(port) = addresses.tcp_port {
-        bind(|| tcp::bind((ip, port).into())).await?
-    } else {
-        match tcp::bind((ip, udp).into()) {
-            // Nobody asked for that port in particular.
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                tcp::bind((ip, 0).into())?
-            }
-            bound => bound?,
-        }
-    };
-    let ports = (udp, Some(listener.local_addr()?.port()));
-    let tls = server.tcp_tls_config(credentials.server_config(true));
-    let tcp = TcpFallback::new(listener, tls).with_trusted_proxies(addresses.tcp_proxies);
-    Ok(Listening {
-        server,
-        endpoint,
-        tcp: Some(tcp),
-        ports,
+        bind_timeout: BIND_TIMEOUT,
     })
 }
 
@@ -477,41 +373,31 @@ fn server_start<'a>(
     if !telemetry.is_empty() {
         server.set_metrics(Telemetry(telemetry));
     }
+    let stop = Stop::default();
     for (index, route) in (1..).zip(routes) {
-        register(&mut server, &dispatchers, index, route)?;
+        register(&mut server, &dispatchers, &stop, index, route)?;
     }
-    let listening = runtime().block_on(listen(server, addresses(options)?, &credentials));
-    let Listening {
+    let listening = runtime().block_on(listen(
         server,
-        endpoint,
-        tcp,
-        ports: (udp_port, tcp_port),
-    } = match listening {
+        credentials.server_config(false),
+        credentials.server_config(true),
+        addresses(options)?,
+        stop.requested(),
+    ));
+    let listening = match listening {
         Ok(listening) => listening,
-        Err(error) => return Ok(env.error_tuple(error)),
+        Err(error) => return Ok(env.error_tuple(Failure::from(error))),
     };
-    let (stop, stopped) = oneshot::channel();
+    let (udp_port, tcp_port) = (listening.udp_port, listening.tcp_port);
     let running = ResourceArc::new(RunningServer {
         dispatchers: Arc::clone(&dispatchers),
-        stop: Mutex::new(Some(stop)),
+        stop,
     });
     if running.monitor(Some(env), &owner).is_none() {
-        running.stop();
+        running.stop.stop();
     }
     runtime().spawn(async move {
-        let closing = OnceLock::new();
-        let shutdown = async {
-            let _ = stopped.await;
-            closing.get_or_init(SocketClosing::new);
-        };
-        let socket = endpoint.socket();
-        let result = match tcp {
-            Some(tcp) => server.serve_with_tcp(endpoint, tcp, shutdown).await,
-            None => server.serve_with_shutdown(endpoint, shutdown).await,
-        };
-        let closing = closing.into_inner().unwrap_or_else(SocketClosing::new);
-        // The next server may take the port.
-        socket.closed_within(closing, SOCKET_TIMEOUT).await;
+        let result = listening.serve().await;
         dispatchers.close();
         send(owner, |env| {
             let reason = result.map_or_else(
@@ -536,6 +422,6 @@ fn compression_check<'a>(env: Env<'a>, settings: Term<'a>) -> NifResult<Term<'a>
 
 #[rustler::nif]
 fn server_stop(server: ResourceArc<RunningServer>) -> Atom {
-    server.stop();
+    server.stop.stop();
     atoms::ok()
 }

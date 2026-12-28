@@ -33,6 +33,7 @@ use std::time::Instant;
 
 use napi::bindgen_prelude::{ArrayBuffer, Env, Float64ArraySlice, Function, Result};
 use napi_derive::napi;
+use trevrpc_binding::Responded;
 
 use crate::client::{Running, Stream, Streams, sent};
 use crate::convert::{Stats, count, invalid, message_options, supersede_filters};
@@ -177,7 +178,7 @@ impl Bridge {
                 stream.credit.consumed(messages, bytes);
             }
         } else if let Some(call) = self.call(id) {
-            call.credit.consumed(messages, bytes);
+            call.handler().credit.consumed(messages, bytes);
         } else if let Some(request) = self.request(id) {
             request.credit.consumed(messages, bytes);
         }
@@ -194,7 +195,7 @@ impl Bridge {
                 stream.supersede(&filters);
             }
         } else if let Some(call) = self.call(id) {
-            call.context.supersede_responses_matching(&filters);
+            call.context().supersede_responses_matching(&filters);
         }
     }
 
@@ -207,7 +208,7 @@ impl Bridge {
                 stream.set_priority(priority);
             }
         } else if let Some(call) = self.call(id) {
-            call.context.set_priority(priority);
+            call.context().set_priority(priority);
         }
     }
 
@@ -224,8 +225,13 @@ impl Bridge {
         urgency: i32,
     ) -> u8 {
         let options = tagged.then(|| message_options(group, layer, urgency));
-        self.call(id)
-            .map_or(sent::CLOSED, |call| call.respond(body.to_vec(), options))
+        self.call(id).map_or(sent::CLOSED, |call| {
+            match call.respond(body.to_vec(), options) {
+                Responded::Taken => sent::DONE,
+                Responded::Wait => sent::WAIT,
+                Responded::Closed => sent::CLOSED,
+            }
+        })
     }
 
     /// Sets response headers of a server's call, given as `RpcHeaders`, and lets them go out.
@@ -233,7 +239,7 @@ impl Bridge {
     pub fn send_headers(&self, id: i64, headers: Option<&[u8]>) -> Result<()> {
         if let Some(call) = self.call(id) {
             for (key, value) in convert::metadata(headers)? {
-                call.context
+                call.context()
                     .set_response_header(&key, value)
                     .map_err(|status| invalid(status.message()))?;
             }
@@ -257,10 +263,10 @@ impl Bridge {
         let set = || -> std::result::Result<(), trevrpc::Status> {
             let internal = |error: napi::Error| trevrpc::Status::internal(error.reason);
             for (key, value) in convert::metadata(headers).map_err(internal)? {
-                call.context.set_response_header(&key, value)?;
+                call.context().set_response_header(&key, value)?;
             }
             for (key, value) in convert::metadata(trailers).map_err(internal)? {
-                call.context.set_response_metadata(&key, value)?;
+                call.context().set_response_metadata(&key, value)?;
             }
             Ok(())
         };
@@ -282,7 +288,7 @@ impl Bridge {
     #[napi]
     pub fn call_info(&self, id: i64) -> Option<CallInfo> {
         let call = self.call(id)?;
-        let context = &call.context;
+        let context = call.context();
         let address = context.remote_addr();
         Some(CallInfo {
             address: address.map(|address| address.ip().to_string()),

@@ -1,4 +1,4 @@
-//! TLS: the configurations that channels share, and the sessions they resume.
+//! TLS: the configurations that channels share, the sessions they resume, and what servers present.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -8,8 +8,10 @@ use quinn::rustls::client::{
     ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
 };
 use quinn::rustls::pki_types::pem::PemObject as _;
-use quinn::rustls::pki_types::{CertificateDer, ServerName};
-use quinn::rustls::{ClientConfig, NamedGroup, RootCertStore};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use quinn::rustls::server::{ClientHello, ResolvesServerCert};
+use quinn::rustls::sign::CertifiedKey;
+use quinn::rustls::{ClientConfig, NamedGroup, RootCertStore, ServerConfig};
 use trevrpc::Status;
 
 use crate::{Wake, lock};
@@ -74,6 +76,89 @@ pub fn add_roots(store: &mut RootCertStore, pem: &[u8]) -> Result<usize, Status>
         added = added.saturating_add(1);
     }
     Ok(added)
+}
+
+/// Certificates, in PEM or one in DER.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` when there is none, or an invalid one.
+pub fn certificates(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, Status> {
+    if !is_pem(bytes) {
+        return Ok(vec![CertificateDer::from(bytes.to_vec())]);
+    }
+    let certificates = CertificateDer::pem_slice_iter(bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| Status::invalid_argument(format!("invalid certificate: {error}")))?;
+    if certificates.is_empty() {
+        return Err(Status::invalid_argument("the PEM has no certificate"));
+    }
+    Ok(certificates)
+}
+
+/// An unencrypted private key, in PEM or DER.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` when it is not one.
+pub fn private_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, Status> {
+    let key = if is_pem(bytes) {
+        PrivateKeyDer::from_pem_slice(bytes).map_err(|error| error.to_string())
+    } else {
+        PrivateKeyDer::try_from(bytes.to_vec()).map_err(str::to_owned)
+    };
+    key.map_err(|error| Status::invalid_argument(format!("invalid private key: {error}")))
+}
+
+fn is_pem(bytes: &[u8]) -> bool {
+    bytes.windows(11).any(|window| window == b"-----BEGIN ")
+}
+
+/// The certificate a server presents, which can be replaced while it serves.
+#[derive(Debug)]
+pub struct Identity(Mutex<Arc<CertifiedKey>>);
+
+impl Identity {
+    /// The certificate `chain`, in PEM or DER, whose private key is `key`.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` when they are invalid or do not match.
+    pub fn new(chain: &[u8], key: &[u8]) -> Result<Self, Status> {
+        certified_key(chain, key).map(|key| Self(Mutex::new(key)))
+    }
+
+    /// Presents another certificate to the clients that connect from now on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], and then the last one stays.
+    pub fn replace(&self, chain: &[u8], key: &[u8]) -> Result<(), Status> {
+        let certified = certified_key(chain, key)?;
+        *lock(&self.0) = certified;
+        Ok(())
+    }
+
+    /// The TLS configuration of a server that presents it.
+    #[must_use]
+    pub fn server_config(self: &Arc<Self>) -> ServerConfig {
+        trevrpc::crypto::server_config_builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::<Self>::clone(self))
+    }
+}
+
+impl ResolvesServerCert for Identity {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&lock(&self.0)))
+    }
+}
+
+fn certified_key(chain: &[u8], key: &[u8]) -> Result<Arc<CertifiedKey>, Status> {
+    let provider = trevrpc::crypto::provider();
+    CertifiedKey::from_der(certificates(chain)?, private_key(key)?, &provider)
+        .map(Arc::new)
+        .map_err(|error| Status::invalid_argument(format!("invalid certificate: {error}")))
 }
 
 struct Ticket {

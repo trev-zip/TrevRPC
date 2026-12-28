@@ -8,8 +8,10 @@ use trevrpc::client::{
     Call, CallOptions, Channel, bidirectional_streaming, client_streaming, server_streaming, unary,
 };
 use trevrpc::codec::{Raw, RawMessage};
+use trevrpc::server::RouteOptions;
 use trevrpc::{
-    CompressMessages, CompressStream, Error, MethodDelivery, ResponseEnvelope, RpcKind, Status,
+    CompressMessages, CompressStream, Error, MethodDelivery, Priority, ResponseEnvelope, RpcKind,
+    Status,
 };
 
 use crate::stream::Reading;
@@ -83,6 +85,41 @@ impl Method {
     #[must_use]
     pub const fn kind(&self) -> RpcKind {
         self.kind
+    }
+
+    #[must_use]
+    pub const fn delivery(&self) -> MethodDelivery {
+        self.delivery
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// How a server takes the method's calls, whose responses have `priority`.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` when it cannot take them.
+    pub fn route_options(&self, priority: Option<Priority>) -> Result<RouteOptions, Status> {
+        trevrpc::wire::validate_method_path(&self.path)?;
+        let mut options = RouteOptions::new()
+            .with_compress(self.compress)
+            .with_compress_stream(self.compress_stream)
+            .with_delivery(self.delivery)
+            .with_message_types(self.request, self.response);
+        if let Some(priority) = priority {
+            options = options.with_priority(priority);
+        }
+        if self.early_data {
+            if !matches!(self.kind, RpcKind::Unary | RpcKind::ServerStreaming) {
+                let error = "streams requests, so it takes no early data";
+                return Err(Status::invalid_argument(format!("{} {error}", self.path)));
+            }
+            options = options.with_early_data();
+        }
+        Ok(options)
     }
 
     fn prepare<'a, S>(&self, call: Call<'a, Channel, S>) -> Call<'a, Channel, S> {

@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,6 +16,8 @@ use trevrpc::{
     Code, Compression, CongestionControl, ConnectionStats, Detail, Dictionary, MessageOptions,
     Metadata, Priority, Status, SupersedeFilter, TransportKind,
 };
+use trevrpc_binding::ListenError;
+pub use trevrpc_binding::lock;
 
 pub mod atoms {
     rustler::atoms! {
@@ -70,6 +72,15 @@ impl From<std::io::Error> for Failure {
     }
 }
 
+impl From<ListenError> for Failure {
+    fn from(error: ListenError) -> Self {
+        match error {
+            ListenError::Config(error) => error.into(),
+            ListenError::Bind { error, .. } => error.into(),
+        }
+    }
+}
+
 impl From<trevrpc::Error> for Failure {
     fn from(error: trevrpc::Error) -> Self {
         Self::Other(error.to_string())
@@ -80,10 +91,6 @@ impl From<quinn::rustls::Error> for Failure {
     fn from(error: quinn::rustls::Error) -> Self {
         Self::Other(error.to_string())
     }
-}
-
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 thread_local! {

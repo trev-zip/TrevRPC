@@ -8,19 +8,15 @@
 //! without answering fails the call: one that registered is monitored, and one that did not drops
 //! the call's resource.
 
-use std::collections::VecDeque;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use futures_util::Stream;
 use rustler::{Atom, Encoder, Env, LocalPid, Monitor, NifResult, ResourceArc, Term};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
-use trevrpc::server::{CancellationSource, RequestContext};
-use trevrpc::{BoxStream, MessageOptions, Metadata, Status};
+use trevrpc::{BoxStream, Metadata, Status};
+use trevrpc_binding::{Cancelled, Dispatched, Handler, Incoming, Limit, Responded};
 
 use crate::hooks::{Authorized, Registered, encode_left};
 use crate::server::RunningServer;
@@ -31,10 +27,6 @@ use crate::term::{
 };
 use crate::{BATCHES, gather, next_id, runtime};
 
-/// The most messages, and bytes, of a call that wait to be sent before its next send waits.
-pub const QUEUE_MESSAGES: usize = 64;
-pub const QUEUE_BYTES: usize = 256 * 1024;
-
 /// The processes that calls go to: one that waits for a call, or, when none does, one of the
 /// dispatchers, which take turns.
 pub struct Dispatchers {
@@ -42,8 +34,6 @@ pub struct Dispatchers {
     next: AtomicUsize,
     /// The processes that wait for a call, until the server ends.
     idle: Mutex<Option<Vec<LocalPid>>>,
-    /// Whether the server stops.
-    stopping: AtomicBool,
 }
 
 impl Dispatchers {
@@ -52,12 +42,7 @@ impl Dispatchers {
             pids,
             next: AtomicUsize::new(0),
             idle: Mutex::new(Some(Vec::new())),
-            stopping: AtomicBool::new(false),
         })
-    }
-
-    pub fn stop(&self) {
-        self.stopping.store(true, Ordering::Release);
     }
 
     /// Tells the processes that no more calls come.
@@ -82,6 +67,8 @@ impl Dispatchers {
 /// once the process is gone, however it ended.
 pub struct ServerCall(Arc<Call>);
 
+type Call = trevrpc_binding::ServerCall<Process>;
+
 #[rustler::resource_impl]
 impl rustler::Resource for ServerCall {
     /// The handler's process is gone, though another may still hold the call.
@@ -99,7 +86,7 @@ impl ServerCall {
 
     /// The finish functions of the call's interceptors, if the server has any.
     pub fn registered(&self) -> Option<&Registered> {
-        let registered = self.0.context.extensions().get::<Arc<Registered>>();
+        let registered = self.0.context().extensions().get::<Arc<Registered>>();
         registered.map(Arc::as_ref)
     }
 }
@@ -110,246 +97,106 @@ impl Drop for ServerCall {
     }
 }
 
-struct Call {
+/// The process that handles a call, and the requests it gets.
+pub struct Process {
     id: u64,
-    context: RequestContext,
-    state: Mutex<CallState>,
+    /// The dispatcher that stops it.
+    dispatcher: Option<LocalPid>,
+    state: Mutex<ProcessState>,
     /// The batches of requests the runtime may send.
     credit: Semaphore,
 }
 
 #[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each says a thing of its own"
-)]
-struct CallState {
-    handler: Option<LocalPid>,
-    /// The request messages, until the handler's process registers.
+struct ProcessState {
+    /// The process, once it registered.
+    pid: Option<LocalPid>,
+    /// The request messages, until then.
     requests: Option<BoxStream<Bytes>>,
     forwarder: Option<AbortHandle>,
-    queue: VecDeque<(Vec<u8>, Option<MessageOptions>)>,
-    queued_bytes: usize,
-    /// Whether the headers may go out: the handler sent them, a message or the end.
-    started: bool,
-    end: Option<Result<Option<Vec<u8>>, Status>>,
-    /// Whether the end is in, though the runtime may have taken it.
-    ended: bool,
-    /// Whether the runtime is done with the call.
-    closed: bool,
-    /// Whether the handler waits for room.
-    waiting: bool,
-    waker: Option<Waker>,
 }
 
-impl CallState {
-    /// Whether the handler may send on.
-    fn has_room(&self) -> bool {
-        self.queue.len() < QUEUE_MESSAGES && self.queued_bytes < QUEUE_BYTES
-    }
-
-    /// Whether a handler that waits may go on: once half the queue is free, so that it does not wait
-    /// again for every message.
-    fn has_much_room(&self) -> bool {
-        self.queue.len() <= QUEUE_MESSAGES / 2 && self.queued_bytes <= QUEUE_BYTES / 2
-    }
-}
-
-impl Call {
-    /// Changes the state, and wakes the runtime's side to look at it.
-    fn change<T>(&self, change: impl FnOnce(&mut CallState) -> T) -> T {
-        let mut state = lock(&self.state);
-        let changed = change(&mut state);
-        let waker = state.waker.take();
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        changed
-    }
-
-    /// Ends the call, unless it ended already.
-    fn end(&self, end: Result<Option<Vec<u8>>, Status>) {
-        self.change(|state| {
-            if !state.ended {
-                state.ended = true;
-                state.started = true;
-                state.end = Some(end);
-            }
-        });
-    }
-}
-
-/// The runtime's side of a call. Dropping it before the handler answered stops the handler.
-pub struct Dispatched {
-    call: Arc<Call>,
-    dispatchers: Arc<Dispatchers>,
-    dispatcher: Option<LocalPid>,
-}
-
-impl Dispatched {
-    /// Sends the call to a process, with its request message if it has only one.
-    pub fn new(
-        dispatchers: &Arc<Dispatchers>,
-        route: usize,
-        context: RequestContext,
-        body: Option<Bytes>,
-        requests: Option<BoxStream<Bytes>>,
-    ) -> Self {
-        // The one that authorized the call runs it.
-        let authorized = context.extensions().get::<Arc<Authorized>>();
-        let authorized = authorized.and_then(|authorized| authorized.take());
-        let call = Arc::new(Call {
-            id: next_id(),
-            context,
-            state: Mutex::new(CallState {
-                requests,
-                ..CallState::default()
-            }),
-            credit: Semaphore::new(BATCHES),
-        });
-        let dispatcher = dispatchers.next();
-        let pid = authorized.or_else(|| dispatchers.idle()).or(dispatcher);
+impl Handler for Process {
+    fn room(&self) {
+        let pid = lock(&self.state).pid;
         if let Some(pid) = pid {
             send(pid, |env| {
-                (
-                    atoms::call(),
-                    route,
-                    ResourceArc::new(ServerCall(Arc::clone(&call))),
-                    call.id,
-                    optional_term(env, body, |env, body| binary(env, &body)),
-                    encode_metadata(env, call.context.metadata()),
-                    encode_left(env, call.context.time_remaining()),
-                )
-                    .encode(env)
+                (atoms::trevrpc(), self.id, atoms::room()).encode(env)
             });
         }
-        Self {
-            call,
-            dispatchers: Arc::clone(dispatchers),
-            dispatcher,
-        }
     }
 
-    /// Waits for the end of a call with one response message.
-    pub async fn end(&self) -> Result<Option<Vec<u8>>, Status> {
-        std::future::poll_fn(|cx| {
-            let mut state = lock(&self.call.state);
-            if let Some(end) = state.end.take() {
-                return Poll::Ready(end);
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
-
-    /// Waits until the headers may go out.
-    pub async fn started(&self) {
-        std::future::poll_fn(|cx| {
-            let mut state = lock(&self.call.state);
-            if state.started {
-                return Poll::Ready(());
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await;
-    }
-}
-
-impl Drop for Dispatched {
-    fn drop(&mut self) {
-        let mut state = lock(&self.call.state);
-        state.closed = true;
-        let requests = state.requests.take();
-        let forwarder = state.forwarder.take();
-        let handler = state.handler.filter(|_| !state.ended);
-        state.ended = true;
-        drop(state);
+    fn gone(&self, cancelled: Option<Cancelled>, _waiting: bool) {
+        let ProcessState {
+            pid,
+            requests,
+            forwarder,
+        } = std::mem::take(&mut *lock(&self.state));
         drop(requests);
         if let Some(forwarder) = forwarder {
             forwarder.abort();
         }
-        if let (Some(handler), Some(dispatcher)) = (handler, &self.dispatcher) {
-            // A server that stops gives its handlers time to clean up. It drops the calls before it
-            // says why.
-            let stop = match self.call.context.cancellation_source() {
-                Some(CancellationSource::ServerShutdown) => atoms::shutdown(),
-                None if self.dispatchers.stopping.load(Ordering::Acquire) => atoms::shutdown(),
+        if let (Some(cancelled), Some(pid), Some(dispatcher)) = (cancelled, pid, &self.dispatcher) {
+            // A server that stops gives its handlers time to clean up.
+            let stop = match cancelled {
+                Cancelled::Shutdown => atoms::shutdown(),
                 _ => atoms::cancel(),
             };
-            send(*dispatcher, |env| (stop, handler).encode(env));
+            send(*dispatcher, |env| (stop, pid).encode(env));
         }
     }
 }
 
-/// The response messages of a call, as its handler sends them.
-pub struct Responses {
-    dispatched: Dispatched,
-    /// Whether the last message had options of its own.
-    tagged: bool,
-    finished: bool,
-}
-
-impl Responses {
-    pub const fn new(dispatched: Dispatched) -> Self {
-        Self {
-            dispatched,
-            tagged: false,
-            finished: false,
-        }
+/// Sends the call to a process, with its request message if it has only one.
+pub fn dispatch(
+    dispatchers: &Dispatchers,
+    stopping: Arc<AtomicBool>,
+    route: usize,
+    incoming: Incoming,
+) -> Dispatched<Process> {
+    let Incoming {
+        context,
+        body,
+        requests,
+    } = incoming;
+    // The one that authorized the call runs it.
+    let authorized = context.extensions().get::<Arc<Authorized>>();
+    let authorized = authorized.and_then(|authorized| authorized.take());
+    let dispatcher = dispatchers.next();
+    let process = Process {
+        id: next_id(),
+        dispatcher,
+        state: Mutex::new(ProcessState {
+            requests,
+            ..ProcessState::default()
+        }),
+        credit: Semaphore::new(BATCHES),
+    };
+    let call = Call::new(context, process, Limit::MANY);
+    let pid = authorized.or_else(|| dispatchers.idle()).or(dispatcher);
+    if let Some(pid) = pid {
+        send(pid, |env| {
+            (
+                atoms::call(),
+                route,
+                ResourceArc::new(ServerCall(Arc::clone(&call))),
+                call.handler().id,
+                optional_term(env, body, |env, body| binary(env, &body)),
+                encode_metadata(env, call.context().metadata()),
+                encode_left(env, call.context().time_remaining()),
+            )
+                .encode(env)
+        });
     }
-}
-
-impl Stream for Responses {
-    type Item = trevrpc::Result<Vec<u8>>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.finished {
-            return Poll::Ready(None);
-        }
-        let call = Arc::clone(&self.dispatched.call);
-        let mut state = lock(&call.state);
-        if let Some((message, options)) = state.queue.pop_front() {
-            state.queued_bytes = state.queued_bytes.saturating_sub(message.len());
-            let waiting = if state.waiting && state.has_much_room() {
-                state.waiting = false;
-                state.handler
-            } else {
-                None
-            };
-            drop(state);
-            if let Some(handler) = waiting {
-                send(handler, |env| {
-                    (atoms::trevrpc(), call.id, atoms::room()).encode(env)
-                });
-            }
-            if options.is_some() || self.tagged {
-                self.tagged = options.is_some();
-                call.context
-                    .set_message_options(options.unwrap_or_default());
-            }
-            return Poll::Ready(Some(Ok(message)));
-        }
-        let Some(end) = state.end.take() else {
-            state.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        };
-        drop(state);
-        self.finished = true;
-        Poll::Ready(match end {
-            Ok(message) => message.map(Ok),
-            Err(status) => Some(Err(status.into())),
-        })
-    }
+    Dispatched::new(call, stopping)
 }
 
 /// Sends the request messages to the handler, in batches of what has arrived.
 async fn forward(call: Arc<Call>, handler: LocalPid, mut requests: BoxStream<Bytes>) {
+    let process = call.handler();
     let mut batch = Vec::new();
     loop {
-        if let Ok(credit) = call.credit.acquire().await {
+        if let Ok(credit) = process.credit.acquire().await {
             credit.forget();
         }
         let end = gather(&mut requests, Bytes::len, &mut batch).await;
@@ -359,7 +206,7 @@ async fn forward(call: Arc<Call>, handler: LocalPid, mut requests: BoxStream<Byt
                 Some(Ok(())) => atoms::eof().encode(env),
                 Some(Err(status)) => (atoms::error(), encode_status(env, status)).encode(env),
             };
-            (atoms::trevrpc(), call.id, binaries(env, &batch), end).encode(env)
+            (atoms::trevrpc(), process.id, binaries(env, &batch), end).encode(env)
         });
         if end.is_some() {
             return;
@@ -384,17 +231,18 @@ fn server_wait(env: Env<'_>, server: ResourceArc<RunningServer>) -> Atom {
 #[rustler::nif]
 fn call_start(env: Env<'_>, call: ResourceArc<ServerCall>) -> Atom {
     let handler = env.pid();
-    if lock(&call.0.state).closed {
+    if call.0.is_closed() {
         return atoms::cancelled();
     }
     // It runs, so this does not fail.
     let _ = call.monitor(Some(env), &handler);
     let call = &call.0;
-    let mut state = lock(&call.state);
-    if state.closed {
+    let mut state = lock(&call.handler().state);
+    // Once it is closed, `gone` looks here for whom to stop, which it finds or has done already.
+    if call.is_closed() {
         return atoms::cancelled();
     }
-    state.handler = Some(handler);
+    state.pid = Some(handler);
     if let Some(requests) = state.requests.take() {
         let forwarder = runtime().spawn(forward(Arc::clone(call), handler, requests));
         state.forwarder = Some(forwarder.abort_handle());
@@ -406,7 +254,7 @@ fn call_start(env: Env<'_>, call: ResourceArc<ServerCall>) -> Atom {
 /// Says that the handler took a batch of requests.
 #[rustler::nif]
 fn call_ack(call: ResourceArc<ServerCall>) -> Atom {
-    call.0.credit.add_permits(1);
+    call.0.handler().credit.add_permits(1);
     atoms::ok()
 }
 
@@ -424,20 +272,11 @@ fn queue_response(
     } else {
         Some(message_options(options)?)
     };
-    Ok(call.0.change(|state| {
-        if state.closed || state.ended {
-            return atoms::closed();
-        }
-        state.started = true;
-        state.queued_bytes = state.queued_bytes.saturating_add(message.len());
-        state.queue.push_back((message, options));
-        if state.has_room() {
-            atoms::ok()
-        } else {
-            state.waiting = true;
-            atoms::wait()
-        }
-    }))
+    Ok(match call.0.respond(message, options) {
+        Responded::Taken => atoms::ok(),
+        Responded::Wait => atoms::wait(),
+        Responded::Closed => atoms::closed(),
+    })
 }
 
 by_size! { call_send_small, call_send_large:
@@ -456,16 +295,16 @@ fn call_headers<'a>(
     headers: Term<'a>,
 ) -> NifResult<Term<'a>> {
     let call = &call.0;
-    if lock(&call.state).started {
+    if call.has_started() {
         let status = Status::internal("response headers already sent");
         return Ok(env.error_tuple(encode_status(env, &status)));
     }
     for (key, value) in decode_metadata(headers)? {
-        if let Err(status) = call.context.set_response_header(&key, value) {
+        if let Err(status) = call.context().set_response_header(&key, value) {
             return Ok(env.error_tuple(encode_status(env, &status)));
         }
     }
-    call.change(|state| state.started = true);
+    call.start();
     Ok(atoms::ok().encode(env))
 }
 
@@ -484,7 +323,7 @@ fn finish(
     let trailers: Metadata = decode_metadata(trailers)?;
     let set = trailers
         .into_iter()
-        .try_for_each(|(key, value)| call.0.context.set_response_metadata(&key, value));
+        .try_for_each(|(key, value)| call.0.context().set_response_metadata(&key, value));
     call.0.end(set.map(|()| message));
     Ok(atoms::ok())
 }
@@ -507,7 +346,7 @@ fn call_fail(call: ResourceArc<ServerCall>, status: Term<'_>) -> NifResult<Atom>
 /// `{Transport, Peer | undefined, EarlyData}`.
 #[rustler::nif]
 fn call_info(env: Env<'_>, call: ResourceArc<ServerCall>) -> Term<'_> {
-    let context = &call.0.context;
+    let context = &call.0.context();
     let peer = optional_term(env, context.remote_addr(), encode_addr);
     (
         encode_transport(context.transport()),
@@ -520,14 +359,14 @@ fn call_info(env: Env<'_>, call: ResourceArc<ServerCall>) -> Term<'_> {
 /// The stats of the call's connection now.
 #[rustler::nif]
 fn call_stats(env: Env<'_>, call: ResourceArc<ServerCall>) -> Term<'_> {
-    encode_stats(env, &call.0.context.connection_stats())
+    encode_stats(env, &call.0.context().connection_stats())
 }
 
 /// How many requests arrived as datagrams, on message streams, stream-compressed, field-compressed,
 /// and compressed on their own, without a dictionary and with one.
 #[rustler::nif]
 fn call_counts(call: ResourceArc<ServerCall>) -> (u64, u64, u64, u64, u64, u64) {
-    let context = &call.0.context;
+    let context = &call.0.context();
     (
         context.datagram_requests_received(),
         context.message_stream_requests_received(),
@@ -540,7 +379,7 @@ fn call_counts(call: ResourceArc<ServerCall>) -> (u64, u64, u64, u64, u64, u64) 
 
 #[rustler::nif]
 fn call_priority(env: Env<'_>, call: ResourceArc<ServerCall>) -> Term<'_> {
-    call.0.context.request_priority().map_or_else(
+    call.0.context().request_priority().map_or_else(
         || atoms::undefined().encode(env),
         |priority| encode_priority(priority).encode(env),
     )
@@ -548,7 +387,7 @@ fn call_priority(env: Env<'_>, call: ResourceArc<ServerCall>) -> Term<'_> {
 
 #[rustler::nif]
 fn call_set_priority(call: ResourceArc<ServerCall>, priority: u8) -> Atom {
-    call.0.context.set_priority(decode_priority(priority));
+    call.0.context().set_priority(decode_priority(priority));
     atoms::ok()
 }
 
@@ -557,6 +396,6 @@ fn call_set_priority(call: ResourceArc<ServerCall>, priority: u8) -> Atom {
 #[rustler::nif]
 fn call_supersede(call: ResourceArc<ServerCall>, filters: Vec<(Atom, u64)>) -> NifResult<Atom> {
     let filters = supersede_filters(filters)?;
-    call.0.context.supersede_responses_matching(&filters);
+    call.0.context().supersede_responses_matching(&filters);
     Ok(atoms::ok())
 }
