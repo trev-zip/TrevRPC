@@ -226,7 +226,7 @@ export interface ServerOptions extends ServiceOptions {
    * `fetchServerCertificateHashes: true`.
    */
   developmentCertificate?: true | readonly string[];
-  /** Serves the HTTP mapping, `POST` to `path` over HTTP/3 and HTTP/2, as for Android. */
+  /** Serves the HTTP mapping, `POST` to `path` over HTTP/3 and HTTP/2. */
   http?: boolean;
   /**
    * Serves browsers, over WebTransport and QMux over WebSocket. `true` admits pages of the

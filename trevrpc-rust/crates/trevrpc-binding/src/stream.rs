@@ -1,6 +1,7 @@
 //! Streaming calls: a task that reads the responses ahead, and the state it shares with the other
 //! language's threads.
 
+use std::borrow::Cow;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
@@ -506,8 +507,8 @@ impl<W: Wake> Stream<W> {
         None
     }
 
-    /// Sends a message.
-    pub fn send(&self, body: &[u8], options: MessageOptions) -> Sent {
+    /// Sends a message, which is only copied if it is borrowed.
+    pub fn send<'a>(&self, body: impl Into<Cow<'a, [u8]>>, options: MessageOptions) -> Sent {
         let mut requests = lock(&self.shared.requests);
         let sender = match &requests.phase {
             Phase::Ready(sender) => sender,
@@ -526,21 +527,35 @@ impl<W: Wake> Stream<W> {
                 ));
             }
         };
-        let send = || sender.send_with(RawMessage::new(body.to_vec()), options);
+        let send = |body| sender.send_with(RawMessage::new(body), options);
+        let context = &mut Context::from_waker(Waker::noop());
         // A send that has to wait may start a timer.
         let entered = self.runtime.enter();
-        // The queue usually has room, so the send is first tried without a box for it.
-        let tried = pin!(send()).poll(&mut Context::from_waker(Waker::noop()));
+        // The send, if it has to wait, or else how it ended.
+        let tried: Result<_, Sending> = match body.into() {
+            // The queue usually has room, so the send is first tried without a box for it. Dropping
+            // the try takes the message back.
+            Cow::Borrowed(body) => match pin!(send(body.to_vec())).poll(context) {
+                Poll::Ready(result) => Ok(result),
+                Poll::Pending => Err(Box::pin(send(body.to_vec()))),
+            },
+            // A try without a box would lose the message if it had to wait.
+            Cow::Owned(body) => {
+                let mut sending: Sending = Box::pin(send(body));
+                match sending.as_mut().poll(context) {
+                    Poll::Ready(result) => Ok(result),
+                    Poll::Pending => Err(sending),
+                }
+            }
+        };
+        drop(entered);
         match tried {
-            Poll::Ready(Ok(())) => Sent::Queued,
-            Poll::Ready(Err(error)) => {
+            Ok(Ok(())) => Sent::Queued,
+            Ok(Err(error)) => {
                 drop(requests);
                 Sent::Failed(self.shared.send_status(error))
             }
-            Poll::Pending => {
-                // Dropping the try took the message back.
-                let sending: Sending = Box::pin(send());
-                drop(entered);
+            Err(sending) => {
                 let phase = std::mem::replace(&mut requests.phase, Phase::Finished);
                 requests.phase = match phase {
                     Phase::Ready(sender) => Phase::Busy(sender),
@@ -634,15 +649,15 @@ impl<W: Wake> Shared<W> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, OnceLock, mpsc};
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use bytes::Bytes;
-    use tokio::runtime::{Builder, Runtime};
     use trevrpc::{Code, RpcKind, Status};
 
     use super::{Event, Reading, Sending, Stream, Taking};
     use crate::ahead::{BATCH, MESSAGES};
+    use crate::testing::runtime;
     use crate::{Closed, Taken, Wake, lock};
 
     /// Tells a test that a waiter was woken.
@@ -656,17 +671,6 @@ mod tests {
                 waiter.send(()).expect("the test waits");
             }
         }
-    }
-
-    fn runtime() -> &'static Runtime {
-        static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-        RUNTIME.get_or_init(|| {
-            Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("a runtime")
-        })
     }
 
     fn call<F>(
@@ -767,6 +771,8 @@ mod tests {
                 let (messages, _) = reading.room(|_| {}).await?;
                 let mut batch = vec![(Bytes::from_static(b"message"), None); messages.min(BATCH)];
                 reading.received(&mut batch);
+                // Once the call is cancelled there is always room, and only here can the task end.
+                tokio::task::yield_now().await;
             }
         });
         for _ in 0..3 {

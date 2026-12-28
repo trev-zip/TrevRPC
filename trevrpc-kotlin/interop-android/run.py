@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Runs the TrevRPC interop scenarios from an Android emulator over Cronet HTTP/3 or HTTP/2.
+"""Runs the TrevRPC interop scenarios from an Android emulator, over QUIC or QMux over TLS.
 
 The runner generates a certificate that is valid for the emulator's view of the host, starts an
 interop server on the host (see interop/README.md), boots an emulator that trusts the certificate,
 runs the instrumented test, and prints one `ok <name>` or `fail <name>: <reason>` line per
-scenario. It exits 0 only if every scenario passed. With `--transport http2` Cronet's QUIC is
-disabled, as when a network blocks UDP, and the scenarios run over the server's TCP listener.
+scenario. It exits 0 only if every scenario passed. With `--transport tcp` they run over the
+server's TCP listener, as when a network blocks UDP.
 
 A server that supports only some scenarios lists them in its readiness line, as for `run.py`: the
 others are skipped, each reported as `skip <name>: <reason>`. Skips fail the run unless
@@ -47,6 +47,7 @@ from harness import (
     stop_group,
     write_vectors_dictionary,
 )
+from relay import EarlyDataRelay
 
 EMULATOR_HOST = "10.0.2.2"
 # Each run talks to its emulator through its own adb server, and runs may share a host (CI runners
@@ -184,7 +185,8 @@ def install(
 # --- interop server --------------------------------------------------------------------------
 
 
-TRANSPORTS = ("http3", "http2")
+# The name of the server's port for each transport.
+TRANSPORTS = {"quic": "native", "tcp": "qmux"}
 
 
 def extract_dictionary(test_apk: Path, directory: Path) -> Path:
@@ -208,8 +210,8 @@ def start_server(
     arguments = ["--host", host, "--dictionary", str(dictionary)]
     server = Server("interop", command, certificate, output, arguments)
     try:
-        for transport in TRANSPORTS:
-            _ = server.port(transport)
+        for port in TRANSPORTS.values():
+            _ = server.port(port)
     except RunnerError:
         _ = server.stop()
         raise
@@ -453,10 +455,9 @@ class Emulator:
         """Turns Wi-Fi off, which lasts across reboots.
 
         The emulator has a mobile and a Wi-Fi network, which come up in either order after each
-        boot. When the default network changes, Cronet fails the call in flight with
-        ERR_NETWORK_CHANGED, and its channel can stay unable to reach the host afterwards, so the
-        scenarios run on mobile data alone. Right after a boot the Wi-Fi service may not take the
-        request yet, so it is repeated until the setting reads off.
+        boot. A change of the default network would interrupt the scenarios, which count messages
+        and connections, so they run on mobile data alone. Right after a boot the Wi-Fi service may
+        not take the request yet, so it is repeated until the setting reads off.
         """
         self.wait_until(self._wifi_off, "turn Wi-Fi off", timeout)
 
@@ -515,7 +516,7 @@ class Emulator:
         self.wait_until(rooted, "restart adbd as root", 60)
 
     def install_ca(self, ca: Path, work_dir: Path) -> None:
-        """Adds the CA to the system trust store, which Cronet's verifier consults.
+        """Adds the CA to the system trust store, which the client's verifier consults.
 
         The system partition is read-only until verity is disabled and the image is remounted,
         and the platform rereads the store only at boot, so this takes two reboots.
@@ -693,9 +694,12 @@ def _finish_block(outcomes: Outcomes, block: dict[str, str], code: int) -> None:
     outcomes.scenarios[name] = reason
 
 
-def instrumentation_arguments(port: int, transport: str, scenarios: list[str] | None) -> list[str]:
+def instrumentation_arguments(
+    port: int, transport: str, scenarios: list[str] | None, early_port: int | None = None
+) -> list[str]:
     """The `am instrument -e` arguments of the instrumented test: its class, the server's address
-    and transport, and the scenarios it supports, when it lists them."""
+    and transport, the scenarios it supports, when it lists them, and the port of the relay that the
+    early-data scenario resumes its session through."""
     arguments = ["-e", "class", SCENARIO_CLASS]
     arguments += [
         "-e",
@@ -710,6 +714,8 @@ def instrumentation_arguments(port: int, transport: str, scenarios: list[str] | 
     ]
     if scenarios is not None:
         arguments += ["-e", "scenarios", ",".join(scenarios)]
+    if early_port is not None:
+        arguments += ["-e", "early-port", str(early_port)]
     return arguments
 
 
@@ -739,12 +745,10 @@ def instrument(
     return result.stdout + result.stderr
 
 
-def run_instrumentation(
-    emulator: Emulator, port: int, transport: str, scenarios: list[str] | None, output: Path
-) -> Outcomes:
+def run_instrumentation(emulator: Emulator, arguments: list[str], output: Path) -> Outcomes:
     text = instrument(
         emulator.adb_command(),
-        instrumentation_arguments(port, transport, scenarios),
+        arguments,
         INSTRUMENTATION_TIMEOUT,
         emulator.env,
     )
@@ -807,8 +811,8 @@ def parse_args(argv: list[str]) -> Options:
     _ = parser.add_argument(
         "--transport",
         choices=TRANSPORTS,
-        default="http3",
-        help="http3, or http2 with Cronet's QUIC disabled",
+        default="quic",
+        help="quic, or tcp for QMux over TLS",
     )
     _ = parser.add_argument(
         "--may-skip",
@@ -872,6 +876,7 @@ def execute(args: Options) -> Outcomes:
     dictionary = extract_dictionary(args.test_apk, args.work_dir)
     server: Server | None = None
     emulator: Emulator | None = None
+    relay: EarlyDataRelay | None = None
     try:
         server = start_server(
             args.server_command, certificate, args.server_host, dictionary, args.output
@@ -881,15 +886,21 @@ def execute(args: Options) -> Outcomes:
         for apk in (args.app_apk, args.test_apk):
             install(emulator.adb_command(), apk, emulator.env)
         _ = emulator.adb("logcat", "-c")
-        outcomes = run_instrumentation(
-            emulator, server.port(args.transport), args.transport, server.scenarios, args.output
+        port = server.port(TRANSPORTS[args.transport])
+        if args.transport == "quic":
+            relay = EarlyDataRelay(("127.0.0.1", port))
+        arguments = instrumentation_arguments(
+            port, args.transport, server.scenarios, relay.port if relay is not None else None
         )
+        outcomes = run_instrumentation(emulator, arguments, args.output)
         outcomes.may_skip, outcomes.listed = args.may_skip, server.scenarios
         outcomes.server_runtime = args.server_runtime
         if (problem := server.stop()) is not None:
             outcomes.problems.append(problem)
         return outcomes
     finally:
+        if relay is not None:
+            relay.stop()
         if server is not None:
             _ = server.stop()
         if emulator is not None:

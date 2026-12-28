@@ -409,7 +409,7 @@ outside their processes, so that no client and no baseline has to measure itself
   the emulator's and the guest system's, so it measures itself and reports `client_usage` in its
   result, with the same fields, which `run.py` keeps. `BenchTest` reads `/proc/self/stat` at the
   start and at the end of the window and `/proc/self/status` after the run: the app's process,
-  Cronet's network threads included, but not what the system does for it, such as binder calls
+  the client's network threads included, but not what the system does for it, such as binder calls
   or the kernel's network stack outside the app's system calls. On a phone, CPU time per message
   is what a call costs in battery. On an emulator it is the guest's virtual CPU time, which a busy
   host skews, so it compares cells on one host, not with the native clients. Its `server_usage`
@@ -617,15 +617,12 @@ nix run .#trevrpc-bench -- --table access \
   server and serial, and the alias, which the client dials in place of
   `127.0.0.1`. It runs until its stdin reaches EOF, as a server does, then
   shuts the emulator down.
-- The client calls over HTTP/3 and HTTP/2, so it gets the server's `http3` and
-  `http2` ports, and skips the transport whose port the server does not
-  report.
 - adb's traffic to the emulator stays off the emulated link, so it costs the
   link nothing and runs at loopback speed even at the `coverage` profile's
   38 kbit/s.
 - The emulator adds its own path: QEMU's user-mode networking, which carries
   the guest's packets over sockets on the host, and a guest on a software GPU.
-  So the emulated Android numbers measure the emulator as well as Cronet.
+  So the emulated Android numbers measure the emulator as well as the client.
 
 ### Real networks
 
@@ -639,12 +636,12 @@ different days or places can't be compared with each other.
 
 Run the real cells from a phone with the Android client,
 `trevrpc-bench-android` (`.#trevrpc-kotlin.benchAndroid`, built on x86_64
-Linux), which calls through Cronet as an app does. On Wi-Fi, connect the phone
+Linux), which calls as an app does. On Wi-Fi, connect the phone
 to the access point; on cellular, turn its Wi-Fi off. Without a phone, run the
 Go client from a laptop: on Wi-Fi, connect the laptop to the access point; on
 cellular, tether it to a phone over USB, not the phone's Wi-Fi hotspot, which
 would put a Wi-Fi link in front of the cellular one. That measures the
-network, but not what an app sees through Cronet, and some plans throttle
+network, but not what an app sees, and some plans throttle
 tethered traffic apart from the phone's own, so note the plan.
 
 1. Serve from a public host close to the client, so that the path beyond the
@@ -688,12 +685,7 @@ tethered traffic apart from the phone's own, so note the plan.
    ```
 
    For the Go client, name `--client go=$GO_INTEROP` instead, or as well. The
-   Android client runs every scenario of the table but `unreliable-paced`
-   (Cronet has no datagrams), over HTTP/3 for `quic` and over HTTP/2 with
-   QUIC off for `tcp`, which its records name `http3` and `http2`. Before each
-   run it checks that Cronet calls over the protocol asked for, since Cronet
-   falls back to HTTP/2 silently where UDP is blocked; if not, the cell fails
-   as one that could not connect. Where the signal is poor, run
+   Android client runs every scenario of the table. Where the signal is poor, run
    `--table coverage` the same way.
 
 4. Run the same cells under the profile, with its `delay` set to `R / 2`,
@@ -708,8 +700,8 @@ tethered traffic apart from the phone's own, so note the plan.
    ```
 
    Name the Android client too, on an emulator the runner boots inside its
-   namespace (see [Android emulator](#android-emulator)), so that Cronet is
-   compared with Cronet: the Go client alone would mix Cronet's behavior with
+   namespace (see [Android emulator](#android-emulator)), so that it is
+   compared with itself: the Go client alone would mix quinn's behavior with
    quic-go's. The emulator adds its own path, so compare the Go client's
    numbers on both sides too.
 
@@ -823,14 +815,13 @@ for the whole run.
   the runtime's own threads, up to four. It runs every scenario and compression mode, and reports no
   `wire_B/msg`: its connection stats count no bytes received.
 - The Android client, `trevrpc-bench-android` from `trevrpc-kotlin`, runs the
-  cell on a phone or emulator that adb reaches, over Cronet: `--transport quic`
-  is HTTP/3 and `tcp` HTTP/2 with QUIC off. It needs a server whose
+  cell on a phone or emulator that adb reaches. It needs a server whose
   certificate the device trusts, so it runs against `--remote` servers (see
   [Real networks](#real-networks)), where it connects to `--server-name`,
   which must be the host of the address, or on an emulator the runner boots
   (see [Android emulator](#android-emulator)). It runs `unary`, `server-stream`,
-  `client-stream`, `bidi`, `paced`, `burst-stream`, `validation-unary` and
-  `validation-client-stream` over one connection with the `repeat` payload, or the four Echo
+  `client-stream`, `bidi`, `paced`, `unreliable-paced`, `burst-stream`,
+  `validation-unary` and `validation-client-stream` over one connection with the `repeat` payload, or the four Echo
   scenarios with the `structured` one, and no compression,
   refuses other cells with exit status 2, and reports no `wire_B/msg`. It reports its own
   `client_usage` (see [CPU and memory](#cpu-and-memory)).
@@ -1015,8 +1006,7 @@ non-zero if it could not connect or measure:
 }
 ```
 
-- `transport` is `quic`, `qmux`, `grpc`, or `connect`, or for the Android
-  client `http3` or `http2`: what the client connected over before the warmup,
+- `transport` is `quic`, `qmux`, `grpc`, or `connect`: what the client connected over before the warmup,
   not what it is on when the run ends, which it may be reconnecting. The Go
   and Erlang clients check every channel before the warmup: one that is not
   on the transport `--transport` pins (`quic` for `--transport quic`, `qmux`

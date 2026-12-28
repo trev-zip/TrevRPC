@@ -225,6 +225,11 @@ async fn close_stops_reconnect_and_rebind_preserves_generation() -> TestResult {
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
     client.rebind(socket)?;
     ensure_eq!(client.state().generation(), generation);
+    let bound = client.local_addr()?;
+    client.migrate()?;
+    ensure!(client.local_addr()?.port() != bound.port());
+    ensure_eq!(client.state().generation(), generation);
+    client.call(request(), b"moved".to_vec()).await?;
 
     client.close();
     ensure_eq!(events.recv().await?, ChannelEvent::Closed { generation });

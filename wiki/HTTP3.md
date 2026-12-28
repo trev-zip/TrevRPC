@@ -1,6 +1,6 @@
 # HTTP/3 and HTTP/2
 
-Go, Rust, and Erlang servers can accept ordinary HTTP requests in addition to native QUIC and WebTransport, over HTTP/3 on the UDP socket and over HTTP/2 on the TCP listener. This is the transport for Android: Cronet exposes HTTP request streams but neither raw QUIC streams nor WebTransport. It uses HTTP/3 when it can and HTTP/2 when UDP is blocked. The only HTTP client is the [Kotlin Cronet client](Kotlin-Guide.md).
+Go, Rust, and Erlang servers can accept ordinary HTTP requests in addition to native QUIC and WebTransport, over HTTP/3 on the UDP socket and over HTTP/2 on the TCP listener. It is for clients that have an HTTP stack but neither raw QUIC streams nor WebTransport, such as one on a platform's own HTTP library. None of TrevRPC's clients uses it: the [Kotlin client](Kotlin-Guide.md) did while it ran on Cronet, and speaks native QUIC now, so the servers' own tests are all that cover it.
 
 HTTP is **opt-in** on the server (`EnableHTTP` in Go, `with_http_enabled(true)` in Rust, `http => true` in Erlang). When disabled, requests get `404`. The mapping is identical on both HTTP versions. Requests for other paths can be served by an [HTTP fallback](#serving-other-http-content), such as a web application's static content on the same port.
 
@@ -105,18 +105,9 @@ When a server's certificate covers several names served from the same IP address
 
 - **Coverage.** The check runs first, before admission, RPCs, WebTransport `CONNECT`, WebSocket upgrades, the certificate hashes and the fallback, over HTTP/3, HTTP/2 and HTTP/1.1. Native QUIC and QMux over TLS carry no HTTP host and are not checked.
 - **Matching.** The port, a trailing dot and case do not count.
-- **What is always served.** A connection without SNI is never checked: clients send none when they connect to an IP address, as local development at `https://127.0.0.1:<port>` and the browser and Android interop clients do. A request for an IP address is always served too, since browsers coalesce connections between names only and a client that reaches the server by address and names it in TLS is not misdirected. An SNI that is an IP address, which RFC 6066 forbids but Erlang's `ssl` sends, counts as none.
+- **What is always served.** A connection without SNI is never checked: clients send none when they connect to an IP address, as local development at `https://127.0.0.1:<port>` and the browser interop client do. A request for an IP address is always served too, since browsers coalesce connections between names only and a client that reaches the server by address and names it in TLS is not misdirected. An SNI that is an IP address, which RFC 6066 forbids but Erlang's `ssl` sends, counts as none.
 - **Turning it off.** It is on by default. A server whose clients reach it through a proxy that terminates TLS and sends a server name of its own turns it off: `ServerOptions.DisableMisdirectedRequestCheck` (Go), `with_misdirected_request_check(false)` (Rust), `misdirected_request_check => false` (Erlang), and `misdirected_request_check: False` (Gleam).
 - **Logs.** Go reports each `421` as a `misdirected_request` diagnostic, and Rust and Erlang log it at debug level, naming the host and the SNI.
-
-## Kotlin (Cronet) Client
-
-```kotlin
-val channel = CronetRpcChannel.create(engine, "https://api.example.com", executor)
-val client = GreeterClient(channel)
-```
-
-The application owns the Cronet engine, executor, and trust policy. Build the engine with `addTrevRpcQuicHint(origin)`, or Cronet uses HTTP/2 until a response's `Alt-Svc` advertises HTTP/3. See the [Kotlin Guide](Kotlin-Guide.md#cronet-notes).
 
 ## Limits, Cancellation, and TLS
 

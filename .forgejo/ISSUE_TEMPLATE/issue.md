@@ -17,7 +17,7 @@ An issue that spans several gets all of them (e.g. go + rust).
   trevrpc-js/      browser client, JS QMux, codegen (*.js)     javascript
   trevrpc-js/      type declarations, type tests (*.ts)        typescript
   package.json     npm packaging and dependencies              node
-  trevrpc-kotlin/  Android Cronet client                       kotlin
+  trevrpc-kotlin/  Android client                              kotlin
   trevrpc-erlang/  Erlang runtime, Erlang and Elixir codegen     erlang
   trevrpc-erlang/  Gleam binding, Gleam codegen (*.gleam,      gleam
                    protoc-gen-trevrpc-gleam/)

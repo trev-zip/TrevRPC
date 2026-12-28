@@ -13,9 +13,6 @@ use trevrpc::{Code, Error, Status};
 use crate::Wake;
 use crate::tls::Sessions;
 
-/// The most that closing a channel waits for its connections to say so.
-const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
-
 /// How to connect a channel.
 #[derive(Clone)]
 pub struct Connect {
@@ -96,44 +93,6 @@ pub async fn connected(channel: &Channel, options: CallOptions) -> Result<CallOp
     }
     let ((), options) = bounded(options, channel.connected()).await?;
     Ok(options)
-}
-
-/// Closes `channel`, on a thread of its runtime or one that entered it. The future it returns ends
-/// once the server was told, or could not be for a while, after which the process may exit.
-pub fn close(channel: &Channel) -> impl Future<Output = ()> + Send + 'static {
-    let closing = channel
-        .quic_connections()
-        .into_iter()
-        // One that ended before says nothing more.
-        .filter(|connection| connection.close_reason().is_none())
-        .map(|connection| {
-            let datagrams = connection.stats().udp_tx.datagrams;
-            (connection, datagrams)
-        })
-        .collect();
-    channel.close();
-    async move {
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, closes_sent(closing)).await;
-    }
-}
-
-/// Waits until each connection that was just closed has told its server so. quinn sends that at once,
-/// and then keeps the connection for a while to answer late packets, which nobody has to wait for. It
-/// does not say when it sent it, but a closed connection sends nothing else, so it is there once
-/// `datagrams`, the number sent before the close, grew.
-async fn closes_sent(connections: Vec<(quinn::Connection, u64)>) {
-    for (connection, datagrams) in connections {
-        let mut turns = 0_u32;
-        while connection.stats().udp_tx.datagrams <= datagrams {
-            // It usually takes a few turns of another thread.
-            if turns < 100 {
-                turns = turns.saturating_add(1);
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-    }
 }
 
 /// Whether the caller closed a channel.

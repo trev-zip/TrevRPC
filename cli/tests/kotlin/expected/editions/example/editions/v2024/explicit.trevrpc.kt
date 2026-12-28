@@ -10,7 +10,14 @@ private val trevrpcCodec0: zip.trev.trevrpc.MessageCodec<example.editions.v2024.
         parse = example.editions.v2024.ExplicitOuter.Boxed::parseFrom,
     )
 
-public const val EXPLICIT_GET_PATH: String = "/editions.v2024.Explicit/Get"
+/** `/editions.v2024.Explicit/Get`. */
+public val EXPLICIT_GET_METHOD: zip.trev.trevrpc.Method<example.editions.v2024.ExplicitOuter.Boxed, example.editions.v2024.ExplicitOuter.Boxed> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2024.Explicit/Get",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class ExplicitClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -21,7 +28,6 @@ public class ExplicitClient(
     public suspend fun `get`(
         request: example.editions.v2024.ExplicitOuter.Boxed,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): example.editions.v2024.ExplicitOuter.Boxed =
-        client.unary(EXPLICIT_GET_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): example.editions.v2024.ExplicitOuter.Boxed = client.unary(EXPLICIT_GET_METHOD, request, defaultCallOptions.options())
 
 }

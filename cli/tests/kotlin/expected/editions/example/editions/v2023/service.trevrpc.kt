@@ -19,8 +19,27 @@ private val trevrpcCodec1: zip.trev.trevrpc.MessageCodec<example.editions.v2023.
         parse = example.editions.v2023.Envelope::parseFrom,
     )
 
-public const val EDITIONS_SEND_PATH: String = "/editions.v2023.Editions/Send"
-public const val EDITIONS_GET_PATH: String = "/editions.v2023.Editions/Get"
+/** `/editions.v2023.Editions/Send`. */
+public val EDITIONS_SEND_METHOD: zip.trev.trevrpc.Method<example.editions.v2023.Plain, example.editions.v2023.Envelope> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2023.Editions/Send",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+        responseDelivery = zip.trev.trevrpc.Delivery.DROPPABLE,
+        compressMessages = zip.trev.trevrpc.CompressMessages.REQUESTS,
+        compressStream = zip.trev.trevrpc.CompressStream.REQUESTS,
+    )
+
+/** `/editions.v2023.Editions/Get`. */
+public val EDITIONS_GET_METHOD: zip.trev.trevrpc.Method<example.editions.v2023.Plain, example.editions.v2023.Plain> =
+    zip.trev.trevrpc.Method(
+        path = "/editions.v2023.Editions/Get",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+        priority = zip.trev.trevrpc.Priority(urgency = 1, incremental = false),
+    )
 
 public class EditionsClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -29,19 +48,17 @@ public class EditionsClient(
     private val client: zip.trev.trevrpc.Client = zip.trev.trevrpc.Client(transport)
 
     /**
-     * The schema marks this method's responses droppable. Cronet has no datagrams and no
-     * unidirectional streams, so this client delivers every message reliably and in order on the call's stream.
+     * The schema marks this method's responses droppable: over QUIC they may arrive in any order, and
+     * some may not arrive.
      */
     public fun send(
         requests: Flow<example.editions.v2023.Plain>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<example.editions.v2023.Envelope> =
-        client.bidirectionalStreaming(EDITIONS_SEND_PATH, requests, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options(), zip.trev.trevrpc.CompressStream.REQUESTS, compressMessages = zip.trev.trevrpc.CompressMessages.REQUESTS)
+    ): Flow<example.editions.v2023.Envelope> = client.bidirectionalStreaming(EDITIONS_SEND_METHOD, requests, defaultCallOptions.options())
 
     public suspend fun `get`(
         request: example.editions.v2023.Plain,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): example.editions.v2023.Plain =
-        client.unary(EDITIONS_GET_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.withDefaultPriority(zip.trev.trevrpc.Priority(urgency = 1, incremental = false)).options())
+    ): example.editions.v2023.Plain = client.unary(EDITIONS_GET_METHOD, request, defaultCallOptions.options())
 
 }

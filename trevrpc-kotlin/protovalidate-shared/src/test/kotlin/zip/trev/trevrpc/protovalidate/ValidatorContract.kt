@@ -3,7 +3,7 @@
 
 package zip.trev.trevrpc.protovalidate
 
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -13,16 +13,21 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import zip.trev.trevrpc.CallOptions
 import zip.trev.trevrpc.Code
+import zip.trev.trevrpc.MessageOptions
 import zip.trev.trevrpc.MessageValidator
+import zip.trev.trevrpc.Metadata
+import zip.trev.trevrpc.Method
+import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.RequestValidator
-import zip.trev.trevrpc.ResponseFrame
-import zip.trev.trevrpc.RpcClientStream
-import zip.trev.trevrpc.RpcKind
-import zip.trev.trevrpc.RpcRequest
+import zip.trev.trevrpc.RpcStream
 import zip.trev.trevrpc.RpcTransport
 import zip.trev.trevrpc.Status
+import zip.trev.trevrpc.SupersedeFilter
+import zip.trev.trevrpc.TimedMessage
 import zip.trev.trevrpc.TrevRpcException
+import zip.trev.trevrpc.UnaryResponse
 import zip.trev.trevrpc.protovalidate.test.Batch
 import zip.trev.trevrpc.protovalidate.test.BatchRequest
 import zip.trev.trevrpc.protovalidate.test.BrokenRequest
@@ -242,48 +247,66 @@ private class UserServer(
 ) : RpcTransport {
     val opened = AtomicInteger()
 
-    override suspend fun openStream(
-        request: RpcRequest,
-        firstMessage: ByteArray?,
-        finishSend: Boolean,
-    ): RpcClientStream {
+    override suspend fun unary(
+        method: Method<*, *>,
+        request: ByteArray,
+        options: CallOptions,
+    ): UnaryResponse {
         opened.incrementAndGet()
-        val frames = Channel<ResponseFrame>(Channel.UNLIMITED)
+        return UnaryResponse(answer(request))
+    }
 
-        fun answer(body: ByteArray) {
-            val name = CreateUserRequest.parseFrom(body).name
-            frames.trySend(
-                ResponseFrame.Message(
-                    User
-                        .newBuilder()
-                        .setName(name)
-                        .build()
-                        .toByteArray(),
-                ),
-            )
-            frames.trySend(ResponseFrame.Status(Status.ok()))
-            frames.close()
+    override fun open(
+        method: Method<*, *>,
+        request: ByteArray?,
+        options: CallOptions,
+    ): RpcStream {
+        opened.incrementAndGet()
+        return UserStream(request)
+    }
+
+    private fun answer(request: ByteArray): ByteArray =
+        User
+            .newBuilder()
+            .setName(CreateUserRequest.parseFrom(request).name)
+            .build()
+            .toByteArray()
+
+    private inner class UserStream(
+        first: ByteArray?,
+    ) : RpcStream {
+        private val first = CompletableDeferred<ByteArray>()
+        private var answered = false
+
+        init {
+            first?.let(this.first::complete)
         }
-        if (firstMessage != null) answer(firstMessage)
-        return object : RpcClientStream {
-            private var first: ByteArray? = null
 
-            override suspend fun send(
-                body: ByteArray,
-                frameType: Long,
-            ) {
-                if (first == null) first = body
-            }
-
-            override suspend fun finishSend() {
-                if (request.kind != RpcKind.UNARY && request.kind != RpcKind.SERVER_STREAMING) answer(checkNotNull(first))
-            }
-
-            override suspend fun receive(): ResponseFrame? = frames.receiveCatching().getOrNull()
-
-            override suspend fun close(cause: Throwable?) {
-                frames.close()
-            }
+        override suspend fun send(
+            message: ByteArray,
+            options: MessageOptions,
+        ): Boolean {
+            first.complete(message)
+            return true
         }
+
+        override fun closeSend() = Unit
+
+        override suspend fun headers(): Metadata = Metadata.EMPTY
+
+        override suspend fun receive(): TimedMessage<ByteArray>? {
+            if (answered) return null
+            val answer = answer(first.await())
+            answered = true
+            return TimedMessage(answer, null)
+        }
+
+        override suspend fun status(): Status = Status.ok()
+
+        override fun supersede(filters: List<SupersedeFilter>) = Unit
+
+        override fun setPriority(priority: Priority) = Unit
+
+        override fun close() = Unit
     }
 }

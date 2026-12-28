@@ -3,9 +3,9 @@
 # workspace builds them all, so one build serves every check, and a change to trevrpc-rust compiles it
 # once instead of once for each runtime.
 #
-# What is released are the packages trevrpc-erlang-native, trevrpc-js-addon, trevrpc-py-native and
-# trevrpc-swift-native, which build their library on its own for each platform, all but Python's with
-# link-time optimization. trevrpc-ffi, whose output is ffi, is not released yet.
+# What is released are the packages trevrpc-erlang-native, trevrpc-js-addon, trevrpc-kotlin-native,
+# trevrpc-py-native and trevrpc-swift-native, which build their library on its own for each platform,
+# all but Python's with link-time optimization. trevrpc-ffi, whose output is ffi, is not released yet.
 {
   lib,
   stdenv,
@@ -36,6 +36,7 @@ trevrpc-rust.overrideAttrs (previous: {
     "erlang"
     "ffi"
     "javascript"
+    "kotlin"
     "python"
     "swift"
   ];
@@ -56,6 +57,7 @@ trevrpc-rust.overrideAttrs (previous: {
       "$(find target -maxdepth 3 -path '*/release/test_ffi_client' | head -n1)"
     cp -R crates/trevrpc-ffi/include "$ffi/include"
     install -Dm755 "$(library trevrpc_napi)" "$javascript/lib/trevrpc.node"
+    install -Dm755 -t "$kotlin/lib" "$(library trevrpc_jni)"
     install -Dm755 "$(library _native)" "$python/lib/_native.abi3.so"
     install -Dm755 -t "$python/libexec" \
       "$(find target -maxdepth 3 -path '*/release/test_server' | head -n1)"

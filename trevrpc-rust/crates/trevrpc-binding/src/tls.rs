@@ -14,7 +14,7 @@ use quinn::rustls::sign::CertifiedKey;
 use quinn::rustls::{ClientConfig, NamedGroup, RootCertStore, ServerConfig};
 use trevrpc::Status;
 
-use crate::{Wake, lock};
+use crate::{Waiters, Wake, lock};
 
 /// How many configurations [`Configs`] keeps.
 const CONFIGS: usize = 16;
@@ -184,9 +184,8 @@ struct Held<T> {
     newest: Option<Session>,
     /// The key exchange group the server chose, which spares the next handshake a round trip.
     group: Option<NamedGroup>,
-    waiters: Vec<T>,
-    /// Whether the channel closed.
-    closed: bool,
+    /// Who waits for a session, until the channel closes.
+    waiters: Waiters<T>,
 }
 
 /// The sessions of one channel's QUIC connections: the newest, which the next connection resumes.
@@ -201,8 +200,7 @@ impl<W: Wake> Sessions<W> {
             held: Mutex::new(Held {
                 group: session.as_ref().and_then(|session| session.0.group),
                 newest: session,
-                waiters: Vec::new(),
-                closed: false,
+                waiters: Waiters::default(),
             }),
             wake,
         })
@@ -221,28 +219,25 @@ impl<W: Wake> Sessions<W> {
     /// so already.
     pub fn wait(&self, waiter: W::Waiter) -> Option<W::Waiter> {
         let mut held = lock(&self.held);
-        if held.newest.is_some() || held.closed {
-            return Some(waiter);
-        }
-        held.waiters.push(waiter);
-        None
+        let there = held.newest.is_some();
+        held.waiters.wait(there, waiter)
     }
 
     /// Drops the waiters that `gone` selects, who gave up.
     pub fn forget(&self, gone: impl Fn(&W::Waiter) -> bool) {
-        lock(&self.held).waiters.retain(|waiter| !gone(waiter));
+        lock(&self.held).waiters.forget(gone);
     }
 
     /// Wakes everyone who waits for a session, to look again whether they still want one.
     pub fn wake(&self) {
-        let waiters = std::mem::take(&mut lock(&self.held).waiters);
+        let waiters = lock(&self.held).waiters.take();
         self.wake.wake(waiters);
     }
 
     /// Wakes everyone who waits for a session: there will be no more.
     pub fn close(&self) {
-        lock(&self.held).closed = true;
-        self.wake();
+        let waiters = lock(&self.held).waiters.close();
+        self.wake.wake(waiters);
     }
 }
 

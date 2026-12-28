@@ -48,8 +48,8 @@ export function Priority() {
       </p>
       <p class="text-sm">
         The client schedules its requests and the server its responses, over QUIC and QMux. Priority
-        is advisory: the HTTP/2 fallback ignores it, and some stacks can't schedule by it, such as
-        the Go server's over HTTP/3 and WebTransport, and the Kotlin client's.{" "}
+        is advisory: some stacks can't schedule by it, such as the Go server's over HTTP/3 and
+        WebTransport.{" "}
         <a
           href={wikiPage("Current-Limitations", "call-priority")}
           class="text-link hover:underline"

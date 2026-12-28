@@ -75,14 +75,77 @@ private val trevrpcCodec9: com.example.`in`.rpc.MessageCodec<org.example.explici
         parse = org.example.explicit.ExplicitProtos.Explicit.Nested::parseFrom,
     )
 
-public const val GREETER_SAY_HELLO_PATH: String = "/greeter.v1.Greeter/SayHello"
-public const val GREETER_SAY_HELLO_AGAIN_PATH: String = "/greeter.v1.Greeter/say_hello_again"
-public const val GREETER_SERVER_STREAM_PATH: String = "/greeter.v1.Greeter/ServerStream"
-public const val GREETER_CLIENT_STREAM_PATH: String = "/greeter.v1.Greeter/ClientStream"
-public const val GREETER_BIDI_PATH: String = "/greeter.v1.Greeter/Bidi"
-public const val GREETER__PRIVATE_PATH: String = "/greeter.v1.Greeter/_private"
-public const val GREETER_GET2_THINGS_PATH: String = "/greeter.v1.Greeter/get2_things"
-public const val GREETER_H_T_T_P_GET_PATH: String = "/greeter.v1.Greeter/HTTPGet"
+/** `/greeter.v1.Greeter/SayHello`. */
+public val GREETER_SAY_HELLO_METHOD: com.example.`in`.rpc.Method<com.example.greeter.v1.HelloRequest, com.example.greeter.v1.HelloReply> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/SayHello",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
+
+/** `/greeter.v1.Greeter/say_hello_again`. */
+public val GREETER_SAY_HELLO_AGAIN_METHOD: com.example.`in`.rpc.Method<com.example.greeter.v1.HelloRequest.Inner, com.google.protobuf.Empty> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/say_hello_again",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec2,
+        response = trevrpcCodec3,
+    )
+
+/** `/greeter.v1.Greeter/ServerStream`. */
+public val GREETER_SERVER_STREAM_METHOD: com.example.`in`.rpc.Method<shared.OuterThings.Thing, shared.OuterThings.Thing.Inner> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/ServerStream",
+        kind = com.example.`in`.rpc.RpcKind.SERVER_STREAMING,
+        request = trevrpcCodec4,
+        response = trevrpcCodec5,
+    )
+
+/** `/greeter.v1.Greeter/ClientStream`. */
+public val GREETER_CLIENT_STREAM_METHOD: com.example.`in`.rpc.Method<shared.WidgetOuterClass.Widget, org.example.explicit.ExplicitProtos.Explicit> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/ClientStream",
+        kind = com.example.`in`.rpc.RpcKind.CLIENT_STREAMING,
+        request = trevrpcCodec6,
+        response = trevrpcCodec7,
+    )
+
+/** `/greeter.v1.Greeter/Bidi`. */
+public val GREETER_BIDI_METHOD: com.example.`in`.rpc.Method<com.example.greeter.v1.Outer.Middle.Inner, com.example.greeter.v1.HelloReply> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/Bidi",
+        kind = com.example.`in`.rpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec8,
+        response = trevrpcCodec1,
+    )
+
+/** `/greeter.v1.Greeter/_private`. */
+public val GREETER__PRIVATE_METHOD: com.example.`in`.rpc.Method<com.example.greeter.v1.HelloRequest, com.example.greeter.v1.HelloReply> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/_private",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
+
+/** `/greeter.v1.Greeter/get2_things`. */
+public val GREETER_GET2_THINGS_METHOD: com.example.`in`.rpc.Method<org.example.explicit.ExplicitProtos.Explicit.Nested, shared.WidgetOuterClass.Widget> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/get2_things",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec9,
+        response = trevrpcCodec6,
+    )
+
+/** `/greeter.v1.Greeter/HTTPGet`. */
+public val GREETER_H_T_T_P_GET_METHOD: com.example.`in`.rpc.Method<com.example.greeter.v1.HelloRequest, com.example.greeter.v1.HelloReply> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Greeter/HTTPGet",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
 
 public class GreeterClient(
     transport: com.example.`in`.rpc.RpcTransport,
@@ -93,53 +156,44 @@ public class GreeterClient(
     public suspend fun sayHello(
         request: com.example.greeter.v1.HelloRequest,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): com.example.greeter.v1.HelloReply =
-        client.unary(GREETER_SAY_HELLO_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): com.example.greeter.v1.HelloReply = client.unary(GREETER_SAY_HELLO_METHOD, request, defaultCallOptions.options())
 
     public suspend fun sayHelloAgain(
         request: com.example.greeter.v1.HelloRequest.Inner,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): com.google.protobuf.Empty =
-        client.unary(GREETER_SAY_HELLO_AGAIN_PATH, request, trevrpcCodec2, trevrpcCodec3, defaultCallOptions.options())
+    ): com.google.protobuf.Empty = client.unary(GREETER_SAY_HELLO_AGAIN_METHOD, request, defaultCallOptions.options())
 
     public fun serverStream(
         request: shared.OuterThings.Thing,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): Flow<shared.OuterThings.Thing.Inner> =
-        client.serverStreaming(GREETER_SERVER_STREAM_PATH, request, trevrpcCodec4, trevrpcCodec5, defaultCallOptions.options())
+    ): Flow<shared.OuterThings.Thing.Inner> = client.serverStreaming(GREETER_SERVER_STREAM_METHOD, request, defaultCallOptions.options())
 
     public suspend fun clientStream(
         requests: Flow<shared.WidgetOuterClass.Widget>,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): org.example.explicit.ExplicitProtos.Explicit =
-        client.clientStreaming(GREETER_CLIENT_STREAM_PATH, requests, trevrpcCodec6, trevrpcCodec7, defaultCallOptions.options())
+    ): org.example.explicit.ExplicitProtos.Explicit = client.clientStreaming(GREETER_CLIENT_STREAM_METHOD, requests, defaultCallOptions.options())
 
     public fun bidi(
         requests: Flow<com.example.greeter.v1.Outer.Middle.Inner>,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): Flow<com.example.greeter.v1.HelloReply> =
-        client.bidirectionalStreaming(GREETER_BIDI_PATH, requests, trevrpcCodec8, trevrpcCodec1, defaultCallOptions.options())
+    ): Flow<com.example.greeter.v1.HelloReply> = client.bidirectionalStreaming(GREETER_BIDI_METHOD, requests, defaultCallOptions.options())
 
     public suspend fun Private(
         request: com.example.greeter.v1.HelloRequest,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): com.example.greeter.v1.HelloReply =
-        client.unary(GREETER__PRIVATE_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): com.example.greeter.v1.HelloReply = client.unary(GREETER__PRIVATE_METHOD, request, defaultCallOptions.options())
 
     public suspend fun get2Things(
         request: org.example.explicit.ExplicitProtos.Explicit.Nested,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): shared.WidgetOuterClass.Widget =
-        client.unary(GREETER_GET2_THINGS_PATH, request, trevrpcCodec9, trevrpcCodec6, defaultCallOptions.options())
+    ): shared.WidgetOuterClass.Widget = client.unary(GREETER_GET2_THINGS_METHOD, request, defaultCallOptions.options())
 
     public suspend fun hTTPGet(
         request: com.example.greeter.v1.HelloRequest,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): com.example.greeter.v1.HelloReply =
-        client.unary(GREETER_H_T_T_P_GET_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): com.example.greeter.v1.HelloReply = client.unary(GREETER_H_T_T_P_GET_METHOD, request, defaultCallOptions.options())
 
 }
-
 
 public class EmptyServiceClient(
     transport: com.example.`in`.rpc.RpcTransport,
@@ -149,7 +203,14 @@ public class EmptyServiceClient(
 
 }
 
-public const val SECOND_PING_PATH: String = "/greeter.v1.Second/Ping"
+/** `/greeter.v1.Second/Ping`. */
+public val SECOND_PING_METHOD: com.example.`in`.rpc.Method<com.google.protobuf.Empty, com.google.protobuf.Empty> =
+    com.example.`in`.rpc.Method(
+        path = "/greeter.v1.Second/Ping",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec3,
+        response = trevrpcCodec3,
+    )
 
 public class SecondClient(
     transport: com.example.`in`.rpc.RpcTransport,
@@ -160,7 +221,6 @@ public class SecondClient(
     public suspend fun ping(
         request: com.google.protobuf.Empty,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): com.google.protobuf.Empty =
-        client.unary(SECOND_PING_PATH, request, trevrpcCodec3, trevrpcCodec3, defaultCallOptions.options())
+    ): com.google.protobuf.Empty = client.unary(SECOND_PING_METHOD, request, defaultCallOptions.options())
 
 }

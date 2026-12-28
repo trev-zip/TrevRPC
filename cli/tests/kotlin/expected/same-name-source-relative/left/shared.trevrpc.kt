@@ -17,7 +17,14 @@ private val trevrpcCodec1: zip.trev.trevrpc.MessageCodec<generator.compat.shared
         parse = generator.compat.shared.LeftReply::parseFrom,
     )
 
-public const val LEFT_API_CALL_PATH: String = "/generator.compat.left.LeftApi/Call"
+/** `/generator.compat.left.LeftApi/Call`. */
+public val LEFT_API_CALL_METHOD: zip.trev.trevrpc.Method<generator.compat.shared.LeftRequest, generator.compat.shared.LeftReply> =
+    zip.trev.trevrpc.Method(
+        path = "/generator.compat.left.LeftApi/Call",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
 
 public class LeftApiClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -28,7 +35,6 @@ public class LeftApiClient(
     public suspend fun call(
         request: generator.compat.shared.LeftRequest,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): generator.compat.shared.LeftReply =
-        client.unary(LEFT_API_CALL_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat.shared.LeftReply = client.unary(LEFT_API_CALL_METHOD, request, defaultCallOptions.options())
 
 }

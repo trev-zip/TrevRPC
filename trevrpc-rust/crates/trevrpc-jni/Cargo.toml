@@ -1,0 +1,32 @@
+# TrevRPC's client as the native library of trevrpc-kotlin's core. trevrpc-kotlin's Nix package builds
+# it for Android (see default.nix).
+[package]
+name = "trevrpc-jni"
+version = "1.14.1"
+edition = "2024"
+rust-version = "1.95.0"
+description = "The TrevRPC client behind JNI, for Kotlin"
+license = "MIT"
+publish = false
+
+[lib]
+name = "trevrpc_jni"
+crate-type = ["cdylib"]
+# A test executable would have no JVM; trevrpc-kotlin's tests cover the library.
+test = false
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+jni = "0.22.5"
+# For the rustls that trevrpc uses.
+quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
+tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time"] }
+# By path alone: this crate is only ever built from the workspace. Without
+# Mozilla's roots, as the platform verifies servers.
+trevrpc = { path = "../..", default-features = false, features = ["rind"] }
+trevrpc-binding = { path = "../trevrpc-binding" }

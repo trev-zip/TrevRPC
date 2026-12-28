@@ -7,7 +7,7 @@ set -euo pipefail
 # lockfile is filtered to its compile and runtime classpaths before scanning.
 
 root="${1:-trevrpc-kotlin}"
-modules=(core transport-cronet protoc-gen-trevrpc-kotlin protovalidate protovalidate-javalite)
+modules=(core protoc-gen-trevrpc-kotlin protovalidate protovalidate-javalite)
 
 scan_dir="$(mktemp -d)"
 trap 'rm -rf "$scan_dir"' EXIT

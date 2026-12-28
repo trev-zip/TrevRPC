@@ -10,7 +10,14 @@ private val trevrpcCodec0: com.example.`in`.rpc.MessageCodec<unicode.Gruss> =
         parse = unicode.Gruss::parseFrom,
     )
 
-public const val GREETINGS_SEND_PATH: String = "/unicode.Greetings/Send"
+/** `/unicode.Greetings/Send`. */
+public val GREETINGS_SEND_METHOD: com.example.`in`.rpc.Method<unicode.Gruss, unicode.Gruss> =
+    com.example.`in`.rpc.Method(
+        path = "/unicode.Greetings/Send",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class GreetingsClient(
     transport: com.example.`in`.rpc.RpcTransport,
@@ -21,7 +28,6 @@ public class GreetingsClient(
     public suspend fun send(
         request: unicode.Gruss,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): unicode.Gruss =
-        client.unary(GREETINGS_SEND_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): unicode.Gruss = client.unary(GREETINGS_SEND_METHOD, request, defaultCallOptions.options())
 
 }

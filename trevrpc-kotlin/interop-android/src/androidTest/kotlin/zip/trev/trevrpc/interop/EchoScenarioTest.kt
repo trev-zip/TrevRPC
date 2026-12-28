@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.chromium.net.CronetEngine
 import org.junit.AfterClass
 import org.junit.Assume.assumeTrue
 import org.junit.BeforeClass
@@ -20,7 +19,10 @@ import org.junit.runners.Parameterized
 import trevrpc.interop.v1.ClosedLevel
 import trevrpc.interop.v1.Compressed.PlainMessage
 import trevrpc.interop.v1.CompressedEchoClient
+import trevrpc.interop.v1.DROPPABLE_ECHO_BIDI_METHOD
 import trevrpc.interop.v1.DroppableEchoClient
+import trevrpc.interop.v1.ECHO_BIDI_METHOD
+import trevrpc.interop.v1.ECHO_SERVER_STREAM_METHOD
 import trevrpc.interop.v1.EarlyDataEchoClient
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.EditionsEchoClient
@@ -31,36 +33,40 @@ import trevrpc.interop.v1.Interop.EchoRequest
 import trevrpc.interop.v1.Interop.EchoResponse
 import trevrpc.interop.v1.OpenLevel
 import trevrpc.interop.v1.RefusingEchoClient
+import trevrpc.interop.v1.UNRELIABLE_ECHO_BIDI_METHOD
 import trevrpc.interop.v1.UnreliableEchoClient
 import trevrpc.interop.v1.Validated.ValidatedRequest
 import trevrpc.interop.v1.ValidatedEchoClient
 import trevrpc.interop.v1.ValidatedValidationRules
 import zip.trev.llc.protovalidatejavalite.Validator
+import zip.trev.trevrpc.BidirectionalStreamingCall
 import zip.trev.trevrpc.CallOptions
+import zip.trev.trevrpc.Client
 import zip.trev.trevrpc.Code
 import zip.trev.trevrpc.Compression
 import zip.trev.trevrpc.Dictionary
-import zip.trev.trevrpc.HttpProtocol
+import zip.trev.trevrpc.InternalTrevRpcApi
+import zip.trev.trevrpc.MessageOptions
 import zip.trev.trevrpc.Metadata
 import zip.trev.trevrpc.Priority
 import zip.trev.trevrpc.RequestValidator
 import zip.trev.trevrpc.RpcChannel
+import zip.trev.trevrpc.RpcChannelOptions
+import zip.trev.trevrpc.ServerStreamingCall
+import zip.trev.trevrpc.SessionCache
+import zip.trev.trevrpc.SupersedeFilter
+import zip.trev.trevrpc.Transport
+import zip.trev.trevrpc.TransportPolicy
 import zip.trev.trevrpc.TrevRpcException
-import zip.trev.trevrpc.cronet.CronetChannel
-import zip.trev.trevrpc.cronet.CronetRpcChannel
-import zip.trev.trevrpc.cronet.CronetTransportOptions
-import zip.trev.trevrpc.cronet.addTrevRpcQuicHint
+import zip.trev.trevrpc.followNetwork
 import zip.trev.trevrpc.protovalidate.ProtovalidateValidator
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Runs the scenarios from interop/README.md against the host's interop server over ordinary
- * HTTP/3. Each scenario is one test case named `scenario[<name>]`, which the runner reports as
+ * Runs the scenarios from interop/README.md against the host's interop server, over QUIC or QMux as
+ * the `transport` argument says. Each scenario is one test case named `scenario[<name>]`, which the runner reports as
  * `ok <name>` or `fail <name>: <reason>`. With the `scenarios` argument, the comma-separated
  * scenarios a server supports, the others are skipped as failed assumptions, which the runner
  * reports as `skip <name>: <reason>`.
@@ -85,8 +91,10 @@ class EchoScenarioTest(
                         RefusingEchoClient(channel, options),
                         ValidatedEchoClient(channel, options),
                         ValidatedEchoClient(validatingChannel, options),
-                        { connectionMetadata -> newChannel(connectionMetadata) },
+                        ::newChannel,
+                        "$host:$port",
                         channel,
+                        earlyPort?.let { "$host:$it" },
                         DroppableEchoClient(channel, options),
                         EditionsEchoClient(channel, options),
                         EarlyDataEchoClient(channel, options),
@@ -97,13 +105,16 @@ class EchoScenarioTest(
     }
 
     companion object {
-        private lateinit var engine: CronetEngine
-        private lateinit var executor: ExecutorService
-        private lateinit var channel: CronetChannel
+        private lateinit var channel: RpcChannel
 
         /** Checks requests with [checked] before sending them, as an app with protovalidate-javalite does. */
-        private lateinit var validatingChannel: CronetChannel
-        private lateinit var origin: String
+        private lateinit var validatingChannel: RpcChannel
+        private lateinit var host: String
+        private lateinit var port: String
+        private lateinit var transport: TransportPolicy
+
+        /** The host's relay for the resumed connection of `early-data`, or null without one. */
+        private var earlyPort: String? = null
 
         @JvmStatic
         @Parameterized.Parameters(name = "{0}")
@@ -113,48 +124,33 @@ class EchoScenarioTest(
         @BeforeClass
         fun connect() {
             val arguments = InstrumentationRegistry.getArguments()
-            val host = requireNotNull(arguments.getString("host")) { "the host argument is required" }
-            val port = requireNotNull(arguments.getString("port")?.toIntOrNull()) { "the port argument is required" }
-            // "http2" disables QUIC, as on a network that blocks UDP, so Cronet uses the server's
-            // TCP listener; otherwise a QUIC hint makes it use HTTP/3 from the first request.
-            val http3 = arguments.getString("transport", "http3") != "http2"
-            origin = "https://$host:$port"
-            val builder =
-                CronetEngine
-                    .Builder(InstrumentationRegistry.getInstrumentation().targetContext)
-                    .enableQuic(http3)
-            if (http3) {
-                builder.addTrevRpcQuicHint(origin)
-            }
-            engine = builder.build()
-            executor = Executors.newFixedThreadPool(2)
+            host = requireNotNull(arguments.getString("host")) { "the host argument is required" }
+            port = requireNotNull(arguments.getString("port")) { "the port argument is required" }
+            earlyPort = arguments.getString("early-port")
+            transport = if (arguments.getString("transport") == "tcp") TransportPolicy.QMUX else TransportPolicy.QUIC
             channel = newChannel()
-            validatingChannel =
-                CronetRpcChannel.create(engine, origin, executor, CronetTransportOptions(validator = checked))
+            channel.followNetwork(InstrumentationRegistry.getInstrumentation().targetContext)
+            validatingChannel = newChannel { copy(compression = Compression(), validator = checked) }
         }
 
-        /** A channel to the interop server on the shared engine; the caller closes it. */
-        private fun newChannel(connectionMetadata: Metadata = Metadata.EMPTY): CronetChannel =
-            CronetRpcChannel.create(
-                engine,
-                origin,
-                executor,
-                CronetTransportOptions(compression = interopCompression(), connectionMetadata = connectionMetadata),
-            )
+        /** A channel to the interop server; the caller closes it. */
+        private fun newChannel(
+            address: String = "$host:$port",
+            change: RpcChannelOptions.() -> RpcChannelOptions = { this },
+        ): RpcChannel {
+            val options = RpcChannelOptions(transport = transport, serverName = host, compression = interopCompression())
+            return RpcChannel("https://$address", options.change())
+        }
 
         @JvmStatic
         @AfterClass
         fun disconnect() {
-            // Close the channel before releasing the engine and executor it borrows.
             runBlocking {
                 withTimeout(10.seconds) {
                     channel.close()
                     validatingChannel.close()
                 }
             }
-            engine.shutdown()
-            executor.shutdown()
-            check(executor.awaitTermination(10, TimeUnit.SECONDS)) { "Cronet callback executor did not terminate" }
         }
     }
 }
@@ -190,10 +186,13 @@ private data class Clients(
     val validated: ValidatedEchoClient,
     /** ValidatedEcho on a channel that checks requests on the client, with [checked]. */
     val checkedValidated: ValidatedEchoClient,
-    /** Opens a channel of its own, with the given connection metadata, which the scenario closes. */
-    val newChannel: (Metadata) -> RpcChannel,
-    /** The shared channel the clients above call through, which tells the protocol of its latest response. */
-    val channel: CronetChannel,
+    /** Opens a channel of its own to an address, with options changed as given, which the scenario closes. */
+    val newChannel: (String, RpcChannelOptions.() -> RpcChannelOptions) -> RpcChannel,
+    val address: String,
+    /** The shared channel the clients above call through. */
+    val channel: RpcChannel,
+    /** The address of the relay through which `early-data` resumes a session, or null without one. */
+    val earlyAddress: String?,
     val droppable: DroppableEchoClient,
     val editions: EditionsEchoClient,
     val earlyData: EarlyDataEchoClient,
@@ -212,10 +211,9 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             expectEcho(response, "hello!", 0)
         },
         "connection-metadata" to { clients ->
-            val channel = clients.newChannel(suffix("!"))
+            val channel = clients.newChannel(clients.address) { copy(connectionMetadata = suffix("!")) }
             try {
                 val echo = EchoClient(channel, CallOptions(timeout = 10.seconds))
-                // Cronet hides which calls share a connection, so every call offers the whole set.
                 for (message in listOf("a", "b", "c")) expectEcho(echo.unary(request(message)), "$message!", 0)
                 // The call's own entry wins over the connection metadata's.
                 expectEcho(echo.unary(request("d")) { copy(metadata = suffix("?")) }, "d?", 0)
@@ -250,15 +248,12 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             val checkedHere = checked.rejected.get() - rejected
             expect(checkedHere == 3) { "expected the client to reject 3 requests, it rejected $checkedHere" }
         },
-        // The server names the transport the call arrived over in its trailing metadata: for this
-        // client http3 or http2, which is what the call and the channel report too.
+        // The server names the transport the call arrived over in its trailing metadata.
         "transport" to { clients ->
             val response = ResponseMetadata()
             val metadata = Metadata.of("interop-transport" to "1".encodeToByteArray())
             expectEcho(clients.echo.unary(request("t")) { response.capture(copy(metadata = metadata)) }, "t", 0)
-            val protocol = response.protocol
-            expectCounter(response.trailers, "interop-transport", protocol.transportName)
-            expect(clients.channel.protocol == protocol) { "expected the channel to report $protocol, got ${clients.channel.protocol}" }
+            expectCounter(response.trailers, "interop-transport", checkNotNull(clients.channel.transport).transportName)
         },
         // The server reads back the priority each call carries, from its REQUEST, and none for a
         // call without one.
@@ -274,20 +269,31 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
                 expectCounter(response.trailers, "interop-priority", expected)
             }
         },
-        // Cronet speaks the ordinary HTTP mapping, where clients send no priority updates: the
-        // client asks the server to wait for the priority it started with, and gets it back in
-        // every response, of the server-streaming call and of the bidirectional one.
+        // The server reads back each call's latest priority, which a priority update changes.
         "priority-update" to { clients ->
-            val expected = "u=6, i"
-            val metadata = Metadata.of("interop-priority-update" to expected.encodeToByteArray())
-            val priority = Priority(6, incremental = true)
-            val streamed = clients.echo.serverStream(request("u")) { copy(metadata = metadata, priority = priority) }.toList()
-            expect(streamed.size == 2) { "expected 2 server-streaming responses, got ${streamed.size}" }
-            streamed.forEachIndexed { index, response -> expectEcho(response, expected, index) }
-            val answered =
-                clients.echo.bidi(listOf(request("a"), request("b")).asFlow()) { copy(metadata = metadata, priority = priority) }.toList()
-            expect(answered.size == 2) { "expected 2 bidirectional responses, got ${answered.size}" }
-            answered.forEachIndexed { index, response -> expectEcho(response, expected, index) }
+            val options =
+                CallOptions(
+                    timeout = 10.seconds,
+                    metadata = Metadata.of("interop-priority-update" to "u=1".encodeToByteArray()),
+                    priority = Priority(6, incremental = true),
+                    priorityUpdates = true,
+                )
+            val client = Client(clients.channel)
+            client.openServerStreaming(ECHO_SERVER_STREAM_METHOD, EchoRequest.getDefaultInstance(), options).use { call ->
+                expectEcho(call.receive(), "u=6, i", 0)
+                call.setPriority(Priority(1))
+                expectEcho(call.receive(), "u=1", 1)
+                expect(call.receive() == null) { "expected no more server-streaming responses" }
+            }
+            client.openBidirectionalStreaming(ECHO_BIDI_METHOD, options).use { call ->
+                call.send(request("a"))
+                expectEcho(call.receive(), "u=6, i", 0)
+                call.setPriority(Priority(1))
+                call.send(request("b"))
+                expectEcho(call.receive(), "u=1", 1)
+                call.closeSend()
+                expect(call.receive() == null) { "expected no more bidirectional responses" }
+            }
         },
         "unary-error" to { (client) ->
             expectStatus(Code.NOT_FOUND, "missing") { client.unary(request("", failCode = 5, failMessage = "missing")) }
@@ -370,38 +376,9 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
             expect(responses.size == sent.size) { "expected ${sent.size} responses, got ${responses.size}" }
             responses.forEachIndexed { index, response -> expectEcho(response, sent[index], index) }
         },
-        "unreliable" to { (_, client) ->
-            // Cronet has no datagram API, so the schema's unreliable marking changes nothing: HTTP/3
-            // and HTTP/2 deliver every message on the stream and the server sees no datagrams.
-            val sent = (0 until 50).map { "$it" } + "x".repeat(4096)
-            val response = ResponseMetadata()
-            val received =
-                client
-                    .bidi(sent.map { request(it, count = 1) }.asFlow()) { response.capture(this) }
-                    .toList()
-                    .map { echo ->
-                        expect(echo.index == 0) { "expected response index 0, got ${echo.index}" }
-                        echo.message
-                    }
-            expect(received.toSet().size == received.size) { "a response was delivered more than once" }
-            expect(sent.containsAll(received)) { "a response was not one that was sent" }
-            expect(received.size == sent.size) { "expected ${sent.size} responses, got ${received.size}" }
-            expect(sent.last() in received) { "the 4096-byte echo is missing" }
-            expectCounter(response.trailers, "interop-received", sent.size.toString())
-            expectCounter(response.trailers, "interop-datagrams-received", "0")
-        },
-        "droppable" to { clients ->
-            // Cronet has no unidirectional streams, so the schema's droppable marking changes nothing:
-            // HTTP/3 and HTTP/2 keep every message on the call's stream, which is a reliable transport
-            // for this scenario. Nothing is lost and the server sees no message stream. This client has
-            // no way to supersede its requests (there is no supersede API), so the step is left out;
-            // the `last` request still asks the server to supersede its responses, which does nothing
-            // to a call whose responses are all on the stream.
-            droppable(clients, tagged = false)
-        },
-        // droppable with message options: this client has none to send its requests with, which a
-        // transport without message streams would ignore anyway, so it sends the requests' fields
-        // alone, and the server's tagged supersede, like droppable's, finds nothing to abandon.
+        "unreliable" to { clients -> unreliable(clients) },
+        "droppable" to { clients -> droppable(clients, tagged = false) },
+        // droppable with message options: neither supersede selects the key, on either side.
         "droppable-tagged" to { clients -> droppable(clients, tagged = true) },
         // EditionsEcho, an edition 2024 schema, whose wire format the generated Java messages read
         // and write: presence of a string (present when empty), of messages and of enums, delimited
@@ -461,21 +438,58 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
                 val response = ResponseMetadata()
                 val echo = client.plain(PlainMessage.newBuilder().setText(plainText).build()) { response.capture(this) }
                 expect(echo.text == plainText) { "call $call: expected the ${plainText.length}-character text echoed" }
-                // This client never compresses unary requests; the server may compress its response.
-                expectCounter(response.trailers, "interop-plain-compressed-received", "0")
+                // The first call's answer lets the client compress without a dictionary.
+                if (call == 1) expectCounter(response.trailers, "interop-plain-compressed-received", "1")
             }
         },
-        // The call goes out on the scenarios' channel, after its handshake: Cronet manages its own
-        // TLS state and this client never sends 0-RTT early data (see the TLS Resumption and 0-RTT
-        // section of wiki/Connection-Lifecycle.md), so the server must report that it did not run
-        // from it. Like the other runtimes' scenario, it runs last.
         "early-data" to { clients ->
-            val response = ResponseMetadata()
-            expectEcho(clients.earlyData.unary(request("late")) { response.capture(this) }, "late", 0)
-            val expected = Metadata.of("interop-early-data" to "0".encodeToByteArray())
-            expect(response.trailers == expected) { "expected trailing metadata {interop-early-data: 0}, got ${response.trailers}" }
+            val earlyAddress = clients.earlyAddress
+            if (earlyAddress == null) {
+                expectEarlyData(clients.earlyData, "late", "0")
+            } else {
+                SessionCache().use { sessions ->
+                    val options: RpcChannelOptions.() -> RpcChannelOptions = { copy(earlyData = true, sessions = sessions) }
+                    clients.newChannel(clients.address, options).let { channel ->
+                        expectEarlyData(EarlyDataEchoClient(channel), "prime", "0")
+                        withTimeout(5.seconds) { sessions.awaitSession() }
+                        channel.close()
+                    }
+                    // The relay holds back the server's first flight until the call is out.
+                    clients.newChannel(earlyAddress, options).let { channel ->
+                        expectEarlyData(EarlyDataEchoClient(channel), "early", "1")
+                        channel.close()
+                    }
+                }
+            }
         },
     )
+
+/** Checks that the server says whether it ran the call from 0-RTT early data. */
+private suspend fun expectEarlyData(
+    client: EarlyDataEchoClient,
+    message: String,
+    early: String,
+) {
+    val response = ResponseMetadata()
+    expectEcho(client.unary(request(message)) { response.capture(copy(timeout = 10.seconds)) }, message, 0)
+    expectCounter(response.trailers, "interop-early-data", early)
+}
+
+private inline fun <T> BidirectionalStreamingCall<EchoRequest, EchoResponse>.use(
+    block: (BidirectionalStreamingCall<EchoRequest, EchoResponse>) -> T,
+): T =
+    try {
+        block(this)
+    } finally {
+        close()
+    }
+
+private inline fun <T> ServerStreamingCall<EchoResponse>.use(block: (ServerStreamingCall<EchoResponse>) -> T): T =
+    try {
+        block(this)
+    } finally {
+        close()
+    }
 
 private fun point(
     x: Int,
@@ -533,7 +547,7 @@ private fun describe(value: Any?): String =
         else -> value.toString().trim().replace('\n', ' ')
     }
 
-/** The response headers, trailing metadata and protocol of one call, reported through its options. */
+/** The response headers and trailing metadata of one call, reported through its options. */
 private class ResponseMetadata {
     @Volatile
     private var headersOrNull: Metadata? = null
@@ -541,23 +555,16 @@ private class ResponseMetadata {
     @Volatile
     private var trailersOrNull: Metadata? = null
 
-    @Volatile
-    private var protocolOrNull: HttpProtocol? = null
-
     val headers: Metadata
         get() = headersOrNull ?: throw AssertionError("no response headers were reported")
 
     val trailers: Metadata
         get() = trailersOrNull ?: throw AssertionError("no trailing metadata was reported")
 
-    val protocol: HttpProtocol
-        get() = protocolOrNull ?: throw AssertionError("no response protocol was reported")
-
     fun capture(options: CallOptions): CallOptions =
         options.copy(
             onResponseHeaders = { headersOrNull = it },
             onResponseMetadata = { trailersOrNull = it },
-            onProtocol = { protocolOrNull = it },
         )
 }
 
@@ -653,64 +660,137 @@ private fun expectMetadata(
     expect(actual == Metadata.of(key to "h".encodeToByteArray())) { "expected $what {$key: h}, got $actual" }
 }
 
+/** [length] base64 digits of a fixed xorshift generator, which no compression makes small. */
+private fun incompressible(length: Int): String {
+    var state = 0x9e3779b97f4a7c15uL
+    return String(
+        CharArray(length) {
+            state = state xor (state shl 13)
+            state = state xor (state shr 7)
+            state = state xor (state shl 17)
+            BASE64[(state and 63uL).toInt()]
+        },
+    )
+}
+
+private const val BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/** The value of a counter in trailing metadata. */
+private fun counter(
+    metadata: Metadata,
+    key: String,
+): Int = metadata[key]?.decodeToString()?.toIntOrNull() ?: throw AssertionError("no trailing metadata $key in $metadata")
+
+/** Small messages that may travel as datagrams both ways, and one too large for a datagram. */
+@OptIn(InternalTrevRpcApi::class)
+private suspend fun unreliable(clients: Clients) {
+    val large = incompressible(4096)
+    val sent = (0 until 50).map { "$it" } + large
+    val pending = sent.toMutableSet()
+    val options = CallOptions(timeout = 10.seconds)
+    val trailers =
+        Client(clients.channel).openBidirectionalStreaming(UNRELIABLE_ECHO_BIDI_METHOD, options).use { call ->
+            suspend fun receive(): Boolean {
+                val response = call.receive() ?: return false
+                expect(response.index == 0 && pending.remove(response.message)) {
+                    "unexpected or repeated response (${response.message.take(32)}, ${response.index})"
+                }
+                return true
+            }
+            for (message in sent.dropLast(1)) call.send(request(message, count = 1))
+            // The stream may overtake the datagrams still queued, and the server drops those that arrive
+            // after the requests end: send the rest once one came back.
+            expect(receive()) { "the stream ended before the first response" }
+            call.send(request(large, count = 1))
+            call.closeSend()
+            while (receive()) continue
+            call.responseMetadata
+        }
+    expect(large !in pending) { "the 4096-byte echo, which cannot be a datagram, is missing" }
+    val received = counter(trailers, "interop-received")
+    val datagrams = counter(trailers, "interop-datagrams-received")
+    if (clients.channel.transport != Transport.QUIC) {
+        expect(pending.isEmpty() && received == sent.size && datagrams == 0) {
+            "on a reliable transport: ${pending.size} responses missing, received $received, datagrams $datagrams"
+        }
+        return
+    }
+    expect(received in 1..sent.size && datagrams >= 1) { "on QUIC: received $received, datagrams $datagrams" }
+    expect(clients.channel.wire()[2] > 0) { "the connection received no DATAGRAM frames" }
+}
+
 /**
- * The droppable scenario, or droppable-tagged when [tagged] is set: then the large requests are of
- * group 1 and layer 1, a key of group 2 and a `late` request of group 1 follow them, and the `last`
- * request supersedes layer 1 only.
- * The large messages are distinct (the index as two digits, padded with 'x'), so that every response
- * can be matched to its request.
+ * The droppable scenario, or droppable-tagged when [tagged] is set: twenty large requests sent
+ * without waiting, then superseded, then a last one that has the server supersede the large responses
+ * it is still writing. With tags, the large requests are of group 1 and layer 1, a key of group 2
+ * follows them, and a late request of group 1, sent after the groups below 2 were superseded, is
+ * dropped by the client wherever it would go on a message stream.
  */
 private suspend fun droppable(
     clients: Clients,
     tagged: Boolean,
 ) {
-    val large = (0 until 20).map { "%02d".format(it).padEnd(16384, 'x') }
-    val key = "20".padEnd(16384, 'x')
-    // Cronet has no message streams, so the `late` request, of a group superseded before it, arrives too.
-    val counts = mapOf("first" to 1, "last" to 3) + large.associateWith { 1 } + (if (tagged) mapOf(key to 1, "late" to 1) else emptyMap())
-    val requests = Channel<EchoRequest>(Channel.UNLIMITED)
-    requests.send(request("first", count = 1))
-    val response = ResponseMetadata()
-    val received = mutableListOf<EchoResponse>()
-    clients.droppable.bidi(requests.consumeAsFlow()) { response.capture(this) }.collect { echo ->
-        received += echo
-        // The large requests go out without waiting for their echoes, once the first one came back.
-        if (received.size == 1) {
-            if (tagged) {
-                for (message in large) requests.send(request(message, count = 1, group = 1, layer = 1))
-                // The key asks for its response with an urgency of its own, which the Cronet transport,
-                // without message streams, has nowhere to apply.
-                requests.send(request(key, count = 1, group = 2, urgency = 0))
-                requests.send(request("late", count = 1, group = 1, layer = 1))
-                requests.send(request("last", count = 3, supersede = true, group = 2, supersedeFromLayer = 1))
-            } else {
-                for (message in large) requests.send(request(message, count = 1))
-                requests.send(request("last", count = 3, supersede = true))
+    // Distinct messages of the full size, so that a repeated response is told from a repeated request.
+    val digits = incompressible(16382)
+    val large = (0 until 20).map { "%02d".format(it) + digits }
+    val key = "20$digits"
+    val requests = large.size + if (tagged) 4 else 2
+    val responses = mutableSetOf<Pair<String, Int>>()
+    val options = CallOptions(timeout = 20.seconds)
+    val trailers =
+        Client(clients.channel).openBidirectionalStreaming(DROPPABLE_ECHO_BIDI_METHOD, options).use { call ->
+            suspend fun receive(): Boolean {
+                val response = call.receive() ?: return false
+                expect(responses.add(response.message to response.index)) {
+                    "received the response ${response.message.take(16)} ${response.index} twice"
+                }
+                return true
             }
-            requests.close()
+            call.send(request("first", count = 1))
+            expect(receive()) { "the stream ended before the first response" }
+            if (tagged) {
+                val old = MessageOptions(group = 1uL, layer = 1)
+                for (message in large) call.send(request(message, count = 1, group = 1, layer = 1), old)
+                // The key has an urgency of its own, and asks the server to answer with one.
+                call.send(request(key, count = 1, group = 2, urgency = 0), MessageOptions(group = 2uL, urgency = 0))
+                call.supersedeRequests(SupersedeFilter.beforeGroup(2uL))
+                call.send(request("late", count = 1, group = 1, layer = 1), old)
+                call.send(
+                    request("last", count = 3, supersede = true, group = 2, supersedeFromLayer = 1),
+                    MessageOptions(group = 2uL),
+                )
+            } else {
+                for (message in large) call.send(request(message, count = 1))
+                call.supersedeRequests()
+                call.send(request("last", count = 3, supersede = true))
+            }
+            call.closeSend()
+            while (receive()) continue
+            call.responseMetadata
         }
+
+    val always = listOf("first" to 0, "last" to 0, "last" to 1, "last" to 2) + if (tagged) listOf(key to 0) else emptyList()
+    val late = "late" to 0
+    val sent = always + large.map { it to 0 } + if (tagged) listOf(late) else emptyList()
+    for ((message, index) in responses) {
+        expect((message to index) in sent) { "received a response that was never requested: ${message.take(16)} $index" }
     }
-    val seen = mutableSetOf<Pair<String, Int>>()
-    for (echo in received) {
-        val count = counts[echo.message]
-        expect(
-            count != null && echo.index < count,
-        ) { "received a response that was never requested: ${echo.message.take(16)} ${echo.index}" }
-        expect(seen.add(echo.message to echo.index)) { "received the response ${echo.message.take(16)} ${echo.index} twice" }
+    for ((message, index) in always) {
+        expect((message to index) in responses) { "the response (${message.take(16)}, $index) is missing" }
     }
-    for ((message, index) in listOf("first" to 0, "last" to 0, "last" to 1, "last" to 2)) {
-        expect((message to index) in seen) { "the response ($message, $index) is missing" }
+    val reliable = clients.channel.transport != Transport.QUIC
+    if (tagged) expect((late in responses) == reliable) { "the late request's response arrived: ${late in responses}, want $reliable" }
+    val received = counter(trailers, "interop-received")
+    val streams = counter(trailers, "interop-message-streams-received")
+    if (reliable) {
+        expect(responses.size == requests + 2 && received == requests && streams == 0) {
+            "on a reliable transport: ${responses.size} responses, received $received, message streams $streams"
+        }
+        return
     }
-    if (tagged) {
-        expect((key to 0) in seen) { "the key's response is missing" }
-        expect(("late" to 0) in seen) { "the late request's response is missing on a transport without message streams" }
-    }
-    // A reliable transport: every request arrives, every response comes back, and none of
-    // them on a message stream.
-    val total = counts.values.sum()
-    expect(received.size == total) { "expected $total responses, got ${received.size}" }
-    expectCounter(response.trailers, "interop-received", (counts.size).toString())
-    expectCounter(response.trailers, "interop-message-streams-received", "0")
+    // The late request never leaves the client.
+    val most = if (tagged) requests - 1 else requests
+    expect(received in most - large.size..most && streams >= 1) { "on QUIC: received $received, message streams $streams" }
 }
 
 private fun request(
@@ -745,12 +825,12 @@ private fun expect(
 }
 
 private fun expectEcho(
-    response: EchoResponse,
+    response: EchoResponse?,
     message: String,
     index: Int,
 ) {
-    expect(response.message == message && response.index == index) {
-        "expected (${message.take(32)}, $index), got (${response.message.take(32)}, ${response.index})"
+    expect(response != null && response.message == message && response.index == index) {
+        "expected (${message.take(32)}, $index), got (${response?.message?.take(32)}, ${response?.index})"
     }
 }
 

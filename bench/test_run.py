@@ -1438,7 +1438,7 @@ argv = sys.argv[1:]
 with open(sys.argv[0] + ".log", "a") as log:
     log.write(json.dumps(argv) + "\\n")
 flag = lambda name: argv[argv.index(name) + 1]
-transport = {"quic": "http3", "tcp": "http2"}[flag("--transport")]
+transport = {"quic": "quic", "tcp": "qmux"}[flag("--transport")]
 result = {RESULT}
 print(json.dumps({**result, "scenario": flag("--scenario"), "transport": transport,
                   "size": int(flag("--size")), "concurrency": int(flag("--concurrency"))}))
@@ -1469,12 +1469,13 @@ class RemoteTest(unittest.TestCase):
 
         self.assertEqual([], runner.failures)
         # The lossy cells the Android client runs: four scenarios at 1 KiB over both transports,
-        # and paced over QUIC; it refuses unreliable-paced.
+        # paced over QUIC, and unreliable-paced over both.
         cells = sorted((call[call.index("--scenario") + 1], call[call.index("--transport") + 1])
                        for call in calls)  # fmt: skip
         self.assertEqual(
             sorted([(scenario, transport) for scenario in ("unary", "bidi", "server-stream",
-                    "client-stream") for transport in ("quic", "tcp")] + [("paced", "quic")]),
+                    "client-stream") for transport in ("quic", "tcp")] + [("paced", "quic"),
+                    ("unreliable-paced", "quic"), ("unreliable-paced", "tcp")]),
             cells,
         )  # fmt: skip
         tcp = next(call for call in calls if "tcp" in call)
@@ -1487,11 +1488,12 @@ class RemoteTest(unittest.TestCase):
         for call in calls:
             scenario = call[call.index("--scenario") + 1]
             late = ["--slow-us", "68000"]
-            self.assertEqual(scenario in ("unary", "bidi", "paced"), "--slow-us" in call, call)
+            measured = ("unary", "bidi", "paced", "unreliable-paced")
+            self.assertEqual(scenario in measured, "--slow-us" in call, call)
             if "--slow-us" in call:
                 self.assertEqual(late, call[call.index("--slow-us") :][:2])
             self.assertNotIn("--timeline-ms", call)
-        self.assertEqual(9, len(records))
+        self.assertEqual(11, len(records))
         self.assertEqual(
             {("android", "go", "bench.example.com:4433", 34.0)},
             {(r["client"], r["server"], r["remote"], r["round_trip_ms"]) for r in records},
@@ -1550,7 +1552,7 @@ if argv[0] == "emulator":
     sys.stdin.read()
     sys.exit(0)
 flag = lambda name: argv[argv.index(name) + 1]
-transport = {"quic": "http3", "tcp": "http2"}[flag("--transport")]
+transport = {"quic": "quic", "tcp": "qmux"}[flag("--transport")]
 result = {RESULT}
 print(json.dumps({**result, "scenario": flag("--scenario"), "transport": transport,
                   "emulator": os.environ.get("TREVRPC_TEST_EMULATOR")}))
@@ -1600,38 +1602,20 @@ class AndroidEmulatorTest(unittest.TestCase):
         boot = calls[0]
         self.assertEqual(["emulator", "--ca", str(root / "ca.pem")], boot[:3])
         self.assertEqual(["--output", str(root / "android-emulator")], boot[5:])
-        # The client calls over HTTP/3 and HTTP/2, at the ports the server serves them on.
+        # The client calls at the server's native ports.
         quic, tcp = calls[1], calls[2]
-        self.assertEqual(["--addr", "127.0.0.1:1003"], quic[1:3])
-        self.assertEqual(["--tcp-addr", "127.0.0.1:1004"], tcp[3:5])
+        self.assertEqual(["--addr", "127.0.0.1:1001"], quic[1:3])
+        self.assertEqual(["--tcp-addr", "127.0.0.1:1002"], tcp[3:5])
         self.assertEqual(["emulator-5554"] * 2, [record["emulator"] for record in records])
         # The certificate is valid for the emulator's alias for the host.
         der = ssl.PEM_cert_to_DER_cert(certificate.decode())
         self.assertIn(bytes([10, 0, 2, 2]), der)
 
-    def test_only_the_android_transport_whose_port_is_missing_is_skipped(self) -> None:
-        tls = ["--ca", "cert.pem"]
-        server = PortsServer({"native": 1, "qmux": 2, "http3": 3})
-
-        with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            self.assertEqual(
-                [("quic", ["--addr", "127.0.0.1:3", *tls])],
-                run.native_transports(server, "android", tls),
-            )
-        self.assertIn("skipping android over tcp against fake: the server does not serve http2",
-                      stderr.getvalue())  # fmt: skip
-        only_http2 = PortsServer({"native": 1, "qmux": 2, "http2": 4})
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(
-                [("tcp", ["--addr", "127.0.0.1:4", "--tcp-addr", "127.0.0.1:4", *tls])],
-                run.native_transports(only_http2, "android", tls),
-            )
-
-    def test_a_server_without_a_native_port_fails_the_run_for_the_other_clients(self) -> None:
+    def test_a_server_without_a_native_port_fails_the_run(self) -> None:
         server = PortsServer({"native": 1, "http3": 3, "http2": 4})
 
         with self.assertRaisesRegex(run.RunnerError, "did not report a 'qmux' port"):
-            _ = run.native_transports(server, "go", [])
+            _ = run.native_transports(server, [])
 
     def test_the_emulator_needs_the_android_client_and_local_servers(self) -> None:
         for argv in (
@@ -1687,7 +1671,7 @@ class AndroidClientTest(unittest.TestCase):
         )  # fmt: skip
 
         self.assertFalse(tables.refused(cell))
-        self.assertTrue(tables.refused(replace(cell, scenario="unreliable-paced")))
+        self.assertTrue(tables.refused(replace(cell, scenario="live-droppable")))
         self.assertTrue(tables.refused(replace(cell, payload="records")))
         self.assertFalse(tables.refused(replace(cell, payload="structured")))
         self.assertTrue(tables.refused(replace(cell, compression="stream")))

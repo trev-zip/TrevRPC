@@ -33,7 +33,7 @@ certifies_test_() ->
     certificate_cases([fun defaults/0, fun hosts/0, fun pem/0, fun registered_name/0]).
 
 %% A self-signed ECDSA P-256 server certificate for the default names, with
-%% no subject and no CA rights, as Go and Rust generate.
+%% a name of its own and no CA rights, as Go and Rust generate.
 defaults() ->
     {ok, Certificate} = trevrpc_dev_certificate:start_link(),
     [Der, _Next] = ders(Certificate),
@@ -50,7 +50,20 @@ defaults() ->
     ),
     ?assertEqual([?'id-kp-serverAuth'], extension(Der, ?'id-ce-extKeyUsage')),
     ?assertEqual(undefined, extension(Der, ?'id-ce-basicConstraints')),
-    ?assertMatch(#'OTPTBSCertificate'{subject = {rdnSequence, []}}, tbs(Der)),
+    ?assertMatch(
+        #'OTPTBSCertificate'{
+            subject =
+                {rdnSequence, [
+                    [
+                        #'AttributeTypeAndValue'{
+                            type = ?'id-at-commonName',
+                            value = {utf8String, <<"TrevRPC development">>}
+                        }
+                    ]
+                ]}
+        },
+        tbs(Der)
+    ),
     ?assert(public_key:pkix_verify_hostname(Der, [{dns_id, "localhost"}])),
     ?assert(public_key:pkix_verify_hostname(Der, [{ip, {127, 0, 0, 1}}])),
     ?assert(public_key:pkix_verify_hostname(Der, [{ip, {0, 0, 0, 0, 0, 0, 0, 1}}])),

@@ -11,7 +11,7 @@ After changing `src/ffi.rs`, write the header again with `TREVRPC_UPDATE_BINDING
 
 ## Model
 
-- **What it shares with the Python client's runtime is in [`trevrpc-binding`](../trevrpc-binding):** the streaming calls, method descriptors, TLS sessions and how a channel connects. This crate has what is Swift's own.
+- **What it shares with the runtimes of the Python and Kotlin clients is in [`trevrpc-binding`](../trevrpc-binding):** the streaming calls, method descriptors, TLS sessions and how a channel connects. This crate has what is Swift's own.
 - **It is not the C ABI of [`trevrpc-ffi`](../trevrpc-ffi).** That one has a queue of events to poll, and numbers instead of objects. Swift concurrency needs continuations to resume, and its deinitializers free objects.
 - **A wait is one callback, called exactly once.** What a Swift task waits for is a `Waiter`, which wakes the task as it is dropped. So however a call ends, cancelled or in a panic, no continuation is left behind or resumed twice. The callback only resumes a continuation, and no other Swift code runs on the network threads.
 - **Messages cross in batches.** A call reads up to 128 messages or 1 MiB ahead, and Swift takes all of them at once and decodes them in place, on the task that receives them. A request is copied once.

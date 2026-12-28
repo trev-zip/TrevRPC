@@ -153,19 +153,19 @@ class PayloadTest {
     @Test
     fun theConfigRunsStructuredInTheEchoScenariosOnly() {
         for (scenario in STRUCTURED_SCENARIOS) {
-            val config = BenchConfig.parse(mapOf("scenario" to scenario, "transport" to "http3", "payload" to "structured")::get)
+            val config = BenchConfig.parse(mapOf("scenario" to scenario, "transport" to "quic", "payload" to "structured")::get)
             assertEquals("structured", config.payload, scenario)
         }
-        assertEquals("repeat", BenchConfig.parse(mapOf("scenario" to "paced", "transport" to "http3")::get).payload)
+        assertEquals("repeat", BenchConfig.parse(mapOf("scenario" to "paced", "transport" to "quic")::get).payload)
         for (scenario in listOf("paced", "burst-stream", "validation-unary", "validation-client-stream")) {
             assertThrows<IllegalArgumentException>(scenario) {
-                BenchConfig.parse(mapOf("scenario" to scenario, "transport" to "http3", "payload" to "structured")::get)
+                BenchConfig.parse(mapOf("scenario" to scenario, "transport" to "quic", "payload" to "structured")::get)
             }
         }
         // The records payload is for compression, which this client does not run.
         for (payload in listOf("records", "nothing")) {
             assertThrows<IllegalArgumentException>(payload) {
-                BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "http3", "payload" to payload)::get)
+                BenchConfig.parse(mapOf("scenario" to "unary", "transport" to "quic", "payload" to payload)::get)
             }
         }
     }
@@ -178,7 +178,7 @@ class PayloadTest {
                 val config =
                     BenchConfig(
                         scenario = "unary",
-                        transport = "http3",
+                        transport = "quic",
                         payload = payload,
                         durationSeconds = 0.1,
                         warmupSeconds = 0.0,
@@ -245,7 +245,7 @@ class PayloadTest {
                         return super.unary(request)
                     }
                 }
-            val config = BenchConfig(scenario = "unary", transport = "http3", concurrency = 2, size = 64, payload = "structured")
+            val config = BenchConfig(scenario = "unary", transport = "quic", concurrency = 2, size = 64, payload = "structured")
             for (workload in workloads(config, echo, this, clock)) {
                 val start = clock.nanoTime()
                 val window = Window(start, start + 15 * MS)

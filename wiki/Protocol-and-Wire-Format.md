@@ -280,7 +280,7 @@ service Telemetry {
 - `request_delivery` other than `DELIVERY_UNSPECIFIED` requires a client-streaming or bidirectional method, and `response_delivery` a server-streaming or bidirectional one; generators reject anything else. Generators treat unknown values as `DELIVERY_UNSPECIFIED`.
 - Messages of a droppable or unreliable direction are never duplicated or corrupted, but can be dropped and can arrive in another order, relative to each other and to the messages on the call's stream. Applications that need ordering add their own sequence numbers.
 - Everything else (REQUEST, ANSWER, HEADERS, STATUS, and the single message of a non-streaming direction) always travels on the call's stream.
-- Datagrams and message streams exist only on native QUIC and WebTransport. QMux, HTTP/3 and HTTP/2 request streams, Cronet, and peers that do not implement message streams keep every message they cannot send another way on the call's stream, reliable and in order, at no extra cost.
+- Datagrams and message streams exist only on native QUIC and WebTransport. QMux, HTTP/3 and HTTP/2 request streams, and peers that do not implement message streams keep every message they cannot send another way on the call's stream, reliable and in order, at no extra cost.
 
 ## Datagram Messages
 
@@ -431,7 +431,7 @@ A dictionary is a zstd dictionary in the format of RFC 8878, section 5, as writt
 | `RpcAnswer.dictionaries`         | In answer to a query                   | The queried dictionaries the server holds with the same fingerprint                 |
 | `RpcRequest.accept_dictionaries` | On every call that accepts compression | The dictionaries the client accepts on this call's response messages                |
 
-1. A client with dictionaries sets `dictionary_query` on its calls on a connection (a WebTransport session, for WebTransport) until it has an answer, then stops for the rest of the connection. It may list only the dictionaries it would use. A client that cannot tell whether two calls share a connection, such as one using Cronet's HTTP stack, queries on every call.
+1. A client with dictionaries sets `dictionary_query` on its calls on a connection (a WebTransport session, for WebTransport) until it has an answer, then stops for the rest of the connection. It may list only the dictionaries it would use. A client that cannot tell whether two calls share a connection, such as one on a platform's HTTP stack, queries on every call.
 2. The server answers in the call's `RpcAnswer.dictionaries` with each queried dictionary it holds whose ID and fingerprint both match. An ANSWER on a call that queried answers the whole query, so the dictionaries it leaves out are not shared. A call that ends in a lone STATUS may go unanswered; the client then asks again. Servers keep no negotiation state: every answer comes from the server's configuration.
 3. The answer is the connection's shared set. A server keeps every dictionary it has confirmed on a connection for the rest of that connection.
 4. Request messages are compressed only with dictionaries in the shared set. A client sends uncompressed request messages until it has the answer, and a request stream may switch to compressed messages mid-call, as soon as its ANSWER arrives.
@@ -505,7 +505,7 @@ Waiting for the answer costs a round trip, and a client that writes a burst of r
 
 Runtimes:
 
-- **From the first call.** Clients are optimistic on every call to a method whose requests may be stream-compressed, unless they have stopped toward that server. After a refusal, they stop until a later call to the same server gets a `stream_compression` answer; native and browser clients track this per connection, Kotlin per origin.
+- **From the first call.** Clients are optimistic on every call to a method whose requests may be stream-compressed, unless they have stopped toward that server. After a refusal, they stop until a later call to the same server gets a `stream_compression` answer; clients track this per connection.
 - **Copies.** A call keeps at most 1 MiB of requests, counted against the client's stream compression budget; a send that would exceed the cap, or finds no room in the budget, waits for the ANSWER. The compressing context is created from the third message as on other calls, and a call without room for it sends per-message frames.
 - **Deadlines.** A replayed call has the time remaining from the original deadline, and cancelling either cancels the call.
 - **Datagram flows.** A call with a datagram flow is not optimistic, since its replay would need a flow of its own.
@@ -684,7 +684,7 @@ Clients:
 - Changing the set gives it a new ID, and the client offers it again. Runtimes number a channel's sets from 1.
 - A call carries the set that was current when it started for its whole life, including the replay of a refused optimistic call. It refers to that set only while the set is still the channel's current one: the server may have dropped a replaced set, so a call whose set was replaced since it started offers it in full, and that offer's confirmation does not count.
 - A new connection starts with nothing confirmed: after a reconnect, and on each of the connections a Rust channel spreads its calls over.
-- A client that cannot tell which calls share a connection offers on every call. The Kotlin client over Cronet does.
+- A client that cannot tell which calls share a connection offers on every call.
 
 Connection metadata is never compressed, like all metadata.
 
@@ -743,7 +743,7 @@ Mapping onto transports:
 
 - **Native QUIC, HTTP/3 and WebTransport:** the sender sets its QUIC stream's priority, where its QUIC stack has one. A stack whose stream priority is a single integer sent highest first, such as quinn or a browser's WebTransport `sendOrder`, takes `(3 - urgency) × 2^24` for an incremental call. A non-incremental call adds a value from `1` to `2^24 - 1` that decreases with each non-incremental call the sender prioritises on the connection, wrapping after `2^24 - 1` of them. A stream left at the stack's default of `0` therefore ranks as urgency `3`, incremental.
 - **QMux:** the QMux sender chooses which stream's STREAM frames go next by the same rules. Over TCP this is the only scheduling there is.
-- **HTTP/3 clients without access to their stream**, such as Cronet, also send RFC 9218's `Priority` request header, which the server's HTTP/3 stack may apply before it reads the REQUEST.
+- **HTTP/3 clients without access to their stream** also send RFC 9218's `Priority` request header, which the server's HTTP/3 stack may apply before it reads the REQUEST.
 - **The ordinary HTTP mapping over HTTP/1.1 and HTTP/2** ignores priority.
 
 ### Priority Updates
@@ -769,7 +769,7 @@ Unknown frames are skipped and unknown protobuf fields are ignored, so purely ad
 
 ## Golden Vectors
 
-Shared golden vectors live in `testdata/wire-golden-vectors.txt`. The tests of every runtime (Go, Rust, whose implementation the Python and Swift clients run on, Erlang, JavaScript, and Kotlin) consume this fixture to lock payload and frame bytes for every frame type, and to check that each runtime's frame reader yields the same known frames from shared byte streams, including grease, unknown types, and non-minimal varints.
+Shared golden vectors live in `testdata/wire-golden-vectors.txt`. The tests of every runtime (Go, Rust, whose implementation the Python, Kotlin and Swift clients run on, Erlang, and JavaScript) consume this fixture to lock payload and frame bytes for every frame type, and to check that each runtime's frame reader yields the same known frames from shared byte streams, including grease, unknown types, and non-minimal varints.
 
 The fixture format is intentionally simple (values are hex; an empty value is zero bytes):
 
@@ -790,9 +790,9 @@ Field compression entries (`fields-golden-vectors.txt`), which every runtime's t
 
 DATAGRAM_COUNT entries (`datagram_count.*`) are frames like the others, and the streams `stream.datagram_count_request` and `stream.datagram_count_response` place one where the grammar allows it, with a non-minimal count in the latter. Receivers yield DATAGRAM_COUNT in `name.frames` as `7:` and its payload, whether or not they surface it to their callers. STREAM_COUNT entries (`stream_count.*`, `stream.stream_count_*`) are the same, as `8:`. PRIORITY_UPDATE entries (`priority_update.*`) are frames like the others, and the streams `stream.priority_update_*` place them on a server-streaming and a bidirectional request stream, as `9:`.
 
-Message stream entries (`message_stream.*`) are not frames either; each is a whole unidirectional stream from the stream type to FIN. `name.flow` is the flow ID as a hex integer and `name.message` the message, and `name.charge`, also a hex integer, what the stream costs against the call's cumulative limit: a receiver must accept it with exactly that much of the limit left and, unless it is 0, reject it with `ResourceExhausted` with one byte less. `name.stream` is the message stream a conforming sender writes for them, and `name.received` one a conforming receiver must decode to them, with unknown frames and non-minimal varints. `name.invalid` is a message stream a conforming receiver must reject as a protocol error, and `name.ignored` a unidirectional stream it must ignore. The Go, JavaScript, Rust and Erlang tests check them; Kotlin's skip them, since Cronet has no unidirectional streams.
+Message stream entries (`message_stream.*`) are not frames either; each is a whole unidirectional stream from the stream type to FIN. `name.flow` is the flow ID as a hex integer and `name.message` the message, and `name.charge`, also a hex integer, what the stream costs against the call's cumulative limit: a receiver must accept it with exactly that much of the limit left and, unless it is 0, reject it with `ResourceExhausted` with one byte less. `name.stream` is the message stream a conforming sender writes for them, and `name.received` one a conforming receiver must decode to them, with unknown frames and non-minimal varints. `name.invalid` is a message stream a conforming receiver must reject as a protocol error, and `name.ignored` a unidirectional stream it must ignore. The Go, JavaScript, Rust and Erlang tests check them.
 
-Datagram entries (`datagram.*`) are not frames. `name.flow` is the flow ID as a hex integer and `name.messages` the messages, comma separated (an empty value means none). `name.datagram` is the datagram payload a conforming sender writes for them, and `name.received` a payload a conforming receiver must decode to them. The Go, JavaScript, Rust and Erlang tests check both; Kotlin's skip them, since Cronet has no datagrams.
+Datagram entries (`datagram.*`) are not frames. `name.flow` is the flow ID as a hex integer and `name.messages` the messages, comma separated (an empty value means none). `name.datagram` is the datagram payload a conforming sender writes for them, and `name.received` a payload a conforming receiver must decode to them. The Go, JavaScript, Rust and Erlang tests check both.
 
 ## Compatibility Policy
 

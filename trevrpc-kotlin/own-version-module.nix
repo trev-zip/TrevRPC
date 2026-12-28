@@ -44,6 +44,7 @@ stdenvNoCC.mkDerivation (final: {
       binaryBytecode
     ];
     inherit description;
+    releaseNamespace = "trevrpc-kotlin/${module}";
     changelog = "https://trev.zip/llc/TrevRPC/releases/tag/trevrpc-kotlin/${module}/v${final.version}";
   };
 })

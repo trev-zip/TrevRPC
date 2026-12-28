@@ -2,29 +2,14 @@
  "!comment": "This is a nixpkgs Gradle dependency lockfile. For more details, refer to the Gradle section in the nixpkgs manual.",
  "!version": 1,
  "https://dl.google.com/dl/android/maven2": {
-  "androidx/annotation#annotation-experimental/1.5.1": {
-   "module": "sha256-rh/ymn85ZeZYms/n8H7znTZAXXqyeEcjJ6/ZL8bXKj8=",
-   "pom": "sha256-U0vUsSz1IDJkMWPhT7iWtLa5rcRAEsiHauqnbfxDmMQ="
-  },
   "androidx/annotation#annotation-jvm/1.7.0": {
+   "jar": "sha256-42uOS4OTpK3HTj1KsirVo2OW8M6i5AtXNOrhSTff0iQ=",
    "module": "sha256-B85gw3erlOR8jJAlibl3YDAGT9Gn5NWgGjjXAONeXbQ=",
    "pom": "sha256-LT/MEucHiGmSA5JmI39FEUDKqPlMHmLn/E1gLeNFsNc="
-  },
-  "androidx/annotation#annotation-jvm/1.9.1": {
-   "jar": "sha256-HjQ5F+vye6lv5NxSscrX/TK3OPvGNVu2zVs7MF1yEtA=",
-   "module": "sha256-A/tlkXfIYY5HQlklwRvJHzhHA+omwmW+myXNeSkrURw=",
-   "pom": "sha256-ibmcIY1gAZMWtQqreYFnB7whaWyJagMOGxrgOJYby44="
   },
   "androidx/annotation#annotation/1.7.0": {
    "module": "sha256-UwcIZW04BgUHfqi8qa4TcvvRrzjjdfQR1OQyY71RDDw=",
    "pom": "sha256-IcYYrIxwkt2VGT8FwLGWGDp86PE2anqRLIAOvuNoqFg="
-  },
-  "androidx/annotation#annotation/1.9.1": {
-   "module": "sha256-8gSwW3KKl1YXGLxxYkLkfGKcAIWoDudPylPU1ji8vj8=",
-   "pom": "sha256-xzOIHC4X1ffIZhzAKpFZyxYLeyCUon1ZORbIfT4lBjY="
-  },
-  "androidx/annotation/annotation-experimental/1.5.1/annotation-experimental-1.5.1": {
-   "aar": "sha256-MjoRmzLpHUTpMvuX7SjrVoyiqdO6V+wJOSB0tcXiStQ="
   },
   "androidx/concurrent#concurrent-futures-ktx/1.2.0": {
    "jar": "sha256-4fPhe7Q1jM1sd8pF9wY1yauiNyYfGeqk9koCGMAOKj4=",
@@ -288,54 +273,6 @@
   },
   "com/android/tools/utp#gradle-work-action/32.5.3": {
    "pom": "sha256-xqX8of+qjbSbNtBh00mUPNUdtQpwSbL9f799QS0HG6I="
-  },
-  "org/chromium/net#cronet-api/500.1.0": {
-   "pom": "sha256-Nw+Li1e0zXjH2Z3/FuVSOa26hh/jhaDKgq+DkAJpFsk="
-  },
-  "org/chromium/net#cronet-bundled/500.1.0": {
-   "pom": "sha256-z+AavNj5NPbbB+troYmYO+XaTPsE/3iB091rlLXOzo0="
-  },
-  "org/chromium/net#cronet-common/500.1.0": {
-   "pom": "sha256-H6K+6yAKHEMoGYUaE06FuaYp4/4NLXrEFZB5VOo/rh8="
-  },
-  "org/chromium/net#cronet-embedded/500.1.0": {
-   "pom": "sha256-Yj8Ebou7GRIaGyJhW6BMV4qU4jzXKN+eVJirh3qly00="
-  },
-  "org/chromium/net#cronet-fallback/500.1.0": {
-   "pom": "sha256-NiIohoVuAi75GvE9rPXtmtwOelcRX6x7erjYPO4klf8="
-  },
-  "org/chromium/net#cronet-shared/500.1.0": {
-   "pom": "sha256-O8GwFPBftMZsxsY2n8U/WrlIuiSOVVcG5ORO6PPXTNs="
-  },
-  "org/chromium/net#cronet/500.1.0": {
-   "pom": "sha256-9EejLYHPA4sJtGZcFCElxXmCL44FmsEvTUBSfK/R9fQ="
-  },
-  "org/chromium/net#httpengine-native-provider/500.1.0": {
-   "pom": "sha256-nyLYrwAayEG2Livyq0Nqr7TcgxaGINicbvsAyf7KRHc="
-  },
-  "org/chromium/net/cronet-api/500.1.0/cronet-api-500.1.0": {
-   "aar": "sha256-iSw5X/g8T4byAQivBXK0A7JNczuEeh1JkLY4mTJ56gk="
-  },
-  "org/chromium/net/cronet-bundled/500.1.0/cronet-bundled-500.1.0": {
-   "aar": "sha256-+ihq7r5m3KtKZN8BfVZsuOxWPDu2OvUnmXw6TgVr8pU="
-  },
-  "org/chromium/net/cronet-common/500.1.0/cronet-common-500.1.0": {
-   "aar": "sha256-UAeFHRHjbFn0P5CE3zknJz7w6pLF/j9h63Byhx6bJfI="
-  },
-  "org/chromium/net/cronet-embedded/500.1.0/cronet-embedded-500.1.0": {
-   "aar": "sha256-pWPAZWTknjcDgyccmL4GGpzQ57JCAFH/8GUxF3K8c1Q="
-  },
-  "org/chromium/net/cronet-fallback/500.1.0/cronet-fallback-500.1.0": {
-   "aar": "sha256-r7ixtI+Tnrh04SF3j5iefnPzzx1LqYflvUfA0FjF6/A="
-  },
-  "org/chromium/net/cronet-shared/500.1.0/cronet-shared-500.1.0": {
-   "aar": "sha256-76eb727rWOWwneN2ywxIwMEdPO7SWl8ehCbBjN3Mgh0="
-  },
-  "org/chromium/net/cronet/500.1.0/cronet-500.1.0": {
-   "aar": "sha256-0Mu3Wj5VgWah4hdH11t4iyZQ3fi+wyG3J7CHjwGt3Pg="
-  },
-  "org/chromium/net/httpengine-native-provider/500.1.0/httpengine-native-provider-500.1.0": {
-   "aar": "sha256-wAHcBnxt4iMqUaLsU4vM62ZKXExYvEG8hKOKIjODj3I="
   }
  },
  "https://repo.maven.apache.org/maven2": {
@@ -387,13 +324,6 @@
   "com/fasterxml/woodstox#woodstox-core/7.2.0": {
    "jar": "sha256-aJ9b6V+bs2nWwOjbmamfkwsMSNamm0YVF4K1gWx+qCA=",
    "pom": "sha256-JKVfFDkGATHf1ilDJFv995xTauQ3L+9flEa4oBIaOUU="
-  },
-  "com/github/luben#zstd-jni/1.6.0-3": {
-   "jar": "sha256-S29R3Xd+kmGRPFwzqRdJgXpSx5ID7tPZ8vBP6SN6750=",
-   "pom": "sha256-wHycYfr7IEP+/qTb8yvaFTp0V5f3kK3qlfUtmjabo2I="
-  },
-  "com/github/luben/zstd-jni/1.6.0-3/zstd-jni-1.6.0-3": {
-   "aar": "sha256-Kz7nMRUcrJpdXWBoUezjIog4qDRGNcfUeaJ3+IsWYKA="
   },
   "com/google/auto#auto-parent/6": {
    "pom": "sha256-BfdAxmSBZdsAz2GN1WwgDEcl41jm1U9YU+C+wVc06go="

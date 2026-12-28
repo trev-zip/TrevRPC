@@ -2,19 +2,30 @@ package zip.trev.trevrpc
 
 import kotlin.time.Duration
 
+/** What a channel's connection runs over. */
+enum class Transport(
+    /** The name that the other runtimes and the interop scenarios use. */
+    val transportName: String,
+) {
+    /** Native QUIC. */
+    QUIC("quic"),
+
+    /** QMux over TLS, on TCP, for networks that block UDP. */
+    QMUX("qmux"),
+}
+
 /**
  * A snapshot of what the transport knows about a channel's connection, as the client sees it: its
  * round-trip time, congestion window and loss. Every TrevRPC runtime reports the same fields (see
  * the wiki's Connection Stats section), and each one is null when the transport does not know it.
  *
- * Cronet, the Android client's transport, has no per-connection stats: only engine-wide estimates
- * of the network's round-trip times, which describe every connection the engine has rather than
- * this channel's. A Cronet channel's stats therefore carry only the [transport], and every other
- * field is null.
+ * Over QUIC they come from the QUIC connection, which has no latest sample or variation of the
+ * round-trip time. Over QMux they come from the kernel, which has all but the latest sample. A channel
+ * that spreads its calls over several QUIC connections reports its first.
  */
 class ConnectionStats(
-    /** The transport: for a Cronet channel, the HTTP version of its latest response. */
-    val transport: HttpProtocol,
+    /** The transport of the connection, the same as [RpcChannel.transport]. */
+    val transport: Transport,
     /** The smoothed round-trip time (RFC 9002, Section 5.3). */
     val smoothedRtt: Duration? = null,
     /** The smallest round-trip time seen on the connection's path. */

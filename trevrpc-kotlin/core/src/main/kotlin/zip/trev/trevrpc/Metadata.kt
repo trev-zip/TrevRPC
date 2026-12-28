@@ -41,7 +41,9 @@ class Metadata private constructor(
 
     override fun toString(): String = "Metadata(keys=${values.keys})"
 
-    internal fun wireEntries(): List<Map.Entry<String, ByteArray>> = values.entries.sortedBy { it.key }
+    /** As the native library takes and returns it: the keys and values in turn, or null for none. */
+    internal fun toArrays(): Array<ByteArray>? =
+        if (values.isEmpty()) null else values.flatMap { (key, value) -> listOf(key.encodeToByteArray(), value) }.toTypedArray()
 
     class Builder {
         private val values = linkedMapOf<String, ByteArray>()
@@ -89,7 +91,11 @@ class Metadata private constructor(
             return of("authorization" to "Bearer $token".encodeToByteArray())
         }
 
-        internal fun fromWire(entries: Map<String, ByteArray>): Metadata = create(entries, normalize = false)
+        /** The inverse of [toArrays]. The native library has checked it. */
+        internal fun fromArrays(arrays: Array<ByteArray>?): Metadata {
+            if (arrays == null || arrays.isEmpty()) return EMPTY
+            return Metadata((arrays.indices step 2).associate { arrays[it].decodeToString() to arrays[it + 1] })
+        }
 
         fun normalizeKey(key: String): String = key.lowercase(Locale.ROOT)
 

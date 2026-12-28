@@ -31,8 +31,23 @@ private val trevrpcCodec3: zip.trev.trevrpc.MessageCodec<generator.compat.Single
         parse = generator.compat.SingleFileTypes.AlreadyMixed::parseFrom,
     )
 
-public const val SINGLE_NAMING_NESTED_PATH: String = "/generator.compat.single.SingleNaming/Nested"
-public const val SINGLE_NAMING_MIXED_PATH: String = "/generator.compat.single.SingleNaming/Mixed"
+/** `/generator.compat.single.SingleNaming/Nested`. */
+public val SINGLE_NAMING_NESTED_METHOD: zip.trev.trevrpc.Method<generator.compat.SingleFileTypes.snake_name._nested_Name, generator.compat.SingleFileTypes._leading_Name> =
+    zip.trev.trevrpc.Method(
+        path = "/generator.compat.single.SingleNaming/Nested",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
+
+/** `/generator.compat.single.SingleNaming/Mixed`. */
+public val SINGLE_NAMING_MIXED_METHOD: zip.trev.trevrpc.Method<generator.compat.SingleFileTypes.mixedCASE_name, generator.compat.SingleFileTypes.AlreadyMixed> =
+    zip.trev.trevrpc.Method(
+        path = "/generator.compat.single.SingleNaming/Mixed",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec2,
+        response = trevrpcCodec3,
+    )
 
 public class SingleNamingClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -43,13 +58,11 @@ public class SingleNamingClient(
     public suspend fun nested(
         request: generator.compat.SingleFileTypes.snake_name._nested_Name,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): generator.compat.SingleFileTypes._leading_Name =
-        client.unary(SINGLE_NAMING_NESTED_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat.SingleFileTypes._leading_Name = client.unary(SINGLE_NAMING_NESTED_METHOD, request, defaultCallOptions.options())
 
     public suspend fun mixed(
         request: generator.compat.SingleFileTypes.mixedCASE_name,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): generator.compat.SingleFileTypes.AlreadyMixed =
-        client.unary(SINGLE_NAMING_MIXED_PATH, request, trevrpcCodec2, trevrpcCodec3, defaultCallOptions.options())
+    ): generator.compat.SingleFileTypes.AlreadyMixed = client.unary(SINGLE_NAMING_MIXED_METHOD, request, defaultCallOptions.options())
 
 }

@@ -26,11 +26,50 @@ private val trevrpcCodec2: zip.trev.trevrpc.MessageCodec<kw.`in`.`fun`.`object`.
         parse = kw.`in`.`fun`.`object`.`when`::parseFrom,
     )
 
-public const val TYPEALIAS_IS_PATH: String = "/kw.in.fun.typealias/Is"
-public const val TYPEALIAS_IN_PATH: String = "/kw.in.fun.typealias/in"
-public const val TYPEALIAS_RETURN_PATH: String = "/kw.in.fun.typealias/Return"
-public const val TYPEALIAS_VALUE_PATH: String = "/kw.in.fun.typealias/value"
-public const val TYPEALIAS_FIELD_PATH: String = "/kw.in.fun.typealias/field"
+/** `/kw.in.fun.typealias/Is`. */
+public val TYPEALIAS_IS_METHOD: zip.trev.trevrpc.Method<kw.`in`.`fun`.`object`, kw.`in`.`fun`.`val`> =
+    zip.trev.trevrpc.Method(
+        path = "/kw.in.fun.typealias/Is",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
+
+/** `/kw.in.fun.typealias/in`. */
+public val TYPEALIAS_IN_METHOD: zip.trev.trevrpc.Method<kw.`in`.`fun`.`object`.`when`, kw.`in`.`fun`.`val`> =
+    zip.trev.trevrpc.Method(
+        path = "/kw.in.fun.typealias/in",
+        kind = zip.trev.trevrpc.RpcKind.SERVER_STREAMING,
+        request = trevrpcCodec2,
+        response = trevrpcCodec1,
+    )
+
+/** `/kw.in.fun.typealias/Return`. */
+public val TYPEALIAS_RETURN_METHOD: zip.trev.trevrpc.Method<kw.`in`.`fun`.`val`, kw.`in`.`fun`.`object`> =
+    zip.trev.trevrpc.Method(
+        path = "/kw.in.fun.typealias/Return",
+        kind = zip.trev.trevrpc.RpcKind.CLIENT_STREAMING,
+        request = trevrpcCodec1,
+        response = trevrpcCodec0,
+    )
+
+/** `/kw.in.fun.typealias/value`. */
+public val TYPEALIAS_VALUE_METHOD: zip.trev.trevrpc.Method<kw.`in`.`fun`.`object`.`when`, kw.`in`.`fun`.`object`.`when`> =
+    zip.trev.trevrpc.Method(
+        path = "/kw.in.fun.typealias/value",
+        kind = zip.trev.trevrpc.RpcKind.BIDIRECTIONAL_STREAMING,
+        request = trevrpcCodec2,
+        response = trevrpcCodec2,
+    )
+
+/** `/kw.in.fun.typealias/field`. */
+public val TYPEALIAS_FIELD_METHOD: zip.trev.trevrpc.Method<kw.`in`.`fun`.`val`, kw.`in`.`fun`.`val`> =
+    zip.trev.trevrpc.Method(
+        path = "/kw.in.fun.typealias/field",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec1,
+        response = trevrpcCodec1,
+    )
 
 public class TypealiasClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -41,31 +80,26 @@ public class TypealiasClient(
     public suspend fun `is`(
         request: kw.`in`.`fun`.`object`,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): kw.`in`.`fun`.`val` =
-        client.unary(TYPEALIAS_IS_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): kw.`in`.`fun`.`val` = client.unary(TYPEALIAS_IS_METHOD, request, defaultCallOptions.options())
 
     public fun `in`(
         request: kw.`in`.`fun`.`object`.`when`,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<kw.`in`.`fun`.`val`> =
-        client.serverStreaming(TYPEALIAS_IN_PATH, request, trevrpcCodec2, trevrpcCodec1, defaultCallOptions.options())
+    ): Flow<kw.`in`.`fun`.`val`> = client.serverStreaming(TYPEALIAS_IN_METHOD, request, defaultCallOptions.options())
 
     public suspend fun `return`(
         requests: Flow<kw.`in`.`fun`.`val`>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): kw.`in`.`fun`.`object` =
-        client.clientStreaming(TYPEALIAS_RETURN_PATH, requests, trevrpcCodec1, trevrpcCodec0, defaultCallOptions.options())
+    ): kw.`in`.`fun`.`object` = client.clientStreaming(TYPEALIAS_RETURN_METHOD, requests, defaultCallOptions.options())
 
     public fun `value`(
         requests: Flow<kw.`in`.`fun`.`object`.`when`>,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): Flow<kw.`in`.`fun`.`object`.`when`> =
-        client.bidirectionalStreaming(TYPEALIAS_VALUE_PATH, requests, trevrpcCodec2, trevrpcCodec2, defaultCallOptions.options())
+    ): Flow<kw.`in`.`fun`.`object`.`when`> = client.bidirectionalStreaming(TYPEALIAS_VALUE_METHOD, requests, defaultCallOptions.options())
 
     public suspend fun `field`(
         request: kw.`in`.`fun`.`val`,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): kw.`in`.`fun`.`val` =
-        client.unary(TYPEALIAS_FIELD_PATH, request, trevrpcCodec1, trevrpcCodec1, defaultCallOptions.options())
+    ): kw.`in`.`fun`.`val` = client.unary(TYPEALIAS_FIELD_METHOD, request, defaultCallOptions.options())
 
 }

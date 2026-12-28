@@ -204,8 +204,7 @@ pub type Config {
     /// else is never read for a header. None by default. See
     /// `trevrpc_server` for the details.
     trusted_udp_proxies: List(String),
-    /// Whether to serve the HTTP mapping, over HTTP/3 and HTTP/2, which
-    /// the Android client uses.
+    /// Whether to serve the HTTP mapping, over HTTP/3 and HTTP/2.
     http: Bool,
     /// Whether to serve browsers: WebTransport over HTTP/3, and QMux over
     /// WebSocket on the TCP listener.

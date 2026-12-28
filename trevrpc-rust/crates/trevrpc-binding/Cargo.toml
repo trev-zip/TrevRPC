@@ -1,5 +1,5 @@
-# What the runtimes of clients and servers in other languages share: trevrpc-ffi, trevrpc-napi,
-# trevrpc-nif, trevrpc-pyo3 and trevrpc-swift.
+# What the runtimes of clients and servers in other languages share: trevrpc-ffi, trevrpc-jni,
+# trevrpc-napi, trevrpc-nif, trevrpc-pyo3 and trevrpc-swift.
 [package]
 name = "trevrpc-binding"
 version = "0.0.0"

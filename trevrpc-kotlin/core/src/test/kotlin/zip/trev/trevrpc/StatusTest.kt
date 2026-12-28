@@ -23,8 +23,9 @@ class StatusTest {
 
         assertEquals(listOf("why"), status.findDetails("google.protobuf.StringValue", StringValue.parser()).map { it.value })
         assertEquals(emptyList<Int32Value>(), status.findDetails("google.protobuf.Int32Value", Int32Value.parser()))
-        assertEquals(status, WireCodec.decodeStatus(WireCodec.encode(RpcStatus.fromStatus(status))).status)
     }
+
+    private fun hexBytes(text: String): ByteArray = text.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     private fun retryInfo(text: String) = StatusDetail("google.rpc.RetryInfo", hexBytes(text))
 

@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +28,8 @@ use crate::{
 
 const EVENT_CAPACITY: usize = 32;
 const CLOSE_REASON: &[u8] = b"channel closed";
+/// The most that [`Channel::close_flushed`] waits.
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
 static NEXT_BACKOFF_SEED: AtomicU64 = AtomicU64::new(0x6a09_e667_f3bc_c909);
 
@@ -489,6 +491,12 @@ impl ChannelConfig {
         transport.receive_window(crate::quic::varint(connection_window));
         transport.datagram_receive_buffer_size(Some(crate::datagram::DATAGRAM_RECEIVE_BUFFER));
         transport.datagram_send_buffer_size(crate::datagram::DATAGRAM_SEND_BUFFER);
+        // The kernel refuses to segment packets for a network interface that cannot checksum them, as
+        // those of phones may not. quinn learns that only by losing what it sends first, which would
+        // put off every connection by a second.
+        if cfg!(target_os = "android") {
+            transport.enable_segmentation_offload(false);
+        }
         transport.max_concurrent_bidi_streams(0_u8.into());
         transport.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());
         if let Some(timeout) = self.idle_timeout {
@@ -903,6 +911,29 @@ impl Channel {
         }
     }
 
+    /// Closes the channel as [`Self::close`] does, at once, and returns a future that completes once
+    /// each of its QUIC connections sent its server word of that, or after 250 ms. Await it before
+    /// the process exits, or the server learns of the close only from its idle timeout.
+    ///
+    /// It takes much less than [`Self::wait_idle`], which also waits until Quinn no longer answers
+    /// late packets.
+    pub fn close_flushed(&self) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let closing: Vec<_> = self
+            .quic_connections()
+            .into_iter()
+            // One that ended before says nothing more.
+            .filter(|connection| connection.close_reason().is_none())
+            .map(|connection| {
+                let datagrams = connection.stats().udp_tx.datagrams;
+                (connection, datagrams)
+            })
+            .collect();
+        self.close();
+        async move {
+            let _ = tokio::time::timeout(CLOSE_FLUSH_TIMEOUT, closes_sent(closing)).await;
+        }
+    }
+
     /// Waits until the channel's Quinn endpoints have no connections left, for example after
     /// [`Self::close`], so the server learns of the close before the process exits. An endpoint
     /// given to [`Self::connect_with_config`] may also carry other connections, which this waits
@@ -942,6 +973,24 @@ impl Channel {
         self.endpoint()?.rebind(socket)
     }
 
+    /// Moves the channel to the network that is the system's default now, for example after a device
+    /// changed from Wi-Fi to cellular: as [`Self::rebind`], with a new UDP socket like the one the
+    /// channel bound itself, whose buffers are larger than the system's default.
+    ///
+    /// # Errors
+    ///
+    /// `NotConnected` when a channel that resolves a host name has only connected over `QMux`, and
+    /// whatever binding the socket fails with. The channel keeps its old socket then.
+    pub fn migrate(&self) -> std::io::Result<()> {
+        let endpoint = self.endpoint()?;
+        let any = if endpoint.local_addr()?.is_ipv6() {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+        } else {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+        };
+        endpoint.rebind(crate::udp::bind_socket(any)?)
+    }
+
     fn endpoint(&self) -> std::io::Result<quinn::Endpoint> {
         self.inner
             .dialer
@@ -959,6 +1008,25 @@ impl Channel {
 
     fn snapshot(&self) -> Result<GenerationTransport> {
         self.inner.shared.snapshot()
+    }
+}
+
+/// Waits until each connection that was just closed has told its server so. Quinn sends that at once,
+/// and then keeps the connection for a while to answer late packets, which nobody has to wait for.
+/// It does not say when it sent it, but a closed connection sends nothing else, so it is there once
+/// the number of datagrams sent, which was the one given before the close, grew.
+async fn closes_sent(connections: Vec<(quinn::Connection, u64)>) {
+    for (connection, datagrams) in connections {
+        let mut turns = 0_u32;
+        while connection.stats().udp_tx.datagrams <= datagrams {
+            // It usually takes a few turns of another thread.
+            if turns < 100 {
+                turns = turns.saturating_add(1);
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
     }
 }
 

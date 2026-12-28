@@ -50,15 +50,15 @@ Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python, Swift and JavaScript have a Tre
 
 Runtimes are published to each language's registry. Each runtime guide's Packages section lists every package it publishes, including add-ons such as OpenTelemetry and request validation:
 
-| Runtime                                                                        | Package                                                                       |
-| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
-| [Go](Go-Guide.md#packages)                                                     | Module `trev.zip/llc/trevrpc/trevrpc-go`                                      |
-| [Rust](Rust-Guide.md#packages)                                                 | Crate `trevrpc`                                                               |
-| [JavaScript](JavaScript-Guide.md#packages)                                     | npm package `@trevrpc/client`                                                 |
-| [Kotlin](Kotlin-Guide.md#packages)                                             | Maven Central `zip.trev.trevrpc:core` and `zip.trev.trevrpc:transport-cronet` |
-| [Python](Python-Guide.md#packages)                                             | PyPI package `trevrpc`                                                        |
-| [Erlang, Gleam, Elixir](Erlang-Guide.md#packages)                              | Hex package `trevrpc`                                                         |
-| [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift#installing) | SwiftPM package `github.com/trev-zip/trevrpc-swift`                           |
+| Runtime                                                                        | Package                                             |
+| ------------------------------------------------------------------------------ | --------------------------------------------------- |
+| [Go](Go-Guide.md#packages)                                                     | Module `trev.zip/llc/trevrpc/trevrpc-go`            |
+| [Rust](Rust-Guide.md#packages)                                                 | Crate `trevrpc`                                     |
+| [JavaScript](JavaScript-Guide.md#packages)                                     | npm package `@trevrpc/client`                       |
+| [Kotlin](Kotlin-Guide.md#packages)                                             | Maven Central `zip.trev.trevrpc:core`               |
+| [Python](Python-Guide.md#packages)                                             | PyPI package `trevrpc`                              |
+| [Erlang, Gleam, Elixir](Erlang-Guide.md#packages)                              | Hex package `trevrpc`                               |
+| [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift#installing) | SwiftPM package `github.com/trev-zip/trevrpc-swift` |
 
 Plugins:
 
@@ -219,7 +219,7 @@ defer listener.Close()
 return listener.Serve(ctx)
 ```
 
-Enable HTTP (HTTP/3 and HTTP/2, for Android) and WebTransport (for browsers, with a QMux over WebSocket fallback) in the server options. See [TCP Fallback](TCP-Fallback.md) for the TCP side, and the [Go Guide](Go-Guide.md#server), [Rust Guide](Rust-Guide.md#server) and [Erlang, Gleam, and Elixir Guide](Erlang-Guide.md#server) for the service implementation and the complete setup.
+Enable WebTransport (for browsers, with a QMux over WebSocket fallback) in the server options. See [TCP Fallback](TCP-Fallback.md) for the TCP side, and the [Go Guide](Go-Guide.md#server), [Rust Guide](Rust-Guide.md#server) and [Erlang, Gleam, and Elixir Guide](Erlang-Guide.md#server) for the service implementation and the complete setup.
 
 ## 4. Call
 
@@ -228,14 +228,14 @@ Enable HTTP (HTTP/3 and HTTP/2, for Android) and WebTransport (for browsers, wit
 | Go                   | `trevrpc.Dial(ctx, "host:port", trevrpc.DialOptions{...})`              | [Go Guide](Go-Guide.md#client)                                                                         |
 | Rust                 | `trevrpc::client::Channel::builder("https://host:port")?.connect()`     | [Rust Guide](Rust-Guide.md#client)                                                                     |
 | JavaScript (browser) | `connect("https://host:port/trevrpc")`                                  | [JavaScript Guide](JavaScript-Guide.md)                                                                |
-| Kotlin (Android)     | `CronetRpcChannel.create(engine, "https://host:port", executor)`        | [Kotlin Guide](Kotlin-Guide.md)                                                                        |
+| Kotlin (Android)     | `RpcChannel("https://host:port")`                                       | [Kotlin Guide](Kotlin-Guide.md)                                                                        |
 | Python (asyncio)     | `trevrpc.Channel("host:port")`, or `await trevrpc.connect("host:port")` | [Python Guide](Python-Guide.md#client)                                                                 |
 | Swift (iOS)          | `try Channel(address: "host:port")`                                     | [Swift README](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift/README.md#calling-a-service) |
 | Erlang               | `trevrpc_channel:connect(#{host => Host, port => Port}, 5000)`          | [Erlang Guide](Erlang-Guide.md#client)                                                                 |
 | Gleam                | `channel.connect(channel.config(host, port), 5000)`                     | [Erlang Guide](Erlang-Guide.md#gleam-client)                                                           |
 | Elixir               | `:trevrpc_channel.connect(%{host: host, port: port}, 5000)`             | [Erlang Guide](Erlang-Guide.md#elixir)                                                                 |
 
-Every client prefers QUIC (WebTransport in browsers, HTTP/3 through Cronet). Connected as in the table, each falls back to TCP on its own; a Rust channel from `connect_with_config` without `with_tcp_fallback` does not. See [TCP Fallback](TCP-Fallback.md).
+Every client prefers QUIC (WebTransport in browsers). Connected as in the table, each falls back to TCP on its own; a Rust channel from `connect_with_config` without `with_tcp_fallback` does not. See [TCP Fallback](TCP-Fallback.md).
 
 Pass the resulting channel to the generated client. Create one channel, share it between clients, and close it on shutdown. See [Connection Lifecycle](Connection-Lifecycle.md) for reconnection rules.
 

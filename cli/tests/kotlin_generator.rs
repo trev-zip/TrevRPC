@@ -193,7 +193,7 @@ const CASES: &[Case] = &[
         "error-properties",
         "errors/properties",
         &[],
-        "\"val a.FOO_BAR_BAZ_PATH\" conflicts between protobuf symbols \"a.Foo.BarBaz\"",
+        "\"val a.FOO_BAR_BAZ_METHOD\" conflicts between protobuf symbols \"a.Foo.BarBaz\"",
     ),
     Case::fails(
         "error-services",

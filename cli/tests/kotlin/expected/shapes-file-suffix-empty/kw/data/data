@@ -10,7 +10,14 @@ private val trevrpcCodec0: zip.trev.trevrpc.MessageCodec<kw.`data`.`data`.Payloa
         parse = kw.`data`.`data`.Payload::parseFrom,
     )
 
-public const val DATA_GET_PATH: String = "/kw.data.Data/Get"
+/** `/kw.data.Data/Get`. */
+public val DATA_GET_METHOD: zip.trev.trevrpc.Method<kw.`data`.`data`.Payload, kw.`data`.`data`.Payload> =
+    zip.trev.trevrpc.Method(
+        path = "/kw.data.Data/Get",
+        kind = zip.trev.trevrpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec0,
+    )
 
 public class DataClient(
     transport: zip.trev.trevrpc.RpcTransport,
@@ -21,7 +28,6 @@ public class DataClient(
     public suspend fun `get`(
         request: kw.`data`.`data`.Payload,
         options: zip.trev.trevrpc.CallOptions.() -> zip.trev.trevrpc.CallOptions = { this },
-    ): kw.`data`.`data`.Payload =
-        client.unary(DATA_GET_PATH, request, trevrpcCodec0, trevrpcCodec0, defaultCallOptions.options())
+    ): kw.`data`.`data`.Payload = client.unary(DATA_GET_METHOD, request, defaultCallOptions.options())
 
 }

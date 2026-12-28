@@ -34,7 +34,7 @@ let
     ${eachOtherProvider "clippy --all-targets" "-- -D warnings"}
     # That the libraries of the other languages' runtimes compile on their own, as a release builds
     # them: a feature that one of them misses, another crate of the workspace may turn on.
-    for crate in trevrpc-nif trevrpc-napi trevrpc-pyo3 trevrpc-swift; do
+    for crate in trevrpc-nif trevrpc-napi trevrpc-jni trevrpc-pyo3 trevrpc-swift; do
       cargo check -p "$crate" --lib --offline
     done
     # Without servers, as games build it.

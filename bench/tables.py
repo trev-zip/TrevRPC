@@ -106,14 +106,14 @@ class Table:
         return self.keep(cell) and runs(cell)
 
 
-# The scenarios the Android client runs (trevrpc-kotlin/interop-android/bench.py): Cronet has no
-# datagrams, so unreliable-paced would be paced again.
+# The scenarios the Android client runs (trevrpc-kotlin/interop-android/bench.py).
 ANDROID_SCENARIOS = (
     "unary",
     "server-stream",
     "client-stream",
     "bidi",
     "paced",
+    "unreliable-paced",
     "burst-stream",
     "validation-unary",
     "validation-client-stream",

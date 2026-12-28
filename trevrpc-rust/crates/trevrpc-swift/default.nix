@@ -99,7 +99,7 @@ let
       }
       ''
         cp -R --no-preserve=mode ${rustPlatform.importCargoLock { lockFile = ../../Cargo.lock; }} "$out"
-        python3 -I ${./vendor-std.py} ${rustc.unwrapped.src} "$out"
+        python3 -I ${../../../nix/vendor-std.py} ${rustc.unwrapped.src} "$out"
       '';
 in
 if !isDarwin then

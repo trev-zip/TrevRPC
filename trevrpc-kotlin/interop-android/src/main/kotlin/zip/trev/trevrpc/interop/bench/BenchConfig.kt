@@ -2,7 +2,17 @@ package zip.trev.trevrpc.interop.bench
 
 /** The scenarios the Android client runs; see bench/README.md. */
 val BENCH_SCENARIOS =
-    listOf("unary", "server-stream", "client-stream", "bidi", "paced", "burst-stream", "validation-unary", "validation-client-stream")
+    listOf(
+        "unary",
+        "server-stream",
+        "client-stream",
+        "bidi",
+        "paced",
+        "unreliable-paced",
+        "burst-stream",
+        "validation-unary",
+        "validation-client-stream",
+    )
 
 /** The scenarios that call `ValidationBench`, on the methods of the rule set of `validation`. */
 val VALIDATION_SCENARIOS = listOf("validation-unary", "validation-client-stream")
@@ -10,8 +20,8 @@ val VALIDATION_SCENARIOS = listOf("validation-unary", "validation-client-stream"
 /** The rule sets of the validation scenarios: no rules, standard rules, and standard and CEL rules. */
 val BENCH_VALIDATIONS = listOf("none", "standard", "cel")
 
-/** The transports, as the result's `transport` names them: Cronet over HTTP/3, or HTTP/2 with QUIC off. */
-val BENCH_TRANSPORTS = listOf("http3", "http2")
+/** The transports, as the result's `transport` names them. */
+val BENCH_TRANSPORTS = listOf("quic", "qmux")
 
 /**
  * One benchmark cell, from the instrumentation arguments the host's `trevrpc-bench-android` passes
@@ -70,7 +80,7 @@ data class BenchConfig(
     }
 
     val paced: Boolean
-        get() = scenario == "paced"
+        get() = scenario == "paced" || scenario == "unreliable-paced"
 
     val burst: Boolean
         get() = scenario == "burst-stream"
@@ -100,7 +110,7 @@ data class BenchConfig(
                 name: String,
                 parse: (String) -> T?,
             ): T? = argument(name)?.let { text -> requireNotNull(parse(text)) { "invalid $name: $text" } }
-            val defaults = BenchConfig(scenario = "unary", transport = "http3")
+            val defaults = BenchConfig(scenario = "unary", transport = "quic")
             return BenchConfig(
                 scenario = requireNotNull(argument("scenario")) { "the scenario argument is required" },
                 transport = requireNotNull(argument("transport")) { "the transport argument is required" },

@@ -15,25 +15,31 @@ import zipfile
 GROUP = "zip.trev.trevrpc"
 MODULE_TARGETS = {
     "core": 52,
-    "transport-cronet": 61,
     "protoc-gen-trevrpc-kotlin": 65,
     "protovalidate": 52,
     "protovalidate-javalite": 52,
 }
 TARGET_JVM = {
     "core": 8,
-    "transport-cronet": 17,
     "protoc-gen-trevrpc-kotlin": 21,
     "protovalidate": 8,
     "protovalidate-javalite": 8,
 }
 # Modules released at a version of their own, rather than the runtime's.
 OWN_VERSION_MODULES = {"protovalidate", "protovalidate-javalite"}
-# R8 and ProGuard apply META-INF/proguard/*.pro from a JAR dependency. zstd-jni is optional, so
-# core's rule lets an app shrink it without zstd-jni; zstd-jni's AAR keeps what its native code
-# looks up.
+# R8 and ProGuard apply META-INF/proguard/*.pro from a JAR dependency. The Rust client's library
+# looks these up by name.
 CORE_SHRINKER_RULES = "META-INF/proguard/trevrpc-core.pro"
-CORE_SHRINKER_RULE_LINES = ("-dontwarn com.github.luben.zstd.**",)
+CORE_SHRINKER_RULE_LINES = (
+    "-keep class zip.trev.trevrpc.Native { native <methods>; }",
+    "-keep interface zip.trev.trevrpc.UnaryCallback { *; }",
+    "-keep interface zip.trev.trevrpc.SignalCallback { *; }",
+    "-keep interface zip.trev.trevrpc.DoneCallback { *; }",
+)
+# The Rust client's library for each of Android's ABIs, which Android packages from a JAR's lib/,
+# and the licenses of what they contain.
+NATIVE_ABIS = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+NATIVE_LICENSES = "META-INF/THIRD-PARTY-LICENSES"
 POM_NAMESPACE = {"m": "http://maven.apache.org/POM/4.0.0"}
 GENERATOR_LEGAL_ENTRIES = {
     "META-INF/third-party/THIRD-PARTY.txt",
@@ -112,7 +118,7 @@ def read_class_major(archive: zipfile.ZipFile, path: pathlib.Path, name: str) ->
 
 
 def verify_shrinker_rules(path: pathlib.Path) -> None:
-    """Check that the core JAR at `path` ships the rule that lets apps shrink without zstd-jni."""
+    """Check that the core JAR at `path` ships the rules that keep what its library looks up."""
     with zipfile.ZipFile(path) as archive:
         try:
             rules = archive.read(CORE_SHRINKER_RULES).decode()
@@ -121,6 +127,18 @@ def verify_shrinker_rules(path: pathlib.Path) -> None:
     lines = {line.strip() for line in rules.splitlines()}
     for rule in CORE_SHRINKER_RULE_LINES:
         require(rule in lines, f"{path}!{CORE_SHRINKER_RULES} lacks {rule!r}")
+
+
+def verify_native_libraries(path: pathlib.Path) -> None:
+    """Check that the core JAR at `path` ships the Rust client's libraries and their licenses."""
+    expected = {f"lib/{abi}/libtrevrpc_jni.so" for abi in NATIVE_ABIS}
+    with zipfile.ZipFile(path) as archive:
+        names = {name for name in archive.namelist() if name.startswith("lib/")}
+        libraries = {name for name in names if not name.endswith("/")}
+        require(libraries == expected, f"{path} has the libraries {sorted(libraries)}")
+        for library in libraries:
+            require(archive.read(library)[:4] == b"\x7fELF", f"{path}!{library} is no library")
+        require(NATIVE_LICENSES in archive.namelist(), f"{path} lacks {NATIVE_LICENSES}")
 
 
 def dependency_rows(
@@ -186,7 +204,7 @@ def verify_pom(
     )
 
     rows = dependency_rows(root)
-    if module in {"core", "transport-cronet", "protovalidate", "protovalidate-javalite"}:
+    if module in {"core", "protovalidate", "protovalidate-javalite"}:
         require(
             ("org.jetbrains.kotlin", "kotlin-stdlib", minimum_kotlin_version, "compile", None)
             in rows,
@@ -207,20 +225,6 @@ def verify_pom(
         require(
             not any(row[0] == "com.google.protobuf" for row in rows),
             "core POM must leave the protobuf runtime, lite or full, to the application",
-        )
-    elif module == "transport-cronet":
-        require(
-            (GROUP, "core", version, "compile", None) in rows,
-            "Cronet core must be compile scope",
-        )
-        require(
-            not any(row[0] == "org.chromium.net" for row in rows),
-            "Cronet POM must leave the Cronet library and provider to the application",
-        )
-        description = root.findtext("m:description", namespaces=POM_NAMESPACE) or ""
-        require(
-            "JVM 17" in description,
-            f"Cronet POM has an untruthful platform description: {description!r}",
         )
     elif module == "protovalidate":
         # Each release depends on the core it was built with, whatever its own version.
@@ -306,7 +310,6 @@ def verify_module_metadata(path: pathlib.Path, module: str, expected_gradle_vers
 
     left_to_application = {
         "core": ("com.google.protobuf", "the protobuf runtime, lite or full"),
-        "transport-cronet": ("org.chromium.net", "the Cronet library and provider"),
     }
     if module in left_to_application:
         group, what = left_to_application[module]
@@ -381,6 +384,11 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         metavar="MODULE=VERSION",
         help="the version of a module released at a version of its own",
     )
+    _ = parser.add_argument(
+        "--native-libraries",
+        action="store_true",
+        help="core was built with the Rust client's libraries for Android",
+    )
     return parser.parse_args(argv)
 
 
@@ -425,12 +433,12 @@ def main() -> None:
         verify_archive(main_jar, class_major)
         if module == "core":
             verify_shrinker_rules(main_jar)
-        if module == "transport-cronet":
+            if arguments.native_libraries:
+                verify_native_libraries(main_jar)
             with zipfile.ZipFile(main_jar) as archive:
-                names = set(archive.namelist())
                 require(
-                    not any(name.startswith("org/chromium/") for name in names),
-                    "Cronet JAR must not bundle Cronet classes",
+                    not any(name.startswith("android/") for name in archive.namelist()),
+                    "core's JAR must not bundle the Android classes it compiles against",
                 )
         verify_archive(sources_jar, required_suffixes=(".kt", ".java"))
         verify_archive(javadoc_jar, required_suffixes=(".html",))

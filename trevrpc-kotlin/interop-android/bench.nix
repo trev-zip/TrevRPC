@@ -57,7 +57,7 @@ stdenvNoCC.mkDerivation {
 
   meta = {
     description =
-      "Runs TrevRPC load-benchmark cells from an Android device over Cronet"
+      "Runs TrevRPC load-benchmark cells from an Android device"
       + lib.optionalString emulator ", and boots emulators for them";
     license = lib.licenses.mit;
     inherit (interopAndroidApks.meta) platforms;

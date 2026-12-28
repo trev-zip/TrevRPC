@@ -1,5 +1,5 @@
 //! Server side of ordinary HTTP/2 (`POST /trevrpc`) on the TCP listener (ALPN `h2`), for HTTP
-//! clients such as Cronet that fall back from HTTP/3 when UDP is blocked.
+//! clients that fall back from HTTP/3 when UDP is blocked.
 
 use std::future::{pending, poll_fn};
 use std::net::SocketAddr;

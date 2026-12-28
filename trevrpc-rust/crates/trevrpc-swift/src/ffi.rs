@@ -24,9 +24,11 @@ use trevrpc::{
     MessageOptions, MessageTiming, Metadata, MethodDelivery, Priority, RpcKind, Status,
     SupersedeFilter, TransportKind,
 };
-use trevrpc_binding::{Connect, Event, Message, Method, Sent, Session, Stream, Taken};
+use trevrpc_binding::{
+    Connect, Done, Event, Message, Method, Sent, Session, Stream, Taken, UnaryResult,
+};
 
-use crate::channel::{Client, Done, Settings, UnaryResult};
+use crate::channel::{Client, Settings};
 use crate::runtime::runtime;
 use crate::tls::Trust;
 use crate::waiter::{Waiter, Wake};

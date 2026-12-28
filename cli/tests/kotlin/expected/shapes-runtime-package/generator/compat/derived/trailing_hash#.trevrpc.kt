@@ -17,7 +17,14 @@ private val trevrpcCodec1: com.example.`in`.rpc.MessageCodec<generator.compat.de
         parse = generator.compat.derived.TrailingHash_._hash_Response::parseFrom,
     )
 
-public const val TRAILING_HASH_NAMING_CALL_PATH: String = "/generator.compat.trailing_hash.TrailingHashNaming/Call"
+/** `/generator.compat.trailing_hash.TrailingHashNaming/Call`. */
+public val TRAILING_HASH_NAMING_CALL_METHOD: com.example.`in`.rpc.Method<generator.compat.derived.TrailingHash_.hash_request, generator.compat.derived.TrailingHash_._hash_Response> =
+    com.example.`in`.rpc.Method(
+        path = "/generator.compat.trailing_hash.TrailingHashNaming/Call",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
 
 public class TrailingHashNamingClient(
     transport: com.example.`in`.rpc.RpcTransport,
@@ -28,7 +35,6 @@ public class TrailingHashNamingClient(
     public suspend fun call(
         request: generator.compat.derived.TrailingHash_.hash_request,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): generator.compat.derived.TrailingHash_._hash_Response =
-        client.unary(TRAILING_HASH_NAMING_CALL_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat.derived.TrailingHash_._hash_Response = client.unary(TRAILING_HASH_NAMING_CALL_METHOD, request, defaultCallOptions.options())
 
 }

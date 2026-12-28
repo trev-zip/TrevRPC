@@ -17,7 +17,14 @@ private val trevrpcCodec1: com.example.`in`.rpc.MessageCodec<generator.compat.de
         parse = generator.compat.derived.MixedCASEFile._raw_Output::parseFrom,
     )
 
-public const val DERIVED_OUTER_CALL_PATH: String = "/generator.compat.derived.DerivedOuter/Call"
+/** `/generator.compat.derived.DerivedOuter/Call`. */
+public val DERIVED_OUTER_CALL_METHOD: com.example.`in`.rpc.Method<generator.compat.derived.MixedCASEFile.raw_message_name, generator.compat.derived.MixedCASEFile._raw_Output> =
+    com.example.`in`.rpc.Method(
+        path = "/generator.compat.derived.DerivedOuter/Call",
+        kind = com.example.`in`.rpc.RpcKind.UNARY,
+        request = trevrpcCodec0,
+        response = trevrpcCodec1,
+    )
 
 public class DerivedOuterClient(
     transport: com.example.`in`.rpc.RpcTransport,
@@ -28,7 +35,6 @@ public class DerivedOuterClient(
     public suspend fun call(
         request: generator.compat.derived.MixedCASEFile.raw_message_name,
         options: com.example.`in`.rpc.CallOptions.() -> com.example.`in`.rpc.CallOptions = { this },
-    ): generator.compat.derived.MixedCASEFile._raw_Output =
-        client.unary(DERIVED_OUTER_CALL_PATH, request, trevrpcCodec0, trevrpcCodec1, defaultCallOptions.options())
+    ): generator.compat.derived.MixedCASEFile._raw_Output = client.unary(DERIVED_OUTER_CALL_METHOD, request, defaultCallOptions.options())
 
 }

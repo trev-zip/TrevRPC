@@ -81,7 +81,7 @@ pub(crate) fn dual_stack(socket: &socket2::Socket, addr: SocketAddr) {
 }
 
 /// Binds a UDP socket for a QUIC endpoint, [dual-stack](dual_stack), and sizes its buffers.
-fn bind_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(addr),
         socket2::Type::DGRAM,
