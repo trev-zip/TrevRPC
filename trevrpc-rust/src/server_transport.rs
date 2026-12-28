@@ -831,9 +831,26 @@ impl<W: ResponseWriter> Call<W> {
     }
 }
 
+/// The task of a call is aborted if it still runs once the graceful shutdown timeout has passed after
+/// its connection ended or the server began to shut down. What its handler started and left running
+/// hears of that from the call's cancellation alone, and the completion, which drops after this,
+/// reports it.
+///
+/// A panic of the handler's response stream unwinds through here too. That is the handler's failure
+/// rather than the connection's, so it is reported as such before the cancellation, which has no
+/// source of its own for it.
 impl<W: ResponseWriter> Drop for Call<W> {
     fn drop(&mut self) {
         if !self.closed {
+            if std::thread::panicking() {
+                self.completion
+                    .finish(Some(&Status::internal("RPC handler panicked")));
+            }
+            self.cancellation.cancel(if *self.shutdown.borrow() {
+                CancellationSource::ServerShutdown
+            } else {
+                CancellationSource::ConnectionLost
+            });
             self.send.reset();
         }
     }
@@ -1086,6 +1103,14 @@ async fn handle_streaming_rpc<W, R>(
         }
 
         if batch.terminal {
+            // The request side may have failed since it was looked at above, and the handler have
+            // answered that with a STATUS. A call that its client cancelled does not end with one.
+            if let Some(failure) = request_pump.failed()
+                && !failure.response_writable()
+                && let Some(settle) = call.fail_request(&failure)
+            {
+                break settle;
+            }
             // The STATUS ends the call from the client's point of view.
             call.slots.release();
         }

@@ -5455,7 +5455,9 @@ mod tests {
         assert_eq!(errors.take(), [Some(Status::internal("stream broke"))]);
     }
 
-    #[tokio::test]
+    // On a paused clock, which goes on once the interceptor waits, so that a busy machine cannot use up
+    // the timeout before the interceptors run.
+    #[tokio::test(start_paused = true)]
     async fn interceptors_are_bounded_by_the_rpc_timeout() {
         let log = Log::default();
         let mut server = Server::new();
@@ -5464,7 +5466,8 @@ mod tests {
         server.route("/example.Greeter/SayHello", |_body| async {
             Ok(Vec::new())
         });
-        let request = RpcRequest::new("/example.Greeter/SayHello").with_timeout_nanos(1_000_000);
+        let request =
+            RpcRequest::new("/example.Greeter/SayHello").with_timeout_nanos(60_000_000_000);
 
         let status = server
             .handle_request(request, bytes::Bytes::new())

@@ -762,17 +762,17 @@ mod tests {
         request_end: tokio::task::JoinHandle<Result<()>>,
     }
 
+    /// What a test holds for as long as it runs. The client's connection closes with its last handle,
+    /// which a call that ended has given up, and the close may overtake the end of the request stream.
+    type Open = (quinn::Endpoint, quinn::Endpoint, quinn::Connection);
+
     /// Starts a server-streaming call over a fresh QUIC connection, with `changes` if its
     /// priority may change, and reads its REQUEST and message on the server's side.
     async fn server_stream(
         changes: Option<PriorityChanges>,
-    ) -> (
-        (quinn::Endpoint, quinn::Endpoint),
-        BoxStream<ResponseFrame>,
-        ServerSide,
-    ) {
+    ) -> (Open, BoxStream<ResponseFrame>, ServerSide) {
         let (client, server, connection, server_connection) = crate::test_io::quic_pair().await;
-        let transport = NativeTransport::new(connection, DEFAULT_MAX_FRAME_SIZE);
+        let transport = NativeTransport::new(connection.clone(), DEFAULT_MAX_FRAME_SIZE);
         let info = CallInfo {
             priority_changes: changes,
             ..CallInfo::default()
@@ -785,7 +785,7 @@ mod tests {
             .await
             .expect("the call starts");
         let side = server_side(&server_connection, b"hi").await;
-        ((client, server), frames, side)
+        ((client, server, connection), frames, side)
     }
 
     /// Accepts a server-streaming call on `connection` and reads its REQUEST and its message,
@@ -847,7 +847,7 @@ mod tests {
     async fn a_held_server_stream_finishes_its_request_after_the_status() {
         let changes = PriorityChanges::default();
         changes.set(Priority::new(5, true));
-        let (_endpoints, mut frames, mut server) = server_stream(Some(changes.clone())).await;
+        let (_open, mut frames, mut server) = server_stream(Some(changes.clone())).await;
         assert_eq!(server.priority, Some(Priority::new(5, true)));
         assert!(!server.request_end.is_finished(), "the FIN is held back");
 
@@ -873,7 +873,7 @@ mod tests {
     /// A server-streaming call that is dropped while its request stream is held resets it.
     #[tokio::test]
     async fn a_dropped_server_stream_resets_its_held_request() {
-        let (_endpoints, frames, server) = server_stream(Some(PriorityChanges::default())).await;
+        let (_open, frames, server) = server_stream(Some(PriorityChanges::default())).await;
         assert_eq!(server.priority, Some(Priority::new(4, true)));
         drop(frames);
         let end = tokio::time::timeout(WAIT, server.request_end)

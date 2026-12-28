@@ -4,6 +4,7 @@
 import Dispatch
 public import Foundation
 import Synchronization
+public import Testing
 
 /// A running test server, which ends with this object.
 public final class TestServer: Sendable {
@@ -97,9 +98,11 @@ public final class TestServer: Sendable {
     }
 
     /// Waits until the server saw a call of `method` cancelled. The test's time limit bounds it.
-    public func sawCancelled(_ method: String) async throws {
+    public func sawCancelled(_ method: String, sourceLocation: SourceLocation = #_sourceLocation) async throws {
         while try await seen().cancelled[method] == nil {
-            try await Task.sleep(for: .milliseconds(5))
+            if Task.isCancelled { throw gaveUp(on: "the server to see \(method) cancelled", sourceLocation) }
+            // Cancelled with the test, which the next round reports.
+            try? await Task.sleep(for: .milliseconds(5))
         }
     }
 

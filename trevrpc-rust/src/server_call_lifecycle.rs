@@ -21,7 +21,8 @@ use crate::framing::{
 use crate::request_pump::{RequestPumpReader, RequestTransportEvent};
 use crate::server::RouteOptions;
 use crate::server::{
-    Finish, Interceptor, Metrics, RequestContext, RpcFinished, Server, ServerOptions,
+    CancellationSource, Finish, Interceptor, Metrics, RequestContext, RpcFinished, Server,
+    ServerOptions,
 };
 use crate::server_transport::{
     ResponseWriter, handle_stream, read_initial_request, try_acquire_permit,
@@ -1106,4 +1107,154 @@ async fn priority_updates_among_request_messages_are_taken_in() {
         *seen.lock().expect("seen lock"),
         [Bytes::from_static(b"a"), Bytes::from_static(b"b")]
     );
+}
+
+/// A handler that ends its response with the error its requests failed with, as one that passes
+/// `?` on does, may do so in the moment between the server's look at the requests and its look at
+/// the response. The call was cancelled all the same: nobody hears of the handler's status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_that_the_handler_answers_first_still_cancels_the_call() {
+    let failing = Arc::new(Mutex::new(None::<Arc<Notify>>));
+    let cancellation = Arc::new(Mutex::new(None));
+    let mut server = Server::new();
+    server.route_streaming_with_context(PATH, RpcKind::BidirectionalStreaming, {
+        let (failing, cancellation) = (Arc::clone(&failing), Arc::clone(&cancellation));
+        move |context, _body, mut requests| {
+            *cancellation.lock().expect("lock") = Some(context.cancellation().clone());
+            let failing = Arc::clone(&failing);
+            let replies: crate::BoxStream<Vec<u8>> =
+                Box::pin(futures_util::stream::poll_fn(move |cx| {
+                    use futures_util::StreamExt as _;
+                    let Some(fail) = failing.lock().expect("lock").take() else {
+                        cx.waker().wake_by_ref();
+                        return std::task::Poll::Pending;
+                    };
+                    // The server looked at the requests before it polled this. They fail now, on the
+                    // other thread, and this answers before the server can look again.
+                    fail.notify_one();
+                    let request = tokio::task::block_in_place(|| {
+                        loop {
+                            if let std::task::Poll::Ready(request) = requests.poll_next_unpin(cx) {
+                                break request;
+                            }
+                            std::thread::yield_now();
+                        }
+                    });
+                    std::task::Poll::Ready(request.map(|request| request.map(|body| body.to_vec())))
+                }));
+            async move { Ok(replies) }
+        }
+    });
+    let mut harness = serve(
+        server,
+        Observed::default(),
+        Setup::new(RpcKind::BidirectionalStreaming),
+    )
+    .await;
+    *failing.lock().expect("lock") = Some(Arc::clone(&harness.fail));
+    ends(&mut harness).await;
+
+    let cancellation = cancellation.lock().expect("lock").take().expect("a call");
+    assert_eq!(cancellation.source(), Some(CancellationSource::PeerReset));
+    let wire = harness.wire();
+    assert!(wire.reset && !wire.finished, "the response ended cleanly");
+    assert!(wire.statuses().is_empty(), "a STATUS was written");
+    assert_eq!(harness.observed.finishes(), vec![Code::Cancelled]);
+    assert_eq!(harness.observed.metrics(), vec![Code::Cancelled]);
+}
+
+/// Aborts the task of a call that is in its handler, as the server does once the graceful shutdown
+/// timeout has passed, and checks that the call's cancellation, the interceptors' finish functions and
+/// the metrics hear of it.
+async fn aborted_call_is_cancelled(kind: RpcKind, shutting_down: bool) {
+    let cancellation = Arc::new(Mutex::new(None));
+    let mut server = Server::new();
+    if kind == RpcKind::Unary {
+        let cancellation = Arc::clone(&cancellation);
+        server.route_with_context(PATH, move |context, _body| {
+            *cancellation.lock().expect("lock") = Some(context.cancellation().clone());
+            pending::<Result<Vec<u8>>>()
+        });
+    } else {
+        let cancellation = Arc::clone(&cancellation);
+        server.route_streaming_with_context(PATH, kind, move |context, _body, _requests| {
+            *cancellation.lock().expect("lock") = Some(context.cancellation().clone());
+            pending::<Result<crate::BoxStream<Vec<u8>>>>()
+        });
+    }
+    let mut harness = serve(server, Observed::default(), Setup::new(kind)).await;
+    while cancellation.lock().expect("lock").is_none() {
+        tokio::task::yield_now().await;
+    }
+    // The runtime has one thread, so the call cannot see the shutdown before it is aborted.
+    harness.shutdown.send_replace(shutting_down);
+    harness.task.abort();
+    let aborted = (&mut harness.task).await.expect_err("the task is aborted");
+    assert!(aborted.is_cancelled());
+
+    let source = if shutting_down {
+        CancellationSource::ServerShutdown
+    } else {
+        CancellationSource::ConnectionLost
+    };
+    let cancellation = cancellation.lock().expect("lock").take().expect("a call");
+    assert_eq!(cancellation.source(), Some(source), "{kind:?}");
+    assert!(harness.wire().reset, "{kind:?}: the response was left open");
+    assert_eq!(
+        harness.observed.finishes(),
+        vec![Code::Unavailable],
+        "{kind:?}"
+    );
+    assert_eq!(
+        harness.observed.metrics(),
+        vec![Code::Unavailable],
+        "{kind:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_aborted_after_its_connection_ended_is_cancelled() {
+    for kind in [RpcKind::Unary, RpcKind::BidirectionalStreaming] {
+        aborted_call_is_cancelled(kind, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_call_aborted_as_the_server_shuts_down_is_cancelled() {
+    for kind in [RpcKind::Unary, RpcKind::BidirectionalStreaming] {
+        aborted_call_is_cancelled(kind, true).await;
+    }
+}
+
+/// A response stream that panics takes the call's task with it. The interceptors and the metrics hear
+/// of a failed handler, not of a lost connection, and what the handler started is still cancelled.
+#[tokio::test]
+async fn a_call_whose_response_stream_panics_is_reported_as_internal() {
+    let cancellation = Arc::new(Mutex::new(None));
+    let mut server = Server::new();
+    server.route_streaming_with_context(PATH, RpcKind::ServerStreaming, {
+        let cancellation = Arc::clone(&cancellation);
+        move |context, _body, _requests| {
+            *cancellation.lock().expect("lock") = Some(context.cancellation().clone());
+            let replies: crate::BoxStream<Vec<u8>> =
+                Box::pin(futures_util::stream::poll_fn(|_| {
+                    panic!("the stream of a test")
+                }));
+            async move { Ok(replies) }
+        }
+    });
+    let mut harness = serve(
+        server,
+        Observed::default(),
+        Setup::new(RpcKind::ServerStreaming),
+    )
+    .await;
+    let panicked = (&mut harness.task).await.expect_err("the task panics");
+    assert!(panicked.is_panic());
+
+    let cancellation = cancellation.lock().expect("lock").take().expect("a call");
+    assert!(cancellation.is_cancelled());
+    assert!(harness.wire().reset, "the response was left open");
+    assert_eq!(harness.observed.finishes(), vec![Code::Internal]);
+    assert_eq!(harness.observed.metrics(), vec![Code::Internal]);
 }

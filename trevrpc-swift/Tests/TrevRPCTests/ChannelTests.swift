@@ -13,6 +13,17 @@ import Testing
         server = try TestServer()
     }
 
+    /// A channel to the discard port, on which nothing answers QUIC. Its attempt to connect goes on for
+    /// far longer than a busy machine takes to end it. It trusts the test server, as one that trusts
+    /// the system's roots fails at once where there are none, as in the Nix sandbox.
+    private func unansweredChannel() throws -> Channel {
+        try Channel(
+            address: "127.0.0.1:9",
+            options: ChannelOptions(
+                transport: .quic, serverName: "localhost", trustRoots: server.certificate, connectTimeout: .seconds(30))
+        )
+    }
+
     @Test func aChannelConnectsAtItsFirstCall() async throws {
         let channel = try server.channel(.auto)
         #expect(channel.transport == nil && channel.connectionStats() == nil && channel.datagramsReceived == 0)
@@ -85,17 +96,17 @@ import Testing
 
     /// The deadline of a call bounds the connection it waits for, and leaves the attempt to others.
     @Test func aDeadlineBoundsTheWaitForAConnection() async throws {
-        // TEST-NET-1, where nobody answers.
-        let channel = try Channel(
-            address: "192.0.2.1:1", options: ChannelOptions(transport: .quic, connectTimeout: .milliseconds(500)))
-        let clock = ContinuousClock()
-        let started = clock.now
+        let channel = try unansweredChannel()
+        async let connecting = failure { try await channel.connect() }
         let error = await failure {
             try await channel.unary(Echo.unary, text("a"), options: CallOptions(timeout: .milliseconds(20)))
         }
-        #expect(error?.code == .deadlineExceeded || error?.code == .unavailable, "\(String(describing: error))")
-        #expect(clock.now - started < .milliseconds(450))
-        #expect(await failure { try await channel.connect() }?.code == .unavailable)
+        // A call that waited for the whole attempt would end as unavailable.
+        #expect(error?.code == .deadlineExceeded, "\(String(describing: error))")
+        // Only closing the channel ends the attempt.
+        channel.close()
+        let ended = await connecting
+        #expect(ended?.code == .cancelled, "\(String(describing: ended))")
     }
 
     @Test func aCertificateFromNobodyTrustedIsRefused() async throws {
@@ -149,7 +160,7 @@ import Testing
     }
 
     @Test func closingAChannelEndsItsConnectionAttempt() async throws {
-        let channel = try Channel(address: "192.0.2.1:1", options: ChannelOptions(transport: .quic))
+        let channel = try unansweredChannel()
         async let connecting = failure { try await channel.connect() }
         async let call = failure { try await channel.unary(Echo.unary, text("a")) }
         channel.close()

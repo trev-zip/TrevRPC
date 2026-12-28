@@ -392,6 +392,15 @@ pub struct RequestPump {
 }
 
 impl RequestPump {
+    /// The failure of the request side, if it has failed. The handler's requests end with the error
+    /// only after this has it.
+    pub(crate) fn failed(&self) -> Option<RequestPumpFailure> {
+        match &*self.state.borrow() {
+            RequestPumpState::Failed(failure) => Some(failure.clone()),
+            RequestPumpState::Receiving | RequestPumpState::Settled(_) => None,
+        }
+    }
+
     pub(crate) async fn failure(&mut self) -> RequestPumpFailure {
         loop {
             let settled = match &*self.state.borrow_and_update() {
