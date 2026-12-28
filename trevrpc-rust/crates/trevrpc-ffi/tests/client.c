@@ -72,6 +72,13 @@ static TrevrpcEvent next(TrevrpcRuntime *runtime) {
     return event;
 }
 
+/* Whether 10 seconds passed since `start`. */
+static bool expired(struct timespec start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec - start.tv_sec > WAIT_MS / 1000;
+}
+
 static void expect_end(TrevrpcRuntime *runtime, uint64_t call, uint32_t code) {
     TrevrpcEvent event = next(runtime);
     if (event.kind != TREVRPC_EVENT_KIND_CALL_ENDED || event.code != code)
@@ -264,17 +271,29 @@ static void test_details(TrevrpcRuntime *runtime, uint64_t channel) {
     trevrpc_event_release(&event);
 }
 
-/* A server that falls behind gets the newest state at once, without the states it missed: nothing
- * polls until the call has no room, and then the newest tick supersedes the others. */
+/* A server that falls behind gets the newest state at once, without the states it missed: it holds
+ * the call after the first tick, until the newest tick superseded the others.
+ *
+ * The held server still takes about 150 ticks, into its queue, its readers and the 100 streams it
+ * lets the client open, and the client queues about 50 more. A number of ticks in between leaves
+ * some waiting in the client, however the two are scheduled.
+ *
+ * TICKS must stay above what the held server takes. Nothing checks this: if the server's buffers
+ * outgrow it, the test turns flaky instead of failing. If it is more than the two take together,
+ * the sends time out. */
 static void test_supersede(TrevrpcRuntime *runtime, uint64_t channel) {
-    uint64_t call = open_bidi(runtime, channel, "/trevrpc.interop.v1.DroppableEcho/Bidi",
+    enum { TICKS = 170, TICK = 2 * 1024 };
+    uint64_t call = open_bidi(runtime, channel, "/trevrpc.ffi.test.HeldEcho/Bidi",
                               TREVRPC_DELIVERY_DROPPABLE);
-    static char message[LARGE];
-    static uint8_t buffer[LARGE + ECHO_OVERHEAD];
+    static char message[TICK];
+    static uint8_t buffer[TICK + ECHO_OVERHEAD];
     TrevrpcMessageOptions tick = {0};
-    TrevrpcResult result = TREVRPC_RESULT_OK;
+    TrevrpcCallOptions options = {0};
+    TrevrpcResult result;
+    uint64_t release;
     int sent = 1, received = 0;
     bool finished = false, newest = false;
+    struct timespec start;
 
     /* The first answer tells the client that the server takes messages on streams of their own. */
     tick.group = 1;
@@ -282,46 +301,48 @@ static void test_supersede(TrevrpcRuntime *runtime, uint64_t channel) {
     expect_echo(runtime, call, "ping");
 
     memset(message, 'x', sizeof message);
-    TrevrpcBytes request = echo(buffer, message, LARGE);
-    for (int attempts = 0; attempts < 100 && sent < 100000;) {
+    TrevrpcBytes request = echo(buffer, message, TICK);
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (sent < TICKS) {
         tick.group++;
         result = trevrpc_call_send(runtime, call, request, &tick);
         if (result == TREVRPC_RESULT_OK) {
             sent++;
-            attempts = 0;
             continue;
         }
         CHECK(result == TREVRPC_RESULT_WOULD_BLOCK);
-        attempts++;
+        CHECK(!expired(start));
         nanosleep(&(struct timespec){0, 1000 * 1000}, NULL);
     }
-    CHECK(result == TREVRPC_RESULT_WOULD_BLOCK);
 
     tick.group++;
     CHECK(trevrpc_call_supersede(runtime, call, tick.group, 256) ==
           TREVRPC_RESULT_INVALID_ARGUMENT);
     CHECK(trevrpc_call_supersede(runtime, call, tick.group, 0) == TREVRPC_RESULT_OK);
-    for (bool ended = false; !ended;) {
-        TrevrpcEvent event = next(runtime);
-        const uint8_t *body;
-        switch (event.kind) {
-        case TREVRPC_EVENT_KIND_SEND_READY:
-            /* It may be one from the loop above, of room that later messages took. */
-            if (finished) break;
-            result = trevrpc_call_send(runtime, call, echo(buffer, "newest", 6), &tick);
+    options.method = text("/trevrpc.ffi.test.HeldEcho/Release");
+    CHECK(trevrpc_call_unary(runtime, channel, &options, bytes(NULL, 0), &release) ==
+          TREVRPC_RESULT_OK);
+    request = echo(buffer, "newest", 6);
+    for (int calls = 2; calls > 0;) {
+        /* A refused send is tried again when the next event comes, SEND_READY at the latest. */
+        if (!finished) {
+            result = trevrpc_call_send(runtime, call, request, &tick);
             CHECK(result == TREVRPC_RESULT_OK || result == TREVRPC_RESULT_WOULD_BLOCK);
             if (result == TREVRPC_RESULT_OK) {
                 CHECK(trevrpc_call_finish(runtime, call) == TREVRPC_RESULT_OK);
                 finished = true;
             }
-            break;
-        case TREVRPC_EVENT_KIND_MESSAGE:
+        }
+        TrevrpcEvent event = next(runtime);
+        const uint8_t *body;
+        if (event.kind == TREVRPC_EVENT_KIND_CALL_ENDED) {
+            CHECK(event.code == 0);
+            calls--;
+        } else if (event.kind == TREVRPC_EVENT_KIND_MESSAGE && event.handle == call) {
             received++;
             newest |= echoed(&event, &body) == 6 && memcmp(body, "newest", 6) == 0;
-            break;
-        default:
-            CHECK(event.kind == TREVRPC_EVENT_KIND_CALL_ENDED && event.code == 0);
-            ended = true;
+        } else {
+            CHECK(event.kind == TREVRPC_EVENT_KIND_SEND_READY || event.handle == release);
         }
         trevrpc_event_release(&event);
     }
@@ -345,13 +366,6 @@ static void test_bidi(TrevrpcRuntime *runtime, uint64_t channel) {
     }
     CHECK(trevrpc_call_finish(runtime, call) == TREVRPC_RESULT_OK);
     expect_end(runtime, call, 0);
-}
-
-/* Whether 10 seconds passed since `start`. */
-static bool expired(struct timespec start) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec - start.tv_sec > WAIT_MS / 1000;
 }
 
 /* A game loop at about 200 frames a second: each frame sends the player's state and handles

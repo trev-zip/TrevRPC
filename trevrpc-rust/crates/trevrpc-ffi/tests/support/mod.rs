@@ -10,6 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use tokio::process::Command;
+use tokio::sync::Notify;
 use trevrpc::server::{DevelopmentCertificate, RequestContext, RouteOptions, Server};
 use trevrpc::{BoxStream, MethodDelivery, RpcKind, Status};
 
@@ -69,6 +70,20 @@ fn echo(
     ))
 }
 
+/// Hands over the first of `requests`, and the others once `release` is notified. Until then the
+/// call takes no more of them than the runtime buffers.
+fn held(requests: BoxStream<Bytes>, release: Arc<Notify>) -> BoxStream<Bytes> {
+    Box::pin(requests.enumerate().then(move |(index, request)| {
+        let release = Arc::clone(&release);
+        async move {
+            if index == 1 {
+                release.notified().await;
+            }
+            request
+        }
+    }))
+}
+
 fn routes(seen: &Arc<Seen>) -> Server {
     let mut server = Server::new();
     // The clients open hundreds of calls at once and cancel most of them right away. A server that
@@ -120,6 +135,27 @@ fn routes(seen: &Arc<Seen>) -> Server {
             },
         );
     }
+
+    // A DroppableEcho that falls behind until a call of Release, for one call.
+    let release = Arc::new(Notify::new());
+    let released = Arc::clone(&release);
+    let seen = Arc::clone(seen);
+    server.route_streaming_with_options(
+        "/trevrpc.ffi.test.HeldEcho/Bidi",
+        RpcKind::BidirectionalStreaming,
+        RouteOptions::new().with_delivery(MethodDelivery::DROPPABLE),
+        move |context, _first, requests| {
+            let responses = echo(&seen, context, held(requests, Arc::clone(&released)));
+            async move { Ok(responses) }
+        },
+    );
+    server.route_with_context(
+        "/trevrpc.ffi.test.HeldEcho/Release",
+        move |_context, _body| {
+            release.notify_one();
+            async { Ok(Vec::new()) }
+        },
+    );
     server
 }
 
