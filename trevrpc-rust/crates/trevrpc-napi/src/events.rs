@@ -12,6 +12,7 @@ use napi::bindgen_prelude::{ArrayBuffer, Env, Float64ArraySlice, Result};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use prost::Message as _;
 use trevrpc::{Code, MessageTiming, Metadata, RpcHeaders, RpcStatus, Status, TransportKind};
+pub use trevrpc_binding::Cancelled;
 
 use crate::runtime::lock;
 
@@ -63,15 +64,6 @@ pub enum Event {
     /// An HTTP request that is no call arrived at a server. `head` is its head, as
     /// [`crate::http`] encodes it.
     Request { id: i64, server: i64, head: Vec<u8> },
-}
-
-/// Why a call to a server ended before its handler did.
-#[derive(Clone, Copy)]
-pub enum Cancelled {
-    Client,
-    Deadline,
-    ConnectionLost,
-    Shutdown,
 }
 
 /// Wakes JavaScript. It does not keep the event loop running: bridge.js does, while it waits for

@@ -5,9 +5,9 @@
 
 import std/[importutils, os]
 import chronos, chronos/threadsync
-import trevrpc
+import trevrpc, trevrpc/events
 
-privateAccess(Client)
+privateAccess(EventQueue)
 
 let
   Echo = newMethod("/trevrpc.interop.v1.Echo/Unary", Unary)

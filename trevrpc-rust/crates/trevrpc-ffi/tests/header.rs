@@ -1,5 +1,6 @@
 //! Checks that the declarations of the ABI in C, `include/trevrpc.h`, and in C#,
-//! `unity/Runtime/NativeMethods.g.cs`, are those of this version of the crate.
+//! `unity/Runtime/NativeMethods.g.cs`, are those of this version of the crate. The latter leave out the
+//! server's, which the Unity package has no use for.
 //!
 //! Run it with `TREVRPC_UPDATE_BINDINGS=1` to write them.
 #![allow(clippy::expect_used, reason = "a test fails by panicking")]
@@ -25,6 +26,7 @@ fn header_is_current() {
     let mut header = Vec::new();
     cbindgen::Builder::new()
         .with_src(root.join("src/lib.rs"))
+        .with_src(root.join("src/server.rs"))
         .with_config(config)
         .generate()
         .expect("the crate should have a header")

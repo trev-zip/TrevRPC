@@ -7,53 +7,38 @@
 //! must not keep the connection. JavaScript counts such a handler against the limit of concurrent
 //! requests until it is done.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures_util::Stream;
 use napi::bindgen_prelude::{Result, Uint8Array};
 use napi_derive::napi;
 use quinn::rustls;
-use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use trevrpc::fallback::HttpFallback;
 use trevrpc::server::{
-    AddressValidation, CancellationSource, DevelopmentCertificate, RequestContext, RouteOptions,
-    Server, ServerOptions, WebTransportAdmission,
+    AddressValidation, DevelopmentCertificate, RouteOptions, Server, ServerOptions,
+    WebTransportAdmission,
 };
-use trevrpc::tcp::{IpPrefix, TcpFallback};
-use trevrpc::udp::{self, QuicEndpoint, SocketClosing};
-use trevrpc::{BoxStream, Delivery, MessageOptions, RpcKind, Status};
+use trevrpc::tcp::IpPrefix;
+use trevrpc::{BoxStream, Delivery, RpcKind, Status};
+use trevrpc_binding::{
+    Cancelled, Dispatched, Handler, Identity, Incoming, Limit, Listen, Stop, TcpPort, listen, route,
+};
 
 use crate::Bridge;
-use crate::client::{Kind, MethodInfo, MethodOptions, sent};
+use crate::client::{Kind, MethodInfo, MethodOptions};
 use crate::convert::{
     self, CompressionOptions, bytes_size, invalid, limit, thrown, timeout_option,
 };
-use crate::events::{Cancelled, Event, Queue};
+use crate::events::{Event, Queue};
 use crate::flow::{Credit, poll_stream};
 use crate::http::Fallback;
 use crate::runtime::{lock, runtime};
-use crate::tls::Identity;
-
-/// How many reliable messages, and bytes, of a response may wait to be sent before the next one
-/// waits. Messages that newer ones may supersede wait one by one, as only those that `trevrpc` took
-/// are found.
-const RESPOND_AHEAD: usize = 64;
-const RESPOND_AHEAD_BYTES: usize = 256 * 1024;
-
-/// How long a stopped server waits for its UDP socket to close, so that the next one can bind it
-/// right away.
-const SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A self-signed certificate for local development, which rotates.
 #[napi]
@@ -210,9 +195,7 @@ enum Presented {
 impl Presented {
     fn config(&self) -> rustls::ServerConfig {
         match self {
-            Self::Identity(identity) => trevrpc::crypto::server_config_builder()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::<Identity>::clone(identity)),
+            Self::Identity(identity) => identity.server_config(),
             Self::Development(certificate) => certificate.server_config(),
         }
     }
@@ -234,9 +217,7 @@ pub struct NativeServer {
     presented: Presented,
     udp_proxies: Vec<IpPrefix>,
     tcp_proxies: Vec<IpPrefix>,
-    stopping: Arc<AtomicBool>,
-    /// Stops the server once sent to, or dropped.
-    stop: Mutex<Option<oneshot::Sender<()>>>,
+    stop: Stop,
 }
 
 #[napi]
@@ -252,11 +233,12 @@ impl NativeServer {
         methods: Vec<MethodOptions>,
     ) -> Result<Self> {
         let mut settings = server_options(&mut options)?;
+        let stop = Stop::default();
         let calls = Calls {
             queue: Arc::clone(&bridge.queue),
             table: Arc::clone(&bridge.calls),
             server: id,
-            stopping: Arc::default(),
+            stopping: stop.stopping(),
         };
         let presented = match (identity, development) {
             (Some(identity), _) => Presented::Identity(Arc::new(
@@ -284,8 +266,7 @@ impl NativeServer {
             presented,
             udp_proxies: prefixes(&options.trusted_udp_proxies)?,
             tcp_proxies: prefixes(&options.trusted_tcp_proxies)?,
-            stopping: calls.stopping,
-            stop: Mutex::new(None),
+            stop,
         })
     }
 
@@ -305,65 +286,41 @@ impl NativeServer {
         let ip: IpAddr = host
             .parse()
             .map_err(|_| invalid(format!("host {host:?} is not an IP address")))?;
-        let (stop, mut stopping) = oneshot::channel();
-        *lock(&self.stop) = Some(stop);
-        let server = self.server.clone();
-        let presented = self.presented.clone();
-        let udp_proxies = self.udp_proxies.clone();
-        let tcp_proxies = self.tcp_proxies.clone();
+        let options = Listen {
+            address: SocketAddr::new(ip, port),
+            tcp: match tcp_port {
+                _ if !tcp => TcpPort::None,
+                Some(port) => TcpPort::Port(port),
+                // Nobody asked for the port that the system gives the UDP socket.
+                None if port == 0 => TcpPort::SameOrAny,
+                None => TcpPort::Same,
+            },
+            udp_proxies: self.udp_proxies.clone(),
+            tcp_proxies: self.tcp_proxies.clone(),
+            bind_timeout: Duration::ZERO,
+        };
+        let (quic, tcp) = (self.presented.config(), self.presented.config());
+        let listening = listen(
+            self.server.clone(),
+            quic,
+            tcp,
+            options,
+            self.stop.requested(),
+        );
         let queue = Arc::clone(&self.queue);
         self.runtime.spawn(async move {
-            let address = SocketAddr::new(ip, port);
-            let endpoint = match server.quic_config(presented.config()) {
-                Ok(config) => {
-                    // A server of this process that stopped may hold the port for a while.
-                    let stopped = async {
-                        let _ = (&mut stopping).await;
-                    };
-                    udp::bind_retrying(Duration::ZERO, stopped, || {
-                        QuicEndpoint::server(config.clone(), address, udp_proxies.iter().copied())
-                    })
-                    .await
-                    .map_err(|error| not_listening("UDP", address, &error))
-                }
-                Err(error) => Err(error.into_status()),
-            };
-            let listening = match endpoint {
-                Ok(endpoint) => {
-                    let any_port = port == 0 && tcp_port.is_none();
-                    listen_tcp(&endpoint, tcp.then_some((ip, tcp_port)), any_port)
-                        .map(|(udp, listener)| (endpoint, udp, listener))
-                }
-                Err(status) => Err(status),
-            };
-            let (endpoint, udp, listener) = match listening {
+            let listening = match listening.await {
                 Ok(listening) => listening,
-                Err(status) => return queue.push(Event::Failed { id, status }),
+                Err(error) => {
+                    let status = error.into();
+                    return queue.push(Event::Failed { id, status });
+                }
             };
-            let tcp_port = listener.as_ref().map_or(0, |(_, port)| *port);
             queue.push(Event::Done {
                 id,
-                values: [udp, tcp_port],
+                values: [listening.udp_port, listening.tcp_port.unwrap_or(0)],
             });
-            let closing = OnceLock::new();
-            let shutdown = async {
-                let _ = stopping.await;
-                closing.get_or_init(SocketClosing::new);
-            };
-            let socket = endpoint.socket();
-            let result = match listener {
-                Some((listener, _)) => {
-                    let tls = server.tcp_tls_config(presented.config());
-                    let tcp = TcpFallback::new(listener, tls).with_trusted_proxies(tcp_proxies);
-                    server.serve_with_tcp(endpoint, tcp, shutdown).await
-                }
-                None => server.serve_with_shutdown(endpoint, shutdown).await,
-            };
-            let closing = closing.into_inner().unwrap_or_else(SocketClosing::new);
-            // The next server may take the port, after this timeout too, as listen tries it again
-            // while this socket is open.
-            socket.closed_within(closing, SOCKET_TIMEOUT).await;
-            queue.push(match result {
+            queue.push(match listening.serve().await {
                 Ok(()) => Event::Done {
                     id: stopped,
                     values: [0, 0],
@@ -387,11 +344,7 @@ impl NativeServer {
     /// Stops the server, which cancels the calls that run.
     #[napi]
     pub fn stop(&self) {
-        self.stopping.store(true, Ordering::Release);
-        let stop = lock(&self.stop).take();
-        if let Some(stop) = stop {
-            let _ = stop.send(());
-        }
+        self.stop.stop();
     }
 
     /// Presents another certificate to the clients that connect from now on.
@@ -404,41 +357,6 @@ impl NativeServer {
             Presented::Development(_) => Err(invalid("the server has a development certificate")),
         }
     }
-}
-
-fn not_listening(protocol: &str, address: SocketAddr, error: &std::io::Error) -> Status {
-    Status::unavailable(format!("cannot listen on {protocol} {address}: {error}"))
-}
-
-/// The UDP port of `endpoint`, and a TCP listener with its port if there is to be one.
-fn listen_tcp(
-    endpoint: &QuicEndpoint,
-    tcp: Option<(IpAddr, Option<u16>)>,
-    any_port: bool,
-) -> std::result::Result<(u16, Option<(TcpListener, u16)>), Status> {
-    let failed = |error: &std::io::Error| Status::unavailable(format!("cannot listen: {error}"));
-    let udp = endpoint
-        .endpoint()
-        .local_addr()
-        .map_err(|error| failed(&error))?
-        .port();
-    let Some((ip, port)) = tcp else {
-        return Ok((udp, None));
-    };
-    let address = SocketAddr::new(ip, port.unwrap_or(udp));
-    let listener = match trevrpc::tcp::bind(address) {
-        // Nobody asked for that port, which the system gave the UDP socket.
-        Err(error) if any_port && error.kind() == std::io::ErrorKind::AddrInUse => {
-            trevrpc::tcp::bind(SocketAddr::new(ip, 0))
-        }
-        bound => bound,
-    }
-    .map_err(|error| not_listening("TCP", address, &error))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| failed(&error))?
-        .port();
-    Ok((udp, Some((listener, port))))
 }
 
 /// Registers the route of a method, whose calls name `index`.
@@ -464,47 +382,19 @@ fn register(server: &mut Server, calls: &Calls, index: usize, method: MethodInfo
     }
     let calls = calls.clone();
     let kind = match method.kind {
-        Kind::Unary => {
-            server.route_with_options(method.path, options, move |context, body| {
-                let call = Dispatched::new(&calls, index, context, Some(body), true);
-                async move { Ok(call.end().await?.unwrap_or_default()) }
-            });
-            return Ok(());
-        }
+        Kind::Unary => RpcKind::Unary,
         Kind::ClientStreaming => RpcKind::ClientStreaming,
         Kind::ServerStreaming => RpcKind::ServerStreaming,
         Kind::Bidirectional => RpcKind::BidirectionalStreaming,
     };
-    let ahead = method.delivery.responses == Delivery::Reliable;
-    // The runtime times the response once it has begun, which it has not while the handler may
-    // still set headers. A client-streaming handler has no response to send until its last one.
-    let idle_timeout = server
-        .options()
-        .stream_idle_timeout()
-        .filter(|_| !matches!(kind, RpcKind::ClientStreaming));
-    server.route_streaming_with_options(
-        method.path,
-        kind,
-        options,
-        move |context, body, requests| {
-            let body = matches!(kind, RpcKind::ServerStreaming).then_some(body);
-            let streams_requests = body.is_none();
-            let dispatched = Dispatched::new(&calls, index, context, body, ahead);
-            if streams_requests {
-                dispatched.forward(requests);
-            }
-            async move {
-                match idle_timeout {
-                    None => dispatched.started().await,
-                    Some(timeout) => tokio::time::timeout(timeout, dispatched.started())
-                        .await
-                        .map_err(|_| Status::unavailable("response stream idle timeout"))?,
-                }
-                let responses: BoxStream<Vec<u8>> = Box::pin(Responses::new(dispatched));
-                Ok(responses)
-            }
-        },
-    );
+    let limit = if method.delivery.responses == Delivery::Reliable {
+        Limit::MANY
+    } else {
+        Limit::ONE
+    };
+    route(server, method.path, kind, options, move |incoming| {
+        calls.dispatch(index, limit, incoming)
+    });
     Ok(())
 }
 
@@ -527,197 +417,25 @@ pub fn next_id() -> i64 {
     LAST.fetch_sub(1, Ordering::Relaxed).saturating_sub(1)
 }
 
-pub struct ServerCall {
+/// A call as JavaScript hears of it and answers it.
+pub type ServerCall = trevrpc_binding::ServerCall<Reports>;
+
+/// Tells JavaScript what becomes of a call.
+pub struct Reports {
     id: i64,
-    pub context: RequestContext,
-    pub credit: Credit,
-    /// Whether messages may wait for the ones before them.
-    ahead: bool,
-    state: Mutex<CallState>,
-}
-
-#[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each says a thing of its own"
-)]
-struct CallState {
-    messages: VecDeque<(Vec<u8>, Option<MessageOptions>)>,
-    bytes: usize,
-    /// Whether the headers may go out: the handler sent them, a message or the end.
-    started: bool,
-    end: Option<std::result::Result<Option<Vec<u8>>, Status>>,
-    /// Whether the end is in, though the runtime may have taken it.
-    ended: bool,
-    /// Whether the runtime is done with the call.
-    closed: bool,
-    /// Whether JavaScript waits to be told that there is room.
-    waiting: bool,
-    waker: Option<Waker>,
-}
-
-impl ServerCall {
-    /// Changes the state, and wakes the runtime's side to look at it.
-    fn change<T>(&self, change: impl FnOnce(&mut CallState) -> T) -> T {
-        let (changed, waker) = {
-            let mut state = lock(&self.state);
-            let changed = change(&mut state);
-            (changed, state.waker.take())
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        changed
-    }
-
-    /// Sends a response message.
-    pub fn respond(&self, body: Vec<u8>, options: Option<MessageOptions>) -> u8 {
-        self.change(|state| {
-            if state.closed || state.ended {
-                return sent::CLOSED;
-            }
-            state.started = true;
-            state.bytes = state.bytes.saturating_add(body.len());
-            state.messages.push_back((body, options));
-            let full = !self.ahead
-                || state.messages.len() >= RESPOND_AHEAD
-                || state.bytes >= RESPOND_AHEAD_BYTES;
-            state.waiting |= full;
-            if full { sent::WAIT } else { sent::DONE }
-        })
-    }
-
-    /// Lets the response headers go out.
-    pub fn start(&self) {
-        self.change(|state| state.started = true);
-    }
-
-    /// Ends the call, unless it ended already.
-    pub fn end(&self, end: std::result::Result<Option<Vec<u8>>, Status>) {
-        self.change(|state| {
-            if !state.ended {
-                state.ended = true;
-                state.started = true;
-                state.end = Some(end);
-            }
-        });
-    }
-}
-
-/// The runtime's side of a call. Dropping it before the handler answered cancels the handler.
-struct Dispatched {
-    call: Arc<ServerCall>,
     queue: Arc<Queue>,
-    stopping: Arc<AtomicBool>,
-    /// The task that passes the requests on.
-    requests: Mutex<Option<AbortHandle>>,
+    pub credit: Credit,
 }
 
-impl Dispatched {
-    fn new(
-        calls: &Calls,
-        route: usize,
-        context: RequestContext,
-        body: Option<Bytes>,
-        ahead: bool,
-    ) -> Self {
-        let id = next_id();
-        let event = Event::Call {
-            id,
-            server: calls.server,
-            route,
-            body,
-            metadata: context.metadata().clone(),
-            timeout: context.time_remaining(),
-            transport: context.transport(),
-            early_data: context.early_data(),
-        };
-        let call = Arc::new(ServerCall {
-            id,
-            context,
-            credit: Credit::default(),
-            ahead,
-            state: Mutex::default(),
-        });
-        lock(&calls.table).insert(id, Arc::clone(&call));
-        calls.queue.push(event);
-        Self {
-            call,
-            queue: Arc::clone(&calls.queue),
-            stopping: Arc::clone(&calls.stopping),
-            requests: Mutex::new(None),
-        }
+impl Handler for Reports {
+    fn room(&self) {
+        let (id, closed) = (self.id, false);
+        self.queue.push(Event::Room { id, closed });
     }
 
-    /// Passes the request messages to JavaScript.
-    fn forward(&self, mut requests: BoxStream<Bytes>) {
-        let call = Arc::clone(&self.call);
-        let queue = Arc::clone(&self.queue);
-        let task = tokio::spawn(async move {
-            let end = call
-                .credit
-                .forward(&queue, call.id, |cx| {
-                    poll_stream(&mut requests, cx)
-                        .map(|next| next.map(|message| message.map(|body| (body, None))))
-                })
-                .await;
-            queue.push(Event::End {
-                id: call.id,
-                status: end.map_or_else(trevrpc::Error::into_status, |()| Status::ok()),
-            });
-        });
-        *lock(&self.requests) = Some(task.abort_handle());
-    }
-
-    /// Waits for the end of a call with one response message.
-    async fn end(&self) -> std::result::Result<Option<Vec<u8>>, Status> {
-        std::future::poll_fn(|cx| {
-            let mut state = lock(&self.call.state);
-            if let Some(end) = state.end.take() {
-                return Poll::Ready(end);
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
-
-    /// Waits until the headers may go out.
-    async fn started(&self) {
-        std::future::poll_fn(|cx| {
-            let mut state = lock(&self.call.state);
-            if state.started {
-                return Poll::Ready(());
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await;
-    }
-}
-
-impl Drop for Dispatched {
-    fn drop(&mut self) {
-        let (cancelled, waiting) = {
-            let mut state = lock(&self.call.state);
-            state.closed = true;
-            let cancelled = !std::mem::replace(&mut state.ended, true);
-            state.messages.clear();
-            (cancelled, std::mem::take(&mut state.waiting))
-        };
-        let requests = lock(&self.requests).take();
-        if let Some(requests) = requests {
-            requests.abort();
-        }
-        let id = self.call.id;
-        if cancelled {
-            let reason = match self.call.context.cancellation_source() {
-                Some(CancellationSource::Deadline) => Cancelled::Deadline,
-                Some(CancellationSource::ConnectionLost) => Cancelled::ConnectionLost,
-                Some(CancellationSource::ServerShutdown) => Cancelled::Shutdown,
-                None if self.stopping.load(Ordering::Acquire) => Cancelled::Shutdown,
-                Some(CancellationSource::PeerReset) | None => Cancelled::Client,
-            };
+    fn gone(&self, cancelled: Option<Cancelled>, waiting: bool) {
+        let id = self.id;
+        if let Some(reason) = cancelled {
             self.queue.push(Event::Cancelled { id, reason });
         }
         if waiting {
@@ -726,65 +444,55 @@ impl Drop for Dispatched {
     }
 }
 
-/// The response messages of a call, as its handler sends them.
-struct Responses {
-    dispatched: Dispatched,
-    /// Whether the last message had options of its own.
-    tagged: bool,
-    finished: bool,
-}
-
-impl Responses {
-    const fn new(dispatched: Dispatched) -> Self {
-        Self {
-            dispatched,
-            tagged: false,
-            finished: false,
-        }
-    }
-}
-
-impl Stream for Responses {
-    type Item = trevrpc::Result<Vec<u8>>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.finished {
-            return Poll::Ready(None);
-        }
-        let call = Arc::clone(&self.dispatched.call);
-        let mut state = lock(&call.state);
-        if let Some((body, options)) = state.messages.pop_front() {
-            state.bytes = state.bytes.saturating_sub(body.len());
-            let room = state.waiting
-                && state.messages.len() <= RESPOND_AHEAD / 2
-                && state.bytes <= RESPOND_AHEAD_BYTES / 2
-                && (call.ahead || state.messages.is_empty());
-            if room {
-                state.waiting = false;
-            }
-            drop(state);
-            if room {
-                self.dispatched.queue.push(Event::Room {
-                    id: call.id,
-                    closed: false,
-                });
-            }
-            if options.is_some() || self.tagged {
-                self.tagged = options.is_some();
-                call.context
-                    .set_message_options(options.unwrap_or_default());
-            }
-            return Poll::Ready(Some(Ok(body)));
-        }
-        let Some(end) = state.end.take() else {
-            state.waker = Some(cx.waker().clone());
-            return Poll::Pending;
+impl Calls {
+    /// Hands a call to JavaScript.
+    fn dispatch(&self, route: usize, limit: Limit, incoming: Incoming) -> Dispatched<Reports> {
+        let Incoming {
+            context,
+            body,
+            requests,
+        } = incoming;
+        let id = next_id();
+        let event = Event::Call {
+            id,
+            server: self.server,
+            route,
+            body,
+            metadata: context.metadata().clone(),
+            timeout: context.time_remaining(),
+            transport: context.transport(),
+            early_data: context.early_data(),
         };
-        drop(state);
-        self.finished = true;
-        Poll::Ready(match end {
-            Ok(body) => body.map(Ok),
-            Err(status) => Some(Err(status.into())),
-        })
+        let reports = Reports {
+            id,
+            queue: Arc::clone(&self.queue),
+            credit: Credit::default(),
+        };
+        let call = ServerCall::new(context, reports, limit);
+        lock(&self.table).insert(id, Arc::clone(&call));
+        self.queue.push(event);
+        let dispatched = Dispatched::new(Arc::clone(&call), Arc::clone(&self.stopping));
+        match requests {
+            Some(requests) => dispatched.with_requests(forward(call, requests)),
+            None => dispatched,
+        }
     }
+}
+
+/// Passes the request messages of a call to JavaScript.
+fn forward(call: Arc<ServerCall>, mut requests: BoxStream<bytes::Bytes>) -> AbortHandle {
+    let task = tokio::spawn(async move {
+        let Reports { id, queue, credit } = call.handler();
+        let end = credit
+            .forward(queue, *id, |cx| {
+                poll_stream(&mut requests, cx)
+                    .map(|next| next.map(|message| message.map(|body| (body, None))))
+            })
+            .await;
+        queue.push(Event::End {
+            id: *id,
+            status: end.map_or_else(trevrpc::Error::into_status, |()| Status::ok()),
+        });
+    });
+    task.abort_handle()
 }

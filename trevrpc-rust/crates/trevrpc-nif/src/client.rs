@@ -26,7 +26,6 @@ use trevrpc::{
     MessageOptions, MessageTiming, Metadata, Priority, ResponseEnvelope, Status, SupersedeFilter,
 };
 
-use crate::call::{QUEUE_BYTES, QUEUE_MESSAGES};
 use crate::server::{compress, compress_stream, delivery, modes};
 use crate::term::{
     atoms, binaries, binary, compression, congestion_control, decode_metadata, decode_priority,
@@ -35,6 +34,10 @@ use crate::term::{
 };
 use crate::tls::Sessions;
 use crate::{BATCHES, clock, gather, next_id, runtime};
+
+/// The most messages, and bytes, of a call that wait to be sent before its next send waits.
+const QUEUE_MESSAGES: usize = 64;
+pub const QUEUE_BYTES: usize = 256 * 1024;
 
 type Future<T> = Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 

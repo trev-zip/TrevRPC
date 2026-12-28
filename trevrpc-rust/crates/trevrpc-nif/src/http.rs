@@ -14,7 +14,8 @@ use rustler::{Atom, Encoder, Env, LocalPid, Monitor, NifResult, ResourceArc, Ter
 use tokio::sync::Notify;
 use trevrpc::fallback::{BoxError, FallbackBody, RemoteAddr};
 
-use crate::call::{Dispatchers, QUEUE_BYTES};
+use crate::call::Dispatchers;
+use crate::client::QUEUE_BYTES;
 use crate::term::{atoms, binary, encode_addr, iodata, lock, optional_term, send};
 use crate::{next_id, runtime};
 

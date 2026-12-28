@@ -1,0 +1,396 @@
+## The server, whose handlers run on the event loop of the thread that made it.
+
+import std/[options, tables]
+import chronos
+import ./calls, ./certificates, ./events, ./ffi, ./options, ./status
+
+{.push raises: [], gcsafe.}
+
+type
+  ServerCall* = ref object of Call
+    ## A call as its handler has it. `receive` the requests that a client- or bidirectional-streaming
+    ## one has, and `send` the responses that a server- or bidirectional-streaming one has.
+    request*: seq[byte] ## The encoded request message of a unary or server-streaming call.
+    metadata*: Metadata ## What the client sent with the call.
+    trailers: Metadata
+
+  CallInfo* = object ## What is known of a call.
+    transport*: Transport
+    peer*: Option[TransportAddress]
+    earlyData*: bool
+      ## Whether somebody on the path may have repeated the call, as it came before the connection was
+      ## up.
+    priority*: Option[Priority] ## That the client gave it last.
+    timeLeft*: Option[Duration] ## Until its deadline.
+
+  Handler = proc(call: ServerCall): Future[seq[byte]].Raising([CatchableError]) {.
+    gcsafe, raises: []
+  .}
+
+  Route = object
+    rpcMethod: RpcMethod
+    handler: Handler
+
+  ErrorHandler* = proc(call: ServerCall, error: ref CatchableError) {.gcsafe, raises: [].}
+
+  Run = ref object
+    ## A server from a start to its end. Whoever waits for something of it keeps this, as the server may
+    ## have been started again when they go on.
+    listening: bool
+    ended: Option[Status]
+    changed: AsyncEvent
+
+  Server* = ref object of CallQueue ## Takes calls. Register its handlers before `start`.
+    options: ServerOptions
+    routes: seq[Route]
+    running: Table[uint64, Future[void].Raising([])] ## The handlers.
+    id: uint64
+    run: Run ## The last one, or the one that the next start begins.
+    stopping: Future[void].Raising([]) ## Nil unless the server is being stopped.
+    udpPort, tcpPort: uint16
+    onError*: ErrorHandler
+      ## Hears what a handler raised that was no `RpcError`, of which the client only hears that the
+      ## handler failed. By default it goes to the standard error output.
+
+const CallOver = "the call is over"
+
+proc newServer*(options: ServerOptions): Server =
+  ## A server that listens once it is started, on the event loop of the thread that starts it.
+  Server(options: options, run: Run(changed: newAsyncEvent()))
+
+proc handle*[F](
+    server: Server,
+    rpcMethod: RpcMethod,
+    handler: proc(call: ServerCall): F {.gcsafe, raises: [].},
+) =
+  ## Has `handler`, an async proc, answer the calls of a method. For a unary or client-streaming one it
+  ## returns the encoded response, and for the others nothing. The call fails with the status of an
+  ## `RpcError` that it raises, and as `Internal` with anything else. The handler of a call that ends
+  ## before is cancelled, unless it first hears of that from `receive`, which raises an `RpcError`, or
+  ## from `send`, which returns false.
+  doAssert server.raw.isNil, "the server was started already"
+  const responds = compiles:
+    let response: seq[byte] = waitFor handler(default(ServerCall))
+  doAssert responds == (rpcMethod.kind in {Unary, ClientStreaming}),
+    "the handler of a unary or client-streaming method returns a response, and others nothing"
+
+  proc respond(
+      call: ServerCall
+  ): Future[seq[byte]] {.async: (raises: [CatchableError]).} =
+    when responds:
+      return await handler(call)
+    else:
+      await handler(call)
+
+  server.routes.add Route(rpcMethod: rpcMethod, handler: respond)
+
+# Calls.
+
+proc report(server: Server, call: ServerCall, error: ref CatchableError) =
+  if not server.onError.isNil:
+    server.onError(call, error)
+    return
+  try:
+    stderr.writeLine "a TrevRPC handler failed: ", error.msg, " [", error.name, "]"
+  except IOError:
+    discard
+
+proc finish(server: Server, call: ServerCall, status: Status, response: seq[byte]) =
+  ## Ends the call as its handler did, unless it ended before.
+  server.running.del(call.handle)
+  if call.ended.isSome:
+    return
+  server.calls.del(call.handle)
+  let
+    metadata = status.metadata & call.trailers
+    trailers = metadata.view
+  var details = newSeqOfCap[FfiMetadata](status.details.len)
+  for index in 0 ..< status.details.len:
+    details.add FfiMetadata(
+      key: status.details[index].typeName.view, value: status.details[index].value.view
+    )
+  var native = FfiCallEnd(
+    code: uint32(status.code.ord),
+    text: status.message.view,
+    message: response.view,
+    trailers: trailers.first,
+    trailers_len: csize_t(trailers.len),
+    details: details.first,
+    details_len: csize_t(details.len),
+  )
+  if trevrpc_call_end(server.raw, call.handle, addr native) == resInvalidArgument:
+    let reason = "the handler set invalid metadata"
+    native = FfiCallEnd(code: uint32(Internal.ord), text: reason.view)
+    discard trevrpc_call_end(server.raw, call.handle, addr native)
+  call.over(status)
+
+proc answer(
+    server: Server, call: ServerCall, handler: Handler
+) {.async: (raises: []).} =
+  var
+    status = Status()
+    response: seq[byte]
+  try:
+    response = await handler(call)
+  except CancelledError:
+    status = Status(code: Cancelled, message: "the handler was cancelled")
+  except RpcError as error:
+    status = error.status
+    if status.code == Ok:
+      status.code = Unknown
+  except CatchableError as error:
+    server.report(call, error)
+    status = Status(code: Internal, message: "the handler failed")
+  server.finish(call, status, response)
+
+proc received(server: Server, event: Event) =
+  let
+    handle = event.raw.handle
+    route = server.routes[int(event.raw.user_data)]
+    call = ServerCall(request: event.raw.message.copy, metadata: event.headers)
+  call.init(server)
+  call.handle = handle
+  if route.rpcMethod.kind in {Unary, ServerStreaming}:
+    call.lastReceived(Status())
+  server.calls[handle] = call
+  let handling = server.answer(call, route.handler)
+  if not handling.finished:
+    server.running[handle] = handling
+
+proc handle(queue: EventQueue, event: Event) =
+  let server = Server(queue)
+  case event.raw.kind
+  of evServerListening:
+    var udp, tcp: uint32
+    discard trevrpc_server_ports(server.raw, server.id, addr udp, addr tcp)
+    server.udpPort = uint16(udp)
+    server.tcpPort = uint16(tcp)
+    server.run.listening = true
+    server.run.changed.fire()
+  of evServerStopped:
+    server.run.ended = some(event.status)
+    server.run.changed.fire()
+  of evCallReceived:
+    server.received(event)
+  of evCallEnded:
+    var call: Call
+    if server.calls.pop(event.raw.handle, call):
+      # Before those that wait in the call are woken, so that the handler does not see how it ended.
+      server.running.withValue(event.raw.handle, handling):
+        handling[].cancelSoon()
+      call.over(event.status)
+  else:
+    server.handleCall(event)
+
+proc sendHeaders*(call: ServerCall, headers: Metadata) {.raises: [RpcError].} =
+  ## Sends the response headers, once, before the first response.
+  if not call.isOpen:
+    raise newRpcError(Cancelled, CallOver)
+  let entries = headers.view
+  let sent = trevrpc_call_send_headers(
+    call.queue.raw, call.handle, entries.first, csize_t(entries.len)
+  )
+  if sent == resFinished:
+    raise newRpcError(FailedPrecondition, "the response headers were sent already")
+  sent.check(CallOver)
+
+proc setTrailers*(call: ServerCall, trailers: Metadata) =
+  ## Sets the metadata that the call ends with.
+  call.trailers = trailers
+
+proc toAddress(info: FfiCallInfo): Option[TransportAddress] =
+  var address: TransportAddress
+  case info.address_len
+  of 4:
+    address = TransportAddress(family: AddressFamily.IPv4, port: Port(info.port))
+    copyMem(addr address.address_v4[0], unsafeAddr info.address[0], 4)
+  of 16:
+    address = TransportAddress(family: AddressFamily.IPv6, port: Port(info.port))
+    copyMem(addr address.address_v6[0], unsafeAddr info.address[0], 16)
+  else:
+    return none(TransportAddress)
+  some(address)
+
+proc info*(call: ServerCall): CallInfo {.raises: [RpcError].} =
+  ## What is known of the call now.
+  if not call.isOpen:
+    raise newRpcError(Cancelled, CallOver)
+  var info: FfiCallInfo
+  trevrpc_call_info(call.queue.raw, call.handle, addr info).check(CallOver)
+  CallInfo(
+    transport: Transport(info.transport),
+    peer: info.toAddress,
+    earlyData: info.early_data != 0,
+    priority:
+      if info.has_priority == 0:
+        none(Priority)
+      else:
+        some(Priority(urgency: uint8(info.urgency), incremental: info.incremental != 0)),
+    timeLeft: info.time_left.toDuration,
+  )
+
+proc stats*(call: ServerCall): ConnectionStats {.raises: [RpcError].} =
+  ## What the transport knows about the call's connection now.
+  if not call.isOpen:
+    raise newRpcError(Cancelled, CallOver)
+  var stats: FfiStats
+  trevrpc_call_stats(call.queue.raw, call.handle, addr stats).check(CallOver)
+  stats.toStats
+
+# Servers.
+
+proc startServing(server: Server) {.raises: [RpcError].} =
+  let options = server.options
+  var routes = newSeqOfCap[FfiRoute](server.routes.len)
+  for index, route in server.routes:
+    var native = FfiRoute(`method`: route.rpcMethod.raw, user_data: uint64(index))
+    if route.rpcMethod.priority.isSome:
+      native.has_priority = 1
+      native.urgency = route.rpcMethod.priority.get.urgency
+      native.incremental = uint32(route.rpcMethod.priority.get.incremental)
+    routes.add native
+  let
+    origins = options.allowedOrigins.views
+    udpProxies = options.trustedUdpProxies.views
+    tcpProxies = options.trustedTcpProxies.views
+    views = options.dictionaries.view
+  var native = FfiServerOptions(
+    address: options.address.view,
+    port: options.port,
+    tcp_port: options.tcpPort,
+    no_tcp: uint32(options.noTcp),
+    certificate: options.certificate.view,
+    private_key: options.privateKey.view,
+    development_certificate: options.developmentCertificate.raw,
+    routes: routes.first,
+    routes_len: csize_t(routes.len),
+    http: uint32(options.http),
+    web_transport: uint32(options.webTransport),
+    http_path: options.httpPath.view,
+    allowed_origins: origins.first,
+    allowed_origins_len: csize_t(origins.len),
+    allow_any_origin: uint32(options.allowAnyOrigin),
+    early_data: uint32(options.earlyData),
+    max_message_size: csize_t(options.maxMessageSize),
+    max_connections: options.maxConnections,
+    max_calls_per_connection: options.maxCallsPerConnection,
+    max_calls: options.maxCalls,
+    max_call_messages: options.maxCallMessages,
+    max_call_bytes: options.maxCallBytes,
+    request_timeout_ms: options.requestTimeout.boundMs,
+    stream_idle_timeout_ms: options.streamIdleTimeout.boundMs,
+    idle_timeout_ms: options.idleTimeout.boundMs,
+    shutdown_timeout_ms: options.shutdownTimeout.boundMs,
+    tcp_user_timeout_ms: options.tcpUserTimeout.boundMs,
+    no_misdirected_request_check: uint32(options.noMisdirectedRequestCheck),
+    address_validation_rate: options.addressValidationRate,
+    validate_all_addresses: uint32(options.validateAllAddresses),
+    trusted_udp_proxies: udpProxies.first,
+    trusted_udp_proxies_len: csize_t(udpProxies.len),
+    trusted_tcp_proxies: tcpProxies.first,
+    trusted_tcp_proxies_len: csize_t(tcpProxies.len),
+    congestion_control: uint32(options.congestionControl.ord),
+    compression_level: options.compressionLevel,
+    no_field_compression: uint32(options.noFieldCompression),
+    dictionaries: views.dictionaries.first,
+    dictionaries_len: csize_t(views.dictionaries.len),
+    stream_compression_memory: csize_t(options.streamCompressionMemory),
+  )
+  server.open(handle)
+  # Its events are only handled once this returned to the event loop.
+  trevrpc_server_start(server.raw, addr native, addr server.id).check("")
+
+proc stopped(run: Run) {.async: (raises: [CancelledError]).} =
+  while run.ended.isNone:
+    run.changed.clear()
+    await run.changed.wait()
+
+proc stopOnce(server: Server) {.async: (raises: []).} =
+  discard trevrpc_server_stop(server.raw, server.id)
+  await noCancel server.run.stopped()
+  while server.running.len > 0:
+    var running: seq[Future[void].Raising([])]
+    for handling in server.running.values:
+      running.add handling
+    for handling in running:
+      await handling.cancelAndWait()
+  await server.closeQueue()
+  server.overAll(Status(code: Cancelled, message: "the server was stopped"))
+  server.stopping = nil
+
+proc stop(server: Server, run: Run) {.async: (raises: []).} =
+  ## Stops `run` unless it is over, and nothing that was started after it.
+  while server.run == run and not server.stopping.isNil:
+    await noCancel server.stopping
+  # From here on, nothing else comes in between.
+  if server.run != run or server.raw.isNil:
+    return
+  let stopping = server.stopOnce()
+  if not stopping.finished:
+    server.stopping = stopping
+  await noCancel stopping
+
+proc stop*(server: Server) {.async: (raises: []).} =
+  ## Stops the server: tells its clients, cancels its handlers, and waits until these ended and its
+  ## ports are free, also when it is being stopped already. It can be started again. A handler must
+  ## not wait for this, which waits for it.
+  while not server.stopping.isNil:
+    await noCancel server.stopping
+  # A `start` that waited for the same may have come first, whose run is then stopped too.
+  await server.stop(server.run)
+
+proc start*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
+  ## Listens, after which the server takes calls until it is stopped. Raises when it cannot, or when
+  ## it is stopped before.
+  while not server.stopping.isNil:
+    await noCancel server.stopping
+  doAssert server.raw.isNil, "the server was started already"
+  # One that did not end never began, and somebody may wait for it.
+  if server.run.ended.isSome:
+    server.run = Run(changed: newAsyncEvent())
+  let run = server.run
+  try:
+    server.startServing()
+    while not run.listening and run.ended.isNone:
+      run.changed.clear()
+      await run.changed.wait()
+  except CancelledError as error:
+    await server.stop(run)
+    raise error
+  except RpcError as error:
+    await server.closeQueue()
+    raise error
+  if not run.listening:
+    if server.run == run:
+      await server.closeQueue()
+    if run.ended.get.code == Ok:
+      raise newRpcError(Cancelled, "the server was stopped")
+    raise newRpcError(run.ended.get)
+
+proc join*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
+  ## Waits until the server ended, and raises why unless it was stopped. One that was not started yet
+  ## first has to be.
+  let run = server.run
+  await run.stopped()
+  if run.ended.get.code != Ok:
+    raise newRpcError(run.ended.get)
+
+proc port*(server: Server): uint16 =
+  ## The UDP port of a server that was started.
+  server.udpPort
+
+proc tcpPort*(server: Server): uint16 =
+  ## The TCP port of a server that was started, or 0 if it has none.
+  server.tcpPort
+
+proc setCertificate*(
+    server: Server, certificate, privateKey: string
+) {.raises: [RpcError].} =
+  ## Presents another certificate, in PEM, to the clients that connect from now on, and once the
+  ## server is started again.
+  if not server.raw.isNil:
+    trevrpc_server_set_certificate(
+      server.raw, server.id, certificate.view, privateKey.view
+    ).check("the server is stopped")
+  server.options.certificate = certificate
+  server.options.privateKey = privateKey

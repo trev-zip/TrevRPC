@@ -36,3 +36,4 @@ tower-service = "0.3"
 tracing = "0.1.44"
 # By path alone, as in trevrpc-ffi.
 trevrpc = { path = "../..", features = ["dev-certificate"] }
+trevrpc-binding = { path = "../trevrpc-binding" }

@@ -23,7 +23,7 @@ namespace TrevRpc.Native
         ///  The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
         ///  function does.
         /// </summary>
-        internal const uint TREVRPC_ABI_VERSION = 4;
+        internal const uint TREVRPC_ABI_VERSION = 5;
 
 
 
@@ -44,8 +44,8 @@ namespace TrevRpc.Native
 
         /// <summary>
         ///  Stops the runtime's threads. Free its queues first: what they start afterwards ends at once.
-        ///  Waits up to 1.25 seconds, and usually far less, for servers to hear that their channels closed
-        ///  and for the threads to end.
+        ///  Waits up to 1.25 seconds, and usually far less, for the peers of channels and servers to hear that
+        ///  these closed, and for the threads to end.
         ///
         ///  A host name lookup that the system holds up for longer keeps its thread until it returns, in
         ///  the library's code. So do not unload the library afterwards: that would crash the process.
@@ -69,7 +69,8 @@ namespace TrevRpc.Native
         internal static extern TrevrpcQueue* trevrpc_queue_new(TrevrpcRuntime* runtime);
 
         /// <summary>
-        ///  Cancels the calls of a queue, closes its channels and frees it, without waiting for anything.
+        ///  Cancels the calls of a queue, closes its channels, stops its servers and frees it, without waiting
+        ///  for anything. Servers of other queues go on without it.
         ///  Events and messages that were taken stay valid; the others are gone.
         ///
         ///  # Safety
@@ -85,7 +86,7 @@ namespace TrevRpc.Native
         ///  no more. Waits up to `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame
         ///  wants. Each event is then the caller's to release.
         ///
-        ///  Events of one channel or call arrive in order.
+        ///  Events of one channel, server or call arrive in order.
         ///
         ///  # Safety
         ///
@@ -211,11 +212,12 @@ namespace TrevRpc.Native
         internal static extern TrevrpcResult trevrpc_call_start(TrevrpcQueue* queue, ulong channel, TrevrpcMethod* method, TrevrpcBytes request, TrevrpcCallOptions* options, ulong* call);
 
         /// <summary>
-        ///  Takes the response messages of a streaming call that arrived, all at once, and writes them to
-        ///  `messages`: none, if none did. They are then the caller's to release, and the call says with a
-        ///  `READABLE` event when there are more, or that it ended.
+        ///  Takes the messages of a streaming call that arrived, all at once, and writes them to `messages`:
+        ///  none, if none did. They are the responses, or the requests of a call to a server. They are then the
+        ///  caller's to release, and the call says with a `READABLE` event when there are more, or that they
+        ///  ended.
         ///
-        ///  A call reads up to 128 messages or 1 MiB ahead of this, and then holds its server back. So only
+        ///  A call reads up to 128 messages or 1 MiB ahead of this, and then holds its peer back. So only
         ///  take messages when there is somebody to have them.
         ///
         ///  # Safety
@@ -237,7 +239,8 @@ namespace TrevRpc.Native
         internal static extern void trevrpc_messages_release(TrevrpcMessages* messages);
 
         /// <summary>
-        ///  Sends an encoded message on a client- or bidirectional-streaming call. It copies the message and
+        ///  Sends an encoded message on a client- or bidirectional-streaming call, or a response of a call to a
+        ///  server whose method streams them. It copies the message and
         ///  never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once
         ///  the call takes messages again. `options` may be null.
         ///
@@ -260,7 +263,7 @@ namespace TrevRpc.Native
         ///
         ///  Groups last: a message of a group below `before_group` that is still queued, or sent later, is
         ///  dropped as well. So give every message of the call a group, or none. Without a group, messages
-        ///  that are still queued in the client are not abandoned.
+        ///  that are still queued here are not abandoned.
         ///
         ///  It reaches only the messages that `TrevrpcMessageOptions` describes, and does nothing for the
         ///  others.
@@ -274,7 +277,7 @@ namespace TrevRpc.Native
 
         /// <summary>
         ///  Changes the priority of a streaming call among those of its connection, which the call's options
-        ///  say with `priority_updates`: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
+        ///  say with `priority_updates`, or of the responses of a call to a server: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
         ///  to share the connection with calls as urgent instead of taking turns.
         ///
         ///  # Safety
@@ -286,7 +289,7 @@ namespace TrevRpc.Native
 
         /// <summary>
         ///  Finishes the requests of a client- or bidirectional-streaming call, after the messages it took. The
-        ///  server may still send.
+        ///  server may still send. A call to a server ends with `trevrpc_call_end` instead.
         ///
         ///  # Safety
         ///
@@ -297,7 +300,8 @@ namespace TrevRpc.Native
 
         /// <summary>
         ///  Cancels a call, and drops the messages that were not taken. Its `CALL_ENDED` event follows, with
-        ///  the code CANCELLED (1) unless the call ended first.
+        ///  the code CANCELLED (1) unless the call ended first. A call to a server ends with
+        ///  `trevrpc_call_end` instead.
         ///
         ///  # Safety
         ///
@@ -333,7 +337,7 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  What a message is, for `trevrpc_call_supersede`. It stays with the client, and matters only to
+    ///  What a message is, for `trevrpc_call_supersede`. It stays with the sender, and matters only to
     ///  messages on streams of their own: those of a DROPPABLE direction, and of an UNRELIABLE one that
     ///  do not fit a datagram. Zero every field that is not set.
     /// </summary>
@@ -503,7 +507,7 @@ namespace TrevRpc.Native
         public uint compress_response_stream;
         /// <summary>
         ///  Nonzero if a call may be sent early, which somebody on the path can repeat (see
-        ///  `TrevrpcChannelOptions`).
+        ///  `TrevrpcChannelOptions` and `TrevrpcServerOptions`).
         /// </summary>
         public uint early_data;
     }
@@ -550,7 +554,7 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  What the transport knows about a channel's connection, and `TREVRPC_UNKNOWN` for what it does
+    ///  What the transport knows about a connection, and `TREVRPC_UNKNOWN` for what it does
     ///  not. Times are in nanoseconds.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -575,8 +579,8 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  A response message. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
-    ///  unless the call has `message_timing`.
+    ///  A message that arrived. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
+    ///  unless the call has `message_timing`, which one to a server has not.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcMessage
@@ -606,7 +610,7 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  Response messages, in order. Release them with `trevrpc_messages_release`.
+    ///  Messages that arrived, in order. Release them with `trevrpc_messages_release`.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcMessages
@@ -631,7 +635,7 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  Something that happened to a channel or a call. What it points to is valid until
+    ///  Something that happened to a channel, a server or a call. What it points to is valid until
     ///  `trevrpc_event_release`, even after the queue and the runtime are freed.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -639,15 +643,17 @@ namespace TrevRpc.Native
     {
         public TrevrpcEventKind kind;
         /// <summary>
-        ///  The status code of `CHANNEL_CLOSED` and `CALL_ENDED`, numbered as gRPC's, otherwise 0.
+        ///  The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `SERVER_STOPPED` and `REQUESTS_ENDED`,
+        ///  numbered as gRPC's, otherwise 0.
         /// </summary>
         public uint code;
         /// <summary>
-        ///  The channel or call.
+        ///  The channel, server or call.
         /// </summary>
         public ulong handle;
         /// <summary>
-        ///  The `user_data` of the channel's or call's options.
+        ///  The `user_data` of the channel's, server's or call's options, or of the route of a call to a
+        ///  server.
         /// </summary>
         public ulong user_data;
         /// <summary>
@@ -655,11 +661,12 @@ namespace TrevRpc.Native
         /// </summary>
         public TrevrpcBytes text;
         /// <summary>
-        ///  The response of a unary call that succeeded.
+        ///  The response of a unary call that succeeded, or the request of `CALL_RECEIVED`.
         /// </summary>
         public TrevrpcBytes message;
         /// <summary>
-        ///  The response headers, of `HEADERS`, and of a unary call that succeeded.
+        ///  The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
+        ///  `CALL_RECEIVED`.
         /// </summary>
         public TrevrpcMetadata* headers;
         public nuint headers_len;
@@ -680,7 +687,7 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  The network threads that carry the channels of its queues. A process needs only one.
+    ///  The network threads that carry the channels and servers of its queues. A process needs only one.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcRuntime
@@ -688,7 +695,7 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  A client: channels, calls and their events. Every function that takes one may be called from any
+    ///  Channels, servers, calls and their events. Every function that takes one may be called from any
     ///  thread, at the same time as others, except `trevrpc_queue_free`. A program that has an event loop
     ///  on each of several threads gives each a queue of its own.
     /// </summary>
@@ -698,7 +705,7 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  A method, which any number of calls on any channel can be of.
+    ///  A method, which any number of calls on any channel, and of servers, can be of.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcMethod
@@ -718,23 +725,25 @@ namespace TrevRpc.Native
         /// </summary>
         WouldBlock = 1,
         /// <summary>
-        ///  A null pointer, text that is not UTF-8, or a value out of range.
+        ///  A null pointer, text that is not UTF-8, a value out of range, or a handle of another kind than
+        ///  the function is for.
         /// </summary>
         InvalidArgument = 2,
         /// <summary>
-        ///  The channel or call has ended, or never existed.
+        ///  The channel, server or call has ended, or never existed.
         /// </summary>
         Ended = 3,
         /// <summary>
-        ///  The channel has not connected yet.
+        ///  The channel has not connected yet, or the server does not listen yet.
         /// </summary>
         NotConnected = 4,
         /// <summary>
-        ///  The call takes no more messages: it is unary, or its requests were finished.
+        ///  The call takes no more messages: it has only one, or they were finished. Or its headers were
+        ///  sent already.
         /// </summary>
         Finished = 5,
         /// <summary>
-        ///  A bug in the client.
+        ///  A bug in the library.
         /// </summary>
         Internal = 6,
     }
@@ -755,8 +764,8 @@ namespace TrevRpc.Native
         /// </summary>
         ChannelClosed = 2,
         /// <summary>
-        ///  The call has response messages, which `trevrpc_call_receive` takes. The next event of this
-        ///  kind, and `CALL_ENDED`, only come after that.
+        ///  The call has messages, which `trevrpc_call_receive` takes. The next event of this kind, and
+        ///  `CALL_ENDED`, or `REQUESTS_ENDED` of a call to a server, only come after that.
         /// </summary>
         Readable = 3,
         /// <summary>
@@ -768,7 +777,10 @@ namespace TrevRpc.Native
         /// <summary>
         ///  The call ended with the status `code`, whose message is `text`, and `trailers`. A unary call
         ///  that succeeded has its response in `message`, and `headers`. The last event of a call, which
-        ///  every call gets exactly once.
+        ///  every call that this side started gets exactly once.
+        ///
+        ///  A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
+        ///  cancelled it (1) or is gone (14), its deadline passed (4), or the server stops (14).
         /// </summary>
         CallEnded = 5,
         /// <summary>
@@ -781,6 +793,28 @@ namespace TrevRpc.Native
         ///  Calls started meanwhile have it try to connect at once, and fail if that attempt does.
         /// </summary>
         ChannelDisconnected = 7,
+        /// <summary>
+        ///  The server takes calls, at the ports that `trevrpc_server_ports` says.
+        /// </summary>
+        ServerListening = 8,
+        /// <summary>
+        ///  The server ended: `code` and `text` say why it could not listen, or failed, and `code` is 0
+        ///  when it was stopped. The last event of a server, which every server gets exactly once. Its
+        ///  calls ended before, but their events may be in other queues.
+        /// </summary>
+        ServerStopped = 9,
+        /// <summary>
+        ///  A call to a server arrived: `handle` is the call, `user_data` its route's, and `headers` the
+        ///  metadata of the request. A method that takes one message has it in `message`. The others have
+        ///  `READABLE` events, and then `REQUESTS_ENDED`. Answer it with `trevrpc_call_end`, after
+        ///  `trevrpc_call_send` if the method streams its responses.
+        /// </summary>
+        CallReceived = 10,
+        /// <summary>
+        ///  The client finished the requests of a call to a server, if `code` is 0. Otherwise they failed,
+        ///  as `text` says. It comes after the last message.
+        /// </summary>
+        RequestsEnded = 11,
     }
 
 

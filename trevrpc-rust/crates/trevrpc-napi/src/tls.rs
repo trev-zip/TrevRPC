@@ -1,4 +1,4 @@
-//! TLS: whom a client trusts and what a server presents.
+//! TLS: whom a client trusts.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -6,16 +6,12 @@ use std::sync::{Arc, Mutex};
 use quinn::rustls;
 use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::server::{ClientHello, ResolvesServerCert};
-use rustls::sign::CertifiedKey;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use trevrpc::Status;
-
-use crate::runtime::lock;
+use trevrpc_binding::{certificates, lock, private_key};
 
 /// Whom a channel trusts, and what it presents.
 #[derive(Clone, PartialEq, Eq)]
@@ -110,34 +106,6 @@ impl Trust {
     }
 }
 
-/// Certificates, in PEM or one in DER.
-fn certificates(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, Status> {
-    if !is_pem(bytes) {
-        return Ok(vec![CertificateDer::from(bytes.to_vec())]);
-    }
-    let certificates = CertificateDer::pem_slice_iter(bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| Status::invalid_argument(format!("invalid certificate: {error}")))?;
-    if certificates.is_empty() {
-        return Err(Status::invalid_argument("the PEM has no certificate"));
-    }
-    Ok(certificates)
-}
-
-/// An unencrypted private key, in PEM or DER.
-fn private_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, Status> {
-    let key = if is_pem(bytes) {
-        PrivateKeyDer::from_pem_slice(bytes).map_err(|error| error.to_string())
-    } else {
-        PrivateKeyDer::try_from(bytes.to_vec()).map_err(str::to_owned)
-    };
-    key.map_err(|error| Status::invalid_argument(format!("invalid private key: {error}")))
-}
-
-fn is_pem(bytes: &[u8]) -> bool {
-    bytes.windows(11).any(|window| window == b"-----BEGIN ")
-}
-
 /// Accepts certificates without a chain to a root: those with one of `hashes`, or all. The
 /// handshake's signatures are still checked, so the server holds the key of the certificate it shows.
 #[derive(Debug)]
@@ -198,34 +166,4 @@ impl ServerCertVerifier for Unchained {
             .signature_verification_algorithms
             .supported_schemes()
     }
-}
-
-/// The certificate a server presents, which can be replaced while it serves.
-#[derive(Debug)]
-pub struct Identity(Mutex<Arc<CertifiedKey>>);
-
-impl Identity {
-    pub fn new(chain: &[u8], key: &[u8]) -> Result<Self, Status> {
-        certified_key(chain, key).map(|key| Self(Mutex::new(key)))
-    }
-
-    /// Presents another certificate to the clients that connect from now on.
-    pub fn replace(&self, chain: &[u8], key: &[u8]) -> Result<(), Status> {
-        let certified = certified_key(chain, key)?;
-        *lock(&self.0) = certified;
-        Ok(())
-    }
-}
-
-impl ResolvesServerCert for Identity {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&lock(&self.0)))
-    }
-}
-
-fn certified_key(chain: &[u8], key: &[u8]) -> Result<Arc<CertifiedKey>, Status> {
-    let provider = trevrpc::crypto::provider();
-    CertifiedKey::from_der(certificates(chain)?, private_key(key)?, &provider)
-        .map(Arc::new)
-        .map_err(|error| Status::invalid_argument(format!("invalid certificate: {error}")))
 }

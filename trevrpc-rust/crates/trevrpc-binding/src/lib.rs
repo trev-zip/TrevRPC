@@ -1,20 +1,27 @@
-//! What the runtimes of the clients in other languages share: see the README.
+//! What the runtimes of the clients and servers in other languages share: see the README.
 #![allow(
     clippy::significant_drop_tightening,
     reason = "locks are held on purpose for a whole change of state"
 )]
 
+mod ahead;
 mod channel;
 mod method;
+mod server;
 mod stream;
 mod tls;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+pub use ahead::{Message, Ready, Taken};
 pub use channel::{Closed, Connect, bounded, close, connected};
 pub use method::Method;
-pub use stream::{Event, Message, Reading, Ready, Sent, Stream, Taken};
-pub use tls::{Configs, Session, Sessions, add_roots};
+pub use server::{
+    Cancelled, Dispatched, Handler, Incoming, Limit, Listen, ListenError, Listening, Requests,
+    Responded, ServerCall, Stop, TcpPort, listen, route,
+};
+pub use stream::{Event, Reading, Sent, Stream};
+pub use tls::{Configs, Identity, Session, Sessions, add_roots, certificates, private_key};
 
 /// How a binding wakes those who wait for something to happen.
 pub trait Wake: Send + Sync + 'static {

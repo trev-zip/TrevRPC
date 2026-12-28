@@ -1,4 +1,5 @@
-//! Compiles `client.c` against the header and both libraries, and runs it against a server.
+//! Compiles `client.c` and `server.c` against the header and both libraries, and runs the former
+//! against a server.
 
 // How a program links the libraries differs elsewhere.
 #![cfg(target_os = "linux")]
@@ -31,11 +32,12 @@ fn compile(source: &Path, program: &Path, args: &[&OsStr]) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn c_client_calls_a_server() {
-    let dir = tempfile::tempdir().expect("a temporary directory");
+/// Compiles `source` against the shared and the static library, into programs in `dir`.
+fn programs(source: &str, dir: &Path) -> [(&'static str, tokio::process::Command); 2] {
     let libraries = support::libraries();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/client.c");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(source);
     let shared = libraries.join("libtrevrpc_ffi.so");
     let rpath = format!("-Wl,-rpath,{}", libraries.display());
     let archive = libraries.join("libtrevrpc_ffi.a");
@@ -51,12 +53,20 @@ async fn c_client_calls_a_server() {
             ],
         ),
     ];
-    for (name, args) in builds {
-        let program = dir.path().join(name);
+    builds.map(|(name, args)| {
+        let program = dir.join(name);
         compile(&source, &program, args);
-        let mut client = tokio::process::Command::new(&program);
+        let mut command = tokio::process::Command::new(&program);
         // Cargo's own has an older build of the library first, if there is one.
-        client.env("LD_LIBRARY_PATH", &libraries);
+        command.env("LD_LIBRARY_PATH", &libraries);
+        (name, command)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c_client_calls_a_server() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    for (name, client) in programs("client.c", dir.path()) {
         let (printed, seen) = support::run(client, dir.path()).await;
         println!("{name}: {printed}");
 
@@ -70,5 +80,26 @@ async fn c_client_calls_a_server() {
             seen.datagrams.load(Ordering::Relaxed) > 0,
             "{name}: no request arrived as a datagram"
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c_server_answers_calls() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let identities = ["old", "new"].map(|name| {
+        let identity = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned()])
+            .expect("a self-signed certificate");
+        let (cert, key) = (
+            dir.path().join(name),
+            dir.path().join(format!("{name}.key")),
+        );
+        std::fs::write(&cert, identity.cert.pem()).expect("a written certificate");
+        std::fs::write(&key, identity.signing_key.serialize_pem()).expect("a written key");
+        [cert, key]
+    });
+    for (name, mut server) in programs("server.c", dir.path()) {
+        server.args(identities.as_flattened());
+        support::finish(&mut server).await;
+        println!("{name}: ok");
     }
 }

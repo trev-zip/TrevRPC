@@ -1,4 +1,4 @@
-//! A queue's channels and calls, addressed by handles, and what became of them.
+//! A queue's channels, servers and calls, addressed by handles, and what became of them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +9,7 @@ use bytes::Bytes;
 use tokio::task::AbortHandle;
 use trevrpc::client::{CallOptions, Channel, ChannelPhase};
 use trevrpc::codec::RawMessage;
+use trevrpc::server::RequestContext;
 use trevrpc::{
     ConnectionStats, MessageOptions, Metadata, Priority, ResponseEnvelope, RpcKind, Status,
     SupersedeFilter,
@@ -20,6 +21,7 @@ use trevrpc_binding::{
 
 use crate::events::{EventQueue, Item, Waiter, WakeFunction};
 use crate::runtime::{Threads, Trust};
+use crate::serving::{Answering, ServerEntry};
 use crate::{TrevrpcEventKind, TrevrpcResult};
 
 /// How a call that the application cancels ends.
@@ -30,15 +32,15 @@ pub struct Event {
     pub kind: TrevrpcEventKind,
     pub handle: u64,
     pub user_data: u64,
-    /// How a channel or call ended.
+    /// How a channel, server, call or its requests ended.
     pub status: Option<Status>,
-    /// The response of a unary call.
+    /// The response of a unary call, or the request of one to a server.
     pub body: Bytes,
     pub headers: Metadata,
 }
 
 impl Event {
-    fn new(kind: TrevrpcEventKind, handle: u64, user_data: u64) -> Self {
+    pub fn new(kind: TrevrpcEventKind, handle: u64, user_data: u64) -> Self {
         Self {
             kind,
             handle,
@@ -57,7 +59,7 @@ impl Event {
     }
 }
 
-struct ChannelEntry {
+pub struct ChannelEntry {
     /// The channel, once connected.
     channel: Option<Channel>,
     closed: Closed,
@@ -67,7 +69,7 @@ struct ChannelEntry {
     task: AbortHandle,
 }
 
-struct Streaming {
+pub struct Streaming {
     stream: Stream<Arc<EventQueue>>,
     user_data: u64,
     /// When the call started, which the times of its messages count from.
@@ -113,21 +115,26 @@ impl Streaming {
 }
 
 #[derive(Clone)]
-enum Call {
+pub enum Call {
     Unary(AbortHandle),
     Streaming(Arc<Streaming>),
+    /// One to a server, which the application answers.
+    Incoming(Arc<Answering>),
 }
 
 #[derive(Default)]
-struct Handles {
+pub struct Handles {
     last: u64,
-    channels: HashMap<u64, ChannelEntry>,
-    calls: HashMap<u64, Call>,
+    pub channels: HashMap<u64, ChannelEntry>,
+    pub servers: HashMap<u64, ServerEntry>,
+    pub calls: HashMap<u64, Call>,
+    /// Whether the queue is gone, though servers may still have calls for it.
+    pub closed: bool,
 }
 
 impl Handles {
     /// A handle that was never used before, so that a stale one never names something else.
-    const fn next(&mut self) -> u64 {
+    pub const fn next(&mut self) -> u64 {
         // Never wraps: that takes centuries at a billion a second.
         self.last = self.last.wrapping_add(1);
         self.last
@@ -135,9 +142,9 @@ impl Handles {
 }
 
 #[derive(Default)]
-struct Shared {
-    events: Arc<EventQueue>,
-    handles: Mutex<Handles>,
+pub struct Shared {
+    pub events: Arc<EventQueue>,
+    pub handles: Mutex<Handles>,
 }
 
 /// How to connect a channel.
@@ -149,8 +156,8 @@ pub struct ConnectOptions {
 }
 
 pub struct Queue {
-    threads: Arc<Threads>,
-    shared: Arc<Shared>,
+    pub threads: Arc<Threads>,
+    pub shared: Arc<Shared>,
 }
 
 impl Queue {
@@ -190,23 +197,29 @@ impl Queue {
     /// The event that `item` is by now, if any.
     fn event(&self, item: Item) -> Option<Event> {
         match item {
-            Item::Channel {
+            Item::Changed {
                 kind,
-                channel,
+                handle,
                 user_data,
             } => {
                 // Nothing comes after its end.
-                let open = lock(&self.shared.handles).channels.contains_key(&channel);
-                open.then(|| Event::new(kind, channel, user_data))
+                let handles = lock(&self.shared.handles);
+                let open =
+                    handles.channels.contains_key(&handle) || handles.servers.contains_key(&handle);
+                open.then(|| Event::new(kind, handle, user_data))
             }
-            Item::Closed {
-                channel,
+            Item::Ended {
+                kind,
+                handle,
                 user_data,
                 status,
             } => {
-                lock(&self.shared.handles).channels.remove(&channel);
-                let kind = TrevrpcEventKind::ChannelClosed;
-                Some(Event::ended(kind, channel, user_data, status))
+                {
+                    let mut handles = lock(&self.shared.handles);
+                    handles.channels.remove(&handle);
+                    handles.servers.remove(&handle);
+                }
+                Some(Event::ended(kind, handle, user_data, status))
             }
             Item::Unary {
                 call,
@@ -228,16 +241,35 @@ impl Queue {
                     Err(status) => Event::ended(kind, call, user_data, status),
                 })
             }
-            Item::Call(waiter) => self.call_event(waiter),
+            Item::Call(waiter) => match self.call(waiter.call) {
+                Ok(Call::Streaming(call)) => self.call_event(&call, waiter),
+                Ok(Call::Incoming(call)) => call.event(waiter),
+                // It ended, and its last event was taken.
+                _ => None,
+            },
+            Item::Incoming(call) => {
+                let (answering, body) = self.shared.announce(call)?;
+                Some(Event {
+                    body,
+                    headers: answering.context().metadata().clone(),
+                    ..Event::new(TrevrpcEventKind::CallReceived, call, answering.user_data)
+                })
+            }
+            Item::Cancelled { call, status } => {
+                // The application may have answered it since.
+                let Some(Call::Incoming(answering)) =
+                    lock(&self.shared.handles).calls.remove(&call)
+                else {
+                    return None;
+                };
+                let kind = TrevrpcEventKind::CallEnded;
+                Some(Event::ended(kind, call, answering.user_data, status))
+            }
         }
     }
 
-    fn call_event(&self, waiter: Waiter) -> Option<Event> {
+    fn call_event(&self, call: &Streaming, waiter: Waiter) -> Option<Event> {
         let id = waiter.call;
-        let Ok(Call::Streaming(call)) = self.call(id) else {
-            // It ended, and its last event was taken.
-            return None;
-        };
         let event = |kind| Event::new(kind, id, call.user_data);
         match waiter.event {
             Wait::Headers => {
@@ -285,12 +317,12 @@ impl Queue {
         let id = handles.next();
         let max_message_size = options.max_message_size;
         let sessions = Sessions::new(Arc::clone(&self.shared.events), None);
-        let end = ChannelEnd {
-            shared: Arc::clone(&self.shared),
+        let end = End::new(
+            &self.shared,
+            TrevrpcEventKind::ChannelClosed,
             id,
-            user_data: options.user_data,
-            status: None,
-        };
+            options.user_data,
+        );
         let task = run_channel(options, Arc::clone(&sessions), end);
         let task = self.threads.handle.spawn(task).abort_handle();
         handles.channels.insert(
@@ -321,7 +353,7 @@ impl Queue {
         if let Some(channel) = entry.channel {
             self.threads.close(&channel);
         }
-        // Its ChannelEnd reports the end.
+        // Its End reports it.
         entry.task.abort();
     }
 
@@ -405,7 +437,7 @@ impl Queue {
         Ok(id)
     }
 
-    fn call(&self, call: u64) -> Result<Call, TrevrpcResult> {
+    pub fn call(&self, call: u64) -> Result<Call, TrevrpcResult> {
         let handles = lock(&self.shared.handles);
         handles
             .calls
@@ -414,10 +446,13 @@ impl Queue {
             .ok_or(TrevrpcResult::Ended)
     }
 
-    /// The response messages of a streaming call that arrived, and when the call started.
+    /// The messages of a streaming call that arrived, and what their times count from.
     pub fn receive(&self, id: u64) -> Result<(VecDeque<Message>, Instant), TrevrpcResult> {
-        let Call::Streaming(call) = self.call(id)? else {
-            return Err(TrevrpcResult::InvalidArgument);
+        let call = match self.call(id)? {
+            Call::Streaming(call) => call,
+            // Its messages have no times.
+            Call::Incoming(call) => return call.receive().map(|taken| (taken, Instant::now())),
+            Call::Unary(_) => return Err(TrevrpcResult::InvalidArgument),
         };
         let messages = match call.stream.take() {
             Taken::Messages(messages) => messages,
@@ -431,6 +466,7 @@ impl Queue {
     pub fn send(&self, id: u64, body: &[u8], options: MessageOptions) -> TrevrpcResult {
         let call = match self.call(id) {
             Ok(Call::Streaming(call)) => call,
+            Ok(Call::Incoming(call)) => return call.respond(body, options),
             Ok(Call::Unary(_)) => return TrevrpcResult::Finished,
             Err(result) => return result,
         };
@@ -455,6 +491,7 @@ impl Queue {
     pub fn finish(&self, call: u64) -> TrevrpcResult {
         match self.call(call) {
             Ok(Call::Unary(_)) => TrevrpcResult::Finished,
+            Ok(Call::Incoming(_)) => TrevrpcResult::InvalidArgument,
             Ok(Call::Streaming(call)) => {
                 if call.stream.status().is_some() || call.finished.swap(true, Ordering::SeqCst) {
                     return call.sending_ended();
@@ -467,17 +504,38 @@ impl Queue {
     }
 
     pub fn supersede(&self, call: u64, filters: &[SupersedeFilter]) -> TrevrpcResult {
-        self.with_open(call, |stream| stream.supersede(filters))
+        self.with_open(
+            call,
+            |stream| stream.supersede(filters),
+            |context| context.supersede_responses_matching(filters),
+        )
     }
 
     pub fn set_priority(&self, call: u64, priority: Priority) -> TrevrpcResult {
-        self.with_open(call, |stream| stream.set_priority(priority))
+        self.with_open(
+            call,
+            |stream| stream.set_priority(priority),
+            |context| context.set_priority(priority),
+        )
     }
 
-    /// Runs `body` with a streaming call that has not ended. A unary one has nothing to change.
-    fn with_open(&self, call: u64, body: impl FnOnce(&Stream<Arc<EventQueue>>)) -> TrevrpcResult {
+    /// Runs `body` with a streaming call that has not ended, or `answered` with one to a server. A
+    /// unary one has nothing to change.
+    fn with_open(
+        &self,
+        call: u64,
+        body: impl FnOnce(&Stream<Arc<EventQueue>>),
+        answered: impl FnOnce(&RequestContext),
+    ) -> TrevrpcResult {
         match self.call(call) {
             Ok(Call::Unary(_)) => TrevrpcResult::Ok,
+            Ok(Call::Incoming(call)) => {
+                if call.is_closed() {
+                    return TrevrpcResult::Ended;
+                }
+                answered(call.context());
+                TrevrpcResult::Ok
+            }
             Ok(Call::Streaming(call)) => {
                 if call.stream.status().is_some() {
                     return TrevrpcResult::Ended;
@@ -493,6 +551,7 @@ impl Queue {
         match self.call(id) {
             // Its UnaryEnd reports the end.
             Ok(Call::Unary(task)) => task.abort(),
+            Ok(Call::Incoming(_)) => return TrevrpcResult::InvalidArgument,
             Ok(Call::Streaming(call)) => {
                 call.cancelled.store(true, Ordering::SeqCst);
                 if !call.stream.cancel(CANCELLED) {
@@ -513,19 +572,25 @@ impl Drop for Queue {
     fn drop(&mut self) {
         // Nobody can poll any more.
         self.shared.events.set_wake(None);
-        let (channels, calls) = {
+        let (channels, servers, calls) = {
             let mut handles = lock(&self.shared.handles);
+            handles.closed = true;
             (
                 std::mem::take(&mut handles.channels),
+                std::mem::take(&mut handles.servers),
                 std::mem::take(&mut handles.calls),
             )
         };
+        for server in servers.into_values() {
+            self.threads.close_server(server.close());
+        }
         for call in calls.into_values() {
             match call {
                 Call::Unary(task) => task.abort(),
                 Call::Streaming(call) => {
                     call.stream.cancel(CANCELLED);
                 }
+                Call::Incoming(call) => call.abandon(),
             }
         }
         for entry in channels.into_values() {
@@ -545,38 +610,52 @@ impl Streaming {
     }
 }
 
-/// Reports the end of a channel once it is dropped, however its task ended.
-struct ChannelEnd {
-    shared: Arc<Shared>,
-    id: u64,
+/// Reports the end of a channel or a server once it is dropped, however its task ended.
+pub struct End {
+    pub shared: Arc<Shared>,
+    /// The event of the end.
+    kind: TrevrpcEventKind,
+    pub id: u64,
     user_data: u64,
-    /// Why the channel could not connect.
-    status: Option<Status>,
+    /// Why it ended, unless it was closed.
+    pub status: Option<Status>,
 }
 
-impl ChannelEnd {
-    fn push(&self, kind: TrevrpcEventKind) {
-        self.shared.events.push(Item::Channel {
+impl End {
+    pub fn new(shared: &Arc<Shared>, kind: TrevrpcEventKind, id: u64, user_data: u64) -> Self {
+        Self {
+            shared: Arc::clone(shared),
             kind,
-            channel: self.id,
+            id,
+            user_data,
+            status: None,
+        }
+    }
+
+    /// Reports something that happened before the end.
+    pub fn push(&self, kind: TrevrpcEventKind) {
+        self.shared.events.push(Item::Changed {
+            kind,
+            handle: self.id,
             user_data: self.user_data,
         });
     }
 }
 
-impl Drop for ChannelEnd {
+impl Drop for End {
     fn drop(&mut self) {
         // It takes no lock of the queue, which may be held where a runtime that is gone drops the
         // task it was just given.
         let status = self.status.take().unwrap_or_else(|| {
             if std::thread::panicking() {
-                Status::internal("the client panicked")
+                Status::internal("TrevRPC panicked")
             } else {
                 Status::ok()
             }
         });
-        self.shared.events.push(Item::Closed {
-            channel: self.id,
+        self.shared.events.push(Item::Ended {
+            kind: self.kind,
+            handle: self.id,
             user_data: self.user_data,
             status,
         });
@@ -588,7 +667,7 @@ impl Drop for ChannelEnd {
 async fn run_channel(
     options: ConnectOptions,
     sessions: Arc<Sessions<Arc<EventQueue>>>,
-    mut end: ChannelEnd,
+    mut end: End,
 ) {
     let ConnectOptions { connect, trust, .. } = options;
     let connected = async {
