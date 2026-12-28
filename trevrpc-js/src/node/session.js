@@ -395,21 +395,18 @@ class StreamingCall extends NativeCall {
           tag?.layer ?? 0,
           tag?.urgency ?? -1,
         );
-    if (sent === Sent.Done) {
-      const turn = this.#turns.taken(body.byteLength);
-      if (turn !== undefined) {
-        await turn;
-      }
-      return;
-    }
+    const turn = sent === Sent.Closed ? undefined : this.#turns.taken(body.byteLength);
+    let isOpen = sent === Sent.Done;
     if (sent === Sent.Wait) {
-      this.#turns.waited();
       this.#room ??= deferred();
-      if (await this.#room.promise) {
-        return;
-      }
+      isOpen = await this.#room.promise;
     }
-    throw await this.#uploadEnded();
+    if (!isOpen) {
+      throw await this.#uploadEnded();
+    }
+    if (turn !== undefined) {
+      await turn;
+    }
   }
 
   /**

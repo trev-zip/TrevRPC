@@ -3,7 +3,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { DroppableEcho } from "../../build/interop/gen/unreliable_pb.js";
 import { withCodecs } from "../../src/codec.js";
+import { Sent } from "../../src/node/bridge.js";
+import { HttpExchange } from "../../src/node/http.js";
 import { Incoming } from "../../src/node/incoming.js";
 import { Code, TrevRpcError, createClient } from "../../src/node/index.js";
 import { Echo, dial, echoClient, serve, until } from "./support.js";
@@ -378,51 +381,115 @@ test("a handler that ignores that its call was cancelled counts towards the limi
   assert.equal((await echo.unary({ message: "next" })).message, "next");
 });
 
-test("a stream that never waits lets the event loop turn", async (t) => {
-  // The messages since the last turn, and the most there were in one.
-  let messages = 0;
+/**
+ * Counts the messages that `messages(total)`, a generator, yields in one turn of the event loop,
+ * until the test ends. `most()` returns the most there were since the last time.
+ */
+function countPerTurn(t) {
+  let yielded = 0;
   let most = 0;
   let isDone = false;
-  const count = () => {
-    messages += 1;
-    most = Math.max(most, messages);
-  };
   const turn = () => {
-    messages = 0;
+    yielded = 0;
     if (!isDone) {
       setImmediate(turn);
     }
   };
   t.after(() => (isDone = true));
-  const total = 20_000;
-  function* endless() {
-    for (let index = 0; index < total; index += 1) {
-      count();
-      yield { index };
-    }
-  }
-  const echo = await echoClient(t, {
-    serverStream: () => endless(),
-    async clientStream(requests) {
-      let index = 0;
-      for await (const _ of requests) {
-        index += 1;
-      }
-      return { index };
-    },
-  });
   turn();
-  let received = 0;
-  for await (const _ of await echo.serverStream({})) {
-    received += 1;
+  return {
+    *messages(total) {
+      for (let index = 0; index < total; index += 1) {
+        yielded += 1;
+        most = Math.max(most, yielded);
+        yield { index };
+      }
+    },
+    most() {
+      const counted = most;
+      most = 0;
+      return counted;
+    },
+  };
+}
+
+/** Receives everything that `messages` yields and returns how many there were. */
+async function drain(messages) {
+  let count = 0;
+  for await (const _ of messages) {
+    count += 1;
   }
-  assert.equal(received, total);
+  return count;
+}
+
+test("a stream that never waits lets the event loop turn", async (t) => {
+  const total = 20_000;
+  const counter = countPerTurn(t);
+  const echo = await echoClient(t, {
+    serverStream: () => counter.messages(total),
+    clientStream: async (requests) => ({ index: await drain(requests) }),
+  });
+  assert.equal(await drain(await echo.serverStream({})), total);
+  let most = counter.most();
   assert.ok(most <= 128, `the handler yielded ${most} responses in one turn`);
-  most = 0;
   const upload = await echo.clientStream();
-  await upload.sendAll(endless());
+  await upload.sendAll(counter.messages(total));
   assert.equal((await upload.closeAndRecv()).index, total);
+  most = counter.most();
   assert.ok(most <= 128, `the client sent ${most} requests in one turn`);
+});
+
+test("a stream that waits after every message lets the event loop turn", async (t) => {
+  // Droppable messages wait for room one by one, which may come several times in one turn.
+  const total = 5_000;
+  const counter = countPerTurn(t);
+  let received;
+  const bidi = async function* (requests) {
+    received = await drain(requests);
+    yield* counter.messages(total);
+  };
+  const served = await serve(t, {}, { services: [[DroppableEcho, { bidi }]] });
+  const call = await createClient(DroppableEcho, await dial(t, served)).bidi();
+  await call.sendAll(counter.messages(total));
+  await call.closeSend();
+  assert.equal(await drain(call), total);
+  assert.equal(received, total);
+  const most = counter.most();
+  assert.ok(most <= 128, `${most} messages were sent in one turn`);
+});
+
+test("room that comes within the turn does not keep a sender in it", async (t) => {
+  // An addon that has the sender wait after every part, and has room again at once.
+  const total = 1_000;
+  let sent = 0;
+  const ended = Promise.withResolvers();
+  const native = {
+    consumed() {},
+    respondHead() {},
+    respondPart() {
+      sent += 1;
+      queueMicrotask(() => exchange.room());
+      return Sent.Wait;
+    },
+    respondEnd: (_id, failed) => ended.resolve(failed),
+  };
+  const head = Buffer.concat(
+    ["GET", "localhost", "/", "h3"].map((string) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32LE(string.length);
+      return Buffer.concat([length, Buffer.from(string)]);
+    }),
+  );
+  const exchange = new HttpExchange({ native, forget() {}, touch() {} }, 1, head, (error) => {
+    throw error;
+  });
+  const counter = countPerTurn(t);
+  const parts = counter.messages(total).map(() => new Uint8Array(1));
+  await exchange.run(() => new Response(ReadableStream.from(parts)));
+  assert.equal(await ended.promise, false);
+  assert.equal(sent, total);
+  const most = counter.most();
+  assert.ok(most <= 128, `${most} parts were sent in one turn`);
 });
 
 test("leaving the loop over the responses cancels the call, and ends its generator", async (t) => {
@@ -462,9 +529,17 @@ test("a deadline ends the call on both sides", async (t) => {
       await never();
     },
   });
-  await assert.rejects(echo.unary({}, { timeoutMs: 100 }), failsWith(Code.DeadlineExceeded));
-  await until(() => context.signal.aborted);
-  assert.equal(context.signal.reason.code, Code.DeadlineExceeded);
+  // Client and server each time the call, and the client starts first, so its cancel may reach the
+  // server before the server's own deadline ends the call there. Then the client did cancel it.
+  let reason;
+  for (let attempt = 0; attempt < 10 && reason?.code !== Code.DeadlineExceeded; attempt += 1) {
+    context = undefined;
+    await assert.rejects(echo.unary({}, { timeoutMs: 100 }), failsWith(Code.DeadlineExceeded));
+    await until(() => context?.signal.aborted);
+    reason = context.signal.reason;
+    assert.ok([Code.DeadlineExceeded, Code.Cancelled].includes(reason.code), String(reason));
+  }
+  assert.equal(reason.code, Code.DeadlineExceeded);
   const stream = await echo.serverStream({}, { timeoutMs: 100 });
   await assert.rejects(async () => {
     for await (const _ of stream);

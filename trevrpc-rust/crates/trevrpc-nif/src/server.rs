@@ -2,7 +2,6 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use trevrpc::server::{
     ServerOptions, WebTransportAdmission, WebTransportAdmissionRequest,
 };
 use trevrpc::tcp::{self, IpPrefix, TcpFallback};
-use trevrpc::udp::QuicEndpoint;
+use trevrpc::udp::{self, QuicEndpoint, SocketClosing};
 use trevrpc::{
     BoxStream, CompressMessages, CompressStream, Delivery, MethodDelivery, RpcKind, Status,
 };
@@ -106,31 +105,6 @@ impl RunningServer {
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a new server tries a port in use: a server that was killed may be about to stop.
 const BIND_TIMEOUT: Duration = Duration::from_millis(200);
-/// How long it does while another server of this library closes its sockets. Quinn keeps the socket
-/// for three probe timeouts of every connection that was open, which are 3 seconds for one whose
-/// round-trip time it had not measured yet.
-const CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often it does.
-const BIND_INTERVAL: Duration = Duration::from_millis(10);
-
-/// How many servers stop, or stopped and have not closed their sockets yet.
-static CLOSING: AtomicUsize = AtomicUsize::new(0);
-
-/// A server that counts in [`CLOSING`].
-struct Closing;
-
-impl Closing {
-    fn new() -> Self {
-        CLOSING.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
-}
-
-impl Drop for Closing {
-    fn drop(&mut self) {
-        CLOSING.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 type Route<'a> = (Term<'a>, u8, Term<'a>, u32, Term<'a>);
 
@@ -392,24 +366,8 @@ struct Listening {
 
 /// Binds with `bind`, which is tried again for a while when the port is in use, as by a server that
 /// just stopped.
-async fn bind<T>(mut bind: impl AsyncFnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let start = tokio::time::Instant::now();
-    loop {
-        let bound = bind().await;
-        let timeout = if CLOSING.load(Ordering::Acquire) > 0 {
-            CLOSING_TIMEOUT
-        } else {
-            BIND_TIMEOUT
-        };
-        match bound {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AddrInUse && start.elapsed() < timeout =>
-            {
-                tokio::time::sleep(BIND_INTERVAL).await;
-            }
-            bound => return bound,
-        }
-    }
+async fn bind<T>(bind: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    udp::bind_retrying(BIND_TIMEOUT, std::future::pending(), bind).await
 }
 
 async fn listen(
@@ -418,7 +376,7 @@ async fn listen(
     credentials: &Credentials,
 ) -> Result<Listening, Failure> {
     let config = server.quic_config(credentials.server_config(false))?;
-    let endpoint = bind(async || {
+    let endpoint = bind(|| {
         QuicEndpoint::server(
             config.clone(),
             addresses.quic,
@@ -437,7 +395,7 @@ async fn listen(
     }
     let ip = addresses.quic.ip();
     let listener = if let Some(port) = addresses.tcp_port {
-        bind(async || tcp::bind((ip, port).into())).await?
+        bind(|| tcp::bind((ip, port).into())).await?
     } else {
         match tcp::bind((ip, udp).into()) {
             // Nobody asked for that port in particular.
@@ -544,20 +502,16 @@ fn server_start<'a>(
         let closing = OnceLock::new();
         let shutdown = async {
             let _ = stopped.await;
-            closing.get_or_init(Closing::new);
+            closing.get_or_init(SocketClosing::new);
         };
         let socket = endpoint.socket();
         let result = match tcp {
             Some(tcp) => server.serve_with_tcp(endpoint, tcp, shutdown).await,
             None => server.serve_with_shutdown(endpoint, shutdown).await,
         };
-        let closing = closing.into_inner().unwrap_or_else(Closing::new);
-        let closed = runtime().spawn(async move {
-            socket.closed().await;
-            drop(closing);
-        });
+        let closing = closing.into_inner().unwrap_or_else(SocketClosing::new);
         // The next server may take the port.
-        let _ = tokio::time::timeout(SOCKET_TIMEOUT, closed).await;
+        socket.closed_within(closing, SOCKET_TIMEOUT).await;
         dispatchers.close();
         send(owner, |env| {
             let reason = result.map_or_else(

@@ -14,6 +14,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -149,6 +150,95 @@ impl EndpointSocket {
         if let Some(mut open) = self.0 {
             // Nothing is ever sent: it fails once the last sender, a part of the socket, is gone.
             while open.changed().await.is_ok() {}
+        }
+    }
+
+    /// Waits up to `timeout` for the socket to close, as [`closed`](Self::closed) does, and
+    /// returns whether it did. `closing` lasts until the socket is closed, after the timeout too, so
+    /// that [`bind_retrying`] goes on trying its port meanwhile.
+    pub async fn closed_within(self, closing: SocketClosing, timeout: Duration) -> bool {
+        let closed = tokio::spawn(async move {
+            self.closed().await;
+            drop(closing);
+        });
+        tokio::time::timeout(timeout, closed).await.is_ok()
+    }
+}
+
+/// How long [`bind_retrying`] tries a port in use while a socket of this process closes. Quinn
+/// keeps a socket for three probe timeouts of every connection that was open, which are 3 seconds
+/// for one whose round-trip time it had not measured yet, and more on a busy machine.
+const CLOSING_BIND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often it does.
+const BIND_INTERVAL: Duration = Duration::from_millis(10);
+
+/// How many [`SocketClosing`] there are.
+static CLOSING: AtomicUsize = AtomicUsize::new(0);
+
+/// A socket of this process that is about to close, from when its server starts to stop until the
+/// socket is closed (see [`EndpointSocket::closed_within`]). While there is one, [`bind_retrying`]
+/// tries a port in use for longer, as it may be that socket's.
+#[must_use = "the socket counts as closing only while this lives"]
+pub struct SocketClosing(());
+
+impl SocketClosing {
+    pub fn new() -> Self {
+        CLOSING.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Default for SocketClosing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SocketClosing {
+    fn drop(&mut self) {
+        CLOSING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Binds with `bind`, which is tried again while the port is in use, for up to `timeout`, or for up
+/// to 5 seconds while a socket of this process closes (see [`SocketClosing`]): a server that just
+/// stopped may still hold the port. Waiting ends early, with the last failure, once `give_up`
+/// completes.
+///
+/// # Errors
+///
+/// What the last attempt failed with.
+pub async fn bind_retrying<T>(
+    timeout: Duration,
+    give_up: impl Future<Output = ()>,
+    bind: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    bind_retrying_while(&CLOSING, timeout, give_up, bind).await
+}
+
+/// [`bind_retrying`], with `closing` as the number of sockets that close.
+async fn bind_retrying_while<T>(
+    closing: &AtomicUsize,
+    timeout: Duration,
+    give_up: impl Future<Output = ()>,
+    mut bind: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let start = tokio::time::Instant::now();
+    let mut give_up = std::pin::pin!(give_up);
+    loop {
+        let limit = if closing.load(Ordering::Acquire) > 0 {
+            CLOSING_BIND_TIMEOUT.max(timeout)
+        } else {
+            timeout
+        };
+        match bind() {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && start.elapsed() < limit => {
+                tokio::select! {
+                    () = tokio::time::sleep(BIND_INTERVAL) => {}
+                    () = &mut give_up => return Err(error),
+                }
+            }
+            bound => return bound,
         }
     }
 }
@@ -633,41 +723,51 @@ impl Flows {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     use quinn::udp::RecvMeta;
 
     use super::{
         AddressValidation, FLOW_TIMEOUT, Flows, MAX_FLOWS, ProxiedClients, RetryPolicy,
-        SWEEP_INTERVAL,
+        SWEEP_INTERVAL, SocketClosing, bind_retrying, bind_retrying_while,
     };
 
     fn addr(text: &str) -> SocketAddr {
         text.parse().unwrap()
     }
 
+    /// A certificate for `localhost` and its key.
+    type Identity = (quinn::rustls::pki_types::CertificateDer<'static>, Vec<u8>);
+
+    fn identity() -> Identity {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        (certified.cert.into(), certified.signing_key.serialize_der())
+    }
+
+    /// A server endpoint on `addr` that presents `cert`.
+    fn endpoint((cert, key): &Identity, addr: SocketAddr) -> std::io::Result<super::QuicEndpoint> {
+        let key = quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(key.clone());
+        let tls = crate::crypto::server_config_builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.into())
+            .unwrap();
+        let config = crate::server::Server::new().quic_config(tls).unwrap();
+        super::QuicEndpoint::server(config, addr, [])
+    }
+
     /// Once the socket of a dropped endpoint is closed, its port can be bound again. A connection
     /// keeps it open.
     #[tokio::test]
     async fn a_closed_socket_frees_its_port() {
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let cert = quinn::rustls::pki_types::CertificateDer::from(certified.cert);
-        let key = certified.signing_key.serialize_der();
-        let bind = |addr| {
-            let key = quinn::rustls::pki_types::PrivatePkcs8KeyDer::from(key.clone());
-            let tls = crate::crypto::server_config_builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert.clone()], key.into())
-                .unwrap();
-            let config = crate::server::Server::new().quic_config(tls).unwrap();
-            super::QuicEndpoint::server(config, addr, [])
-        };
+        let identity = identity();
+        let bind = |addr| endpoint(&identity, addr);
         let first = bind(addr("127.0.0.1:0")).unwrap();
         let bound = first.endpoint().local_addr().unwrap();
         assert!(bind(bound).is_err(), "the port is taken");
 
         let mut roots = quinn::rustls::RootCertStore::empty();
-        roots.add(cert.clone()).unwrap();
+        roots.add(identity.0.clone()).unwrap();
         let tls = crate::crypto::client_config_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -691,6 +791,83 @@ mod tests {
             .await
             .expect("the socket closes in time");
         bind(bound).expect("the port is free");
+    }
+
+    /// A socket that outlives the wait for it still counts as closing, so that the next server
+    /// gets its port once it is closed.
+    #[tokio::test]
+    async fn a_socket_that_closes_late_frees_its_port_for_a_server_that_waits() {
+        let identity = identity();
+        let first = endpoint(&identity, addr("127.0.0.1:0")).unwrap();
+        let bound = first.endpoint().local_addr().unwrap();
+        // A clone keeps the endpoint, and with it the socket.
+        let clone = first.endpoint().clone();
+        let socket = first.socket();
+        drop(first);
+        assert!(
+            !socket
+                .closed_within(SocketClosing::new(), Duration::from_millis(20))
+                .await,
+            "the socket is open"
+        );
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(clone);
+        });
+        let second = bind_retrying(Duration::ZERO, std::future::pending(), || {
+            endpoint(&identity, bound)
+        })
+        .await
+        .expect("the port is free once the socket closed");
+        assert_eq!(second.endpoint().local_addr().unwrap(), bound);
+        release.await.unwrap();
+    }
+
+    /// Without a timeout, a port in use is tried once while no socket closes, and again while one
+    /// does.
+    #[tokio::test]
+    async fn a_port_in_use_is_tried_again_only_while_a_socket_closes() {
+        // Not the count of the process, in which other tests' sockets close.
+        for (closing, tries) in [(0, 1), (1, 3)] {
+            let mut tried = 0;
+            let bound = bind_retrying_while(
+                &AtomicUsize::new(closing),
+                Duration::ZERO,
+                std::future::pending(),
+                || {
+                    tried += 1;
+                    if tried < 3 {
+                        Err(std::io::ErrorKind::AddrInUse.into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert_eq!(tried, tries, "{closing} sockets close");
+            assert_eq!(bound.is_ok(), closing > 0);
+        }
+    }
+
+    /// A port in use is tried again for as long as asked to, and the wait ends once given up.
+    #[tokio::test]
+    async fn a_port_in_use_is_tried_again_until_given_up() {
+        let held = std::net::UdpSocket::bind(addr("127.0.0.1:0")).unwrap();
+        let bound = held.local_addr().unwrap();
+        let start = Instant::now();
+        let failed = bind_retrying(
+            Duration::from_secs(60),
+            tokio::time::sleep(Duration::from_millis(50)),
+            || std::net::UdpSocket::bind(bound),
+        )
+        .await
+        .expect_err("the port stays in use");
+        assert_eq!(failed.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "it tried again"
+        );
+        assert!(start.elapsed() < Duration::from_secs(30), "it gave up");
     }
 
     /// Linux grants a buffer request up to `net.core.rmem_max` or `net.core.wmem_max`, and

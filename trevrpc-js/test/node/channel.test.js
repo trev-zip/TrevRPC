@@ -75,8 +75,15 @@ test("a channel falls back to QMux over TLS where UDP does not get through", asy
 test("a channel reconnects when the server comes back", async (t) => {
   const first = await serve(t);
   const states = [];
+  // When each state came, and why, to tell which attempt took long if one does.
+  const start = performance.now();
+  const log = [];
   const channel = await dial(t, first, {
-    onStateChange: ({ state, attempt }) => states.push(attempt ? `${state} ${attempt}` : state),
+    onStateChange: ({ state, attempt, delayMs, error }) => {
+      states.push(attempt ? `${state} ${attempt}` : state);
+      const at = `${Math.round(performance.now() - start)} ms`;
+      log.push([at, states.at(-1), delayMs && `after ${Math.round(delayMs)} ms`, error?.message]);
+    },
   });
   const client = createClient(Echo, channel);
   await client.unary({});
@@ -89,8 +96,15 @@ test("a channel reconnects when the server comes back", async (t) => {
   second.addService(Echo, handlers);
   await second.listen({ host: "127.0.0.1", port: first.port, tcpPort: first.tcpPort });
   t.after(() => second.close());
+  const listened = Math.round(performance.now() - start);
   // Another certificate, which the channel does not trust.
-  await until(() => states.includes("reconnecting 3"));
+  await until(
+    () => states.includes("reconnecting 3"),
+    () => {
+      const lines = log.map((entry) => entry.filter(Boolean).join(": "));
+      return `the third attempt (listening at ${listened} ms; ${lines.join("; ")})`;
+    },
+  );
   await second.close();
   channel.close();
   assert.equal(channel.state, "closed");

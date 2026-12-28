@@ -541,14 +541,15 @@ class ServerCall {
       options?.layer ?? 0,
       options?.urgency ?? -1,
     );
+    const turn = sent === Sent.Closed ? undefined : this.#turns.taken(body.byteLength);
     if (sent === Sent.Done) {
-      return this.#turns.taken(body.byteLength);
+      return turn;
     }
     // A closed call is about to be cancelled, which has to be waited for too: a handler that goes on
     // meanwhile without waiting for anything would keep the event from being delivered.
-    this.#turns.waited();
     this.#room ??= deferred();
-    return this.#room.promise;
+    const room = this.#room.promise;
+    return turn === undefined ? room : room.then(() => turn);
   }
 
   #decode(body) {

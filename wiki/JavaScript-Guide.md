@@ -666,7 +666,7 @@ They do not see calls of methods the server does not have, which are `Unimplemen
 | `maxFrameSize`, `maxConnections`, `maxStreamsPerConnection`, `maxConcurrentRequests`, and others | The [limits and timeouts](Operations-Limits-and-Security.md) of the Rust server, with its defaults.                                                                                                         |
 | `trustedUdpProxies`, `trustedTcpProxies`, `addressValidation`                                    | As in the [Rust server](Operations-Limits-and-Security.md).                                                                                                                                                 |
 
-`listen({ host, port, tcpPort, tcp })` resolves with the ports. `close()` cancels the calls that run, and resolves once they ended.
+`listen({ host, port, tcpPort, tcp })` resolves with the ports. `close()` cancels the calls that run, and resolves once they ended and the UDP socket is closed, or a second later if the socket is still busy with connections that are closing. While it is, a server of the same process that listens on its port tries the port again for up to 5 seconds.
 
 ACME, metrics, OpenTelemetry and rate limiting, which the other servers have, are not there yet.
 

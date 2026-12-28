@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ use trevrpc::server::{
     Server, ServerOptions, WebTransportAdmission,
 };
 use trevrpc::tcp::{IpPrefix, TcpFallback};
-use trevrpc::udp::QuicEndpoint;
+use trevrpc::udp::{self, QuicEndpoint, SocketClosing};
 use trevrpc::{BoxStream, Delivery, MessageOptions, RpcKind, Status};
 
 use crate::Bridge;
@@ -51,7 +51,8 @@ use crate::tls::Identity;
 const RESPOND_AHEAD: usize = 64;
 const RESPOND_AHEAD_BYTES: usize = 256 * 1024;
 
-/// How long a stopped server waits for its UDP socket to close, so that the next one can bind it.
+/// How long a stopped server waits for its UDP socket to close, so that the next one can bind it
+/// right away.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A self-signed certificate for local development, which rotates.
@@ -304,7 +305,7 @@ impl NativeServer {
         let ip: IpAddr = host
             .parse()
             .map_err(|_| invalid(format!("host {host:?} is not an IP address")))?;
-        let (stop, stopping) = oneshot::channel();
+        let (stop, mut stopping) = oneshot::channel();
         *lock(&self.stop) = Some(stop);
         let server = self.server.clone();
         let presented = self.presented.clone();
@@ -313,13 +314,20 @@ impl NativeServer {
         let queue = Arc::clone(&self.queue);
         self.runtime.spawn(async move {
             let address = SocketAddr::new(ip, port);
-            let endpoint = server
-                .quic_config(presented.config())
-                .map_err(trevrpc::Error::into_status)
-                .and_then(|config| {
-                    QuicEndpoint::server(config, address, udp_proxies)
-                        .map_err(|error| not_listening("UDP", address, &error))
-                });
+            let endpoint = match server.quic_config(presented.config()) {
+                Ok(config) => {
+                    // A server of this process that stopped may hold the port for a while.
+                    let stopped = async {
+                        let _ = (&mut stopping).await;
+                    };
+                    udp::bind_retrying(Duration::ZERO, stopped, || {
+                        QuicEndpoint::server(config.clone(), address, udp_proxies.iter().copied())
+                    })
+                    .await
+                    .map_err(|error| not_listening("UDP", address, &error))
+                }
+                Err(error) => Err(error.into_status()),
+            };
             let listening = match endpoint {
                 Ok(endpoint) => {
                     let any_port = port == 0 && tcp_port.is_none();
@@ -337,10 +345,12 @@ impl NativeServer {
                 id,
                 values: [udp, tcp_port],
             });
+            let closing = OnceLock::new();
             let shutdown = async {
                 let _ = stopping.await;
+                closing.get_or_init(SocketClosing::new);
             };
-            let socket = endpoint.endpoint().clone();
+            let socket = endpoint.socket();
             let result = match listener {
                 Some((listener, _)) => {
                     let tls = server.tcp_tls_config(presented.config());
@@ -349,8 +359,10 @@ impl NativeServer {
                 }
                 None => server.serve_with_shutdown(endpoint, shutdown).await,
             };
-            let _ = tokio::time::timeout(SOCKET_TIMEOUT, socket.wait_idle()).await;
-            drop(socket);
+            let closing = closing.into_inner().unwrap_or_else(SocketClosing::new);
+            // The next server may take the port, after this timeout too, as listen tries it again
+            // while this socket is open.
+            socket.closed_within(closing, SOCKET_TIMEOUT).await;
             queue.push(match result {
                 Ok(()) => Event::Done {
                     id: stopped,

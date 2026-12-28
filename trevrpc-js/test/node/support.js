@@ -33,11 +33,15 @@ export const echo = {
 
 /**
  * Serves Echo with `handlers` on a free port of the loopback interface until the test ends, and
- * returns the server with its `url` and the `tls` options that trust it.
+ * returns the server with its `url` and the `tls` options that trust it. `services` are others that
+ * it serves, each with its handlers.
  */
-export async function serve(t, handlers = {}, { listen, service, ...options } = {}) {
+export async function serve(t, handlers = {}, { listen, service, services = [], ...options } = {}) {
   const server = createServer({ developmentCertificate: true, ...options });
   server.addService(Echo, { ...echo, ...handlers }, service);
+  for (const [other, itsHandlers] of services) {
+    server.addService(other, itsHandlers);
+  }
   const { port, tcpPort } = await server.listen({ host: "127.0.0.1", ...listen });
   t.after(() => server.close());
   const tls = { ca: server.developmentCertificate?.pem, serverName: "localhost" };
@@ -61,12 +65,15 @@ export async function echoClient(t, handlers, { client, channel, ...options } = 
   return createClient(Echo, await dial(t, served, channel), client);
 }
 
-/** Settles once `condition()` is true, or fails after 5 seconds. */
+/**
+ * Settles once `condition()` is true, or fails after 5 seconds, saying `what` did not come true. A
+ * function for `what` says it then, as by what happened meanwhile.
+ */
 export async function until(condition, what = "the condition") {
   const deadline = performance.now() + 5_000;
   while (!condition()) {
     if (performance.now() > deadline) {
-      throw new Error(`${what} did not come true`);
+      throw new Error(`${typeof what === "function" ? what() : what} did not come true`);
     }
     await new Promise((resolve) => setTimeout(resolve, 2));
   }

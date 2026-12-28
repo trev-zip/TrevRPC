@@ -105,13 +105,13 @@ export class HttpExchange {
       if (done) {
         return;
       }
-      if (this.#native.respondPart(this.#id, value) === Sent.Done) {
-        await turns.taken(value.byteLength);
-      } else {
-        turns.waited();
+      const sent = this.#native.respondPart(this.#id, value);
+      const turn = sent === Sent.Closed ? undefined : turns.taken(value.byteLength);
+      if (sent !== Sent.Done) {
         this.#room ??= deferred();
         await this.#room.promise;
       }
+      await turn;
     }
   }
 

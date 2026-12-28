@@ -48,9 +48,10 @@ export function dialRace(primary, fallback, { delayMs, signal } = {}) {
             return;
           }
           errors.push(`${candidate.transport}: ${statusFromTransportError(error).message}`);
-          if (candidate === primary) {
+          if (!fallbackStarted) {
             startFallback();
           } else if (attempts.size === 0) {
+            // Both failed, the primary perhaps after the fallback did.
             settle(null);
             reject(unavailable(`transport unavailable: ${errors.join("; ")}`));
           }
