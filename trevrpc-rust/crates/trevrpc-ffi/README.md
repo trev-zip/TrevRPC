@@ -1,14 +1,14 @@
 # trevrpc-ffi
 
-A prototype of the TrevRPC client behind a C ABI, for Unity (the C# package in [`unity/`](unity)) and Unreal (through [`include/trevrpc.h`](include/trevrpc.h)). It carries encoded messages, so a game brings its own protobuf library. It is not published, and its ABI may change.
+A prototype of the TrevRPC client behind a C ABI, for Unity (the C# package in [`unity/`](unity)), Unreal (through [`include/trevrpc.h`](include/trevrpc.h)) and Nim ([`trevrpc-nim`](../../../trevrpc-nim), a prototype too). It carries encoded messages, so a game brings its own protobuf library. It is not published, and its ABI may change.
 
 ## Model
 
 - **One pointer.** `TrevrpcRuntime` owns the network threads. Channels and calls are numbers that are never reused, so using one that has ended returns `ENDED` instead of touching freed memory.
-- **No callbacks.** Functions return at once. What happens later arrives as events, which the application takes with `trevrpc_runtime_poll` on a thread of its choice, such as once per frame on the game thread. No network thread ever runs the application's code.
+- **No callbacks into the application.** Functions return at once. What happens later arrives as events, which the application takes with `trevrpc_runtime_poll` on a thread of its choice, such as once per frame on the game thread. No network thread runs the application's code, except for one optional function: `trevrpc_runtime_set_wake` takes one that wakes an event loop when events arrive, for applications that wait for other things too.
 - **One last event.** Every channel gets exactly one `CHANNEL_CLOSED` and every call exactly one `CALL_ENDED`, however it ended, and nothing after it.
 - **Memory.** Functions copy what they are given before they return. An event owns its data until `trevrpc_event_release`, even after the runtime is freed.
-- **Backpressure.** A send never waits: it returns `WOULD_BLOCK`, and `SEND_READY` follows. A bidirectional call that is not polled stops reading after about 64 messages. While one of its sends waits for room it reads on, up to 4,096 messages or 16 MiB more, since the status that ended the call may come after them. So a game that keeps sending should keep polling.
+- **Backpressure.** A send never waits: it returns `WOULD_BLOCK`, and `SEND_READY` follows. A bidirectional call stops reading while about 64 of its messages are not polled and released, so a binding that polls everything at once keeps the events of a call that nobody reads. While one of its sends waits for room it reads on, up to 4,096 messages or 16 MiB more, since the status that ended the call may come after them. So a game that keeps sending should keep polling.
 - **Reloads.** `trevrpc_runtime_free` ends everything and stops the threads, so an engine can reload its code in the middle of a call and start again with a new runtime. A host name lookup that the system holds up for more than a second keeps its thread until it returns, so keep the library itself loaded: unloading it then would crash the process.
 
 ## State that newer state replaces
@@ -68,3 +68,5 @@ The static library exposes the symbols of the zstd it bundles, which can clash w
 ```sh
 nix shell nixpkgs#dotnet-sdk_11 -c cargo test -p trevrpc-ffi --test unity -- --ignored
 ```
+
+[`tests/nim.rs`](tests/nim.rs) does the same for [`trevrpc-nim`](../../../trevrpc-nim), and needs Nim 2.2 and chronos. No check runs it yet.
