@@ -45,7 +45,7 @@ type
     routes: seq[Route]
     running: Table[uint64, Future[void].Raising([])] ## The handlers.
     id: uint64
-    run: Run ## The last one.
+    run: Run ## The last one, or the one that the next start begins.
     stopping: Future[void].Raising([]) ## Nil unless the server is being stopped.
     udpPort, tcpPort: uint16
     onError*: ErrorHandler
@@ -318,19 +318,26 @@ proc stopOnce(server: Server) {.async: (raises: []).} =
   server.overAll(Status(code: Cancelled, message: "the server was stopped"))
   server.stopping = nil
 
+proc stop(server: Server, run: Run) {.async: (raises: []).} =
+  ## Stops `run` unless it is over, and nothing that was started after it.
+  while server.run == run and not server.stopping.isNil:
+    await noCancel server.stopping
+  # From here on, nothing else comes in between.
+  if server.run != run or server.raw.isNil:
+    return
+  let stopping = server.stopOnce()
+  if not stopping.finished:
+    server.stopping = stopping
+  await noCancel stopping
+
 proc stop*(server: Server) {.async: (raises: []).} =
   ## Stops the server: tells its clients, cancels its handlers, and waits until these ended and its
   ## ports are free, also when it is being stopped already. It can be started again. A handler must
   ## not wait for this, which waits for it.
   while not server.stopping.isNil:
     await noCancel server.stopping
-  # A `start` that waited for the same may have come first, whose server is then stopped too.
-  if server.raw.isNil:
-    return
-  let stopping = server.stopOnce()
-  if not stopping.finished:
-    server.stopping = stopping
-  await noCancel stopping
+  # A `start` that waited for the same may have come first, whose run is then stopped too.
+  await server.stop(server.run)
 
 proc start*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
   ## Listens, after which the server takes calls until it is stopped. Raises when it cannot, or when
@@ -338,16 +345,17 @@ proc start*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
   while not server.stopping.isNil:
     await noCancel server.stopping
   doAssert server.raw.isNil, "the server was started already"
-  let run = Run(changed: newAsyncEvent())
-  server.run = run
+  # One that did not end never began, and somebody may wait for it.
+  if server.run.ended.isSome:
+    server.run = Run(changed: newAsyncEvent())
+  let run = server.run
   try:
     server.startServing()
     while not run.listening and run.ended.isNone:
       run.changed.clear()
       await run.changed.wait()
   except CancelledError as error:
-    if server.run == run:
-      await server.stop()
+    await server.stop(run)
     raise error
   except RpcError as error:
     await server.closeQueue()
@@ -360,7 +368,8 @@ proc start*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
     raise newRpcError(run.ended.get)
 
 proc join*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
-  ## Waits until the server ended, and raises why unless it was stopped.
+  ## Waits until the server ended, and raises why unless it was stopped. One that was not started yet
+  ## first has to be.
   let run = server.run
   await run.stopped()
   if run.ended.get.code != Ok:

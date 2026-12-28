@@ -394,6 +394,28 @@ proc testStops(certificate: DevelopmentCertificate) {.async.} =
       doAssert error.status.code == Cancelled, error.msg
     await again
     await server.stop()
+  # One that is cancelled while its server is being stopped does not stop the next.
+  let
+    given = server.start()
+    stopping = server.stop()
+    next = server.start()
+  await given.cancelAndWait()
+  await stopping
+  await next
+  doAssert not server.raw.isNil and not server.join().finished
+  await server.stop()
+
+  # Whoever waits for the end of a server that was not started yet waits for that of its first run.
+  let
+    early = newServer(
+      ServerOptions(address: "127.0.0.1", developmentCertificate: certificate)
+    )
+    joined = early.join()
+  await early.start()
+  doAssert not joined.finished
+  await early.stop()
+  doAssert await joined.withTimeout(10.seconds)
+
   # It would refuse to if it still ran.
   await server.start()
 
