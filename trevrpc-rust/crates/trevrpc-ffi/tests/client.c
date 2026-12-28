@@ -445,6 +445,135 @@ static void test_backpressure(TrevrpcRuntime *runtime, uint64_t channel) {
     expect_end(runtime, call, 0);
 }
 
+/* Takes the next message into `message`, past any SEND_READY, unless none arrives in time. */
+static bool next_message(TrevrpcRuntime *runtime, uint32_t timeout_ms, TrevrpcEvent *message) {
+    size_t count;
+    do {
+        CHECK(trevrpc_runtime_poll(runtime, message, 1, timeout_ms, &count) == TREVRPC_RESULT_OK);
+    } while (count == 1 && message->kind == TREVRPC_EVENT_KIND_SEND_READY);
+    CHECK(count == 0 || message->kind == TREVRPC_EVENT_KIND_MESSAGE);
+    return count == 1;
+}
+
+/* A call whose messages are polled but kept reads no further, so that a binding that polls
+ * everything as it arrives still holds the server back. */
+static void test_held_messages(TrevrpcRuntime *runtime, uint64_t channel) {
+    enum { SENT = 200, ROOM = 64, QUIET_MS = 200 };
+    uint64_t call = open_bidi(runtime, channel, ECHO_BIDI, TREVRPC_DELIVERY_RELIABLE);
+    static TrevrpcEvent held[SENT];
+    TrevrpcEvent extra;
+    uint8_t buffer[64];
+    TrevrpcBytes request = echo(buffer, "held", 4);
+    const uint8_t *body;
+    int count = 0;
+
+    for (int sent = 0, refused = 0; sent < SENT;) {
+        TrevrpcResult result = trevrpc_call_send(runtime, call, request, NULL);
+        if (result == TREVRPC_RESULT_OK) {
+            sent++;
+            continue;
+        }
+        /* The call may still be opening. */
+        CHECK(result == TREVRPC_RESULT_WOULD_BLOCK && ++refused < WAIT_MS);
+        nanosleep(&(struct timespec){0, 1000 * 1000}, NULL);
+    }
+    CHECK(trevrpc_call_finish(runtime, call) == TREVRPC_RESULT_OK);
+    while (count < ROOM) CHECK(next_message(runtime, WAIT_MS, &held[count++]));
+    CHECK(!next_message(runtime, QUIET_MS, &extra));
+
+    /* Releasing one makes room for one. */
+    trevrpc_event_release(&held[0]);
+    CHECK(next_message(runtime, WAIT_MS, &held[count++]));
+    CHECK(!next_message(runtime, QUIET_MS, &extra));
+
+    for (int i = 1; i < count; i++) {
+        CHECK(echoed(&held[i], &body) == 4);
+        trevrpc_event_release(&held[i]);
+    }
+    for (; count < SENT; count++) {
+        CHECK(next_message(runtime, WAIT_MS, &extra));
+        trevrpc_event_release(&extra);
+    }
+    expect_end(runtime, call, 0);
+}
+
+/* What an event loop waits for. */
+typedef struct Signal {
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    int wakes, seen;
+} Signal;
+
+static void wake(void *context) {
+    Signal *signal = context;
+    pthread_mutex_lock(&signal->mutex);
+    signal->wakes++;
+    pthread_cond_signal(&signal->changed);
+    pthread_mutex_unlock(&signal->mutex);
+}
+
+/* Waits for a wake since the last one that this returned for. */
+static void wait_wake(Signal *signal) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += WAIT_MS / 1000;
+    pthread_mutex_lock(&signal->mutex);
+    while (signal->wakes == signal->seen)
+        CHECK(pthread_cond_timedwait(&signal->changed, &signal->mutex, &deadline) == 0);
+    signal->seen = signal->wakes;
+    pthread_mutex_unlock(&signal->mutex);
+}
+
+static int wakes(Signal *signal) {
+    pthread_mutex_lock(&signal->mutex);
+    int count = signal->wakes;
+    pthread_mutex_unlock(&signal->mutex);
+    return count;
+}
+
+/* An event loop that polls only once woken, and never waits in a poll, misses no event. */
+static void test_wake(TrevrpcRuntime *runtime, uint64_t channel) {
+    enum { CALLS = 500 };
+    Signal signal = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0};
+    Signal late = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0};
+    TrevrpcCallOptions options = {0};
+    TrevrpcEvent events[3];
+    uint8_t buffer[64];
+    TrevrpcBytes request = echo(buffer, "wake", 4);
+    uint64_t call;
+    size_t count;
+    int ended = 0;
+
+    CHECK(trevrpc_runtime_set_wake(NULL, wake, &signal) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_runtime_set_wake(runtime, wake, &signal) == TREVRPC_RESULT_OK);
+    CHECK(wakes(&signal) == 0);
+    options.method = text("/trevrpc.interop.v1.Echo/Unary");
+    for (int i = 0; i < CALLS; i++)
+        CHECK(trevrpc_call_unary(runtime, channel, &options, request, &call) == TREVRPC_RESULT_OK);
+    while (ended < CALLS) {
+        wait_wake(&signal);
+        do {
+            CHECK(trevrpc_runtime_poll(runtime, events, 3, 0, &count) == TREVRPC_RESULT_OK);
+            for (size_t i = 0; i < count; i++) {
+                ended += events[i].kind == TREVRPC_EVENT_KIND_CALL_ENDED;
+                trevrpc_event_release(&events[i]);
+            }
+        } while (count == 3);
+    }
+    printf("wake: %d wakes for %d calls\n", wakes(&signal), CALLS);
+
+    /* Events that are queued already wake at once, and only whoever was set last. */
+    CHECK(trevrpc_runtime_set_wake(runtime, NULL, NULL) == TREVRPC_RESULT_OK);
+    int before = wakes(&signal);
+    CHECK(trevrpc_call_unary(runtime, channel, &options, request, &call) == TREVRPC_RESULT_OK);
+    expect_echo(runtime, call, "wake"); /* leaves the end, which may still be on its way */
+    nanosleep(&(struct timespec){0, 200 * 1000 * 1000}, NULL);
+    CHECK(trevrpc_runtime_set_wake(runtime, wake, &late) == TREVRPC_RESULT_OK);
+    CHECK(wakes(&late) == 1 && wakes(&signal) == before);
+    expect_end(runtime, call, 0);
+    CHECK(trevrpc_runtime_set_wake(runtime, NULL, NULL) == TREVRPC_RESULT_OK);
+}
+
 static void test_cancel(TrevrpcRuntime *runtime, uint64_t channel) {
     uint64_t call = open_bidi(runtime, channel, ECHO_BIDI, TREVRPC_DELIVERY_RELIABLE);
     TrevrpcCallOptions options = {0};
@@ -555,6 +684,8 @@ int main(int argc, char **argv) {
     test_bidi(runtime, channel);
     test_datagrams(runtime, channel);
     test_backpressure(runtime, channel);
+    test_held_messages(runtime, channel);
+    test_wake(runtime, channel);
     test_supersede(runtime, channel);
     test_cancel(runtime, channel);
     test_threads(runtime, channel);

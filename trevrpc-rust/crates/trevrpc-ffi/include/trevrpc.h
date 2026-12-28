@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 2
+#define TREVRPC_ABI_VERSION 3
 
 // What a function did.
 typedef enum TrevrpcResult {
@@ -196,9 +196,10 @@ void trevrpc_runtime_free(struct TrevrpcRuntime *runtime);
 // `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame wants. Each
 // event is then the caller's to release.
 //
-// Events of one channel or call arrive in order. A call whose messages are not polled stops
-// reading after about 64, which holds its server back. While one of its sends waits for room, it
-// reads on for the status that may have ended the call, up to 4096 messages or 16 MiB more.
+// Events of one channel or call arrive in order. A call stops reading while about 64 of its
+// messages are not polled and released, which holds its server back. While one of its sends waits
+// for room, it reads on for the status that may have ended the call, up to 4096 messages or 16 MiB
+// more.
 //
 // # Safety
 //
@@ -209,6 +210,27 @@ enum TrevrpcResult trevrpc_runtime_poll(const struct TrevrpcRuntime *runtime,
                                         size_t capacity,
                                         uint32_t timeout_ms,
                                         size_t *count);
+
+// Has the runtime call `wake` with `context` when an event arrives and none was queued, for an
+// application that waits for other things too, in an event loop, and so cannot wait in
+// `trevrpc_runtime_poll`. Null calls nothing, as at first.
+//
+// Once woken, poll until fewer events come than there was room for: `wake` is not called for
+// events that join others. It is called at once, on this thread, if there are events already, and
+// may be called when there are none any more.
+//
+// When this returns, the `wake` set before is not running and will not be called again. The same
+// is true of the last one when `trevrpc_runtime_free` returns.
+//
+// # Safety
+//
+// `runtime` came from `trevrpc_runtime_new` and is not freed. `wake` is null or a function that any
+// thread may call with `context`, which it does while it holds locks of the runtime. So `wake`
+// must be quick, call no function of this library and not wait for a thread that does: all it
+// should do is signal the event loop. It must not unwind either.
+enum TrevrpcResult trevrpc_runtime_set_wake(const struct TrevrpcRuntime *runtime,
+                                            void (*wake)(void *context),
+                                            void *context);
 
 // Frees the data of an event, and empties the event so that releasing it again does nothing.
 //
