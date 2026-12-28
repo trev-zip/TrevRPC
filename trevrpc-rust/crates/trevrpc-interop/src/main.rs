@@ -17,7 +17,7 @@
 //!                                       live-video-urgent|first-call|first-call-resumed|
 //!                                       first-call-early
 //!                            [--size 64] [--concurrency 1] [--connections 1]
-//!                            [--duration 5] [--warmup 1]
+//!                            [--duration 5] [--warmup 1] [--min-operations 0]
 //!                            [--messages 100] [--rate 100] [--pause 1] [--metadata-size 0]
 //!                            [--metadata-scope call|connection]
 //!                            [--payload repeat|records|structured]
@@ -101,6 +101,7 @@ async fn main() -> ExitCode {
                 "connections",
                 "duration",
                 "warmup",
+                "min-operations",
                 "messages",
                 "rate",
                 "pause",

@@ -51,7 +51,6 @@ pub(super) async fn measure(
 ) -> Result<(Vec<WorkerResult>, Option<u64>, u64), BoxError> {
     let addr = connect::resolve(flags, "addr").await?;
     let server_name = connect::server_name(flags).to_owned();
-    let (window, start_unix_us) = measured_window(params)?;
     let tls = {
         // The default session store of a configuration is shared by every clone of it, so a
         // scenario that resumes nothing has to turn it off, not just not use it.
@@ -67,6 +66,8 @@ pub(super) async fn measure(
         .with_min_quic_connections(1)
         .with_max_quic_connections(1)
         .with_early_data(params.scenario == Scenario::FirstCallEarly);
+    // Once everything is set up, since the warmup starts now.
+    let (window, start_unix_us) = measured_window(params)?;
     let workers: Vec<_> = (0..params.concurrency)
         .map(|index| {
             let worker = Worker {

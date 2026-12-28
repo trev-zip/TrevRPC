@@ -6,13 +6,14 @@ import argparse
 import asyncio
 import contextlib
 import contextvars
+import functools
 import hashlib
 import io
 import json
 import math
 import time
 import unittest
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast, override
 from unittest import mock
@@ -892,8 +893,11 @@ class FakeClock:
     """A clock that moves only when the code under test waits on it. A sleep inside a `timeout`
     block that would end after its deadline ends at the deadline instead, with TimeoutError."""
 
-    def __init__(self) -> None:
-        self.at = 0.0
+    # Past any window, and the grace after it, that a test runs.
+    RUN_OUT = 86400.0
+
+    def __init__(self, start: float = 0.0) -> None:
+        self.at = start
         self.deadline: contextvars.ContextVar[float] = contextvars.ContextVar(
             "deadline", default=math.inf
         )
@@ -912,6 +916,9 @@ class FakeClock:
             raise AssertionError("a sleep that never ends, outside a timeout")
         self.at += max(delay, 0.0)
         await asyncio.sleep(0)
+
+    def run_out(self) -> None:
+        self.at += self.RUN_OUT
 
     @contextlib.asynccontextmanager
     async def timeout(self, delay: float) -> AsyncGenerator[None]:
@@ -1745,29 +1752,42 @@ class ValidationRequestTest(unittest.IsolatedAsyncioTestCase):
             await channel.close()
 
 
-class CallClock:
-    """The event loop's clock while a bench runs on `FakeChannel`s: it moves only when a call takes
-    its `CALL_TIME`, so the measured window holds the same calls however loaded the machine is, or
-    when a failed worker, which makes no more calls, runs it out."""
+async def run_bench(new_channel: Callable[..., object], *argv: str) -> int:
+    """Runs the bench with the flags `argv` on the channels `new_channel` makes, which it gives a
+    `FakeClock` that is the event loop's clock too. It moves only when a call takes its time on it,
+    so the measured window holds the same calls however loaded the machine is, or when a failed
+    worker, which makes no more calls, runs it out."""
+    parser = argparse.ArgumentParser()
+    trevrpc_bench.add_parser(parser.add_subparsers(dest="command"))
+    common = "bench --addr 127.0.0.1:1 --ca ca.pem --warmup 0"
+    args = parser.parse_args([*common.split(), *argv])
+    loop = asyncio.get_running_loop()
+    # From the loop's own time, so that the steps that patch and restore it take no time.
+    clock = FakeClock(loop.time())
+    work = OperationLoop.work
 
-    # About a millisecond, and a binary fraction, so that the clock adds it up exactly.
-    CALL_TIME = 2**-10
-    # Past any window, and the grace after it, that a test runs.
-    RUN_OUT = 86400.0
+    async def work_or_run_out(
+        operations: OperationLoop, worker: Worker, start: float, end: float
+    ) -> None:
+        try:
+            await work(operations, worker, start, end)
+        except BaseException:
+            # Nothing else would move the clock to the bench's timers: `run` would wait for the
+            # end of the window forever instead of raising the worker's error.
+            clock.run_out()
+            raise
 
-    def __init__(self, start: float = 0.0) -> None:
-        self.start = start
-        self.calls = 0
-        self.skipped = 0.0
-
-    def time(self) -> float:
-        return self.start + self.calls * self.CALL_TIME + self.skipped
-
-    def call(self) -> None:
-        self.calls += 1
-
-    def run_out(self) -> None:
-        self.skipped += self.RUN_OUT
+    with (
+        mock.patch.object(trevrpc, "Channel", functools.partial(new_channel, clock=clock)),
+        # Only the calls move the clock, so the bench's timers fire once the calls reach them.
+        # A failed call's backoff would wait on a timer forever: it yields instead.
+        mock.patch.object(loop, "time", clock.now),
+        # A step that moves the clock would read as slow, however long it took.
+        mock.patch.object(loop, "slow_callback_duration", math.inf),
+        mock.patch.object(trevrpc_bench, "ERROR_BACKOFF", 0.0),
+        mock.patch.object(OperationLoop, "work", work_or_run_out),
+    ):
+        return await trevrpc_bench.run(args)
 
 
 class FakeChannel:
@@ -1775,10 +1795,13 @@ class FakeChannel:
     `clock`, and checks each request as the runtime's channel would: with the `validator` option,
     if there is one."""
 
-    instances: ClassVar[list[FakeChannel]] = []
-    clock: ClassVar[CallClock] = CallClock()
+    # About a millisecond, and a binary fraction, so that the clock adds it up exactly.
+    CALL_TIME = 2**-10
 
-    def __init__(self, address: str, **options: Any) -> None:
+    instances: ClassVar[list[FakeChannel]] = []
+
+    def __init__(self, address: str, *, clock: FakeClock, **options: Any) -> None:
+        self.clock = clock
         self.options = options
         self.transport = "tcp"
         self.wire_bytes = lambda: 0
@@ -1794,8 +1817,7 @@ class FakeChannel:
         pass
 
     async def unary(self, method: trevrpc.Method[Any, Any], request: Any, **_: Any) -> EchoResponse:
-        await asyncio.sleep(0)
-        self.clock.call()
+        await self.clock.sleep(self.CALL_TIME)
         assert method.request is type(request)
         if self.checker is not None:
             self.checker.validate(request)
@@ -1805,40 +1827,10 @@ class FakeChannel:
 
 class ClientValidationRunTest(unittest.IsolatedAsyncioTestCase):
     async def run_bench(self, *argv: str) -> int:
-        """Runs a validation-unary bench on `FakeChannel`s and a `CallClock`."""
-        parser = argparse.ArgumentParser()
-        trevrpc_bench.add_parser(parser.add_subparsers(dest="command"))
-        common = "bench --addr 127.0.0.1:1 --ca ca.pem --transport tcp --duration 0.05 --warmup 0"
-        args = parser.parse_args([*common.split(), "--scenario", "validation-unary", *argv])
+        """Runs a validation-unary bench on `FakeChannel`s."""
         FakeChannel.instances.clear()
-        loop = asyncio.get_running_loop()
-        # From the loop's own time, so that the steps that patch and restore it take no time.
-        clock = CallClock(loop.time())
-        work = OperationLoop.work
-
-        async def work_or_run_out(
-            operations: OperationLoop, worker: Worker, start: float, end: float
-        ) -> None:
-            try:
-                await work(operations, worker, start, end)
-            except BaseException:
-                # Nothing else would move the clock to the bench's timers: `run` would wait for the
-                # end of the window forever instead of raising the worker's error.
-                clock.run_out()
-                raise
-
-        with (
-            mock.patch.object(trevrpc, "Channel", FakeChannel),
-            mock.patch.object(FakeChannel, "clock", clock),
-            # Only the calls move the clock, so the bench's timers fire once the calls reach them.
-            # A failed call's backoff would wait on a timer forever: it yields instead.
-            mock.patch.object(loop, "time", clock.time),
-            # A step that moves the clock would read as slow, however long it took.
-            mock.patch.object(loop, "slow_callback_duration", math.inf),
-            mock.patch.object(trevrpc_bench, "ERROR_BACKOFF", 0.0),
-            mock.patch.object(OperationLoop, "work", work_or_run_out),
-        ):
-            return await trevrpc_bench.run(args)
+        common = "--transport tcp --duration 0.05 --scenario validation-unary"
+        return await run_bench(FakeChannel, *common.split(), *argv)
 
     async def bench(self, *argv: str) -> tuple[dict[str, Any], FakeChannel]:
         output = io.StringIO()
@@ -2209,10 +2201,6 @@ class FirstCallRunTest(unittest.IsolatedAsyncioTestCase):
     async def bench(
         self, scenario: str, *argv: str
     ) -> tuple[dict[str, Any], list[FirstCallChannel]]:
-        parser = argparse.ArgumentParser()
-        trevrpc_bench.add_parser(parser.add_subparsers(dest="command"))
-        common = "bench --addr 127.0.0.1:1 --ca ca.pem --transport quic --duration 0.1 --warmup 0"
-        args = parser.parse_args([*common.split(), "--scenario", scenario, *argv])
         channels: list[FirstCallChannel] = []
 
         def new_channel(address: str, **options: Any) -> FirstCallChannel:
@@ -2220,12 +2208,13 @@ class FirstCallRunTest(unittest.IsolatedAsyncioTestCase):
             channels.append(channel)
             return channel
 
+        # Every wait is a multiple of 10 ms, so none ends at the end of the window.
+        common = "--transport quic --duration 0.195"
         output = io.StringIO()
-        with (
-            mock.patch.object(trevrpc, "Channel", new_channel),
-            contextlib.redirect_stdout(output),
-        ):
-            self.assertEqual(0, await trevrpc_bench.run(args))
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(
+                0, await run_bench(new_channel, *common.split(), "--scenario", scenario, *argv)
+            )
         return json.loads(output.getvalue()), channels
 
     async def test_each_scenario_dials_its_own_channels_and_reports_its_result(self) -> None:
@@ -2250,8 +2239,13 @@ class FirstCallRunTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["ops"] - 2, result["early_ops"])
             else:
                 self.assertNotIn("early_ops", result)
-            resumed = [c.resumed is not None for c in channels]
-            self.assertEqual(scenario != "first-call", any(resumed))
+            # Each worker's first channel has no session to resume, and later ones resume the one
+            # before.
+            self.assertGreater(len(channels), 4)
+            self.assertEqual(
+                [False, False] + [scenario != "first-call"] * (len(channels) - 2),
+                [c.resumed is not None for c in channels],
+            )
 
 
 if __name__ == "__main__":

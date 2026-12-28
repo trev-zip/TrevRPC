@@ -235,6 +235,13 @@ impl Scenario {
         matches!(self, Self::ValidationUnary | Self::ValidationClientStream)
     }
 
+    /// Whether the scenario's workers call back to back in [`operations`], which `--min-operations`
+    /// needs. The others send on a schedule, rest between bursts, keep one call for the whole run
+    /// or dial for every operation.
+    const fn back_to_back(self) -> bool {
+        !(self.paced() || self.burst() || self.live() || self.first_call())
+    }
+
     /// Whether the scenario runs the `structured` payload: the four `Echo` calls, whose requests
     /// and responses carry it.
     const fn structured(self) -> bool {
@@ -384,6 +391,9 @@ struct Params {
     connections: usize,
     duration: Duration,
     warmup: Duration,
+    /// How many operations each worker completes in the window, which stays open past its end
+    /// until it has.
+    min_operations: usize,
     messages: usize,
     /// The messages per second of a paced worker.
     rate: f64,
@@ -482,6 +492,7 @@ impl Params {
         let slow = (slow > 0).then(|| Duration::from_micros(count_of(slow)));
         let timeline = number(flags, "timeline-ms", 0)?;
         let timeline = (timeline > 0).then(|| Duration::from_millis(count_of(timeline)));
+        let min_operations = min_operations(flags, scenario, timeline)?;
         Ok(Self {
             scenario,
             size,
@@ -491,6 +502,7 @@ impl Params {
             connections,
             duration,
             warmup: seconds(flags, "warmup", 1.0)?,
+            min_operations,
             messages,
             rate,
             interval,
@@ -520,6 +532,15 @@ impl Params {
         } else {
             options.with_metadata(PAD_METADATA_KEY, vec![b'x'; self.metadata_size])
         }
+    }
+
+    /// The check the validation scenarios' workers share, with `--client-validation on`. It compiles
+    /// the rules, which takes longer than many calls, so a run gets it before its window is set.
+    fn request_check(&self) -> Option<RequestCheck> {
+        self.client_validation
+            .is_on()
+            .then(|| self.validation.request_check())
+            .flatten()
     }
 
     /// The request of the live scenarios' calls. The video scenarios ask for a keyframe a second,
@@ -595,6 +616,27 @@ fn validation_flags(
         .into());
     }
     Ok((validation, client_validation))
+}
+
+/// `--min-operations`, which keeps the window open past the end that a `timeline` has buckets for,
+/// so the two do not go together.
+fn min_operations(
+    flags: &Flags,
+    scenario: Scenario,
+    timeline: Option<Duration>,
+) -> Result<usize, BoxError> {
+    let operations = number(flags, "min-operations", 0)?;
+    if operations > 0 && !scenario.back_to_back() {
+        return Err(format!(
+            "--min-operations does not run --scenario {}",
+            scenario.name()
+        )
+        .into());
+    }
+    if operations > 0 && timeline.is_some() {
+        return Err("--min-operations does not run with --timeline-ms".into());
+    }
+    Ok(operations)
 }
 
 fn number(flags: &Flags, name: &str, default: usize) -> Result<usize, BoxError> {
@@ -736,6 +778,15 @@ impl Window {
             .saturating_duration_since(from.max(self.start))
     }
 
+    /// The window that stays open for as long as it takes to include `at`.
+    fn including(self, at: Instant) -> Self {
+        let past = at.checked_add(Duration::from_nanos(1)).unwrap_or(at);
+        Self {
+            end: self.end.max(past),
+            ..self
+        }
+    }
+
     /// When an operation still running counts as hung.
     fn straggler_deadline(self) -> Instant {
         self.end.checked_add(STRAGGLER_GRACE).unwrap_or(self.end)
@@ -841,6 +892,8 @@ struct WorkerResult {
     busy: Duration,
     /// The counted calls of `first-call-early` that the server ran from early data.
     early: u64,
+    /// How long past its end the worker kept the window open for `--min-operations`.
+    overtime: Duration,
     /// Failures by message, reported on stderr to explain a non-zero error count.
     errors: BTreeMap<String, u64>,
 }
@@ -1137,6 +1190,8 @@ struct Worker<T> {
     /// How long a `burst-stream` worker leaves its stream idle after each burst.
     pause: Duration,
     bidi: Option<BidirectionalCall<EchoRequest, EchoResponse>>,
+    /// How many operations the worker completes in the window, with `--min-operations`.
+    min_operations: usize,
     /// The latency above which a counted operation is slow, with `--slow-us`.
     slow: Option<Duration>,
     /// The timeline this worker fills in, until it moves into its result.
@@ -1178,6 +1233,7 @@ where
             interval: params.interval,
             pause: params.pause,
             bidi: None,
+            min_operations: params.min_operations,
             slow: params.slow,
             timeline,
             delivered: Arc::clone(delivered),
@@ -1738,7 +1794,9 @@ where
 }
 
 /// Loops operations until the window ends, counting those that finish inside it and the messages
-/// of successful ones that move inside it.
+/// of successful ones that move inside it. A worker with `min_operations` keeps its window open
+/// until it has completed that many, or until the straggler deadline, where falling short is an
+/// error.
 async fn operations<T>(mut worker: Worker<T>, window: Window) -> WorkerResult
 where
     T: StreamingRpcTransport + Clone,
@@ -1749,7 +1807,17 @@ where
     };
     loop {
         let started = Instant::now();
-        if started >= window.end {
+        let completed = result.latencies.len();
+        let short = completed < worker.min_operations;
+        if started >= window.end && !short {
+            return result;
+        }
+        if started >= window.straggler_deadline() {
+            let message = format!(
+                "completed {completed} of --min-operations {}",
+                worker.min_operations
+            );
+            result.fail(window.including(started), started, message);
             return result;
         }
         worker.moments.times.clear();
@@ -1770,8 +1838,16 @@ where
         };
         let finished = Instant::now();
         let failed = outcome.is_err();
+        let open = if short {
+            window.including(finished)
+        } else {
+            window
+        };
+        result.overtime = result
+            .overtime
+            .max(open.end.saturating_duration_since(window.end));
         result.count(
-            window,
+            open,
             started,
             finished,
             outcome,
@@ -1997,11 +2073,15 @@ fn worker_timeline(params: &Params, window: Window, start_unix_us: u64) -> Optio
 /// Runs the workers and the wire-byte sampling over `transport`, and returns with them the
 /// responses the bulk calls received, for the scenarios that run them, and when the window started
 /// by the wall clock, in microseconds since the Unix epoch.
+///
+/// The warmup starts at once, so whatever a run sets up, such as the workers' `request_check`, has
+/// to be ready.
 #[allow(clippy::too_many_lines)]
 async fn measure<T>(
     transports: Vec<T>,
     params: &Params,
     link: &Link,
+    request_check: Option<&RequestCheck>,
 ) -> Result<(Vec<WorkerResult>, Option<WireSample>, Option<u64>, u64), BoxError>
 where
     T: StreamingRpcTransport + Clone,
@@ -2025,12 +2105,22 @@ where
             end_us: start_us.saturating_add(window_us),
         }
     };
-    // The workers share the compiled rules.
-    let request_check = params
-        .client_validation
-        .is_on()
-        .then(|| params.validation.request_check())
-        .flatten();
+    // The wire bytes are counted between when this task wakes at the start and at the end of the
+    // window, which a busy machine delays, so the messages they are divided by are counted between
+    // the same two instants rather than over the window.
+    let wire_sample = || {
+        let bytes = link
+            .wire_bytes()
+            // The bulk calls' bytes would count against the paced messages.
+            .filter(|_| bulk.is_none() && !params.scenario.live())?;
+        let delivered = delivered.iter().fold(0_u64, |total, count| {
+            total.saturating_add(count.load(Ordering::Relaxed))
+        });
+        Some((bytes, delivered))
+    };
+    // Without a warmup the window starts with the workers, so the sample comes before their first
+    // calls: one already under way would be delivered in the window with only some of its bytes.
+    let at_start = params.warmup.is_zero().then(wire_sample);
     let workers: Vec<_> = (0..params.concurrency)
         .zip(transports.iter().cycle())
         .zip(&delivered)
@@ -2055,7 +2145,7 @@ where
                     params,
                     transport,
                     index,
-                    request_check.clone(),
+                    request_check.cloned(),
                     timeline,
                     delivered,
                 ),
@@ -2064,34 +2154,26 @@ where
         })
         .collect();
 
-    // The wire bytes are counted between when this task wakes at the start and at the end of the
-    // window, which a busy machine delays, so the messages they are divided by are counted between
-    // the same two instants rather than over the window.
-    let delivered_so_far = || {
-        delivered.iter().fold(0_u64, |total, count| {
-            total.saturating_add(count.load(Ordering::Relaxed))
-        })
+    let before = if let Some(sample) = at_start {
+        sample
+    } else {
+        sleep_until(window.start).await;
+        wire_sample()
     };
-    // The bulk calls' bytes would count against the paced messages.
-    let wire_bytes = || {
-        link.wire_bytes()
-            .filter(|_| bulk.is_none() && !params.scenario.live())
-    };
-    tokio::time::sleep_until(window.start).await;
-    let before = wire_bytes().map(|bytes| (bytes, delivered_so_far()));
-    tokio::time::sleep_until(window.end).await;
-    let after = wire_bytes().map(|bytes| (bytes, delivered_so_far()));
+    sleep_until(window.end).await;
+    let at_end = (params.min_operations == 0).then(wire_sample);
+    let mut results = Vec::with_capacity(workers.len());
+    for worker in workers {
+        results.push(worker.await?);
+    }
+    // Workers with `--min-operations` keep the window open until they return.
+    let after = at_end.unwrap_or_else(wire_sample);
     let wire = before.zip(after).map(
         |((bytes_before, delivered_before), (bytes_after, delivered_after))| WireSample {
             bytes: bytes_after.saturating_sub(bytes_before),
             delivered: delivered_after.saturating_sub(delivered_before),
         },
     );
-
-    let mut results = Vec::with_capacity(workers.len());
-    for worker in workers {
-        results.push(worker.await?);
-    }
     let bulk_msgs = bulk.as_ref().map(BulkCalls::received);
     Ok((results, wire, bulk_msgs, start_unix_us))
 }
@@ -2193,8 +2275,10 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
         println!("{}", report.json());
         return Ok(());
     }
+    // The workers share the compiled rules.
+    let request_check = params.request_check();
     let link = Link::connect(flags, &params).await?;
-    let measured = measure(link.transports(), &params, &link).await;
+    let measured = measure(link.transports(), &params, &link, request_check.as_ref()).await;
     link.close().await;
     let (results, wire, bulk_msgs, start_unix_us) = measured?;
 
@@ -2335,6 +2419,7 @@ impl Report {
             total.saturating_add(result.operations)
         });
         let (keyframes, keyframes_lost) = sorted_keyframes(params.scenario, &results);
+        let duration = open_for(params, &results);
         let mut latencies: Vec<Duration> = results
             .into_iter()
             .flat_map(|result| result.latencies)
@@ -2373,7 +2458,7 @@ impl Report {
             connection_metadata: params.connection_metadata,
             concurrency: params.concurrency,
             connections: params.connections,
-            duration: params.duration.as_secs_f64(),
+            duration: duration.as_secs_f64(),
             ops,
             msgs,
             lost,
@@ -2534,6 +2619,13 @@ fn count_field(name: &str, value: Option<u64>) -> String {
     value.map_or_else(String::new, |value| format!(r#","{name}":{value}"#))
 }
 
+/// How long the measured window was open: `--duration`, and for as long after it as its last worker
+/// needed to complete `--min-operations`.
+fn open_for(params: &Params, results: &[WorkerResult]) -> Duration {
+    let overtime = results.iter().map(|result| result.overtime).max();
+    params.duration.saturating_add(overtime.unwrap_or_default())
+}
+
 /// The keyframe latencies of every worker of a video `scenario`, sorted ascending, and how many of
 /// those keyframes never arrived, and none of either for any other.
 fn sorted_keyframes(scenario: Scenario, results: &[WorkerResult]) -> (Vec<Duration>, u64) {
@@ -2569,7 +2661,7 @@ const fn count(value: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -2577,12 +2669,13 @@ mod tests {
 
     use tokio::time::Instant;
 
-    use trevrpc::Code;
+    use trevrpc::client::{RpcTransport, StreamingRpcTransport};
+    use trevrpc::{BoxStream, Code, ResponseEnvelope, ResponseFrame, RpcRequest};
 
     use super::{
         BurstRun, BurstStream, Messages, Moments, Outcome, PACED_DEADLINE, Params, Payload, Report,
         Timeline, Window, WireSample, Worker, WorkerResult, burst_work, error_breakdown,
-        measured_window, payload_bytes, record_echo, unix_micros,
+        measured_window, operations, payload_bytes, record_echo, unix_micros,
     };
     use crate::live;
     use crate::proto::{EchoRequest, EchoResponse, LiveRequest, LiveShed, validation_bench_paths};
@@ -2698,16 +2791,11 @@ mod tests {
         let mut flags = flags.to_vec();
         flags.push(("scenario", scenario));
         let params = params(&flags).unwrap();
-        let request_check = params
-            .client_validation
-            .is_on()
-            .then(|| params.validation.request_check())
-            .flatten();
         Worker::new(
             &params,
             transport,
             0,
-            request_check,
+            params.request_check(),
             None,
             &Arc::new(AtomicU64::new(0)),
         )
@@ -3354,6 +3442,104 @@ mod tests {
             error,
             "no operation completed in the measured window (1 failed)"
         );
+    }
+
+    /// A transport that answers every unary call with an empty message after `.0`.
+    #[derive(Clone)]
+    struct Delayed(Duration);
+
+    #[trevrpc::async_trait]
+    impl RpcTransport for Delayed {
+        async fn call(
+            &self,
+            _request: RpcRequest,
+            _body: Vec<u8>,
+        ) -> trevrpc::Result<ResponseEnvelope<bytes::Bytes>> {
+            tokio::time::sleep(self.0).await;
+            Ok(ResponseEnvelope::new(bytes::Bytes::new()))
+        }
+    }
+
+    #[trevrpc::async_trait]
+    impl StreamingRpcTransport for Delayed {
+        async fn streaming_call(
+            &self,
+            _request: RpcRequest,
+            _requests: BoxStream<Vec<u8>>,
+        ) -> trevrpc::Result<BoxStream<ResponseFrame>> {
+            Ok(Box::pin(futures_util::stream::pending()))
+        }
+    }
+
+    /// Runs a worker whose calls take `call_ms` through a window of 300 ms, with `--min-operations`
+    /// if it is not zero.
+    async fn worker_result(min_operations: &str, call_ms: u64) -> (Params, WorkerResult) {
+        let params = params(&[
+            ("scenario", "validation-unary"),
+            ("duration", "0.3"),
+            ("min-operations", min_operations),
+        ])
+        .unwrap();
+        let transport = Delayed(Duration::from_millis(call_ms));
+        let delivered = Arc::new(AtomicU64::new(0));
+        let worker = Worker::new(&params, &transport, 0, None, None, &delivered);
+        let window = window(Instant::now(), 0, 300);
+        let result = operations(worker, window).await;
+        (params, result)
+    }
+
+    /// Calls that outlast the window leave it empty, as on a machine short of CPU. With
+    /// `--min-operations` the window stays open until the worker has completed that many, and the
+    /// report divides by how long that took.
+    #[tokio::test(start_paused = true)]
+    async fn min_operations_keeps_the_window_open_until_they_completed() {
+        let (params, result) = worker_result("0", 1_000).await;
+        assert_eq!(result.latencies, Vec::<Duration>::new());
+        assert_eq!(result.overtime, Duration::ZERO);
+        let error = Report::new(&params, "quic", vec![result], None).err();
+        assert_eq!(
+            error.unwrap().to_string(),
+            "no operation completed in the measured window (0 failed)"
+        );
+
+        let (params, result) = worker_result("2", 1_000).await;
+        assert_eq!(result.latencies, [Duration::from_secs(1); 2]);
+        assert_eq!(result.messages, 2);
+        assert_eq!(result.errors, BTreeMap::new());
+        assert_eq!(result.overtime.as_millis(), 1_700);
+        let report = Report::new(&params, "quic", vec![result], None).unwrap();
+        assert!((report.duration - 2.0).abs() < 1e-6, "{}", report.duration);
+        let json = report.json();
+        assert!(
+            json.contains(r#""ops":2,"msgs":2,"errors":0,"ops_per_sec":1.0,"#),
+            "{json}"
+        );
+    }
+
+    /// A worker that completed `--min-operations` before the window ends goes on until it does.
+    #[tokio::test(start_paused = true)]
+    async fn min_operations_leaves_a_window_that_holds_them_alone() {
+        let (params, result) = worker_result("2", 70).await;
+        assert_eq!(result.latencies, [Duration::from_millis(70); 4]);
+        assert_eq!(result.overtime, Duration::ZERO);
+        let report = Report::new(&params, "quic", vec![result], None).unwrap();
+        assert!((report.duration - 0.3).abs() < 1e-9, "{}", report.duration);
+    }
+
+    /// A worker that cannot complete `--min-operations` stops at the straggler deadline and says
+    /// so, whether a call hangs or they are only too slow.
+    #[tokio::test(start_paused = true)]
+    async fn min_operations_does_not_wait_past_the_straggler_deadline() {
+        let short = |completed: u64| format!("completed {completed} of --min-operations 20");
+        let (params, result) = worker_result("20", 3_600_000).await;
+        assert_eq!(result.latencies, Vec::<Duration>::new());
+        assert_eq!(result.errors.get("operation timed out"), Some(&1));
+        assert_eq!(result.errors.get(&short(0)), Some(&1));
+        assert!(Report::new(&params, "quic", vec![result], None).is_err());
+
+        let (_, result) = worker_result("20", 1_000).await;
+        assert_eq!(result.latencies.len(), 10);
+        assert_eq!(result.errors.get(&short(10)), Some(&1));
     }
 
     /// Each message noted counts as delivered at once, for the wire-byte sampling, whether or not

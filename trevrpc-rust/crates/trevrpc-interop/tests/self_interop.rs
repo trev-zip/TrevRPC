@@ -4,11 +4,15 @@
 // Test helpers outside `#[test]` functions fail by panicking, like the tests themselves.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod relay;
+
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+
+use relay::Relay;
 
 const BIN: &str = env!("CARGO_BIN_EXE_trevrpc-interop-rust");
 /// How many benches the test binary runs at once, across all of its tests, which libtest runs in
@@ -112,6 +116,7 @@ struct Server {
     process: Child,
     dir: PathBuf,
     cert: PathBuf,
+    key: PathBuf,
     native: String,
     qmux: String,
 }
@@ -155,6 +160,7 @@ impl Server {
             process,
             dir,
             cert: cert_path,
+            key: key_path,
             native,
             qmux,
         }
@@ -181,7 +187,8 @@ impl Server {
     /// The tests keep the windows short, a few tenths of a second, so on a machine saturated by
     /// other builds the workers may not finish a single call inside one. That says nothing about
     /// the code under test, unlike every other failure, which is returned at once. A bench that
-    /// never completes an operation still fails: every attempt reports the same error.
+    /// never completes an operation still fails: every attempt reports the same error. A test whose
+    /// workers call back to back can pass `--min-operations` instead, which waits for them.
     fn bench(&self, flags: &[&str]) -> Output {
         // Keep it in step with RETRIES in bench/run.py, the baseline smoke tests, the
         // trevrpc-interop bench tests and the Erlang bench tests.
@@ -488,11 +495,25 @@ fn bench_reports_every_scenario_over_both_transports() {
     server.finish();
 }
 
+/// Every request carries the bytes that `--metadata-size` asks for, or with `--metadata-scope
+/// connection` only the first one does. A relay in front of the server measures each request on its
+/// stream, and the bench runs until it has made enough calls, so neither depends on the timing.
 #[test]
 fn bench_metadata_size_pads_every_call() {
+    const CALLS: usize = 5;
     let server = Server::start("bench-metadata");
-    let wire_bytes_per_msg = |metadata_size: &str, scope: &str| {
+    let relay = Relay::start(
+        format!("127.0.0.1:{}", server.native).parse().unwrap(),
+        &server.cert,
+        &server.key,
+    )
+    .unwrap();
+    let addr = relay.addr.to_string();
+    // The size of each request of a run, and the run's wire bytes per message.
+    let run = |metadata_size: &str, scope: &str| {
         let output = server.bench(&[
+            "--addr",
+            &addr,
             "--transport",
             "quic",
             "--scenario",
@@ -500,9 +521,11 @@ fn bench_metadata_size_pads_every_call() {
             "--concurrency",
             "1",
             "--duration",
-            "0.3",
+            "0.001",
             "--warmup",
-            "0.05",
+            "0",
+            "--min-operations",
+            &CALLS.to_string(),
             "--metadata-size",
             metadata_size,
             "--metadata-scope",
@@ -523,22 +546,30 @@ fn bench_metadata_size_pads_every_call() {
             json.contains(&format!(r#""metadata_scope":"{scope}""#)),
             "{json}"
         );
-        number(json, "wire_bytes_per_msg")
+        let requests = relay.take_requests();
+        assert!(requests.len() >= CALLS, "{requests:?}: {json}");
+        (requests, number(json, "wire_bytes_per_msg"))
     };
 
-    let bare = wire_bytes_per_msg("0", "call");
-    let padded = wire_bytes_per_msg("2000", "call");
-    let connection = wire_bytes_per_msg("2000", "connection");
+    let (bare, _) = run("0", "call");
+    let (padded, padded_wire) = run("2000", "call");
+    let (connection, _) = run("2000", "connection");
+    let (smallest, largest) = (bare.iter().min().unwrap(), bare.iter().max().unwrap());
 
     // The padding rides in every request, so each call sends at least its bytes more.
+    let least = *padded.iter().min().unwrap();
+    assert!(least >= largest + 2000, "{bare:?} bare, {padded:?} padded");
+    // The wire bytes count what the client sent. Without a warmup they cover every call whole.
     assert!(
-        padded - bare >= 2000.0,
-        "wire bytes per message: {bare} bare, {padded} padded"
+        padded_wire >= f64::from(u32::try_from(least).unwrap()),
+        "{padded_wire} wire bytes per message, requests of {padded:?}"
     );
-    // As connection metadata, it crossed the connection before the measured window.
+    // As connection metadata, it crosses the connection with the first call, whose answer has the
+    // later ones refer to it.
+    let (first, later) = connection.split_first().unwrap();
     assert!(
-        connection - bare < 50.0,
-        "wire bytes per message: {bare} bare, {connection} with connection metadata"
+        *first >= largest + 2000 && later.iter().all(|request| *request < smallest + 50),
+        "{bare:?} bare, {connection:?} with connection metadata"
     );
     server.finish();
 }
@@ -682,6 +713,21 @@ fn bench_rejects_unusable_flags() {
         // The keyframes of the video scenarios are four times as large.
         &["--scenario", "live-video-urgent", "--size", "1048577"],
         &["--scenario", "live", "--rate", "0"],
+        // A number of operations keeps the window open for calls back to back only, and past the
+        // buckets of a timeline.
+        &["--scenario", "unary", "--min-operations", "-1"],
+        &["--scenario", "paced", "--min-operations", "1"],
+        &["--scenario", "live", "--min-operations", "1"],
+        &["--scenario", "burst-stream", "--min-operations", "1"],
+        &["--scenario", "first-call", "--min-operations", "1"],
+        &[
+            "--scenario",
+            "unary",
+            "--min-operations",
+            "1",
+            "--timeline-ms",
+            "50",
+        ],
         &[
             "--scenario",
             "validation-client-stream",
@@ -743,7 +789,14 @@ fn bench_validation_scenarios_call_every_request_type() {
         for validation in ["none", "standard", "cel"] {
             let json = bench_json(
                 &server,
-                &["--scenario", scenario, "--validation", validation],
+                &[
+                    "--scenario",
+                    scenario,
+                    "--validation",
+                    validation,
+                    "--min-operations",
+                    "1",
+                ],
             );
             assert!(
                 json.contains(&format!("\"scenario\":\"{scenario}\"")),
@@ -787,6 +840,8 @@ fn bench_validation_scenarios_check_requests_on_the_client() {
                     validation,
                     "--client-validation",
                     "on",
+                    "--min-operations",
+                    "1",
                 ],
             );
             assert!(

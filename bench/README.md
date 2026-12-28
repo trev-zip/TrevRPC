@@ -815,6 +815,12 @@ for the whole run.
   learns how many it delivered only from its status. So a streaming call longer than
   the window still counts what it moved there, as a worker's operations in lockstep
   with other workers' do, all finishing together.
+- `--min-operations` (Rust client, default 0) keeps each worker's window open past its end until the
+  worker has completed that many operations in it, for up to 10 seconds, after which falling short
+  counts as an error. `duration_s` is then how long the window was open. It is for tests, which need
+  some operations rather than a fixed time, however busy the machine is; `run.py` never passes it. It
+  runs the scenarios whose workers call back to back, so not the paced, live, first-call and
+  `burst-stream` ones, and not with `--timeline-ms`.
 - `--metadata-size` (default 0) adds one request metadata entry, `bench-pad`,
   with a value of that many bytes to every call, to measure the cost of
   per-call metadata such as a bearer token. The baselines send it as gRPC
