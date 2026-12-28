@@ -156,6 +156,8 @@ proc main() {.async.} =
   doAssert await syncing.send(Note(id: 9, text: "hi"))
   doAssert (await headers).len == 0
   doAssert (await syncing.receive()) == some(Note(id: 9, text: "hi!"))
+  # Nor once that was received, though the call goes on.
+  doAssert (await syncing.raw.receiveHeaders()).len == 0
   syncing.finish()
   doAssert (await syncing.receive()).isNone
 

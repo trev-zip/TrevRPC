@@ -396,6 +396,54 @@ static void test_wire(TrevrpcQueue *queue, uint64_t channel) {
     CHECK(wire.bytes_sent > 0 && wire.bytes_received > 0);
 }
 
+/* Who asks for a session before there is one hears once when there is. */
+static void test_session_event(TrevrpcQueue *queue, const char *url, TrevrpcBytes roots) {
+    enum { ATTEMPTS = 20 };
+    TrevrpcChannelOptions options = {0};
+    TrevrpcSession *session = NULL;
+    TrevrpcResult result = TREVRPC_RESULT_OK;
+    options.url = text(url);
+    options.server_name = text("localhost");
+    options.root_certificates = roots;
+    options.transport = TREVRPC_TRANSPORT_QUIC;
+    options.user_data = 8;
+    /* A new channel has none until the server sent one, unless this thread is held up for so long
+     * that it did already. */
+    for (int attempt = 0; attempt < ATTEMPTS && result != TREVRPC_RESULT_WOULD_BLOCK; attempt++) {
+        uint64_t channel;
+        CHECK(trevrpc_channel_connect(queue, &options, &channel) == TREVRPC_RESULT_OK);
+        result = trevrpc_channel_session(queue, channel, &session);
+        if (result == TREVRPC_RESULT_WOULD_BLOCK) {
+            /* Asked twice, it still says so once. */
+            TrevrpcResult again = trevrpc_channel_session(queue, channel, &session);
+            CHECK(again == TREVRPC_RESULT_WOULD_BLOCK || again == TREVRPC_RESULT_OK);
+            if (again == TREVRPC_RESULT_OK) trevrpc_session_free(session);
+            int connected = 0, sessions = 0;
+            while (!connected || !sessions) {
+                TrevrpcEvent event = next(queue);
+                CHECK(event.handle == channel && event.user_data == 8);
+                connected += event.kind == TREVRPC_EVENT_KIND_CHANNEL_CONNECTED;
+                sessions += event.kind == TREVRPC_EVENT_KIND_CHANNEL_SESSION;
+                CHECK(connected + sessions > 0);
+                trevrpc_event_release(&event);
+            }
+            CHECK(connected == 1 && sessions == 1);
+            CHECK(trevrpc_channel_session(queue, channel, &session) == TREVRPC_RESULT_OK);
+        } else {
+            CHECK(result == TREVRPC_RESULT_OK);
+        }
+        trevrpc_session_free(session);
+        CHECK(trevrpc_channel_close(queue, channel) == TREVRPC_RESULT_OK);
+        TrevrpcEvent event;
+        do {
+            event = next(queue);
+            CHECK(event.handle == channel && event.kind != TREVRPC_EVENT_KIND_CHANNEL_SESSION);
+            trevrpc_event_release(&event);
+        } while (event.kind != TREVRPC_EVENT_KIND_CHANNEL_CLOSED);
+    }
+    CHECK(result == TREVRPC_RESULT_WOULD_BLOCK);
+}
+
 /* Another channel can resume the session that one has. */
 static void test_session(TrevrpcQueue *queue, uint64_t channel, const char *url,
                          TrevrpcBytes roots) {
@@ -407,7 +455,6 @@ static void test_session(TrevrpcQueue *queue, uint64_t channel, const char *url,
     while ((result = trevrpc_channel_session(queue, channel, &session)) ==
            TREVRPC_RESULT_WOULD_BLOCK) {
         event = next_kind(queue, TREVRPC_EVENT_KIND_CHANNEL_SESSION, channel);
-        CHECK(event.user_data == 7);
         trevrpc_event_release(&event);
     }
     CHECK(result == TREVRPC_RESULT_OK && session != NULL);
@@ -983,6 +1030,7 @@ int main(int argc, char **argv) {
     test_server_stream(queue, channel);
     test_stats(queue, channel);
     test_wire(queue, channel);
+    test_session_event(queue, argv[1], roots);
     test_session(queue, channel, argv[1], roots);
     test_priority(queue, channel);
     test_bidi(queue, channel);

@@ -312,7 +312,10 @@ proc receiveHeaders*(
 ): Future[Metadata] {.async: (raises: [CancelledError]).} =
   ## Waits for the response headers, which a server may send long before the first message. Empty once
   ## it is known that there are none, as a message arrived or the call ended.
-  while call.headers.len == 0 and not call.take() and call.finished.isNone:
+  while call.headers.len == 0 and call.finished.isNone:
+    # Another `receive` may have taken the message already.
+    if call.begun or call.take():
+      break
     call.changed.clear()
     await call.changed.wait()
   call.headers

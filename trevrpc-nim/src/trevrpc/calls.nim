@@ -23,6 +23,7 @@ type
     writable: AsyncEvent ## Fires for room and for the end.
     batch: Batch ## The messages that were taken, but not received yet.
     readable: bool ## Whether the library has more to take.
+    begun*: bool ## Whether a message arrived, also if it was received since.
     unreadable: bool
       ## Whether a message made no sense, so that later ones are not taken.
     sending: AsyncLock
@@ -183,6 +184,8 @@ proc take*(call: Call): bool =
     call.batch = Batch()
     # It may have ended since, which its last event says.
     discard trevrpc_call_receive(call.queue.raw, call.handle, addr call.batch.raw)
+    if call.batch.raw.len > 0:
+      call.begun = true
   true
 
 proc arrived*(
