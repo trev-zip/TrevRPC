@@ -1,26 +1,34 @@
 //! Runs a program that tests a client, such as trevrpc-nim's, against the Echo server of this crate's
 //! tests:
 //!
-//! usage: `test_ffi_client PROGRAM [ARGUMENTS]`
+//! usage: `test_ffi_client [--finished=MINIMUM] PROGRAM [ARGUMENTS]`
 //!
 //! The program gets the server's URL and the file with its root certificate as its last arguments. It
-//! must exit with success within two minutes, print no errors, and end every call.
+//! must exit with success within a minute, print no errors, and end every call. The server must have
+//! seen at least `MINIMUM` bidirectional calls finish their requests, rather than be cancelled.
 #![allow(clippy::expect_used, reason = "a test fails by panicking")]
 
 mod echo;
 
 use std::io::Read as _;
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_mins(2);
+const USAGE: &str = "usage: test_ffi_client [--finished=MINIMUM] PROGRAM [ARGUMENTS]";
+const TIMEOUT: Duration = Duration::from_mins(1);
 
 #[tokio::main]
 async fn main() {
-    let mut arguments = std::env::args_os().skip(1);
-    let program = arguments
-        .next()
-        .expect("usage: test_ffi_client PROGRAM [ARGUMENTS]");
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    let minimum = arguments
+        .next_if(|argument| argument.to_string_lossy().starts_with("--finished="))
+        .map_or(0, |argument| {
+            let argument = argument.to_string_lossy();
+            let minimum = argument.trim_start_matches("--finished=");
+            minimum.parse::<u64>().expect(USAGE)
+        });
+    let program = arguments.next().expect(USAGE);
     let dir = std::env::temp_dir().join(format!("test_ffi_client-{}", std::process::id()));
     std::fs::create_dir(&dir).expect("a temporary directory");
     let serving = echo::Serving::start(&dir);
@@ -58,9 +66,9 @@ async fn main() {
     );
     // Such as a panic of the library, which it catches.
     assert_eq!(errors, "", "the program should print no errors");
-    let seen = serving.end().await;
-    println!(
-        "{} calls finished their requests",
-        seen.finished.load(std::sync::atomic::Ordering::Relaxed)
+    let finished = serving.end().await.finished.load(Ordering::Relaxed);
+    assert!(
+        finished >= minimum,
+        "{finished} calls finished their requests, and not at least {minimum}"
     );
 }

@@ -1,7 +1,7 @@
 import std/os
 
-# The C header and the static library of trevrpc-ffi, and the executable that gives the client's test
-# a server: those in the directory that TREVRPC_FFI names, or what cargo built in this checkout.
+# The C header and the static library of trevrpc-ffi, and the executable that runs the tests, with a
+# server for the client's: those in the directory that TREVRPC_FFI names, or what cargo built in this checkout.
 let
   ffi = getEnv("TREVRPC_FFI")
   rust = thisDir() / "../trevrpc-rust"
@@ -26,22 +26,18 @@ switch("passC", "-I" & includes)
 switch("passL", library & " -lm -lpthread -ldl")
 
 task test, "compile the tests, as debug and as release builds, and run them":
-  let dir = getTempDir() / "trevrpc-nim-tests"
+  let dir = thisDir() / "build"
   for mode in ["debug", "release"]:
-    for name in ["client", "server"]:
+    # With how many calls the server must have seen finish their requests at least.
+    for (name, finished) in [("client", 6), ("server", 0)]:
       let program = dir / mode / name
       exec "nim c --hints:off -d:" & mode & " --nimcache:" &
         quoteShell(program & "-cache") & " -o:" & quoteShell(program) & " " &
         quoteShell(thisDir() / "tests" / name & ".nim")
       echo mode, " ", name
-      # Each fails if the library prints an error, such as of a panic that it caught.
-      if name == "client":
-        exec quoteShell(testClient) & " " & quoteShell(program)
-      else:
-        let printed = gorgeEx(quoteShell(program))
-        if printed.exitCode != 0 or printed.output != "ok":
-          quit printed.output, 1
-        echo printed.output
+      # The server's test calls itself. It only gets the time limit, and must print no errors.
+      exec quoteShell(testClient) & " --finished=" & $finished & " " &
+        quoteShell(program)
 
 # begin Nimble config (version 2)
 --noNimblePath

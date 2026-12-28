@@ -17,6 +17,7 @@ __pycache__/
 /trevrpc-py/src/trevrpc/_native.abi3.so
 
 # nim
+/trevrpc-nim/build/
 /trevrpc-nim/nimbledeps/
 nimble.develop
 nimble.paths
