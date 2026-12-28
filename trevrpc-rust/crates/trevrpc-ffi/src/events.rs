@@ -35,8 +35,8 @@ pub enum Item {
     },
     /// Something that a call waited for happened.
     Call(Waiter),
-    /// A call to a server arrived, with its request message if it has only one.
-    Incoming { call: u64, body: Bytes },
+    /// A call to a server arrived.
+    Incoming(u64),
     /// A call to a server ended before it was answered.
     Cancelled { call: u64, status: Status },
 }

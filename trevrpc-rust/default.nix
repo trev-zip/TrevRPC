@@ -37,6 +37,8 @@ let
     for crate in trevrpc-nif trevrpc-napi trevrpc-pyo3 trevrpc-swift; do
       cargo check -p "$crate" --lib --offline
     done
+    # Without servers, as games build it.
+    cargo check -p trevrpc-ffi --lib --no-default-features --offline
     # Rustdoc's lints, such as broken intra-doc links. trevrpc also on its own with its default
     # features, where its links must resolve without the buffa feature that other crates in the
     # workspace turn on.

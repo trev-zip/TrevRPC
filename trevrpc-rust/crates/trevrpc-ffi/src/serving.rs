@@ -3,8 +3,9 @@
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use bytes::Bytes;
 use quinn::rustls::ServerConfig;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -285,6 +286,7 @@ fn dispatch(
         ControlFlow::Continue(incoming) => incoming.context,
     };
     let reports = Reports {
+        shared: Weak::new(),
         events: Arc::default(),
         id: 0,
         requests: None,
@@ -300,9 +302,9 @@ fn gone() -> Status {
 }
 
 impl Shared {
-    /// Announces a call to the application, or returns it when the queue is gone.
+    /// Queues a call for the application, or returns it when the queue is gone.
     fn receive(
-        &self,
+        self: &Arc<Self>,
         route: &Route,
         stopping: &Arc<AtomicBool>,
         incoming: Incoming,
@@ -314,7 +316,7 @@ impl Shared {
             Limit::ONE
         };
         let events = Arc::clone(&self.events);
-        let (call, body, requests) = {
+        let (call, requests) = {
             let mut handles = lock(&self.handles);
             if handles.closed {
                 return ControlFlow::Continue(incoming);
@@ -326,6 +328,7 @@ impl Shared {
                 requests,
             } = incoming;
             let reports = Reports {
+                shared: Arc::downgrade(self),
                 events,
                 id,
                 requests: requests
@@ -337,24 +340,22 @@ impl Shared {
                 call: Arc::clone(&call),
                 method: Arc::clone(method),
                 user_data: route.user_data,
+                unannounced: Mutex::new(Some(body.unwrap_or_default())),
                 waiting: AtomicBool::new(false),
             };
             let answering = Arc::new(answering);
             handles
                 .calls
                 .insert(id, Call::Incoming(Arc::clone(&answering)));
-            (answering, body, requests)
+            (answering, requests)
         };
         let id = call.call.handler().id;
-        self.events.push(Item::Incoming {
-            call: id,
-            body: body.unwrap_or_default(),
-        });
+        self.events.push(Item::Incoming(id));
         let dispatched = Dispatched::new(Arc::clone(&call.call), Arc::clone(stopping));
         let Some(messages) = requests else {
             return ControlFlow::Break(dispatched);
         };
-        // After the call was announced.
+        // After the call was queued.
         call.resume();
         let task = tokio::spawn(async move {
             if let Some(requests) = &call.call.handler().requests {
@@ -363,10 +364,47 @@ impl Shared {
         });
         ControlFlow::Break(dispatched.with_requests(task.abort_handle()))
     }
+
+    /// A call that the application is told of now, and its request message if it has only one, unless
+    /// it ended before.
+    pub fn announce(&self, id: u64) -> Option<(Arc<Answering>, Bytes)> {
+        // Held until it is decided who releases the call: this, or the call's end.
+        let mut handles = lock(&self.handles);
+        let Some(Call::Incoming(call)) = handles.calls.get(&id).cloned() else {
+            return None;
+        };
+        if call.is_closed() {
+            // Nobody heard of it, so nobody needs to hear that it ended.
+            handles.calls.remove(&id);
+            return None;
+        }
+        let body = lock(&call.unannounced).take()?;
+        Some((call, body))
+    }
+
+    /// Releases a call that ended before the application was told of it, with all it has, and returns
+    /// whether it was one. Its place in the queue stays, which is only its number: a queue that nobody
+    /// polls for a while must not keep what clients sent and gave up, which no limit counts.
+    fn release_unannounced(&self, id: u64) -> bool {
+        let released = {
+            let mut handles = lock(&self.handles);
+            match handles.calls.get(&id) {
+                Some(Call::Incoming(call)) if lock(&call.unannounced).is_some() => {
+                    handles.calls.remove(&id)
+                }
+                // Released by `announce`.
+                None => return true,
+                _ => None,
+            }
+        };
+        released.is_some()
+    }
 }
 
 /// Queues what becomes of a call to a server.
 pub struct Reports {
+    /// The queue, which has the call.
+    shared: Weak<Shared>,
     events: Arc<EventQueue>,
     id: u64,
     /// The request messages, of a method that streams them.
@@ -384,6 +422,10 @@ impl Handler for Reports {
         let Some(cancelled) = cancelled else {
             return;
         };
+        let shared = self.shared.upgrade();
+        if shared.is_none_or(|shared| shared.release_unannounced(self.id)) {
+            return;
+        }
         let status = match cancelled {
             Cancelled::Client => Status::cancelled("the client cancelled the call"),
             Cancelled::Deadline => Status::deadline_exceeded("the deadline passed"),
@@ -400,6 +442,9 @@ pub struct Answering {
     call: Arc<ServerCall<Reports>>,
     method: Arc<Method>,
     pub user_data: u64,
+    /// The request message, or an empty one if the call has none or streams them, until the
+    /// application is told of the call.
+    unannounced: Mutex<Option<Bytes>>,
     /// Whether the call says by itself when there are requests or they ended: an event of that is
     /// waited for or queued, or the end was reported. Otherwise the application has it, and `receive`
     /// starts over.
@@ -509,5 +554,80 @@ impl Answering {
         }
         self.call.start();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use trevrpc::wire::RpcRequest;
+
+    use super::*;
+    use crate::runtime::Runtime;
+
+    /// A queue, and a call to a server that arrived in it.
+    fn received(runtime: &Runtime) -> (Queue, Dispatched<Reports>) {
+        let queue = Queue::new(Arc::clone(&runtime.threads));
+        let path = "/test.v1.Test/Unary".to_owned();
+        let route = Route {
+            method: Arc::new(Method::new(
+                path,
+                RpcKind::Unary,
+                String::new(),
+                String::new(),
+            )),
+            priority: None,
+            user_data: 9,
+        };
+        let incoming = Incoming {
+            context: RequestContext::new(&RpcRequest::default(), None),
+            body: Some(Bytes::from_static(b"request")),
+            requests: None,
+        };
+        let ControlFlow::Break(dispatched) =
+            queue.shared.receive(&route, &Arc::default(), incoming)
+        else {
+            panic!("the queue should take the call");
+        };
+        (queue, dispatched)
+    }
+
+    /// The kinds and messages of the events that are there.
+    fn events(queue: &Queue) -> Vec<(TrevrpcEventKind, Bytes)> {
+        let events = queue.poll(8, Duration::ZERO);
+        events
+            .into_iter()
+            .map(|event| (event.kind, event.body))
+            .collect()
+    }
+
+    #[test]
+    fn a_call_that_ended_before_it_was_announced_keeps_nothing() {
+        let runtime = Runtime::new(1).expect("a runtime");
+        let (queue, dispatched) = received(&runtime);
+        let answering = match lock(&queue.shared.handles).calls.values().next() {
+            Some(Call::Incoming(call)) => Arc::downgrade(call),
+            _ => panic!("the queue should have the call"),
+        };
+        drop(dispatched);
+        // Without a poll.
+        assert!(lock(&queue.shared.handles).calls.is_empty());
+        assert!(answering.upgrade().is_none(), "nothing keeps its request");
+        assert_eq!(events(&queue), [], "nobody hears of it");
+    }
+
+    #[test]
+    fn a_call_that_ends_after_it_was_announced_says_so() {
+        let runtime = Runtime::new(1).expect("a runtime");
+        let (queue, dispatched) = received(&runtime);
+        let request = Bytes::from_static(b"request");
+        assert_eq!(events(&queue), [(TrevrpcEventKind::CallReceived, request)]);
+        drop(dispatched);
+        assert_eq!(
+            events(&queue),
+            [(TrevrpcEventKind::CallEnded, Bytes::new())]
+        );
+        assert!(lock(&queue.shared.handles).calls.is_empty());
     }
 }

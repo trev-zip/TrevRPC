@@ -247,15 +247,8 @@ impl Queue {
                 // It ended, and its last event was taken.
                 _ => None,
             },
-            Item::Incoming { call, body } => {
-                let Ok(Call::Incoming(answering)) = self.call(call) else {
-                    return None;
-                };
-                if answering.is_closed() {
-                    // Nobody heard of it, so nobody needs to hear that it ended.
-                    lock(&self.shared.handles).calls.remove(&call);
-                    return None;
-                }
+            Item::Incoming(call) => {
+                let (answering, body) = self.shared.announce(call)?;
                 Some(Event {
                     body,
                     headers: answering.context().metadata().clone(),

@@ -23,7 +23,8 @@ type
     writable: AsyncEvent ## Fires for room and for the end.
     batch: Batch ## The messages that were taken, but not received yet.
     readable: bool ## Whether the library has more to take.
-    sending: AsyncLock ## Held by a send that waits for room, so that later ones stay behind it.
+    sending: AsyncLock
+      ## Held by a send that waits for room, so that later ones stay behind it. Nil until one does.
 
   TimedMessage* = object
     ## A message, and when it arrived, since the call started. The times are only there if the call
@@ -47,7 +48,6 @@ proc init*(call: Call, queue: CallQueue) =
   call.queue = queue
   call.changed = newAsyncEvent()
   call.writable = newAsyncEvent()
-  call.sending = newAsyncLock()
 
 proc lastReceived*(call: Call, status: Status) =
   ## The peer finished its messages, or they failed.
@@ -86,8 +86,9 @@ proc handleCall*(queue: CallQueue, event: Event) =
       discard
 
 proc isOpen*(call: Call): bool =
-  ## Whether the library may still know the call.
-  not call.queue.raw.isNil
+  ## Whether the library may still know the call. One that ended is over for good, though a server
+  ## that is started again gives its handle to another.
+  call.ended.isNone and not call.queue.raw.isNil
 
 proc trySend*(call: Call, message: openArray[byte], options = MessageOptions()): SendResult =
   ## Sends an encoded message if the call has room now.
@@ -111,6 +112,8 @@ proc trySend*(call: Call, message: openArray[byte], options = MessageOptions()):
 proc sendWaiting(
     call: Call, message: seq[byte], options: MessageOptions
 ): Future[bool] {.async: (raises: [CancelledError]).} =
+  if call.sending.isNil:
+    call.sending = newAsyncLock()
   await call.sending.acquire()
   defer:
     call.sending.release2()
@@ -130,7 +133,7 @@ proc send*(
   ## Sends an encoded message once the call has room, in the order of the sends. Returns false when
   ## the call takes no more messages; `receive` of a client then says why. Cancelled, it did not send
   ## it.
-  if not call.sending.locked:
+  if call.sending.isNil or not call.sending.locked:
     let sent = call.trySend(message, options)
     if sent != Full:
       let done = Future[bool].Raising([CancelledError]).init("trevrpc.send")

@@ -41,6 +41,7 @@ type
     listening: bool
     ended: Option[Status]
     changed: AsyncEvent
+    stopping: Future[void].Raising([]) ## Nil unless the server is being stopped.
     udpPort, tcpPort: uint16
     onError*: ErrorHandler
       ## Hears what a handler raised that was no `RpcError`, of which the client only hears that the
@@ -60,7 +61,8 @@ proc handle*[F](
   ## Has `handler`, an async proc, answer the calls of a method. For a unary or client-streaming one it
   ## returns the encoded response, and for the others nothing. The call fails with the status of an
   ## `RpcError` that it raises, and as `Internal` with anything else. The handler of a call that ends
-  ## before is cancelled.
+  ## before is cancelled, unless it first hears of that from `receive`, which raises an `RpcError`, or
+  ## from `send`, which returns false.
   doAssert server.raw.isNil, "the server was started already"
   const responds = compiles:
     let response: seq[byte] = waitFor handler(default(ServerCall))
@@ -168,9 +170,10 @@ proc handle(queue: EventQueue, event: Event) =
   of evCallEnded:
     var call: Call
     if server.calls.pop(event.raw.handle, call):
-      call.over(event.status)
+      # Before those that wait in the call are woken, so that the handler does not see how it ended.
       server.running.withValue(event.raw.handle, handling):
         handling[].cancelSoon()
+      call.over(event.status)
   else:
     server.handleCall(event)
 
@@ -299,11 +302,7 @@ proc stopped(server: Server) {.async: (raises: [CancelledError]).} =
     server.changed.clear()
     await server.changed.wait()
 
-proc stop*(server: Server) {.async: (raises: []).} =
-  ## Stops the server: tells its clients, cancels its handlers, and waits until these ended and its
-  ## ports are free. It can be started again. A handler must not wait for this, which waits for it.
-  if server.raw.isNil:
-    return
+proc stopOnce(server: Server) {.async: (raises: []).} =
   discard trevrpc_server_stop(server.raw, server.id)
   await noCancel server.stopped()
   while server.running.len > 0:
@@ -314,9 +313,26 @@ proc stop*(server: Server) {.async: (raises: []).} =
       await handling.cancelAndWait()
   await server.closeQueue()
   server.overAll(Status(code: Cancelled, message: "the server was stopped"))
+  server.stopping = nil
+
+proc stop*(server: Server) {.async: (raises: []).} =
+  ## Stops the server: tells its clients, cancels its handlers, and waits until these ended and its
+  ## ports are free, also when it is being stopped already. It can be started again. A handler must
+  ## not wait for this, which waits for it.
+  if server.stopping.isNil:
+    if server.raw.isNil:
+      return
+    let stopping = server.stopOnce()
+    if not stopping.finished:
+      server.stopping = stopping
+    await noCancel stopping
+  else:
+    await noCancel server.stopping
 
 proc start*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
   ## Listens, after which the server takes calls until it is stopped. Raises when it cannot.
+  if not server.stopping.isNil:
+    await noCancel server.stopping
   doAssert server.raw.isNil, "the server was started already"
   try:
     server.startServing()

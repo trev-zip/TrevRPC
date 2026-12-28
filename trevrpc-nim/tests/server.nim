@@ -2,7 +2,7 @@
 
 import std/strutils
 import chronos
-import trevrpc
+import trevrpc, trevrpc/calls
 
 let
   Echo = newMethod("/test.v1.Test/Echo", Unary)
@@ -26,6 +26,7 @@ let
 
 type Seen = ref object
   cancelled: int ## Handlers that were.
+  failed: int ## Handlers that heard from `receive` or `send` that their call is over.
   waiting: int ## Handlers that wait for nothing to come.
   errors: seq[string]
 
@@ -54,7 +55,17 @@ proc wait(seen: Seen) {.async: (raises: [CancelledError]).} =
     await newAsyncEvent().wait()
   finally:
     dec seen.waiting
+
+template counted(seen: Seen, body: untyped) =
+  ## Counts the handler if it is cancelled in `body`, or its requests fail.
+  try:
+    body
+  except CancelledError as error:
     inc seen.cancelled
+    raise error
+  except RpcError as error:
+    inc seen.failed
+    raise error
 
 proc newTestServer(seen: Seen, options: ServerOptions): Server =
   result = newServer(options)
@@ -105,7 +116,8 @@ proc newTestServer(seen: Seen, options: ServerOptions): Server =
     )
 
   result.handle(Slow) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
-    await seen.wait()
+    seen.counted:
+      await seen.wait()
 
   result.handle(Collect) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
     var all: seq[byte]
@@ -114,16 +126,19 @@ proc newTestServer(seen: Seen, options: ServerOptions): Server =
     return all
 
   result.handle(Count) do(call: ServerCall) {.async.}:
-    for index in 0 ..< parseInt(call.request.text):
-      if not await call.send(bytes($index)):
-        return
+    seen.counted:
+      for index in 0 ..< parseInt(call.request.text):
+        if not await call.send(bytes($index)):
+          inc seen.failed
+          return
 
   result.handle(Chat) do(call: ServerCall) {.async.}:
     call.sendHeaders(@[("greeting", bytes("hello"))])
-    while (let request = await call.receive(); request.isSome):
-      doAssert await call.send(request.get)
-      if request.get == bytes("wait"):
-        await seen.wait()
+    seen.counted:
+      while (let request = await call.receive(); request.isSome):
+        doAssert await call.send(request.get)
+        if request.get == bytes("wait"):
+          await seen.wait()
     call.setTrailers(@[("farewell", bytes("bye"))])
 
   result.handle(State) do(call: ServerCall) {.async.}:
@@ -206,6 +221,7 @@ proc until(condition: proc(): bool {.gcsafe, raises: [].}) {.async.} =
 proc testCancelled(channel: RpcChannel, seen: Seen) {.async.} =
   ## The handler of a call that ends is cancelled, whatever it waits for.
   let before = seen.cancelled
+  seen.failed = 0
   let slow = channel.unary(Slow, @[])
   await until(proc(): bool = seen.waiting == 1)
   await slow.cancelAndWait()
@@ -217,16 +233,23 @@ proc testCancelled(channel: RpcChannel, seen: Seen) {.async.} =
   chat.cancel()
   await until(proc(): bool = seen.cancelled == before + 2)
 
-  let options = CallOptions(timeout: 50.milliseconds)
-  discard expectError(DeadlineExceeded, await channel.unary(Slow, @[], options))
-  await until(proc(): bool = seen.cancelled >= before + 2 and seen.waiting == 0)
+  # Long enough for the handler to start before.
+  let late = channel.unary(Slow, @[], CallOptions(timeout: 2.seconds))
+  await until(proc(): bool = seen.waiting == 1)
+  discard expectError(DeadlineExceeded, await late)
+  await until(proc(): bool = seen.cancelled == before + 3 and seen.waiting == 0)
 
   # Those that wait for a message, or for room.
   let receiving = channel.stream(Chat)
+  doAssert await receiving.send(bytes("hi"))
+  doAssert (await receiving.receive()).isSome
   receiving.cancel()
-  let sending = channel.stream(Count, bytes("1000000"))
+  # They may hear first that the requests failed, or that the call takes no more.
+  await until(proc(): bool = seen.cancelled + seen.failed == before + 4)
+  let sending = channel.stream(Count, bytes("1000000000"))
   doAssert (await sending.receive()).isSome
   sending.cancel()
+  await until(proc(): bool = seen.cancelled + seen.failed == before + 5)
   doAssert (await channel.unary(Echo, bytes("still"))).body == bytes("still")
 
 proc connect(
@@ -306,6 +329,45 @@ proc testStop(
   except RpcError as error:
     doAssert error.status.code in {Cancelled, Unavailable}, error.msg
 
+proc testKept(client: Client, certificate: DevelopmentCertificate) {.async.} =
+  ## A call that outlives its server does not become one of the next, whose calls have the same
+  ## handles.
+  var calls: seq[ServerCall]
+  let server =
+    newServer(ServerOptions(address: "127.0.0.1", developmentCertificate: certificate))
+  server.handle(Chat) do(call: ServerCall) {.async.}:
+    calls.add call
+    discard await call.send(bytes("hello"))
+    await newAsyncEvent().wait()
+  for turn in 0 .. 1:
+    await server.start()
+    let
+      channel = await client.connect(server, certificate)
+      chat = channel.stream(Chat)
+    doAssert (await chat.receive()) == some(bytes("hello"))
+    doAssert calls.len == turn + 1
+    if turn == 1:
+      doAssert calls[0].handle == calls[1].handle, "the test needs the same handle"
+      doAssert calls[0].trySend(bytes("stray")) == Ended
+      doAssert not await calls[0].send(bytes("stray"))
+      calls[0].supersede()
+      discard expectError(Cancelled, calls[0].info)
+      doAssert calls[1].trySend(bytes("own")) == Sent
+      doAssert (await chat.receive()) == some(bytes("own"))
+    # Several stops wait for the same end, and starting again waits for them.
+    let stops = [server.stop(), server.stop()]
+    if turn == 1:
+      let starting = server.start()
+      for stopping in stops:
+        await stopping
+      await starting
+      let again = await client.connect(server, certificate)
+      await again.close()
+      await server.stop()
+    for stopping in stops:
+      await stopping
+    await channel.close()
+
 proc main() {.async.} =
   let certificate = newDevelopmentCertificate()
   doAssert certificate.pem.startsWith("-----BEGIN CERTIFICATE-----")
@@ -333,6 +395,7 @@ proc main() {.async.} =
     await testStart(certificate, server.port)
     await client.testStop(server, certificate, seen)
     seen.errors.setLen(0)
+  await client.testKept(certificate)
   await client.close()
   echo "ok"
 

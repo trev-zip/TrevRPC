@@ -499,22 +499,15 @@ static void test_cancelled(Test *test) {
     CHECK(event.code == CANCELLED);
     CHECK(trevrpc_call_end(queue, answer, NULL) == TREVRPC_RESULT_ENDED);
 
+    /* Long enough for the server to have it before. */
     TrevrpcCallOptions options = {0};
-    options.timeout_ms = 50;
+    options.timeout_ms = 2000;
     handle = call(test, UNARY, "slow", &options, &queue, &answer);
     ended(test, handle, DEADLINE_EXCEEDED, "");
     event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_ENDED, answer);
     if (event.code != DEADLINE_EXCEEDED) fprintf(stderr, "code %u\n", event.code);
     CHECK(event.code == DEADLINE_EXCEEDED || event.code == CANCELLED);
     trevrpc_event_release(&event);
-
-    /* One that is over before anybody heard of it is not announced. */
-    CHECK(trevrpc_call_start(test->client, test->channel, test->methods[UNARY - 1], text("gone"),
-                             &options, &handle) == TREVRPC_RESULT_OK);
-    ended(test, handle, DEADLINE_EXCEEDED, "");
-    handle = call(test, UNARY, "next", NULL, &queue, &answer);
-    CHECK(succeed(queue, answer, "ok") == TREVRPC_RESULT_OK);
-    ended(test, handle, 0, "ok");
 }
 
 /* The calls take turns, and those of a queue that is freed go to the other. */

@@ -108,14 +108,16 @@ proc open*(queue: EventQueue, handle: EventHandler) {.raises: [RpcError].} =
 
 proc closeQueue*(queue: EventQueue) {.async: (raises: []).} =
   ## Ends everything in the queue, whose events are no longer handled.
-  let raw = queue.raw
+  let
+    raw = queue.raw
+    signal = queue.signal
   if raw.isNil:
     return
   queue.raw = nil
   await queue.handling.cancelAndWait()
   # Nothing calls `wake` after this.
   trevrpc_queue_free(raw)
-  discard queue.signal.close()
+  discard signal.close()
 
 # What events and structs have in them.
 
