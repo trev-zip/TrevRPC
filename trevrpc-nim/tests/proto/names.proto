@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package names.v1;
+
+import "trevrpc/options.proto";
+
+// Has the names that the generated code uses itself.
+service Names {
+  rpc Channel(Priority) returns (Droppable) {
+    option (trevrpc.method) = {
+      priority: {urgency: 2}
+    };
+  }
+  rpc Proc(stream RpcChannel) returns (stream MethodOptions) {
+    option (trevrpc.method) = {
+      request_delivery: DELIVERY_DROPPABLE
+      response_delivery: DELIVERY_UNRELIABLE
+    };
+  }
+}
+
+message Priority {}
+
+message Droppable {}
+
+message Unreliable {}
+
+message RpcChannel {}
+
+message MethodOptions {}
+
+message CallOptions {}
+
+message Unary {}

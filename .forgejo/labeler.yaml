@@ -41,6 +41,12 @@ kotlin:
           - "**/gradle.lockfile"
           - "**/gradle.properties"
 
+nim:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.{nim,nims,nimble}"
+          - "**/nimble.lock"
+
 nix:
   - changed-files:
       - any-glob-to-any-file:

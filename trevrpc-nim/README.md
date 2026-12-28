@@ -1,41 +1,65 @@
 # trevrpc-nim
 
-A prototype of a TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](../trevrpc-rust), through the C ABI of [`trevrpc-ffi`](../trevrpc-rust/crates/trevrpc-ffi). It is not published. Its calls, of every kind, take and return encoded messages.
+A prototype of a TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](../trevrpc-rust), through the C ABI of [`trevrpc-ffi`](../trevrpc-rust/crates/trevrpc-ffi). It is not published. Protos are imported as they are, without generating files first, with [`protobuf-nim`](https://trev.zip/llc/protobuf-nim) for their messages.
+
+## Services
+
+```proto
+syntax = "proto3";
+
+package greet.v1;
+
+service Greeter {
+  rpc Greet(GreetRequest) returns (GreetReply);
+  rpc Chat(stream GreetRequest) returns (stream GreetReply);
+}
+
+message GreetRequest {
+  string name = 1;
+}
+
+message GreetReply {
+  string text = 1;
+}
+```
+
+`importProto "greet.proto"` runs `protoc`, which must be on `PATH` or be named with `-d:protoc=`, while Nim compiles. It gives the messages and, for each service, its methods, such as `GreeterGreet`, and a client, `GreeterClient`.
+
+The options of methods, [`trevrpc/options.proto`](../proto/trevrpc/options.proto), are followed: compression, priority, delivery and early data. A proto that has any needs a directory with that file among its `roots`, or in `-d:protoRoots=`. As in every language, messages with a field marked `debug_redact` are not compressed, and options that a method cannot have are an error, here of the compiler.
 
 ## Client
 
 ```nim
 import chronos, trevrpc
 
-let
-  Greet = newMethod("/greet.v1.Greeter/Greet", Unary)
-  Chat = newMethod("/greet.v1.Greeter/Chat", BidirectionalStreaming)
+importProto "greet.proto"
 
 proc main() {.async.} =
   let client = newClient()
-  let channel = await client.connect("https://example.com")
+  let greeter = GreeterClient(channel: await client.connect("https://example.com"))
 
-  let response = await channel.unary(Greet, request)
+  let response = await greeter.greet(GreetRequest(name: "Nim"))
+  echo response.message.text
 
-  let call = channel.stream(Chat)
-  doAssert await call.send(message)
-  call.finish()
-  while (let received = await call.receive(); received.isSome):
-    handle(received.get)
+  let chat = greeter.chat()
+  doAssert await chat.send(GreetRequest(name: "you"))
+  chat.finish()
+  while (let reply = await chat.receive(); reply.isSome):
+    echo reply.get.text
 
   await client.close()
 
 waitFor main()
 ```
 
+The calls take `CallOptions` too, for metadata and a timeout. The response of a client-streaming method is what `receive` returns after `finish`.
+
 ## Server
 
 ```nim
 import chronos, trevrpc
 
-let
-  Greet = newMethod("/greet.v1.Greeter/Greet", Unary)
-  Chat = newMethod("/greet.v1.Greeter/Chat", BidirectionalStreaming)
+importProto "greet.proto"
 
 proc main() {.async.} =
   let server = newServer(
@@ -45,13 +69,15 @@ proc main() {.async.} =
       privateKey: readFile("key.pem"),
     )
   )
-  server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
-    if call.metadata.len == 0:
-      raise newRpcError(Unauthenticated, "who are you?")
-    return call.request
-  server.handle(Chat) do(call: ServerCall) {.async.}:
-    while (let received = await call.receive(); received.isSome):
-      discard await call.send(received.get)
+  server.handle(GreeterGreet) do(
+    call: ServerCall, request: GreetRequest
+  ) -> Future[GreetReply] {.async.}:
+    if request.name.len == 0:
+      raise newRpcError(InvalidArgument, "who are you?")
+    return GreetReply(text: "Hello, " & request.name)
+  server.handle(GreeterChat) do(call: MessageStream[GreetRequest, GreetReply]) {.async.}:
+    while (let request = await call.receive(); request.isSome):
+      discard await call.send(GreetReply(text: "Hello, " & request.get.name))
 
   await server.start()
   await server.join()
@@ -60,6 +86,24 @@ waitFor main()
 ```
 
 A handler is an async proc. It returns the response of a unary or client-streaming method, and nothing for the others, which `send` theirs. An `RpcError` that it raises is how the call fails. Anything else that it raises fails the call as `INTERNAL`, and goes to `onError`, or to the standard error output without one. `newDevelopmentCertificate` makes a certificate for local development.
+
+The `raw` of a streaming handler's call is its `ServerCall`, with the metadata and the rest.
+
+## Without a proto
+
+Methods can also be made by hand, and take and return encoded messages, as `seq[byte]`:
+
+```nim
+let
+  Greet = newMethod("/greet.v1.Greeter/Greet", Unary)
+  Chat = newMethod("/greet.v1.Greeter/Chat", BidirectionalStreaming)
+
+let response = await channel.unary(Greet, request)
+let call = channel.stream(Chat)
+
+server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+  return call.request
+```
 
 ## Model
 
@@ -71,11 +115,11 @@ A handler is an async proc. It returns the response of a unary or client-streami
 
 ## Not there yet
 
-Protobuf messages and generated code, and a server whose handlers run on several threads, for which the C ABI is ready. It has only been tried on Linux with Nim 2.2 and its default memory management, ORC.
+A server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, and validation. It has only been tried on Linux with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. The `trevrpc-nim` package runs both, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and `tests/schema.nim` tests the options of methods. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server
