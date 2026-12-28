@@ -336,6 +336,18 @@ pub enum CancellationSource {
     ServerShutdown,
 }
 
+impl CancellationSource {
+    /// How the request stream of a call that this cancelled fails.
+    fn status(self) -> Status {
+        match self {
+            Self::Deadline => Status::deadline_exceeded("RPC deadline exceeded"),
+            Self::PeerReset => Status::cancelled("the client cancelled the RPC"),
+            Self::ConnectionLost => Status::unavailable("the connection was lost"),
+            Self::ServerShutdown => Status::unavailable("the server is shutting down"),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CancellationState {
     source: watch::Sender<Option<CancellationSource>>,
@@ -3038,7 +3050,10 @@ impl Stream for LimitedStream {
             Ok(Some(body)) => body,
             Ok(None) => {
                 this.done = true;
-                return Poll::Ready(None);
+                // The requests of a call that was cancelled stop where they are, which whoever
+                // reads them on another task than the handler's must not take for their end.
+                let cancelled = this.cancellation.source();
+                return Poll::Ready(cancelled.map(|source| Err(source.status().into())));
             }
             Err(error) => {
                 this.done = true;
@@ -3252,7 +3267,7 @@ enum StreamTimeoutReason {
 impl StreamTimeoutReason {
     fn status(self, direction: &str) -> Status {
         match self {
-            Self::Deadline => Status::deadline_exceeded("RPC deadline exceeded"),
+            Self::Deadline => CancellationSource::Deadline.status(),
             Self::Idle => Status::unavailable(format!("{direction} stream idle timeout")),
         }
     }
@@ -3539,6 +3554,42 @@ mod tests {
             _request: &super::AuthorizationRequest<'_>,
         ) -> std::result::Result<(), Status> {
             std::future::pending().await
+        }
+    }
+
+    /// The transport drops the requests of a call once it is cancelled, which a task that still
+    /// reads them must not take for the end that the client gives them.
+    #[tokio::test]
+    async fn the_requests_of_a_cancelled_call_fail_instead_of_ending() {
+        let limits = StreamLimits::from_options(&ServerOptions::new(), None);
+        for (source, expected) in [
+            (None, None),
+            (Some(CancellationSource::PeerReset), Some(Code::Cancelled)),
+            (
+                Some(CancellationSource::Deadline),
+                Some(Code::DeadlineExceeded),
+            ),
+            (
+                Some(CancellationSource::ConnectionLost),
+                Some(Code::Unavailable),
+            ),
+            (
+                Some(CancellationSource::ServerShutdown),
+                Some(Code::Unavailable),
+            ),
+        ] {
+            let cancellation = CancellationToken::new();
+            let messages = crate::stream::from_iter([bytes::Bytes::from_static(b"one")]);
+            let mut requests =
+                super::limit_stream(messages, limits, "request", cancellation.clone());
+            assert!(matches!(requests.next().await, Some(Ok(_))));
+            if let Some(source) = source {
+                cancellation.cancel(source);
+            }
+            let end = requests.next().await;
+            let code = end.map(|end| end.expect_err("a failure").into_status().code());
+            assert_eq!(code, expected, "{source:?}");
+            assert!(requests.next().await.is_none());
         }
     }
 
