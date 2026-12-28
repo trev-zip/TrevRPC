@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks;
 using TrevRpc.Native;
 
@@ -13,6 +14,7 @@ namespace TrevRpc
         private readonly Client client;
         private readonly ulong handle;
         private readonly CallSink sink;
+        private bool ended;
 
         internal BidiCall(Client client, ulong handle)
         {
@@ -43,7 +45,7 @@ namespace TrevRpc
 
         /// <summary>
         /// Sends an encoded message, which is copied, and never waits: it returns false when the
-        /// call has no room for it, or has ended.
+        /// call has not opened yet, which takes a moment, has no room for the message, or has ended.
         /// </summary>
         public bool TrySend(ReadOnlySpan<byte> message, MessageOptions options = default)
         {
@@ -58,7 +60,7 @@ namespace TrevRpc
             fixed (byte* data = message)
             {
                 var bytes = new TrevrpcBytes { data = data, len = (nuint)message.Length };
-                result = NativeMethods.trevrpc_call_send(client.Runtime, handle, bytes, &native);
+                result = NativeMethods.trevrpc_call_send(client.Queue, handle, bytes, &native);
             }
 
             if (result == TrevrpcResult.WouldBlock || result == TrevrpcResult.Ended)
@@ -76,12 +78,16 @@ namespace TrevRpc
         /// the call a group.
         /// </summary>
         public void Supersede(ulong beforeGroup) =>
-            NativeMethods.trevrpc_call_supersede(client.Runtime, handle, beforeGroup, 0);
+            NativeMethods.trevrpc_call_supersede(client.Queue, handle, beforeGroup, 0);
 
         /// <summary>Finishes the requests, after the messages that were sent.</summary>
-        public void Finish() => NativeMethods.trevrpc_call_finish(client.Runtime, handle);
+        public void Finish() => NativeMethods.trevrpc_call_finish(client.Queue, handle);
 
-        public void Cancel() => NativeMethods.trevrpc_call_cancel(client.Runtime, handle);
+        public void Cancel()
+        {
+            ended = true;
+            NativeMethods.trevrpc_call_cancel(client.Queue, handle);
+        }
 
         private sealed class CallSink : EventSink
         {
@@ -96,20 +102,20 @@ namespace TrevRpc
             {
                 switch (received->kind)
                 {
-                    case TrevrpcEventKind.Message:
-                        call.Message?.Invoke(new ReadOnlySpan<byte>(received->data, (int)received->len));
+                    case TrevrpcEventKind.Readable:
+                        Receive();
                         break;
                     case TrevrpcEventKind.SendReady:
                         call.SendReady?.Invoke();
                         break;
                     case TrevrpcEventKind.Headers:
-                        call.Headers?.Invoke(Metadata(received));
+                        call.Headers?.Invoke(Metadata(received->headers, received->headers_len));
                         break;
                     case TrevrpcEventKind.CallEnded:
                         call.client.Remove(call.handle);
                         if (received->code == 0)
                         {
-                            Completion.TrySetResult(Metadata(received));
+                            Completion.TrySetResult(Metadata(received->trailers, received->trailers_len));
                         }
                         else
                         {
@@ -120,7 +126,39 @@ namespace TrevRpc
                 }
             }
 
-            internal override void Abandon() => Completion.TrySetException(Disposed());
+            private void Receive()
+            {
+                TrevrpcMessages messages;
+                Client.Check(NativeMethods.trevrpc_call_receive(call.client.Queue, call.handle, &messages));
+                ExceptionDispatchInfo? failure = null;
+                try
+                {
+                    // A handler may dispose the client or cancel the call, after which it hears no more.
+                    for (nuint i = 0; i < messages.len && !call.ended; i++)
+                    {
+                        try
+                        {
+                            call.Message?.Invoke(Span(messages.items[i].body));
+                        }
+                        catch (Exception exception)
+                        {
+                            failure ??= ExceptionDispatchInfo.Capture(exception);
+                        }
+                    }
+                }
+                finally
+                {
+                    NativeMethods.trevrpc_messages_release(&messages);
+                }
+
+                failure?.Throw();
+            }
+
+            internal override void Abandon()
+            {
+                call.ended = true;
+                Completion.TrySetException(Disposed());
+            }
         }
     }
 }

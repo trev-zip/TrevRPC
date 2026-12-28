@@ -43,11 +43,11 @@ namespace TrevRpc
         {
             using var arena = new Arena();
             TrevrpcMetadata* entries = arena.Metadata(metadata, out nuint count);
-            Client.Check(NativeMethods.trevrpc_channel_set_metadata(client.Runtime, handle, entries, count));
+            Client.Check(NativeMethods.trevrpc_channel_set_metadata(client.Queue, handle, entries, count));
         }
 
         /// <summary>Closes the channel, which fails its calls.</summary>
-        public void Close() => NativeMethods.trevrpc_channel_close(client.Runtime, handle);
+        public void Close() => NativeMethods.trevrpc_channel_close(client.Queue, handle);
     }
 
     internal sealed unsafe class ChannelSink : EventSink
@@ -66,10 +66,14 @@ namespace TrevRpc
 
         internal override void Handle(TrevrpcEvent* received)
         {
-            if (received->kind == TrevrpcEventKind.ChannelConnected)
+            switch (received->kind)
             {
-                connected.TrySetResult(new Channel(client, handle));
-                return;
+                case TrevrpcEventKind.ChannelConnected:
+                    // Does nothing for a later connection, which replaces a lost one.
+                    connected.TrySetResult(new Channel(client, handle));
+                    return;
+                case TrevrpcEventKind.ChannelDisconnected:
+                    return;
             }
 
             client.Remove(handle);
@@ -87,7 +91,6 @@ namespace TrevRpc
         private readonly Client client;
         private readonly ulong handle;
         private readonly TaskCompletionSource<byte[]> response = new TaskCompletionSource<byte[]>();
-        private byte[] body = Array.Empty<byte>();
 
         internal UnaryCall(Client client, ulong handle)
         {
@@ -99,23 +102,15 @@ namespace TrevRpc
 
         internal override void Handle(TrevrpcEvent* received)
         {
-            switch (received->kind)
+            // The only event of a unary call.
+            client.Remove(handle);
+            if (received->code == 0)
             {
-                case TrevrpcEventKind.Message:
-                    body = new ReadOnlySpan<byte>(received->data, (int)received->len).ToArray();
-                    break;
-                case TrevrpcEventKind.CallEnded:
-                    client.Remove(handle);
-                    if (received->code == 0)
-                    {
-                        response.TrySetResult(body);
-                    }
-                    else
-                    {
-                        response.TrySetException(Failure(received));
-                    }
-
-                    break;
+                response.TrySetResult(Span(received->message).ToArray());
+            }
+            else
+            {
+                response.TrySetException(Failure(received));
             }
         }
 

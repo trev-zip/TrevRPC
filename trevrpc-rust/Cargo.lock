@@ -3022,6 +3022,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "libc",
  "tokio",
  "trev-quinn",
  "trevrpc",
@@ -3048,11 +3049,12 @@ dependencies = [
  "cbindgen",
  "csbindgen",
  "futures-util",
- "rustls-pki-types",
  "tempfile",
  "tokio",
  "trev-quinn",
  "trevrpc",
+ "trevrpc-binding",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3160,7 +3162,6 @@ dependencies = [
  "bytes",
  "cbindgen",
  "futures-util",
- "libc",
  "rustls-platform-verifier",
  "tokio",
  "trev-quinn",

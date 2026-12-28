@@ -2,12 +2,10 @@
 
 use std::sync::Arc;
 
-use quinn::rustls::pki_types::CertificateDer;
-use quinn::rustls::pki_types::pem::PemObject as _;
 use quinn::rustls::{ClientConfig, RootCertStore};
 use rustls_platform_verifier::Verifier;
 use trevrpc::Status;
-use trevrpc_binding::Configs;
+use trevrpc_binding::{Configs, add_roots};
 
 /// Whom a channel trusts.
 #[derive(Clone, PartialEq, Eq)]
@@ -39,16 +37,11 @@ impl Trust {
                     .with_no_client_auth())
             }
             Self::Roots(pem) => {
-                let invalid = |error: &dyn std::fmt::Display| {
-                    Status::invalid_argument(format!("invalid trust roots: {error}"))
-                };
                 let mut store = RootCertStore::empty();
-                for root in CertificateDer::pem_slice_iter(pem) {
-                    let root = root.map_err(|error| invalid(&error))?;
-                    store.add(root).map_err(|error| invalid(&error))?;
-                }
-                if store.is_empty() {
-                    return Err(invalid(&"no certificates in them"));
+                if add_roots(&mut store, pem)? == 0 {
+                    return Err(Status::invalid_argument(
+                        "invalid trust roots: no certificates in them",
+                    ));
                 }
                 Ok(builder.with_root_certificates(store).with_no_client_auth())
             }

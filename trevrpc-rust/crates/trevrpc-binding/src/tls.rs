@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 use quinn::rustls::client::{
     ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
 };
-use quinn::rustls::pki_types::ServerName;
-use quinn::rustls::{ClientConfig, NamedGroup};
+use quinn::rustls::pki_types::pem::PemObject as _;
+use quinn::rustls::pki_types::{CertificateDer, ServerName};
+use quinn::rustls::{ClientConfig, NamedGroup, RootCertStore};
+use trevrpc::Status;
 
 use crate::{Wake, lock};
 
@@ -54,6 +56,24 @@ impl<T: PartialEq> Default for Configs<T> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Adds the certificates in `pem` to those that `store` trusts, and returns how many there are.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` when one is invalid.
+pub fn add_roots(store: &mut RootCertStore, pem: &[u8]) -> Result<usize, Status> {
+    let invalid = |error: &dyn fmt::Display| {
+        Status::invalid_argument(format!("invalid trust roots: {error}"))
+    };
+    let mut added = 0_usize;
+    for root in CertificateDer::pem_slice_iter(pem) {
+        let root = root.map_err(|error| invalid(&error))?;
+        store.add(root).map_err(|error| invalid(&error))?;
+        added = added.saturating_add(1);
+    }
+    Ok(added)
 }
 
 struct Ticket {

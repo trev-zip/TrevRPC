@@ -3,7 +3,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use tokio::runtime::{Builder, Runtime};
-use trevrpc_binding::{lock, worker_threads};
+use trevrpc_binding::{block_sigpipe, lock, worker_threads};
 
 /// The most threads that carry every channel, on a device with as many cores, unless
 /// `TREVRPC_WORKER_THREADS` says otherwise. Messages are encoded and decoded on Swift's threads, but
@@ -30,18 +30,4 @@ pub fn runtime() -> std::io::Result<&'static Runtime> {
         .enable_all()
         .build()?;
     Ok(RUNTIME.get_or_init(|| runtime))
-}
-
-/// Has a write to a TCP connection that its server closed fail with `EPIPE`, on this thread, instead
-/// of raising `SIGPIPE`, which ends a process that does not ignore it, as Swift's do not. The rest of
-/// the process keeps its signals: it is not a library's to ignore one for the whole of it.
-fn block_sigpipe() {
-    let mut signals = std::mem::MaybeUninit::uninit();
-    // SAFETY: `sigemptyset` initializes the set that the others take, and only this thread's mask
-    // changes.
-    unsafe {
-        libc::sigemptyset(signals.as_mut_ptr());
-        libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
-        libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut());
-    }
 }

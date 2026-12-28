@@ -23,7 +23,7 @@ namespace TrevRpc.Native
         ///  The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
         ///  function does.
         /// </summary>
-        internal const uint TREVRPC_ABI_VERSION = 3;
+        internal const uint TREVRPC_ABI_VERSION = 4;
 
 
 
@@ -36,15 +36,16 @@ namespace TrevRpc.Native
         internal static extern uint trevrpc_abi_version();
 
         /// <summary>
-        ///  Creates a runtime with this many network threads, or one for 0. Returns null when the system
-        ///  gives it no threads.
+        ///  Creates a runtime with this many network threads. For 0, they are as many as the environment
+        ///  variable `TREVRPC_WORKER_THREADS` says, or one. Returns null when the system gives it none.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_runtime_new", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern TrevrpcRuntime* trevrpc_runtime_new(uint worker_threads);
 
         /// <summary>
-        ///  Cancels every call, closes every channel and stops the runtime's threads. Waits up to 1.25
-        ///  seconds, and usually far less. Events that were polled stay valid; the others are gone.
+        ///  Stops the runtime's threads. Free its queues first: what they start afterwards ends at once.
+        ///  Waits up to 1.25 seconds, and usually far less, for servers to hear that their channels closed
+        ///  and for the threads to end.
         ///
         ///  A host name lookup that the system holds up for longer keeps its thread until it returns, in
         ///  the library's code. So do not unload the library afterwards: that would crash the process.
@@ -58,80 +59,73 @@ namespace TrevRpc.Native
         internal static extern void trevrpc_runtime_free(TrevrpcRuntime* runtime);
 
         /// <summary>
-        ///  Moves up to `capacity` queued events to `events`, and their number to `count`. Waits up to
-        ///  `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame wants. Each
-        ///  event is then the caller's to release.
-        ///
-        ///  Events of one channel or call arrive in order. A call stops reading while about 64 of its
-        ///  messages are not polled and released, which holds its server back. While one of its sends waits
-        ///  for room, it reads on for the status that may have ended the call, up to 4096 messages or 16 MiB
-        ///  more.
+        ///  Creates a queue on the threads of `runtime`. Returns null when `runtime` is.
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed. `events` has room for `capacity`
-        ///  events, and `count` for a number.
+        ///  `runtime` is null, or came from `trevrpc_runtime_new` and is not freed.
         /// </summary>
-        [DllImport(__DllName, EntryPoint = "trevrpc_runtime_poll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_runtime_poll(TrevrpcRuntime* runtime, TrevrpcEvent* events, nuint capacity, uint timeout_ms, nuint* count);
+        [DllImport(__DllName, EntryPoint = "trevrpc_queue_new", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcQueue* trevrpc_queue_new(TrevrpcRuntime* runtime);
 
         /// <summary>
-        ///  Has the runtime call `wake` with `context` when an event arrives and none was queued, for an
+        ///  Cancels the calls of a queue, closes its channels and frees it, without waiting for anything.
+        ///  Events and messages that were taken stay valid; the others are gone.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` is null, or came from `trevrpc_queue_new` and no other function is using it, or uses it
+        ///  afterwards.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_queue_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void trevrpc_queue_free(TrevrpcQueue* queue);
+
+        /// <summary>
+        ///  Moves up to `capacity` events to `events`, and their number to `count`: fewer mean that there are
+        ///  no more. Waits up to `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame
+        ///  wants. Each event is then the caller's to release.
+        ///
+        ///  Events of one channel or call arrive in order.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `events` has room for `capacity` events,
+        ///  and `count` for a number.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_queue_poll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_queue_poll(TrevrpcQueue* queue, TrevrpcEvent* events, nuint capacity, uint timeout_ms, nuint* count);
+
+        /// <summary>
+        ///  Has the queue call `wake` with `context` when an event arrives and none was queued, for an
         ///  application that waits for other things too, in an event loop, and so cannot wait in
-        ///  `trevrpc_runtime_poll`. Null calls nothing, as at first.
+        ///  `trevrpc_queue_poll`. Null calls nothing, as at first.
         ///
         ///  Once woken, poll until fewer events come than there was room for: `wake` is not called for
         ///  events that join others. It is called at once, on this thread, if there are events already, and
         ///  may be called when there are none any more.
         ///
         ///  When this returns, the `wake` set before is not running and will not be called again. The same
-        ///  is true of the last one when `trevrpc_runtime_free` returns.
+        ///  is true of the last one when `trevrpc_queue_free` returns.
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed. `wake` is null or a function that any
-        ///  thread may call with `context`, which it does while it holds locks of the runtime. So `wake`
-        ///  must be quick, call no function of this library and not wait for a thread that does: all it
-        ///  should do is signal the event loop. It must not unwind either.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `wake` is null or a function that any
+        ///  thread may call with `context`, which it does while it holds locks of the queue. So `wake` must
+        ///  be quick, call no function of this library and not wait for a thread that does: all it should do
+        ///  is signal the event loop. It must not unwind either.
         /// </summary>
-        [DllImport(__DllName, EntryPoint = "trevrpc_runtime_set_wake", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_runtime_set_wake(TrevrpcRuntime* runtime, delegate* unmanaged[Cdecl]<void*, void> wake, void* context);
+        [DllImport(__DllName, EntryPoint = "trevrpc_queue_set_wake", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_queue_set_wake(TrevrpcQueue* queue, delegate* unmanaged[Cdecl]<void*, void> wake, void* context);
 
         /// <summary>
         ///  Frees the data of an event, and empties the event so that releasing it again does nothing.
         ///
         ///  # Safety
         ///
-        ///  `event` is null or an event that `trevrpc_runtime_poll` wrote, of which no other copy was
-        ///  released.
+        ///  `event` is null or an event that `trevrpc_queue_poll` wrote, of which no other copy was released.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_event_release", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern void trevrpc_event_release(TrevrpcEvent* @event);
-
-        /// <summary>
-        ///  Points `key` and `value` to the metadata entry `index` of an event, in no particular order,
-        ///  until the event is released. Returns `INVALID_ARGUMENT` when it has no such entry.
-        ///
-        ///  # Safety
-        ///
-        ///  `event` is an event that `trevrpc_runtime_poll` wrote, and `key` and `value` have room for
-        ///  bytes.
-        /// </summary>
-        [DllImport(__DllName, EntryPoint = "trevrpc_event_metadata", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_event_metadata(TrevrpcEvent* @event, nuint index, TrevrpcBytes* key, TrevrpcBytes* value);
-
-        /// <summary>
-        ///  Points `type_name` to the full protobuf name of the status detail `index` of an event, and
-        ///  `value` to the encoded message, until the event is released. Returns `INVALID_ARGUMENT` when it
-        ///  has no such detail.
-        ///
-        ///  # Safety
-        ///
-        ///  `event` is an event that `trevrpc_runtime_poll` wrote, and `type_name` and `value` have room
-        ///  for bytes.
-        /// </summary>
-        [DllImport(__DllName, EntryPoint = "trevrpc_event_detail", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_event_detail(TrevrpcEvent* @event, nuint index, TrevrpcBytes* type_name, TrevrpcBytes* value);
 
         /// <summary>
         ///  Starts connecting a channel, and writes its handle to `channel`. A `CHANNEL_CONNECTED` or
@@ -139,11 +133,11 @@ namespace TrevRpc.Native
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed. `options` points to options whose
-        ///  bytes are valid, and `channel` has room for a handle.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `options` points to options, and what it
+        ///  points to is valid. `channel` has room for a handle.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_channel_connect", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_channel_connect(TrevrpcRuntime* runtime, TrevrpcChannelOptions* options, ulong* channel);
+        internal static extern TrevrpcResult trevrpc_channel_connect(TrevrpcQueue* queue, TrevrpcChannelOptions* options, ulong* channel);
 
         /// <summary>
         ///  Replaces the metadata that joins every call of a channel, for the calls that start from now on,
@@ -151,50 +145,101 @@ namespace TrevRpc.Native
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed. `metadata` points to `len` entries
-        ///  whose bytes are valid.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `metadata` points to `len` entries whose
+        ///  bytes are valid.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_channel_set_metadata", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_channel_set_metadata(TrevrpcRuntime* runtime, ulong channel, TrevrpcMetadata* metadata, nuint len);
+        internal static extern TrevrpcResult trevrpc_channel_set_metadata(TrevrpcQueue* queue, ulong channel, TrevrpcMetadata* metadata, nuint len);
 
         /// <summary>
-        ///  Closes a channel, or gives up connecting it. Its calls fail. A `CHANNEL_CLOSED` event follows.
+        ///  Reads what the transport knows about a channel's connection into `stats`.
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `stats` has room for them.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_channel_stats", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_channel_stats(TrevrpcQueue* queue, ulong channel, TrevrpcStats* stats);
+
+        /// <summary>
+        ///  Closes a channel, or gives up connecting it. Its calls end as cancelled. A `CHANNEL_CLOSED` event
+        ///  follows.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and is not freed.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_channel_close", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_channel_close(TrevrpcRuntime* runtime, ulong channel);
+        internal static extern TrevrpcResult trevrpc_channel_close(TrevrpcQueue* queue, ulong channel);
 
         /// <summary>
-        ///  Starts a unary call that sends `request`, an encoded message, and writes its handle to `call`.
-        ///  A `MESSAGE` event follows if it succeeds, and then `CALL_ENDED`.
+        ///  Describes a method once for all of its calls, and writes it to `method`.
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed. `options` points to options whose
-        ///  bytes are valid, as are those of `request`, and `call` has room for a handle.
+        ///  `options` points to options whose bytes are valid, and `method` has room for a pointer.
         /// </summary>
-        [DllImport(__DllName, EntryPoint = "trevrpc_call_unary", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_call_unary(TrevrpcRuntime* runtime, ulong channel, TrevrpcCallOptions* options, TrevrpcBytes request, ulong* call);
+        [DllImport(__DllName, EntryPoint = "trevrpc_method_new", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_method_new(TrevrpcMethodOptions* options, TrevrpcMethod** method);
 
         /// <summary>
-        ///  Starts a bidirectional-streaming call, and writes its handle to `call`. It takes messages at
-        ///  once. `MESSAGE` and `SEND_READY` events follow, and then `CALL_ENDED`.
+        ///  Frees a method. Its calls go on.
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed. `options` points to options whose
-        ///  bytes are valid, and `call` has room for a handle.
+        ///  `method` is null, or came from `trevrpc_method_new` and no other function is using it, or uses it
+        ///  afterwards.
         /// </summary>
-        [DllImport(__DllName, EntryPoint = "trevrpc_call_bidi", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_call_bidi(TrevrpcRuntime* runtime, ulong channel, TrevrpcCallOptions* options, ulong* call);
+        [DllImport(__DllName, EntryPoint = "trevrpc_method_free", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void trevrpc_method_free(TrevrpcMethod* method);
 
         /// <summary>
-        ///  Sends an encoded message on a bidirectional-streaming call. It copies the message and never
-        ///  waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once the
-        ///  call takes messages again. `options` may be null.
+        ///  Starts a call, and writes its handle to `call`. `request` is the encoded message of a unary or
+        ///  server-streaming one, and empty for the others. `options` may be null.
+        ///
+        ///  A unary call has one event, `CALL_ENDED`, with its response. The others have `HEADERS`, `READABLE`
+        ///  and `SEND_READY` events before that. One that sends messages takes the first once it opened: a send
+        ///  before that is refused, and a `SEND_READY` event follows.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and `method` from `trevrpc_method_new`, and neither is
+        ///  freed. The bytes of `request` are valid. `options` is null or points to options, and what it points
+        ///  to is valid. `call` has room for a handle.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_call_start", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_call_start(TrevrpcQueue* queue, ulong channel, TrevrpcMethod* method, TrevrpcBytes request, TrevrpcCallOptions* options, ulong* call);
+
+        /// <summary>
+        ///  Takes the response messages of a streaming call that arrived, all at once, and writes them to
+        ///  `messages`: none, if none did. They are then the caller's to release, and the call says with a
+        ///  `READABLE` event when there are more, or that it ended.
+        ///
+        ///  A call reads up to 128 messages or 1 MiB ahead of this, and then holds its server back. So only
+        ///  take messages when there is somebody to have them.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `messages` has room for them.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_call_receive", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_call_receive(TrevrpcQueue* queue, ulong call, TrevrpcMessages* messages);
+
+        /// <summary>
+        ///  Frees messages, and empties `messages` so that releasing them again does nothing.
+        ///
+        ///  # Safety
+        ///
+        ///  `messages` is null or messages that `trevrpc_call_receive` wrote, of which no other copy was
+        ///  released.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_messages_release", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern void trevrpc_messages_release(TrevrpcMessages* messages);
+
+        /// <summary>
+        ///  Sends an encoded message on a client- or bidirectional-streaming call. It copies the message and
+        ///  never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once
+        ///  the call takes messages again. `options` may be null.
         ///
         ///  Do not take `WOULD_BLOCK` for a sign of a slow network: seconds of messages may be on their way
         ///  before a call has no room. A game that sends state that each tick replaces should make it
@@ -202,11 +247,11 @@ namespace TrevRpc.Native
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed. The bytes of `message` are valid,
-        ///  and `options` is null or points to options.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `message` are valid, and
+        ///  `options` is null or points to options.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_call_send", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_call_send(TrevrpcRuntime* runtime, ulong call, TrevrpcBytes message, TrevrpcMessageOptions* options);
+        internal static extern TrevrpcResult trevrpc_call_send(TrevrpcQueue* queue, ulong call, TrevrpcBytes message, TrevrpcMessageOptions* options);
 
         /// <summary>
         ///  Abandons the messages of a call that are not fully sent yet and that newer ones replace: those
@@ -222,32 +267,44 @@ namespace TrevRpc.Native
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_call_supersede", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_call_supersede(TrevrpcRuntime* runtime, ulong call, ulong before_group, uint from_layer);
+        internal static extern TrevrpcResult trevrpc_call_supersede(TrevrpcQueue* queue, ulong call, ulong before_group, uint from_layer);
 
         /// <summary>
-        ///  Finishes the requests of a bidirectional-streaming call, after the messages it took. The
+        ///  Changes the priority of a streaming call among those of its connection, which the call's options
+        ///  say with `priority_updates`: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
+        ///  to share the connection with calls as urgent instead of taking turns.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and is not freed.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_call_set_priority", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_call_set_priority(TrevrpcQueue* queue, ulong call, uint urgency, uint incremental);
+
+        /// <summary>
+        ///  Finishes the requests of a client- or bidirectional-streaming call, after the messages it took. The
         ///  server may still send.
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_call_finish", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_call_finish(TrevrpcRuntime* runtime, ulong call);
+        internal static extern TrevrpcResult trevrpc_call_finish(TrevrpcQueue* queue, ulong call);
 
         /// <summary>
-        ///  Cancels a call. Its `CALL_ENDED` event follows, with the code CANCELLED (1) unless the call
-        ///  ended first, after the messages that were already queued.
+        ///  Cancels a call, and drops the messages that were not taken. Its `CALL_ENDED` event follows, with
+        ///  the code CANCELLED (1) unless the call ended first.
         ///
         ///  # Safety
         ///
-        ///  `runtime` came from `trevrpc_runtime_new` and is not freed.
+        ///  `queue` came from `trevrpc_queue_new` and is not freed.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_call_cancel", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
-        internal static extern TrevrpcResult trevrpc_call_cancel(TrevrpcRuntime* runtime, ulong call);
+        internal static extern TrevrpcResult trevrpc_call_cancel(TrevrpcQueue* queue, ulong call);
 
 
     }
@@ -264,8 +321,9 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  A metadata entry. Its key is text, which may have ASCII letters, digits, '.', '_' and '-', and
-    ///  is sent in lowercase.
+    ///  An entry of metadata, or a status detail. The key of metadata is text, which may have ASCII letters,
+    ///  digits, '.', '_' and '-', and is sent in lowercase. The key of a detail is the full protobuf name of
+    ///  the encoded message that is its value.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcMetadata
@@ -301,6 +359,18 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
+    ///  A zstd dictionary, in zstd's format, and the full protobuf names of the messages that it
+    ///  compresses.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcDictionary
+    {
+        public TrevrpcBytes data;
+        public TrevrpcBytes* messages;
+        public nuint messages_len;
+    }
+
+    /// <summary>
     ///  How to connect a channel. Zero every field that is not set.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -319,17 +389,71 @@ namespace TrevRpc.Native
         /// </summary>
         public TrevrpcBytes root_certificates;
         /// <summary>
-        ///  Bounds each connection attempt, or 0 for the default.
+        ///  Nonzero to trust `root_certificates` alone.
+        /// </summary>
+        public uint only_root_certificates;
+        /// <summary>
+        ///  A `TrevrpcTransport`.
+        /// </summary>
+        public uint transport;
+        /// <summary>
+        ///  Where the server listens on TCP, if that is not the URL's host and port. Both or neither.
+        /// </summary>
+        public TrevrpcBytes tcp_host;
+        public uint tcp_port;
+        /// <summary>
+        ///  Bounds each connection attempt, or 0 for the default, as in the next four.
         /// </summary>
         public uint connect_timeout_ms;
         /// <summary>
-        ///  Nonzero to never fall back to TCP where UDP is blocked.
+        ///  How long a connection hears nothing of its server before it counts as lost.
         /// </summary>
-        public uint quic_only;
+        public uint idle_timeout_ms;
+        /// <summary>
+        ///  How long sent data may go unacknowledged on TCP before the connection counts as lost.
+        /// </summary>
+        public uint tcp_user_timeout_ms;
+        /// <summary>
+        ///  How long QUIC gets before TCP is tried next to it.
+        /// </summary>
+        public uint fallback_delay_ms;
+        /// <summary>
+        ///  How often a channel that fell back to TCP tries QUIC again.
+        /// </summary>
+        public uint reprobe_interval_ms;
         /// <summary>
         ///  A `TrevrpcCongestionControl`.
         /// </summary>
         public uint congestion_control;
+        /// <summary>
+        ///  The least and the most QUIC connections that a busy channel spreads its calls over, or 0 for
+        ///  the default.
+        /// </summary>
+        public uint min_quic_connections;
+        public uint max_quic_connections;
+        /// <summary>
+        ///  The most bytes of a message, or 0 for the default, 4 MiB.
+        /// </summary>
+        public nuint max_message_size;
+        /// <summary>
+        ///  The zstd level of the messages that methods compress, or 0 for the default, 1.
+        /// </summary>
+        public int compression_level;
+        /// <summary>
+        ///  Nonzero to not compress the fields that the schema marks for it.
+        /// </summary>
+        public uint no_field_compression;
+        public TrevrpcDictionary* dictionaries;
+        public nuint dictionaries_len;
+        /// <summary>
+        ///  The most bytes that calls whose streams are compressed keep for that, or 0 for the default.
+        /// </summary>
+        public nuint stream_compression_memory;
+        /// <summary>
+        ///  Nonzero for calls of methods that allow it to be sent a round trip early when the channel
+        ///  reconnects.
+        /// </summary>
+        public uint early_data;
         /// <summary>
         ///  Metadata that joins every call's own, such as a token, and that each connection sends once.
         ///  `trevrpc_channel_set_metadata` changes it.
@@ -343,27 +467,77 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
+    ///  What a method is, as its schema says. Zero every field that is not set.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcMethodOptions
+    {
+        /// <summary>
+        ///  `/package.Service/Method`.
+        /// </summary>
+        public TrevrpcBytes path;
+        /// <summary>
+        ///  A `TrevrpcMethodKind`.
+        /// </summary>
+        public uint kind;
+        /// <summary>
+        ///  The full protobuf names of the messages, by which the dictionaries of a channel are for them,
+        ///  or empty.
+        /// </summary>
+        public TrevrpcBytes request_type;
+        public TrevrpcBytes response_type;
+        /// <summary>
+        ///  A `TrevrpcDelivery` each, for the messages of a direction that streams them.
+        /// </summary>
+        public uint request_delivery;
+        public uint response_delivery;
+        /// <summary>
+        ///  Nonzero to compress the messages of a direction.
+        /// </summary>
+        public uint compress_requests;
+        public uint compress_responses;
+        /// <summary>
+        ///  Nonzero to compress the messages of a direction against the earlier ones of the call.
+        /// </summary>
+        public uint compress_request_stream;
+        public uint compress_response_stream;
+        /// <summary>
+        ///  Nonzero if a call may be sent early, which somebody on the path can repeat (see
+        ///  `TrevrpcChannelOptions`).
+        /// </summary>
+        public uint early_data;
+    }
+
+    /// <summary>
     ///  How to make a call. Zero every field that is not set.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcCallOptions
     {
         /// <summary>
-        ///  `/package.Service/Method`.
-        /// </summary>
-        public TrevrpcBytes method;
-        /// <summary>
-        ///  A `TrevrpcDelivery`, for the messages a bidirectional call sends.
-        /// </summary>
-        public uint request_delivery;
-        /// <summary>
-        ///  A `TrevrpcDelivery`, for the messages a bidirectional call receives.
-        /// </summary>
-        public uint response_delivery;
-        /// <summary>
         ///  The call's deadline from now, or 0 for none.
         /// </summary>
         public uint timeout_ms;
+        /// <summary>
+        ///  Nonzero for the call to have the priority below among those of its connection.
+        /// </summary>
+        public uint has_priority;
+        /// <summary>
+        ///  From 0, the most urgent, to 7.
+        /// </summary>
+        public uint urgency;
+        /// <summary>
+        ///  Nonzero to share the connection with other calls as urgent instead of taking turns.
+        /// </summary>
+        public uint incremental;
+        /// <summary>
+        ///  Nonzero if `trevrpc_call_set_priority` will change the priority.
+        /// </summary>
+        public uint priority_updates;
+        /// <summary>
+        ///  Nonzero for the messages of a streaming call to say when they arrived.
+        /// </summary>
+        public uint message_timing;
         /// <summary>
         ///  The call's metadata, which wins over the channel's for a key both have.
         /// </summary>
@@ -376,15 +550,89 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
-    ///  What keeps the data of an event alive.
+    ///  What the transport knows about a channel's connection, and `TREVRPC_UNKNOWN` for what it does
+    ///  not. Times are in nanoseconds.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
-    internal unsafe partial struct TrevrpcBuffer
+    internal unsafe partial struct TrevrpcStats
+    {
+        /// <summary>
+        ///  A `TrevrpcTransport`, `AUTO` while the channel has no connection.
+        /// </summary>
+        public uint transport;
+        public ulong smoothed_rtt;
+        public ulong min_rtt;
+        public ulong latest_rtt;
+        public ulong rtt_variation;
+        /// <summary>
+        ///  In bytes.
+        /// </summary>
+        public ulong congestion_window;
+        public ulong bytes_sent;
+        public ulong packets_sent;
+        public ulong bytes_lost;
+        public ulong packets_lost;
+    }
+
+    /// <summary>
+    ///  A response message. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
+    ///  unless the call has `message_timing`.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcMessage
+    {
+        /// <summary>
+        ///  Null when it is empty.
+        /// </summary>
+        public TrevrpcBytes body;
+        public ulong first_byte_at;
+        public ulong last_byte_at;
+        /// <summary>
+        ///  The bytes of the message as it was sent, compressed if it was.
+        /// </summary>
+        public nuint wire_size;
+        /// <summary>
+        ///  The bytes that had arrived after it by `last_byte_at`.
+        /// </summary>
+        public nuint later_bytes;
+    }
+
+    /// <summary>
+    ///  What keeps messages alive.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcMessagesBuffer
     {
     }
 
     /// <summary>
-    ///  Something that happened to a channel or a call. Release it with `trevrpc_event_release`.
+    ///  Response messages, in order. Release them with `trevrpc_messages_release`.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcMessages
+    {
+        /// <summary>
+        ///  Null when there are none.
+        /// </summary>
+        public TrevrpcMessage* items;
+        public nuint len;
+        /// <summary>
+        ///  Private.
+        /// </summary>
+        public TrevrpcMessagesBuffer* buffer;
+    }
+
+    /// <summary>
+    ///  What keeps the data of an event alive.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcEventBuffer
+    {
+    }
+
+    /// <summary>
+    ///  Something that happened to a channel or a call. What it points to is valid until
+    ///  `trevrpc_event_release`, even after the queue and the runtime are freed.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcEvent
@@ -403,32 +651,57 @@ namespace TrevRpc.Native
         /// </summary>
         public ulong user_data;
         /// <summary>
-        ///  The message or the status message, valid until the event is released, even after the
-        ///  runtime is freed. Null when it is empty.
+        ///  The status message, in UTF-8.
         /// </summary>
-        public byte* data;
-        public nuint len;
+        public TrevrpcBytes text;
         /// <summary>
-        ///  How many entries `trevrpc_event_metadata` returns: the response headers of HEADERS, and the
-        ///  trailing metadata of `CALL_ENDED`.
+        ///  The response of a unary call that succeeded.
         /// </summary>
-        public nuint metadata_len;
+        public TrevrpcBytes message;
         /// <summary>
-        ///  How many status details `trevrpc_event_detail` returns.
+        ///  The response headers, of `HEADERS`, and of a unary call that succeeded.
         /// </summary>
+        public TrevrpcMetadata* headers;
+        public nuint headers_len;
+        /// <summary>
+        ///  The metadata of the status.
+        /// </summary>
+        public TrevrpcMetadata* trailers;
+        public nuint trailers_len;
+        /// <summary>
+        ///  The details of the status.
+        /// </summary>
+        public TrevrpcMetadata* details;
         public nuint details_len;
         /// <summary>
         ///  Private.
         /// </summary>
-        public TrevrpcBuffer* buffer;
+        public TrevrpcEventBuffer* buffer;
     }
 
     /// <summary>
-    ///  A client: its threads, channels, calls and queued events. Every function that takes one may be
-    ///  called from any thread, at the same time as others, except `trevrpc_runtime_free`.
+    ///  The network threads that carry the channels of its queues. A process needs only one.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe partial struct TrevrpcRuntime
+    {
+    }
+
+    /// <summary>
+    ///  A client: channels, calls and their events. Every function that takes one may be called from any
+    ///  thread, at the same time as others, except `trevrpc_queue_free`. A program that has an event loop
+    ///  on each of several threads gives each a queue of its own.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcQueue
+    {
+    }
+
+    /// <summary>
+    ///  A method, which any number of calls on any channel can be of.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcMethod
     {
     }
 
@@ -472,18 +745,20 @@ namespace TrevRpc.Native
     internal enum TrevrpcEventKind : uint
     {
         /// <summary>
-        ///  The channel connected and takes calls. It reconnects by itself from now on.
+        ///  The channel has a connection: the first, after which it takes calls, or one that replaces a
+        ///  lost one, which it does by itself.
         /// </summary>
         ChannelConnected = 1,
         /// <summary>
-        ///  The channel ended: `code` and `data` say why it could not connect, and `code` is 0 when it
+        ///  The channel ended: `code` and `text` say why it could not connect, and `code` is 0 when it
         ///  was closed. The last event of a channel, which every channel gets exactly once.
         /// </summary>
         ChannelClosed = 2,
         /// <summary>
-        ///  The call received a message, `data`.
+        ///  The call has response messages, which `trevrpc_call_receive` takes. The next event of this
+        ///  kind, and `CALL_ENDED`, only come after that.
         /// </summary>
-        Message = 3,
+        Readable = 3,
         /// <summary>
         ///  The call took messages again when this was queued, after a send that returned
         ///  `WOULD_BLOCK`. Sends since then may have filled it, so a send can be refused again, which
@@ -491,15 +766,21 @@ namespace TrevRpc.Native
         /// </summary>
         SendReady = 4,
         /// <summary>
-        ///  The call ended with the status `code`, whose message is `data`. The last event of a call,
-        ///  which every call gets exactly once.
+        ///  The call ended with the status `code`, whose message is `text`, and `trailers`. A unary call
+        ///  that succeeded has its response in `message`, and `headers`. The last event of a call, which
+        ///  every call gets exactly once.
         /// </summary>
         CallEnded = 5,
         /// <summary>
-        ///  The server sent response headers, which `trevrpc_event_metadata` returns. It comes before
-        ///  the call's first message, and only when there are any.
+        ///  The server sent `headers`, on a streaming call. It comes before the call's first message, and
+        ///  only when there are any.
         /// </summary>
         Headers = 6,
+        /// <summary>
+        ///  The channel lost its connection. It reconnects by itself, which `CHANNEL_CONNECTED` follows.
+        ///  Calls started meanwhile have it try to connect at once, and fail if that attempt does.
+        /// </summary>
+        ChannelDisconnected = 7,
     }
 
 

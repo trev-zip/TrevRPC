@@ -109,6 +109,40 @@ fn routes(seen: &Arc<Seen>) -> Server {
             Ok(body.to_vec())
         },
     );
+    // Answers with its requests, one after the other.
+    server.route_streaming_with_options(
+        "/trevrpc.interop.v1.Echo/ClientStream",
+        RpcKind::ClientStreaming,
+        RouteOptions::new(),
+        |context, _first, mut requests: BoxStream<Bytes>| async move {
+            answer_header(&context)?;
+            let mut all = Vec::new();
+            while let Some(request) = requests.next().await {
+                all.extend_from_slice(&request?);
+            }
+            let response: BoxStream<Vec<u8>> =
+                Box::pin(futures_util::stream::iter([Ok::<_, trevrpc::Error>(all)]));
+            Ok(response)
+        },
+    );
+    // Answers with its request, as often as `interop-count` says.
+    server.route_streaming_with_options(
+        "/trevrpc.interop.v1.Echo/ServerStream",
+        RpcKind::ServerStreaming,
+        RouteOptions::new(),
+        |context, first, _requests: BoxStream<Bytes>| async move {
+            answer_header(&context)?;
+            let count = context
+                .metadata()
+                .get("interop-count")
+                .and_then(|count| std::str::from_utf8(count).ok()?.parse::<usize>().ok())
+                .unwrap_or(1);
+            let body = first.to_vec();
+            let responses = std::iter::repeat_n(body, count).map(Ok::<_, trevrpc::Error>);
+            let responses: BoxStream<Vec<u8>> = Box::pin(futures_util::stream::iter(responses));
+            Ok(responses)
+        },
+    );
     for (path, delivery) in [
         ("/trevrpc.interop.v1.Echo/Bidi", MethodDelivery::RELIABLE),
         (
@@ -186,11 +220,10 @@ pub async fn run(mut client: Command, dir: &Path) -> (String, Arc<Seen>) {
         .expect("the client should finish")
         .expect("the client should run");
     let printed = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        output.status.success(),
-        "{printed}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{printed}{errors}");
+    // Such as a panic of the library, which it catches.
+    assert_eq!(errors, "", "the client should print no errors");
 
     // The server hears of the end of every call it saw, cancelled ones included.
     let ended = async {

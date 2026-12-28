@@ -55,10 +55,7 @@ call.Headers += headers => header = Encoding.UTF8.GetString(headers["interop-hea
 call.Message += message => received.Add(Text(message));
 for (int i = 0; i < 10; i++)
 {
-    while (!call.TrySend(Request("message " + i)))
-    {
-        Frame();
-    }
+    Send(call, Request("message " + i));
 }
 
 call.Finish();
@@ -100,7 +97,7 @@ Console.WriteLine($"state: {states} of {Frames} frames arrived, the newest inclu
 // A handler that throws reaches the game loop, and breaks nothing.
 BidiCall throwing = channel.Bidi(Echo + "Bidi");
 throwing.Message += _ => throw new InvalidDataException("from the handler");
-Expect(throwing.TrySend(Request("x")));
+Send(throwing, Request("x"));
 bool thrown = false;
 var waiting = Stopwatch.StartNew();
 while (!thrown)
@@ -126,12 +123,22 @@ Expect(Task.Run(() => Throws<InvalidOperationException>(() => channel.Bidi(Echo 
 // Disposed in the middle of a call, from a handler, as when the game leaves the scene.
 BidiCall last = channel.Bidi(Echo + "Bidi");
 last.Message += _ => client.Dispose();
-Expect(last.TrySend(Request("bye")));
+Send(last, Request("bye"));
 Expect(Fails(last.Completion).Code == StatusCode.Cancelled);
 Expect(Throws<ObjectDisposedException>(() => client.Poll()));
 client.Dispose();
 Console.WriteLine("ok");
 return 0;
+
+// Sends a message once the call has opened and has room.
+void Send(BidiCall to, byte[] message)
+{
+    while (!to.TrySend(message))
+    {
+        Expect(!to.Completion.IsCompleted);
+        Frame();
+    }
+}
 
 void Frame()
 {

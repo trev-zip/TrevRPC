@@ -4,12 +4,16 @@ A prototype of the TrevRPC client behind a C ABI, for Unity (the C# package in [
 
 ## Model
 
-- **One pointer.** `TrevrpcRuntime` owns the network threads. Channels and calls are numbers that are never reused, so using one that has ended returns `ENDED` instead of touching freed memory.
-- **No callbacks into the application.** Functions return at once. What happens later arrives as events, which the application takes with `trevrpc_runtime_poll` on a thread of its choice, such as once per frame on the game thread. No network thread runs the application's code, except for one optional function: `trevrpc_runtime_set_wake` takes one that wakes an event loop when events arrive, for applications that wait for other things too.
-- **One last event.** Every channel gets exactly one `CHANNEL_CLOSED` and every call exactly one `CALL_ENDED`, however it ended, and nothing after it.
-- **Memory.** Functions copy what they are given before they return. An event owns its data until `trevrpc_event_release`, even after the runtime is freed.
-- **Backpressure.** A send never waits: it returns `WOULD_BLOCK`, and `SEND_READY` follows. A bidirectional call stops reading while about 64 of its messages are not polled and released, so a binding that polls everything at once keeps the events of a call that nobody reads. While one of its sends waits for room it reads on, up to 4,096 messages or 16 MiB more, since the status that ended the call may come after them. So a game that keeps sending should keep polling.
-- **Reloads.** `trevrpc_runtime_free` ends everything and stops the threads, so an engine can reload its code in the middle of a call and start again with a new runtime. A host name lookup that the system holds up for more than a second keeps its thread until it returns, so keep the library itself loaded: unloading it then would crash the process.
+- **A runtime and its queues.** `TrevrpcRuntime` owns the network threads, and a process needs only one. A `TrevrpcQueue` on it owns channels, calls and their events, for whoever polls it: a game has one, and a program with an event loop on each of several threads has one for each. Channels and calls are numbers that are never reused, so using one that has ended returns `ENDED` instead of touching freed memory.
+- **Methods** are made once, with what the schema says about them, and any number of calls are started with them. One function, `trevrpc_call_start`, starts unary, client-, server- and bidirectional-streaming calls.
+- **No callbacks into the application.** Functions return at once. What happens later arrives as events, which the application takes with `trevrpc_queue_poll` on a thread of its choice, such as once per frame on the game thread. No network thread runs the application's code, except for one optional function: `trevrpc_queue_set_wake` takes one that wakes an event loop when events arrive, for applications that wait for other things too.
+- **Messages come in batches.** A `READABLE` event says that a streaming call has messages, and `trevrpc_call_receive` takes all of them at once. A unary call has its response in its last event.
+- **One last event.** Every channel gets exactly one `CHANNEL_CLOSED` and every call exactly one `CALL_ENDED`, however it ended, and nothing after it. Before that, a channel says when it lost its connection and when it has one again.
+- **Memory.** Functions copy what they are given before they return. Events and messages own their data until they are released, even after the queue and the runtime are freed.
+- **Backpressure.** A send never waits: it returns `WOULD_BLOCK`, and `SEND_READY` follows. A streaming call reads up to 128 messages or 1 MiB ahead of `trevrpc_call_receive`, and then holds its server back. So a binding that polls everything at once takes a call's messages only when somebody wants them.
+- **Reloads.** Freeing the queue and the runtime ends everything and stops the threads, so an engine can reload its code in the middle of a call and start again with new ones. A host name lookup that the system holds up for more than a second keeps its thread until it returns, so keep the library itself loaded: unloading it then would crash the process.
+
+What it shares with the runtimes of the Python and Swift clients is in [`trevrpc-binding`](../trevrpc-binding): the streaming calls, methods, how channels connect, and TLS sessions.
 
 ## State that newer state replaces
 
@@ -55,13 +59,13 @@ Handlers run inside `Poll`, on the thread that calls it. What it takes to set up
 
 ## Not there yet
 
-Client- and server-streaming calls, call priorities, compression, connection stats and events for reconnects.
+A server. In the Unity package also client- and server-streaming calls, call priorities, compression and connection stats, which the C ABI has.
 
 The static library exposes the symbols of the zstd it bundles, which can clash with an engine's own copy. The shared library exports only `trevrpc_*`.
 
 ## Tests
 
-`cargo test -p trevrpc-ffi` compiles [`tests/client.c`](tests/client.c) against the header and both libraries and runs it against a server. After changing the ABI, write the C and C# declarations again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-ffi --test header`.
+`cargo test -p trevrpc-ffi` compiles [`tests/client.c`](tests/client.c) against the header and both libraries and runs it against a server, and [`tests/reconnect.rs`](tests/reconnect.rs) takes the server away from a channel over QUIC and TCP. After changing the ABI, write the C and C# declarations again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-ffi --test header`.
 
 [`tests/csharp/client`](tests/csharp/client) does the same for the Unity package, and needs the .NET 11 SDK. The `trevrpc-rust-test` check runs it, and so does:
 

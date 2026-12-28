@@ -57,6 +57,20 @@ namespace TrevRpc
         Unreliable = 2,
     }
 
+    /// <summary>TREVRPC_TRANSPORT_*, for the native options.</summary>
+    internal enum Transport : uint
+    {
+        Auto = 0,
+        Quic = 1,
+    }
+
+    /// <summary>TREVRPC_METHOD_KIND_*, for the native options.</summary>
+    internal enum MethodKind : uint
+    {
+        Unary = 0,
+        BidirectionalStreaming = 3,
+    }
+
     /// <summary>An encoded protobuf message that a status carries.</summary>
     public readonly struct StatusDetail
     {

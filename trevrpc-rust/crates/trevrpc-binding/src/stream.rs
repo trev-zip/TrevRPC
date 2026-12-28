@@ -3,14 +3,14 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::Stream as _;
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use trevrpc::client::{RequestSender, ResponseStream};
@@ -383,7 +383,7 @@ impl<W: Wake> Drop for Taking<W> {
 /// A streaming call. It goes on when this is dropped: [`Stream::cancel`] it.
 pub struct Stream<W: Wake> {
     shared: Arc<Shared<W>>,
-    runtime: &'static Runtime,
+    runtime: Handle,
     task: AbortHandle,
 }
 
@@ -392,7 +392,7 @@ impl<W: Wake> Stream<W> {
     /// that `closed` says the closing of.
     pub fn start<F>(
         wake: W,
-        runtime: &'static Runtime,
+        runtime: &Handle,
         closed: Closed,
         kind: RpcKind,
         run: impl FnOnce(Reading<W>) -> F + Send + 'static,
@@ -435,7 +435,7 @@ impl<W: Wake> Stream<W> {
         });
         Self {
             shared,
-            runtime,
+            runtime: runtime.clone(),
             task: task.abort_handle(),
         }
     }
@@ -448,6 +448,14 @@ pub enum Taken {
     /// Every response read so far.
     Messages(VecDeque<Message>),
     /// How the call ended, after the last response.
+    End(Status),
+}
+
+/// What [`Stream::take`] would find.
+pub enum Ready {
+    Nothing,
+    Messages,
+    /// How the call ended, whose responses were all taken.
     End(Status),
 }
 
@@ -497,6 +505,16 @@ impl<W: Wake> Stream<W> {
             reader.wake();
         }
         Taken::Messages(messages)
+    }
+
+    /// What [`Self::take`] would find now, which leaves it there.
+    #[must_use]
+    pub fn ready(&self) -> Ready {
+        let responses = lock(&self.shared.responses);
+        if !responses.messages.is_empty() {
+            return Ready::Messages;
+        }
+        responses.end.clone().map_or(Ready::Nothing, Ready::End)
     }
 
     /// The response headers, once known.
@@ -605,16 +623,11 @@ impl<W: Wake> Stream<W> {
                 ));
             }
         };
-        let runtime = self.runtime;
-        let mut sending: Sending =
-            Box::pin(sender.send_with(RawMessage::new(body.to_vec()), options));
+        let send = || sender.send_with(RawMessage::new(body.to_vec()), options);
         // A send that has to wait may start a timer.
-        let tried = {
-            let _entered = runtime.enter();
-            sending
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-        };
+        let entered = self.runtime.enter();
+        // The queue usually has room, so the send is first tried without a box for it.
+        let tried = pin!(send()).poll(&mut Context::from_waker(Waker::noop()));
         match tried {
             Poll::Ready(Ok(())) => Sent::Queued,
             Poll::Ready(Err(error)) => {
@@ -622,6 +635,9 @@ impl<W: Wake> Stream<W> {
                 Sent::Failed(self.shared.send_status(error))
             }
             Poll::Pending => {
+                // Dropping the try took the message back.
+                let sending: Sending = Box::pin(send());
+                drop(entered);
                 let phase = std::mem::replace(&mut requests.phase, Phase::Finished);
                 requests.phase = match phase {
                     Phase::Ready(sender) => Phase::Busy(sender),
@@ -634,7 +650,7 @@ impl<W: Wake> Stream<W> {
                     shared: Arc::clone(&self.shared),
                     failure: None,
                 };
-                runtime.spawn(taking.wait(sending));
+                self.runtime.spawn(taking.wait(sending));
                 Sent::Taken
             }
         }
@@ -722,7 +738,7 @@ mod tests {
     use tokio::runtime::{Builder, Runtime};
     use trevrpc::{Code, RpcKind, Status};
 
-    use super::{Event, Reading, Sending, Stream, Taken, Taking};
+    use super::{BATCH, Event, READ_AHEAD_MESSAGES, Reading, Sending, Stream, Taken, Taking};
     use crate::{Closed, Wake, lock};
 
     /// Tells a test that a waiter was woken.
@@ -756,7 +772,7 @@ mod tests {
     where
         F: Future<Output = Result<Status, trevrpc::Error>> + Send,
     {
-        Stream::start(Wakes, runtime(), Closed::default(), kind, run)
+        Stream::start(Wakes, runtime().handle(), Closed::default(), kind, run)
     }
 
     fn woken(call: &Stream<Wakes>, event: Event) -> mpsc::Receiver<()> {
@@ -837,6 +853,31 @@ mod tests {
             Taken::Nothing | Taken::Messages(_) => None,
         };
         assert_eq!(end, Some(Status::cancelled("enough")));
+    }
+
+    /// Nobody takes the responses, so reading stops at the limit, and goes on once somebody does.
+    #[test]
+    fn reading_ahead_pauses() {
+        let call = call(RpcKind::ServerStreaming, |mut reading| async move {
+            loop {
+                let (messages, _) = reading.room(|_| {}).await?;
+                let mut batch = vec![(Bytes::from_static(b"message"), None); messages.min(BATCH)];
+                reading.received(&mut batch);
+            }
+        });
+        for _ in 0..3 {
+            let paused = std::time::Instant::now();
+            while !call.is_paused() {
+                assert!(paused.elapsed() < SOON, "it should stop reading");
+                std::thread::yield_now();
+            }
+            let taken = match call.take() {
+                Taken::Messages(messages) => messages.len(),
+                Taken::Nothing | Taken::End(_) => 0,
+            };
+            assert_eq!(taken, READ_AHEAD_MESSAGES);
+        }
+        call.cancel("done");
     }
 
     #[test]

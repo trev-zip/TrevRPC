@@ -22,7 +22,10 @@ namespace TrevRpc
 
         private readonly Dictionary<ulong, EventSink> sinks = new Dictionary<ulong, EventSink>();
         private readonly int thread = Thread.CurrentThread.ManagedThreadId;
+        private readonly Dictionary<(string, bool, Delivery, Delivery), IntPtr> methods =
+            new Dictionary<(string, bool, Delivery, Delivery), IntPtr>();
         private TrevrpcRuntime* runtime;
+        private TrevrpcQueue* queue;
 
         public Client(int networkThreads = 1)
         {
@@ -36,9 +39,11 @@ namespace TrevRpc
             {
                 throw new InvalidOperationException("The system gave the client no threads.");
             }
+
+            queue = NativeMethods.trevrpc_queue_new(runtime);
         }
 
-        internal TrevrpcRuntime* Runtime
+        internal TrevrpcQueue* Queue
         {
             get
             {
@@ -47,12 +52,12 @@ namespace TrevRpc
                     throw new InvalidOperationException("A TrevRPC client belongs to the thread that made it.");
                 }
 
-                if (runtime == null)
+                if (queue == null)
                 {
                     throw new ObjectDisposedException(nameof(Client));
                 }
 
-                return runtime;
+                return queue;
             }
         }
 
@@ -69,7 +74,7 @@ namespace TrevRpc
             for (int batch = 0; batch < MaxBatches && failure == null; batch++)
             {
                 nuint count;
-                Check(NativeMethods.trevrpc_runtime_poll(Runtime, events, Batch, 0, &count));
+                Check(NativeMethods.trevrpc_queue_poll(Queue, events, Batch, 0, &count));
                 for (nuint i = 0; i < count; i++)
                 {
                     try
@@ -90,7 +95,7 @@ namespace TrevRpc
                     }
                 }
 
-                if (count < Batch || runtime == null)
+                if (count < Batch || queue == null)
                 {
                     break;
                 }
@@ -110,13 +115,13 @@ namespace TrevRpc
                 server_name = arena.Text(options.ServerName),
                 root_certificates = arena.Bytes(options.RootCertificates),
                 connect_timeout_ms = Milliseconds(options.ConnectTimeout),
-                quic_only = options.QuicOnly ? 1u : 0u,
+                transport = (uint)(options.QuicOnly ? Transport.Quic : Transport.Auto),
                 congestion_control = (uint)options.CongestionControl,
                 metadata = arena.Metadata(options.Metadata, out nuint metadata),
                 metadata_len = metadata,
             };
             ulong handle;
-            Check(NativeMethods.trevrpc_channel_connect(Runtime, &native, &handle));
+            Check(NativeMethods.trevrpc_channel_connect(Queue, &native, &handle));
             var sink = new ChannelSink(this, handle);
             sinks.Add(handle, sink);
             return sink.Connected;
@@ -125,14 +130,22 @@ namespace TrevRpc
         /// <summary>Ends every call and connection. Their tasks fail as cancelled.</summary>
         public void Dispose()
         {
-            if (runtime == null)
+            if (queue == null)
             {
                 return;
             }
 
-            TrevrpcRuntime* disposed = Runtime;
+            TrevrpcQueue* disposed = Queue;
+            queue = null;
+            NativeMethods.trevrpc_queue_free(disposed);
+            NativeMethods.trevrpc_runtime_free(runtime);
             runtime = null;
-            NativeMethods.trevrpc_runtime_free(disposed);
+            foreach (IntPtr method in methods.Values)
+            {
+                NativeMethods.trevrpc_method_free((TrevrpcMethod*)method);
+            }
+
+            methods.Clear();
 
             var pending = new List<EventSink>(sinks.Values);
             sinks.Clear();
@@ -145,21 +158,40 @@ namespace TrevRpc
         internal ulong StartCall(ulong channel, string method, byte[]? request, CallOptions? options, bool bidi)
         {
             options ??= new CallOptions();
+            TrevrpcMethod* called = Method(method, bidi, options.Requests, options.Responses);
             using var arena = new Arena();
             var native = new TrevrpcCallOptions
             {
-                method = arena.Text(method),
-                request_delivery = (uint)options.Requests,
-                response_delivery = (uint)options.Responses,
                 timeout_ms = Milliseconds(options.Timeout),
                 metadata = arena.Metadata(options.Metadata, out nuint metadata),
                 metadata_len = metadata,
             };
             ulong handle;
-            Check(bidi
-                ? NativeMethods.trevrpc_call_bidi(Runtime, channel, &native, &handle)
-                : NativeMethods.trevrpc_call_unary(Runtime, channel, &native, arena.Bytes(request), &handle));
+            Check(NativeMethods.trevrpc_call_start(Queue, channel, called, arena.Bytes(request), &native, &handle));
             return handle;
+        }
+
+        // A game has few methods, which it calls again and again.
+        private TrevrpcMethod* Method(string path, bool bidi, Delivery requests, Delivery responses)
+        {
+            var key = (path, bidi, requests, responses);
+            if (methods.TryGetValue(key, out IntPtr known))
+            {
+                return (TrevrpcMethod*)known;
+            }
+
+            using var arena = new Arena();
+            var native = new TrevrpcMethodOptions
+            {
+                path = arena.Text(path),
+                kind = (uint)(bidi ? MethodKind.BidirectionalStreaming : MethodKind.Unary),
+                request_delivery = (uint)requests,
+                response_delivery = (uint)responses,
+            };
+            TrevrpcMethod* made;
+            Check(NativeMethods.trevrpc_method_new(&native, &made));
+            methods.Add(key, (IntPtr)made);
+            return made;
         }
 
         internal void Add(ulong handle, EventSink sink) => sinks.Add(handle, sink);
@@ -204,23 +236,20 @@ namespace TrevRpc
             var details = new StatusDetail[(int)ended->details_len];
             for (int i = 0; i < details.Length; i++)
             {
-                TrevrpcBytes name, value;
-                Client.Check(NativeMethods.trevrpc_event_detail(ended, (nuint)i, &name, &value));
-                details[i] = new StatusDetail(Text(name), Span(value).ToArray());
+                TrevrpcMetadata detail = ended->details[i];
+                details[i] = new StatusDetail(Text(detail.key), Span(detail.value).ToArray());
             }
 
-            string message = Text(new TrevrpcBytes { data = ended->data, len = ended->len });
-            return new RpcException((StatusCode)ended->code, message, Metadata(ended), details);
+            Dictionary<string, byte[]> trailers = Metadata(ended->trailers, ended->trailers_len);
+            return new RpcException((StatusCode)ended->code, Text(ended->text), trailers, details);
         }
 
-        protected static Dictionary<string, byte[]> Metadata(TrevrpcEvent* received)
+        protected static Dictionary<string, byte[]> Metadata(TrevrpcMetadata* entries, nuint count)
         {
             var metadata = new Dictionary<string, byte[]>();
-            for (nuint i = 0; i < received->metadata_len; i++)
+            for (nuint i = 0; i < count; i++)
             {
-                TrevrpcBytes key, value;
-                Client.Check(NativeMethods.trevrpc_event_metadata(received, i, &key, &value));
-                metadata[Text(key)] = Span(value).ToArray();
+                metadata[Text(entries[i].key)] = Span(entries[i].value).ToArray();
             }
 
             return metadata;
@@ -229,7 +258,7 @@ namespace TrevRpc
         protected static RpcException Disposed() =>
             new RpcException(StatusCode.Cancelled, "the client was disposed");
 
-        private static ReadOnlySpan<byte> Span(TrevrpcBytes bytes) =>
+        protected static ReadOnlySpan<byte> Span(TrevrpcBytes bytes) =>
             new ReadOnlySpan<byte>(bytes.data, (int)bytes.len);
 
         // Through a span, since GetString refuses the null pointer of an empty text.

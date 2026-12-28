@@ -1,17 +1,21 @@
 # trevrpc-nim
 
-A prototype of a TrevRPC client for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](../trevrpc-rust), through the C ABI of [`trevrpc-ffi`](../trevrpc-rust/crates/trevrpc-ffi). It is not published. It makes unary and bidirectional-streaming calls of encoded messages.
+A prototype of a TrevRPC client for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](../trevrpc-rust), through the C ABI of [`trevrpc-ffi`](../trevrpc-rust/crates/trevrpc-ffi). It is not published. Its calls, of every kind, take and return encoded messages.
 
 ```nim
 import chronos, trevrpc
+
+let
+  Greet = newMethod("/greet.v1.Greeter/Greet", Unary)
+  Chat = newMethod("/greet.v1.Greeter/Chat", BidirectionalStreaming)
 
 proc main() {.async.} =
   let client = newClient()
   let channel = await client.connect("https://example.com")
 
-  let response = await channel.unary("/greet.v1.Greeter/Greet", request)
+  let response = await channel.unary(Greet, request)
 
-  let call = channel.bidi("/greet.v1.Greeter/Chat")
+  let call = channel.stream(Chat)
   doAssert await call.send(message)
   call.finish()
   while (let received = await call.receive(); received.isSome):
@@ -24,15 +28,15 @@ waitFor main()
 
 ## Model
 
-- **A client belongs to its thread.** The library's threads only signal that thread's event loop, which then takes the events. They run no Nim code that touches garbage-collected memory.
-- **Backpressure.** The library stops reading a call while about 64 of its messages wait for `receive`, and `send` waits while the call has no room.
+- **A client belongs to its thread.** The library's threads, which all clients of the process share, only signal that thread's event loop, which then takes the events. They run no Nim code that touches garbage-collected memory. Methods belong to no thread: make them once, as global `let`s.
+- **Backpressure.** The library reads a call up to 128 messages or 1 MiB ahead of `receive`, and `send` waits while the call has no room.
 - **Cancellation.** Cancelling the future of `unary` or `connect` cancels what it does. A cancelled `receive` loses no message, and a cancelled `send` sent none.
 - **Failures** raise an `RpcError`, whose `status` has the code, message, trailing metadata and details.
-- **`close` blocks the event loop** while the library's threads stop, for up to 1.25 seconds and usually far less.
+- **Closing.** `close` ends the calls of a client at once. As the process exits, it waits until servers heard that their channels closed: a few milliseconds, and a quarter of a second at most.
 
 ## Not there yet
 
-A server, client- and server-streaming calls, protobuf messages and generated code, and what [`trevrpc-ffi`](../trevrpc-rust/crates/trevrpc-ffi/README.md#not-there-yet) lacks. It has only been tried on Linux with Nim 2.2 and its default memory management, ORC.
+A server, protobuf messages and generated code. It has only been tried on Linux with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 

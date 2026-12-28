@@ -480,8 +480,8 @@ pub unsafe extern "C" fn trv_channel_new(
     });
     let connect = Connect {
         address: unsafe { options.address.text() },
-        server_name: unsafe { options.server_name.text() },
-        timeout: duration(options.connect_timeout),
+        server_name: Some(unsafe { options.server_name.text() }),
+        timeout: Some(duration(options.connect_timeout)),
         config,
         quic_only,
     };
