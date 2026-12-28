@@ -27,7 +27,7 @@ So Cubic stays the default. Each end's controller only affects what that end sen
 | [Gleam](Erlang-Guide.md#gleam)                                      | `server.Config(congestion_control: congestion_control.Bbr3)` | `channel.Config(congestion_control: congestion_control.Bbr3)`                            |
 | [Python](Python-Guide.md)                                           | none                                                         | `congestion_control="cubic"` or `"bbr3"`                                                 |
 | [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) | none                                                         | `ChannelOptions.congestionControl`: `.cubic` or `.bbr3`                                  |
-| C ABI (`trevrpc-ffi`)                                               | none                                                         | `TrevrpcChannelOptions.congestion_control`, and `ChannelOptions.CongestionControl` in C# |
+| C ABI (`trevrpc-ffi`)                                               | `TrevrpcServerOptions.congestion_control`                    | `TrevrpcChannelOptions.congestion_control`, and `ChannelOptions.CongestionControl` in C# |
 
 Rust applications that build their own Quinn configuration get the controller only from `ServerOptions::quic_config` and `ChannelConfig::quic_config`: set it before calling them. A Quinn configuration built without them keeps Quinn's own controller, and a message on a [message stream](Rust-Guide.md#message-streams) may then wait for acknowledgements of the ones before it even when the connection has nothing left to send.
 

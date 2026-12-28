@@ -193,6 +193,21 @@ fn routes(seen: &Arc<Seen>) -> Server {
     server
 }
 
+/// Runs `program`, which must exit with success, and returns what it printed.
+pub async fn finish(program: &mut Command) -> String {
+    let output = program.kill_on_drop(true).output();
+    let output = tokio::time::timeout(Duration::from_mins(1), output)
+        .await
+        .expect("the program should finish")
+        .expect("the program should run");
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{printed}{errors}");
+    // Such as a panic of the library, which it catches.
+    assert_eq!(errors, "", "the program should print no errors");
+    printed
+}
+
 /// Runs `client` with the URL and the root certificate of a server of its own, which must exit with
 /// success, and returns what it printed and what the server saw.
 pub async fn run(mut client: Command, dir: &Path) -> (String, Arc<Seen>) {
@@ -210,20 +225,8 @@ pub async fn run(mut client: Command, dir: &Path) -> (String, Arc<Seen>) {
     let addr = endpoint.local_addr().expect("a local address");
     let serving = tokio::spawn(server.serve(endpoint));
 
-    let client = client
-        .arg(format!("https://{addr}"))
-        .arg(&roots)
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(Duration::from_mins(1), client)
-        .await
-        .expect("the client should finish")
-        .expect("the client should run");
-    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{printed}{errors}");
-    // Such as a panic of the library, which it catches.
-    assert_eq!(errors, "", "the client should print no errors");
+    client.arg(format!("https://{addr}")).arg(&roots);
+    let printed = finish(&mut client).await;
 
     // The server hears of the end of every call it saw, cancelled ones included.
     let ended = async {

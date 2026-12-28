@@ -11,10 +11,16 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 4
+#define TREVRPC_ABI_VERSION 5
 
 // A number that is not known, or a time that has none.
 #define TREVRPC_UNKNOWN UINT64_MAX
+
+// As a timeout or a limit of a server, that there is none.
+#define TREVRPC_NONE UINT32_MAX
+
+// How many bytes the SHA-256 hash of a certificate has.
+#define TREVRPC_HASH_LEN 32
 
 // What a function did.
 typedef enum TrevrpcResult {
@@ -22,15 +28,17 @@ typedef enum TrevrpcResult {
   // The call has no room for the message, which was not taken. A `SEND_READY` event says when to
   // try again.
   TREVRPC_RESULT_WOULD_BLOCK = 1,
-  // A null pointer, text that is not UTF-8, or a value out of range.
+  // A null pointer, text that is not UTF-8, a value out of range, or a handle of another kind than
+  // the function is for.
   TREVRPC_RESULT_INVALID_ARGUMENT = 2,
-  // The channel or call has ended, or never existed.
+  // The channel, server or call has ended, or never existed.
   TREVRPC_RESULT_ENDED = 3,
-  // The channel has not connected yet.
+  // The channel has not connected yet, or the server does not listen yet.
   TREVRPC_RESULT_NOT_CONNECTED = 4,
-  // The call takes no more messages: it is unary, or its requests were finished.
+  // The call takes no more messages: it has only one, or they were finished. Or its headers were
+  // sent already.
   TREVRPC_RESULT_FINISHED = 5,
-  // A bug in the client.
+  // A bug in the library.
   TREVRPC_RESULT_INTERNAL = 6,
 } TrevrpcResult;
 
@@ -42,8 +50,8 @@ typedef enum TrevrpcEventKind {
   // The channel ended: `code` and `text` say why it could not connect, and `code` is 0 when it
   // was closed. The last event of a channel, which every channel gets exactly once.
   TREVRPC_EVENT_KIND_CHANNEL_CLOSED = 2,
-  // The call has response messages, which `trevrpc_call_receive` takes. The next event of this
-  // kind, and `CALL_ENDED`, only come after that.
+  // The call has messages, which `trevrpc_call_receive` takes. The next event of this kind, and
+  // `CALL_ENDED`, or `REQUESTS_ENDED` of a call to a server, only come after that.
   TREVRPC_EVENT_KIND_READABLE = 3,
   // The call took messages again when this was queued, after a send that returned
   // `WOULD_BLOCK`. Sends since then may have filled it, so a send can be refused again, which
@@ -51,7 +59,10 @@ typedef enum TrevrpcEventKind {
   TREVRPC_EVENT_KIND_SEND_READY = 4,
   // The call ended with the status `code`, whose message is `text`, and `trailers`. A unary call
   // that succeeded has its response in `message`, and `headers`. The last event of a call, which
-  // every call gets exactly once.
+  // every call that this side started gets exactly once.
+  //
+  // A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
+  // cancelled it (1) or is gone (14), its deadline passed (4), or the server stops (14).
   TREVRPC_EVENT_KIND_CALL_ENDED = 5,
   // The server sent `headers`, on a streaming call. It comes before the call's first message, and
   // only when there are any.
@@ -59,10 +70,24 @@ typedef enum TrevrpcEventKind {
   // The channel lost its connection. It reconnects by itself, which `CHANNEL_CONNECTED` follows.
   // Calls started meanwhile have it try to connect at once, and fail if that attempt does.
   TREVRPC_EVENT_KIND_CHANNEL_DISCONNECTED = 7,
+  // The server takes calls, at the ports that `trevrpc_server_ports` says.
+  TREVRPC_EVENT_KIND_SERVER_LISTENING = 8,
+  // The server ended: `code` and `text` say why it could not listen, or failed, and `code` is 0
+  // when it was stopped. The last event of a server, which every server gets exactly once. Its
+  // calls ended before, but their events may be in other queues.
+  TREVRPC_EVENT_KIND_SERVER_STOPPED = 9,
+  // A call to a server arrived: `handle` is the call, `user_data` its route's, and `headers` the
+  // metadata of the request. A method that takes one message has it in `message`. The others have
+  // `READABLE` events, and then `REQUESTS_ENDED`. Answer it with `trevrpc_call_end`, after
+  // `trevrpc_call_send` if the method streams its responses.
+  TREVRPC_EVENT_KIND_CALL_RECEIVED = 10,
+  // The client finished the requests of a call to a server, if `code` is 0. Otherwise they failed,
+  // as `text` says. It comes after the last message.
+  TREVRPC_EVENT_KIND_REQUESTS_ENDED = 11,
 } TrevrpcEventKind;
 
-// The congestion controller of a channel's QUIC connections, which decides how fast the client
-// sends. The server picks its own for what it sends, and the TCP fallback uses the kernel's.
+// The congestion controller of QUIC connections, which decides how fast this side sends. The peer
+// picks its own for what it sends, and connections over TCP use the kernel's.
 typedef enum TrevrpcCongestionControl {
   // Cubic, the default.
   TREVRPC_CONGESTION_CONTROL_CUBIC = 0,
@@ -93,7 +118,7 @@ typedef enum TrevrpcMethodKind {
   TREVRPC_METHOD_KIND_BIDIRECTIONAL_STREAMING = 3,
 } TrevrpcMethodKind;
 
-// The transports of a channel.
+// How a connection reaches its peer. A channel takes the first three.
 typedef enum TrevrpcTransport {
   // QUIC, and `QMux` over TLS on TCP where UDP is blocked. As the transport of a connection, that
   // there is none.
@@ -101,7 +126,19 @@ typedef enum TrevrpcTransport {
   TREVRPC_TRANSPORT_QUIC = 1,
   // `QMux` over TLS on TCP.
   TREVRPC_TRANSPORT_QMUX = 2,
+  // The HTTP mapping over HTTP/3, for Cronet.
+  TREVRPC_TRANSPORT_HTTP3 = 3,
+  // The HTTP mapping over HTTP/2 on TCP, for Cronet.
+  TREVRPC_TRANSPORT_HTTP2 = 4,
+  // WebTransport, for browsers.
+  TREVRPC_TRANSPORT_WEB_TRANSPORT = 5,
+  // `QMux` over WebSocket on TCP, for browsers.
+  TREVRPC_TRANSPORT_WEB_SOCKET = 6,
 } TrevrpcTransport;
+
+// A self-signed certificate for local development, which replaces itself before it expires. Browsers
+// take it by its hash, and other clients as a root.
+typedef struct TrevrpcDevelopmentCertificate TrevrpcDevelopmentCertificate;
 
 // What keeps the data of an event alive.
 typedef struct TrevrpcEventBuffer TrevrpcEventBuffer;
@@ -109,15 +146,15 @@ typedef struct TrevrpcEventBuffer TrevrpcEventBuffer;
 // What keeps messages alive.
 typedef struct TrevrpcMessagesBuffer TrevrpcMessagesBuffer;
 
-// A method, which any number of calls on any channel can be of.
+// A method, which any number of calls on any channel, and of servers, can be of.
 typedef struct TrevrpcMethod TrevrpcMethod;
 
-// A client: channels, calls and their events. Every function that takes one may be called from any
+// Channels, servers, calls and their events. Every function that takes one may be called from any
 // thread, at the same time as others, except `trevrpc_queue_free`. A program that has an event loop
 // on each of several threads gives each a queue of its own.
 typedef struct TrevrpcQueue TrevrpcQueue;
 
-// The network threads that carry the channels of its queues. A process needs only one.
+// The network threads that carry the channels and servers of its queues. A process needs only one.
 typedef struct TrevrpcRuntime TrevrpcRuntime;
 
 // Bytes the caller owns, which a function reads only until it returns. Text is UTF-8 and needs
@@ -135,21 +172,24 @@ typedef struct TrevrpcMetadata {
   struct TrevrpcBytes value;
 } TrevrpcMetadata;
 
-// Something that happened to a channel or a call. What it points to is valid until
+// Something that happened to a channel, a server or a call. What it points to is valid until
 // `trevrpc_event_release`, even after the queue and the runtime are freed.
 typedef struct TrevrpcEvent {
   enum TrevrpcEventKind kind;
-  // The status code of `CHANNEL_CLOSED` and `CALL_ENDED`, numbered as gRPC's, otherwise 0.
+  // The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `SERVER_STOPPED` and `REQUESTS_ENDED`,
+  // numbered as gRPC's, otherwise 0.
   uint32_t code;
-  // The channel or call.
+  // The channel, server or call.
   uint64_t handle;
-  // The `user_data` of the channel's or call's options.
+  // The `user_data` of the channel's, server's or call's options, or of the route of a call to a
+  // server.
   uint64_t user_data;
   // The status message, in UTF-8.
   struct TrevrpcBytes text;
-  // The response of a unary call that succeeded.
+  // The response of a unary call that succeeded, or the request of `CALL_RECEIVED`.
   struct TrevrpcBytes message;
-  // The response headers, of `HEADERS`, and of a unary call that succeeded.
+  // The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
+  // `CALL_RECEIVED`.
   const struct TrevrpcMetadata *headers;
   size_t headers_len;
   // The metadata of the status.
@@ -222,7 +262,7 @@ typedef struct TrevrpcChannelOptions {
   uint64_t user_data;
 } TrevrpcChannelOptions;
 
-// What the transport knows about a channel's connection, and `TREVRPC_UNKNOWN` for what it does
+// What the transport knows about a connection, and `TREVRPC_UNKNOWN` for what it does
 // not. Times are in nanoseconds.
 typedef struct TrevrpcStats {
   // A `TrevrpcTransport`, `AUTO` while the channel has no connection.
@@ -259,7 +299,7 @@ typedef struct TrevrpcMethodOptions {
   uint32_t compress_request_stream;
   uint32_t compress_response_stream;
   // Nonzero if a call may be sent early, which somebody on the path can repeat (see
-  // `TrevrpcChannelOptions`).
+  // `TrevrpcChannelOptions` and `TrevrpcServerOptions`).
   uint32_t early_data;
 } TrevrpcMethodOptions;
 
@@ -284,8 +324,8 @@ typedef struct TrevrpcCallOptions {
   uint64_t user_data;
 } TrevrpcCallOptions;
 
-// A response message. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
-// unless the call has `message_timing`.
+// A message that arrived. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
+// unless the call has `message_timing`, which one to a server has not.
 typedef struct TrevrpcMessage {
   // Null when it is empty.
   struct TrevrpcBytes body;
@@ -297,7 +337,7 @@ typedef struct TrevrpcMessage {
   size_t later_bytes;
 } TrevrpcMessage;
 
-// Response messages, in order. Release them with `trevrpc_messages_release`.
+// Messages that arrived, in order. Release them with `trevrpc_messages_release`.
 typedef struct TrevrpcMessages {
   // Null when there are none.
   const struct TrevrpcMessage *items;
@@ -306,7 +346,7 @@ typedef struct TrevrpcMessages {
   struct TrevrpcMessagesBuffer *buffer;
 } TrevrpcMessages;
 
-// What a message is, for `trevrpc_call_supersede`. It stays with the client, and matters only to
+// What a message is, for `trevrpc_call_supersede`. It stays with the sender, and matters only to
 // messages on streams of their own: those of a DROPPABLE direction, and of an UNRELIABLE one that
 // do not fit a datagram. Zero every field that is not set.
 typedef struct TrevrpcMessageOptions {
@@ -319,6 +359,145 @@ typedef struct TrevrpcMessageOptions {
   // From 0, the most urgent, to 7.
   uint32_t urgency;
 } TrevrpcMessageOptions;
+
+// A method that a server takes calls of. Zero every field that is not set.
+typedef struct TrevrpcRoute {
+  // The server keeps what it needs of it.
+  const struct TrevrpcMethod *method;
+  // Nonzero for responses to have the priority below among those of their connection, unless the
+  // client gave the call one.
+  uint32_t has_priority;
+  // From 0, the most urgent, to 7.
+  uint32_t urgency;
+  // Nonzero to share the connection with other calls as urgent instead of taking turns.
+  uint32_t incremental;
+  // Returned in the events of the calls.
+  uint64_t user_data;
+} TrevrpcRoute;
+
+// How to serve. Zero every field that is not set. As a timeout or a limit, `TREVRPC_NONE` is none,
+// and 0 the default.
+typedef struct TrevrpcServerOptions {
+  // The IP address to listen on, or empty for all of the machine's.
+  struct TrevrpcBytes address;
+  // The UDP port, or 0 for one that is free.
+  uint32_t port;
+  // The TCP port, for clients whose network blocks UDP, or 0 for the UDP port's number. If `port`
+  // is 0 too, it is another one when that is in use.
+  uint32_t tcp_port;
+  // Nonzero to not listen on TCP.
+  uint32_t no_tcp;
+  // The certificate and those that signed it, and the private key, in PEM.
+  struct TrevrpcBytes certificate;
+  struct TrevrpcBytes private_key;
+  // Or a certificate for local development, of which the server keeps what it needs.
+  const struct TrevrpcDevelopmentCertificate *development_certificate;
+  const struct TrevrpcRoute *routes;
+  size_t routes_len;
+  // The queues that take the calls, in turns, so that each thread of a program can handle its
+  // share, or none for the queue that starts the server. A queue that is freed no longer does.
+  const struct TrevrpcQueue *const *queues;
+  size_t queues_len;
+  // Nonzero to take calls over HTTP/3 and HTTP/2, for Cronet.
+  uint32_t http;
+  // Nonzero to take calls over WebTransport and WebSocket, for browsers.
+  uint32_t web_transport;
+  // The path that both are at, or empty for `/trevrpc`.
+  struct TrevrpcBytes http_path;
+  // The origins whose pages may call, such as `https://example.com`, besides the server's own.
+  const struct TrevrpcBytes *allowed_origins;
+  size_t allowed_origins_len;
+  // Nonzero for the pages of every origin to.
+  uint32_t allow_any_origin;
+  // Nonzero to take calls of methods that allow it from clients that reconnect, before the
+  // connection is up. Somebody on the path can repeat them.
+  uint32_t early_data;
+  // The most bytes of a message, or 0 for the default, 4 MiB.
+  size_t max_message_size;
+  // The most connections at a time. The default is 256.
+  uint32_t max_connections;
+  // The most calls of a connection at a time. The default is 64.
+  uint32_t max_calls_per_connection;
+  // The most calls at a time. The default is 1024.
+  uint32_t max_calls;
+  // The most request messages of a call. The default is none.
+  uint32_t max_call_messages;
+  // The most bytes of all request messages of a call. The default is none.
+  uint32_t max_call_bytes;
+  // How long a client may take to send the start of a call. The default is 10 seconds.
+  uint32_t request_timeout_ms;
+  // How long a streaming call may go without a message. The default is none.
+  uint32_t stream_idle_timeout_ms;
+  // How long a connection hears nothing of its client before it counts as lost. The default is 30
+  // seconds.
+  uint32_t idle_timeout_ms;
+  // How long stopping waits for connections to close. The default is 30 seconds.
+  uint32_t shutdown_timeout_ms;
+  // How long sent data may go unacknowledged on TCP before the connection counts as lost. The
+  // default is `idle_timeout_ms`.
+  uint32_t tcp_user_timeout_ms;
+  // Nonzero to take HTTP requests for names that the certificate is not for.
+  uint32_t no_misdirected_request_check;
+  // After how many attempts to connect in a second the next clients must prove their address
+  // first, which takes a round trip and keeps a flood of made-up addresses out, or 0 for never.
+  uint32_t address_validation_rate;
+  // Nonzero for every client to have to.
+  uint32_t validate_all_addresses;
+  // The networks, such as `10.0.0.0/8`, of the load balancers that say with the PROXY protocol
+  // whom they speak for.
+  const struct TrevrpcBytes *trusted_udp_proxies;
+  size_t trusted_udp_proxies_len;
+  const struct TrevrpcBytes *trusted_tcp_proxies;
+  size_t trusted_tcp_proxies_len;
+  // A `TrevrpcCongestionControl`.
+  uint32_t congestion_control;
+  // The zstd level of the messages that methods compress, or 0 for the default, 1.
+  int32_t compression_level;
+  // Nonzero to not compress the fields that the schema marks for it.
+  uint32_t no_field_compression;
+  const struct TrevrpcDictionary *dictionaries;
+  size_t dictionaries_len;
+  // The most bytes that calls whose streams are compressed keep for that, or 0 for the default.
+  size_t stream_compression_memory;
+  // Returned in the server's events.
+  uint64_t user_data;
+} TrevrpcServerOptions;
+
+// What is known of a call to a server.
+typedef struct TrevrpcCallInfo {
+  // A `TrevrpcTransport`.
+  uint32_t transport;
+  // The client's IP address: the first 4 bytes, or all 16 of an IPv6 one, as `address_len` says,
+  // which is 0 if it is not known.
+  uint8_t address[16];
+  uint32_t address_len;
+  uint32_t port;
+  // Nonzero if somebody on the path may have repeated the call, as it came before the connection
+  // was up.
+  uint32_t early_data;
+  // Nonzero if the client gave the call the priority below, or changed it to that.
+  uint32_t has_priority;
+  uint32_t urgency;
+  uint32_t incremental;
+  // The nanoseconds until the call's deadline, or `TREVRPC_UNKNOWN` if it has none.
+  uint64_t time_left;
+} TrevrpcCallInfo;
+
+// How a call to a server ends. Zero every field that is not set.
+typedef struct TrevrpcCallEnd {
+  // 0 for success, or the status code, numbered as gRPC's.
+  uint32_t code;
+  // The status message, in UTF-8, of a failure.
+  struct TrevrpcBytes text;
+  // The encoded response of a unary or client-streaming call that succeeds.
+  struct TrevrpcBytes message;
+  // The metadata of the status.
+  const struct TrevrpcMetadata *trailers;
+  size_t trailers_len;
+  // The details of the status, of a failure.
+  const struct TrevrpcMetadata *details;
+  size_t details_len;
+} TrevrpcCallEnd;
 
 #ifdef __cplusplus
 extern "C" {
@@ -333,8 +512,8 @@ uint32_t trevrpc_abi_version(void);
 struct TrevrpcRuntime *trevrpc_runtime_new(uint32_t worker_threads);
 
 // Stops the runtime's threads. Free its queues first: what they start afterwards ends at once.
-// Waits up to 1.25 seconds, and usually far less, for servers to hear that their channels closed
-// and for the threads to end.
+// Waits up to 1.25 seconds, and usually far less, for the peers of channels and servers to hear that
+// these closed, and for the threads to end.
 //
 // A host name lookup that the system holds up for longer keeps its thread until it returns, in
 // the library's code. So do not unload the library afterwards: that would crash the process.
@@ -352,7 +531,8 @@ void trevrpc_runtime_free(struct TrevrpcRuntime *runtime);
 // `runtime` is null, or came from `trevrpc_runtime_new` and is not freed.
 struct TrevrpcQueue *trevrpc_queue_new(const struct TrevrpcRuntime *runtime);
 
-// Cancels the calls of a queue, closes its channels and frees it, without waiting for anything.
+// Cancels the calls of a queue, closes its channels, stops its servers and frees it, without waiting
+// for anything. Servers of other queues go on without it.
 // Events and messages that were taken stay valid; the others are gone.
 //
 // # Safety
@@ -365,7 +545,7 @@ void trevrpc_queue_free(struct TrevrpcQueue *queue);
 // no more. Waits up to `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame
 // wants. Each event is then the caller's to release.
 //
-// Events of one channel or call arrive in order.
+// Events of one channel, server or call arrive in order.
 //
 // # Safety
 //
@@ -480,11 +660,12 @@ enum TrevrpcResult trevrpc_call_start(const struct TrevrpcQueue *queue,
                                       const struct TrevrpcCallOptions *options,
                                       uint64_t *call);
 
-// Takes the response messages of a streaming call that arrived, all at once, and writes them to
-// `messages`: none, if none did. They are then the caller's to release, and the call says with a
-// `READABLE` event when there are more, or that it ended.
+// Takes the messages of a streaming call that arrived, all at once, and writes them to `messages`:
+// none, if none did. They are the responses, or the requests of a call to a server. They are then the
+// caller's to release, and the call says with a `READABLE` event when there are more, or that they
+// ended.
 //
-// A call reads up to 128 messages or 1 MiB ahead of this, and then holds its server back. So only
+// A call reads up to 128 messages or 1 MiB ahead of this, and then holds its peer back. So only
 // take messages when there is somebody to have them.
 //
 // # Safety
@@ -502,7 +683,8 @@ enum TrevrpcResult trevrpc_call_receive(const struct TrevrpcQueue *queue,
 // released.
 void trevrpc_messages_release(struct TrevrpcMessages *messages);
 
-// Sends an encoded message on a client- or bidirectional-streaming call. It copies the message and
+// Sends an encoded message on a client- or bidirectional-streaming call, or a response of a call to a
+// server whose method streams them. It copies the message and
 // never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once
 // the call takes messages again. `options` may be null.
 //
@@ -525,7 +707,7 @@ enum TrevrpcResult trevrpc_call_send(const struct TrevrpcQueue *queue,
 //
 // Groups last: a message of a group below `before_group` that is still queued, or sent later, is
 // dropped as well. So give every message of the call a group, or none. Without a group, messages
-// that are still queued in the client are not abandoned.
+// that are still queued here are not abandoned.
 //
 // It reaches only the messages that `TrevrpcMessageOptions` describes, and does nothing for the
 // others.
@@ -539,7 +721,7 @@ enum TrevrpcResult trevrpc_call_supersede(const struct TrevrpcQueue *queue,
                                           uint32_t from_layer);
 
 // Changes the priority of a streaming call among those of its connection, which the call's options
-// say with `priority_updates`: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
+// say with `priority_updates`, or of the responses of a call to a server: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
 // to share the connection with calls as urgent instead of taking turns.
 //
 // # Safety
@@ -551,7 +733,7 @@ enum TrevrpcResult trevrpc_call_set_priority(const struct TrevrpcQueue *queue,
                                              uint32_t incremental);
 
 // Finishes the requests of a client- or bidirectional-streaming call, after the messages it took. The
-// server may still send.
+// server may still send. A call to a server ends with `trevrpc_call_end` instead.
 //
 // # Safety
 //
@@ -560,12 +742,267 @@ enum TrevrpcResult trevrpc_call_finish(const struct TrevrpcQueue *queue,
                                        uint64_t call);
 
 // Cancels a call, and drops the messages that were not taken. Its `CALL_ENDED` event follows, with
-// the code CANCELLED (1) unless the call ended first.
+// the code CANCELLED (1) unless the call ended first. A call to a server ends with
+// `trevrpc_call_end` instead.
 //
 // # Safety
 //
 // `queue` came from `trevrpc_queue_new` and is not freed.
 enum TrevrpcResult trevrpc_call_cancel(const struct TrevrpcQueue *queue, uint64_t call);
+
+// Makes a certificate for local development, for the DNS names and IP addresses in `hosts`, or for
+// `localhost`, `127.0.0.1` and `::1` without any, and writes it to `certificate`.
+//
+// # Safety
+//
+// `hosts` points to `len` texts whose bytes are valid, and `certificate` has room for a pointer.
+enum TrevrpcResult trevrpc_development_certificate_new(const struct TrevrpcBytes *hosts,
+                                                       size_t len,
+                                                       struct TrevrpcDevelopmentCertificate **certificate);
+
+// Writes up to `capacity` bytes of the current certificate and the next one, in PEM, to `pem`, and
+// how many they are to `len`. Clients trust them as roots.
+//
+// # Safety
+//
+// `certificate` came from `trevrpc_development_certificate_new` and is not freed. `pem` has room for
+// `capacity` bytes, and `len` for a number.
+enum TrevrpcResult trevrpc_development_certificate_pem(const struct TrevrpcDevelopmentCertificate *certificate,
+                                                       uint8_t *pem,
+                                                       size_t capacity,
+                                                       size_t *len);
+
+// Writes the SHA-256 hashes of the current certificate and the next one, of `TREVRPC_HASH_LEN` bytes
+// each, to `hashes`, for the `serverCertificateHashes` of browsers.
+//
+// # Safety
+//
+// `certificate` came from `trevrpc_development_certificate_new` and is not freed. `hashes` has room
+// for both.
+enum TrevrpcResult trevrpc_development_certificate_hashes(const struct TrevrpcDevelopmentCertificate *certificate,
+                                                          uint8_t *hashes);
+
+// Frees a development certificate. Servers that present it go on.
+//
+// # Safety
+//
+// `certificate` is null, or came from `trevrpc_development_certificate_new` and no other function is
+// using it, or uses it afterwards.
+void trevrpc_development_certificate_free(struct TrevrpcDevelopmentCertificate *certificate);
+
+// Starts a server, and writes its handle to `server`. A `SERVER_LISTENING` or `SERVER_STOPPED` event
+// follows, the latter also when something is wrong with the certificate, an address or a route, as
+// its `text` says.
+//
+// # Safety
+//
+// `queue`, and those in `options`, came from `trevrpc_queue_new`, of the same runtime, and are not
+// freed. `options` points to options, and what it points to is valid. `server` has room for a handle.
+enum TrevrpcResult trevrpc_server_start(const struct TrevrpcQueue *queue,
+                                        const struct TrevrpcServerOptions *options,
+                                        uint64_t *server);
+
+// Writes the ports of a server that listens to `udp` and `tcp`, each of which may be null. The TCP one
+// is 0 if there is none.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `udp` and `tcp` are null or have room for a
+// number.
+enum TrevrpcResult trevrpc_server_ports(const struct TrevrpcQueue *queue,
+                                        uint64_t server,
+                                        uint32_t *udp,
+                                        uint32_t *tcp);
+
+// Has a server present another certificate, in PEM, to the clients that connect from now on, such as
+// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `certificate` and
+// `private_key` are valid.
+enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *queue,
+                                                  uint64_t server,
+                                                  struct TrevrpcBytes certificate,
+                                                  struct TrevrpcBytes private_key);
+
+// Stops a server, which cancels its calls and tells its clients. A `SERVER_STOPPED` event follows once
+// its ports are free.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_server_stop(const struct TrevrpcQueue *queue,
+                                       uint64_t server);
+
+// Writes what is known of a call to a server to `info`.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `info` has room for it.
+enum TrevrpcResult trevrpc_call_info(const struct TrevrpcQueue *queue,
+                                     uint64_t call,
+                                     struct TrevrpcCallInfo *info);
+
+// Reads what the transport knows about the connection of a call to a server into `stats`.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `stats` has room for them.
+enum TrevrpcResult trevrpc_call_stats(const struct TrevrpcQueue *queue,
+                                      uint64_t call,
+                                      struct TrevrpcStats *stats);
+
+// Sends the response headers of a call to a server, once, before its first response. Those of a unary
+// or client-streaming one go with the response. Without this, a call has none.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `headers` points to `len` entries whose
+// bytes are valid.
+enum TrevrpcResult trevrpc_call_send_headers(const struct TrevrpcQueue *queue,
+                                             uint64_t call,
+                                             const struct TrevrpcMetadata *headers,
+                                             size_t len);
+
+// Ends a call to a server, after the responses it took, and releases its handle: no event of the call
+// follows, also when this returns `ENDED` because the call ended before. `end` may be null for a
+// success without a message or metadata.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `end` is null or points to an end, and what
+// it points to is valid.
+enum TrevrpcResult trevrpc_call_end(const struct TrevrpcQueue *queue,
+                                    uint64_t call,
+                                    const struct TrevrpcCallEnd *end);
+
+// Makes a certificate for local development, for the DNS names and IP addresses in `hosts`, or for
+// `localhost`, `127.0.0.1` and `::1` without any, and writes it to `certificate`.
+//
+// # Safety
+//
+// `hosts` points to `len` texts whose bytes are valid, and `certificate` has room for a pointer.
+enum TrevrpcResult trevrpc_development_certificate_new(const struct TrevrpcBytes *hosts,
+                                                       size_t len,
+                                                       struct TrevrpcDevelopmentCertificate **certificate);
+
+// Writes up to `capacity` bytes of the current certificate and the next one, in PEM, to `pem`, and
+// how many they are to `len`. Clients trust them as roots.
+//
+// # Safety
+//
+// `certificate` came from `trevrpc_development_certificate_new` and is not freed. `pem` has room for
+// `capacity` bytes, and `len` for a number.
+enum TrevrpcResult trevrpc_development_certificate_pem(const struct TrevrpcDevelopmentCertificate *certificate,
+                                                       uint8_t *pem,
+                                                       size_t capacity,
+                                                       size_t *len);
+
+// Writes the SHA-256 hashes of the current certificate and the next one, of `TREVRPC_HASH_LEN` bytes
+// each, to `hashes`, for the `serverCertificateHashes` of browsers.
+//
+// # Safety
+//
+// `certificate` came from `trevrpc_development_certificate_new` and is not freed. `hashes` has room
+// for both.
+enum TrevrpcResult trevrpc_development_certificate_hashes(const struct TrevrpcDevelopmentCertificate *certificate,
+                                                          uint8_t *hashes);
+
+// Frees a development certificate. Servers that present it go on.
+//
+// # Safety
+//
+// `certificate` is null, or came from `trevrpc_development_certificate_new` and no other function is
+// using it, or uses it afterwards.
+void trevrpc_development_certificate_free(struct TrevrpcDevelopmentCertificate *certificate);
+
+// Starts a server, and writes its handle to `server`. A `SERVER_LISTENING` or `SERVER_STOPPED` event
+// follows, the latter also when something is wrong with the certificate, an address or a route, as
+// its `text` says.
+//
+// # Safety
+//
+// `queue`, and those in `options`, came from `trevrpc_queue_new`, of the same runtime, and are not
+// freed. `options` points to options, and what it points to is valid. `server` has room for a handle.
+enum TrevrpcResult trevrpc_server_start(const struct TrevrpcQueue *queue,
+                                        const struct TrevrpcServerOptions *options,
+                                        uint64_t *server);
+
+// Writes the ports of a server that listens to `udp` and `tcp`, each of which may be null. The TCP one
+// is 0 if there is none.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `udp` and `tcp` are null or have room for a
+// number.
+enum TrevrpcResult trevrpc_server_ports(const struct TrevrpcQueue *queue,
+                                        uint64_t server,
+                                        uint32_t *udp,
+                                        uint32_t *tcp);
+
+// Has a server present another certificate, in PEM, to the clients that connect from now on, such as
+// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `certificate` and
+// `private_key` are valid.
+enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *queue,
+                                                  uint64_t server,
+                                                  struct TrevrpcBytes certificate,
+                                                  struct TrevrpcBytes private_key);
+
+// Stops a server, which cancels its calls and tells its clients. A `SERVER_STOPPED` event follows once
+// its ports are free.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_server_stop(const struct TrevrpcQueue *queue,
+                                       uint64_t server);
+
+// Writes what is known of a call to a server to `info`.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `info` has room for it.
+enum TrevrpcResult trevrpc_call_info(const struct TrevrpcQueue *queue,
+                                     uint64_t call,
+                                     struct TrevrpcCallInfo *info);
+
+// Reads what the transport knows about the connection of a call to a server into `stats`.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `stats` has room for them.
+enum TrevrpcResult trevrpc_call_stats(const struct TrevrpcQueue *queue,
+                                      uint64_t call,
+                                      struct TrevrpcStats *stats);
+
+// Sends the response headers of a call to a server, once, before its first response. Those of a unary
+// or client-streaming one go with the response. Without this, a call has none.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `headers` points to `len` entries whose
+// bytes are valid.
+enum TrevrpcResult trevrpc_call_send_headers(const struct TrevrpcQueue *queue,
+                                             uint64_t call,
+                                             const struct TrevrpcMetadata *headers,
+                                             size_t len);
+
+// Ends a call to a server, after the responses it took, and releases its handle: no event of the call
+// follows, also when this returns `ENDED` because the call ended before. `end` may be null for a
+// success without a message or metadata.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `end` is null or points to an end, and what
+// it points to is valid.
+enum TrevrpcResult trevrpc_call_end(const struct TrevrpcQueue *queue,
+                                    uint64_t call,
+                                    const struct TrevrpcCallEnd *end);
 
 #ifdef __cplusplus
 }  // extern "C"

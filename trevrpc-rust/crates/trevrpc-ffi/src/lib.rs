@@ -1,7 +1,8 @@
-//! The `TrevRPC` client behind a C ABI, for the bindings of game engines and of languages that call C.
+//! The `TrevRPC` client and server behind a C ABI, for the bindings of game engines and of languages
+//! that call C.
 //!
 //! See `README.md` for the model, and `include/trevrpc.h` for the header `cbindgen` makes of this
-//! file.
+//! file and `server.rs`.
 #![allow(
     clippy::significant_drop_tightening,
     reason = "locks are held on purpose where a task looks for what its creator is still adding, \
@@ -11,6 +12,16 @@
 mod events;
 mod queue;
 mod runtime;
+#[cfg(feature = "server")]
+mod server;
+#[cfg_attr(
+    not(feature = "server"),
+    allow(
+        dead_code,
+        reason = "the linker drops what no function of the library leads to"
+    )
+)]
+mod serving;
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,8 +33,9 @@ use bytes::Bytes;
 use trevrpc::client::{CallOptions, ChannelConfig, TransportPolicy};
 use trevrpc::codec::RawMessage;
 use trevrpc::{
-    CompressMessages, CompressStream, Compression, CongestionControl, Delivery, Dictionary,
-    MessageOptions, Metadata, MethodDelivery, Priority, RpcKind, SupersedeFilter, TransportKind,
+    CompressMessages, CompressStream, Compression, CongestionControl, ConnectionStats, Delivery,
+    Dictionary, MessageOptions, Metadata, MethodDelivery, Priority, RpcKind, SupersedeFilter,
+    TransportKind,
 };
 use trevrpc_binding::{Connect, Message, Method};
 
@@ -33,7 +45,7 @@ use runtime::{Runtime, Trust};
 
 /// The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 /// function does.
-pub const TREVRPC_ABI_VERSION: u32 = 4;
+pub const TREVRPC_ABI_VERSION: u32 = 5;
 
 /// A number that is not known, or a time that has none.
 pub const TREVRPC_UNKNOWN: u64 = u64::MAX;
@@ -46,15 +58,17 @@ pub enum TrevrpcResult {
     /// The call has no room for the message, which was not taken. A `SEND_READY` event says when to
     /// try again.
     WouldBlock = 1,
-    /// A null pointer, text that is not UTF-8, or a value out of range.
+    /// A null pointer, text that is not UTF-8, a value out of range, or a handle of another kind than
+    /// the function is for.
     InvalidArgument = 2,
-    /// The channel or call has ended, or never existed.
+    /// The channel, server or call has ended, or never existed.
     Ended = 3,
-    /// The channel has not connected yet.
+    /// The channel has not connected yet, or the server does not listen yet.
     NotConnected = 4,
-    /// The call takes no more messages: it is unary, or its requests were finished.
+    /// The call takes no more messages: it has only one, or they were finished. Or its headers were
+    /// sent already.
     Finished = 5,
-    /// A bug in the client.
+    /// A bug in the library.
     Internal = 6,
 }
 
@@ -68,8 +82,8 @@ pub enum TrevrpcEventKind {
     /// The channel ended: `code` and `text` say why it could not connect, and `code` is 0 when it
     /// was closed. The last event of a channel, which every channel gets exactly once.
     ChannelClosed = 2,
-    /// The call has response messages, which `trevrpc_call_receive` takes. The next event of this
-    /// kind, and `CALL_ENDED`, only come after that.
+    /// The call has messages, which `trevrpc_call_receive` takes. The next event of this kind, and
+    /// `CALL_ENDED`, or `REQUESTS_ENDED` of a call to a server, only come after that.
     Readable = 3,
     /// The call took messages again when this was queued, after a send that returned
     /// `WOULD_BLOCK`. Sends since then may have filled it, so a send can be refused again, which
@@ -77,7 +91,10 @@ pub enum TrevrpcEventKind {
     SendReady = 4,
     /// The call ended with the status `code`, whose message is `text`, and `trailers`. A unary call
     /// that succeeded has its response in `message`, and `headers`. The last event of a call, which
-    /// every call gets exactly once.
+    /// every call that this side started gets exactly once.
+    ///
+    /// A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
+    /// cancelled it (1) or is gone (14), its deadline passed (4), or the server stops (14).
     CallEnded = 5,
     /// The server sent `headers`, on a streaming call. It comes before the call's first message, and
     /// only when there are any.
@@ -85,6 +102,20 @@ pub enum TrevrpcEventKind {
     /// The channel lost its connection. It reconnects by itself, which `CHANNEL_CONNECTED` follows.
     /// Calls started meanwhile have it try to connect at once, and fail if that attempt does.
     ChannelDisconnected = 7,
+    /// The server takes calls, at the ports that `trevrpc_server_ports` says.
+    ServerListening = 8,
+    /// The server ended: `code` and `text` say why it could not listen, or failed, and `code` is 0
+    /// when it was stopped. The last event of a server, which every server gets exactly once. Its
+    /// calls ended before, but their events may be in other queues.
+    ServerStopped = 9,
+    /// A call to a server arrived: `handle` is the call, `user_data` its route's, and `headers` the
+    /// metadata of the request. A method that takes one message has it in `message`. The others have
+    /// `READABLE` events, and then `REQUESTS_ENDED`. Answer it with `trevrpc_call_end`, after
+    /// `trevrpc_call_send` if the method streams its responses.
+    CallReceived = 10,
+    /// The client finished the requests of a call to a server, if `code` is 0. Otherwise they failed,
+    /// as `text` says. It comes after the last message.
+    RequestsEnded = 11,
 }
 
 /// What a method's calls send and receive.
@@ -100,7 +131,7 @@ pub enum TrevrpcMethodKind {
     BidirectionalStreaming = 3,
 }
 
-/// The transports of a channel.
+/// How a connection reaches its peer. A channel takes the first three.
 #[repr(C)]
 pub enum TrevrpcTransport {
     /// QUIC, and `QMux` over TLS on TCP where UDP is blocked. As the transport of a connection, that
@@ -109,6 +140,14 @@ pub enum TrevrpcTransport {
     Quic = 1,
     /// `QMux` over TLS on TCP.
     Qmux = 2,
+    /// The HTTP mapping over HTTP/3, for Cronet.
+    Http3 = 3,
+    /// The HTTP mapping over HTTP/2 on TCP, for Cronet.
+    Http2 = 4,
+    /// WebTransport, for browsers.
+    WebTransport = 5,
+    /// `QMux` over WebSocket on TCP, for browsers.
+    WebSocket = 6,
 }
 
 /// How the messages of a direction travel.
@@ -122,8 +161,8 @@ pub enum TrevrpcDelivery {
     Unreliable = 2,
 }
 
-/// The congestion controller of a channel's QUIC connections, which decides how fast the client
-/// sends. The server picks its own for what it sends, and the TCP fallback uses the kernel's.
+/// The congestion controller of QUIC connections, which decides how fast this side sends. The peer
+/// picks its own for what it sends, and connections over TCP use the kernel's.
 #[repr(C)]
 pub enum TrevrpcCongestionControl {
     /// Cubic, the default.
@@ -152,7 +191,7 @@ pub struct TrevrpcMetadata {
     pub value: TrevrpcBytes,
 }
 
-/// What a message is, for `trevrpc_call_supersede`. It stays with the client, and matters only to
+/// What a message is, for `trevrpc_call_supersede`. It stays with the sender, and matters only to
 /// messages on streams of their own: those of a DROPPABLE direction, and of an UNRELIABLE one that
 /// do not fit a datagram. Zero every field that is not set.
 #[derive(Clone, Copy)]
@@ -251,7 +290,7 @@ pub struct TrevrpcMethodOptions {
     pub compress_request_stream: u32,
     pub compress_response_stream: u32,
     /// Nonzero if a call may be sent early, which somebody on the path can repeat (see
-    /// `TrevrpcChannelOptions`).
+    /// `TrevrpcChannelOptions` and `TrevrpcServerOptions`).
     pub early_data: u32,
 }
 
@@ -277,7 +316,7 @@ pub struct TrevrpcCallOptions {
     pub user_data: u64,
 }
 
-/// What the transport knows about a channel's connection, and `TREVRPC_UNKNOWN` for what it does
+/// What the transport knows about a connection, and `TREVRPC_UNKNOWN` for what it does
 /// not. Times are in nanoseconds.
 #[repr(C)]
 pub struct TrevrpcStats {
@@ -295,8 +334,8 @@ pub struct TrevrpcStats {
     pub packets_lost: u64,
 }
 
-/// A response message. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
-/// unless the call has `message_timing`.
+/// A message that arrived. Its times are in nanoseconds since the call started, and `TREVRPC_UNKNOWN`
+/// unless the call has `message_timing`, which one to a server has not.
 #[repr(C)]
 pub struct TrevrpcMessage {
     /// Null when it is empty.
@@ -317,7 +356,7 @@ pub struct TrevrpcMessagesBuffer {
     bodies: Vec<Bytes>,
 }
 
-/// Response messages, in order. Release them with `trevrpc_messages_release`.
+/// Messages that arrived, in order. Release them with `trevrpc_messages_release`.
 #[repr(C)]
 pub struct TrevrpcMessages {
     /// Null when there are none.
@@ -367,22 +406,25 @@ impl Entries {
     }
 }
 
-/// Something that happened to a channel or a call. What it points to is valid until
+/// Something that happened to a channel, a server or a call. What it points to is valid until
 /// `trevrpc_event_release`, even after the queue and the runtime are freed.
 #[repr(C)]
 pub struct TrevrpcEvent {
     pub kind: TrevrpcEventKind,
-    /// The status code of `CHANNEL_CLOSED` and `CALL_ENDED`, numbered as gRPC's, otherwise 0.
+    /// The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `SERVER_STOPPED` and `REQUESTS_ENDED`,
+    /// numbered as gRPC's, otherwise 0.
     pub code: u32,
-    /// The channel or call.
+    /// The channel, server or call.
     pub handle: u64,
-    /// The `user_data` of the channel's or call's options.
+    /// The `user_data` of the channel's, server's or call's options, or of the route of a call to a
+    /// server.
     pub user_data: u64,
     /// The status message, in UTF-8.
     pub text: TrevrpcBytes,
-    /// The response of a unary call that succeeded.
+    /// The response of a unary call that succeeded, or the request of `CALL_RECEIVED`.
     pub message: TrevrpcBytes,
-    /// The response headers, of `HEADERS`, and of a unary call that succeeded.
+    /// The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
+    /// `CALL_RECEIVED`.
     pub headers: *const TrevrpcMetadata,
     pub headers_len: usize,
     /// The metadata of the status.
@@ -395,15 +437,15 @@ pub struct TrevrpcEvent {
     pub buffer: *mut TrevrpcEventBuffer,
 }
 
-/// The network threads that carry the channels of its queues. A process needs only one.
+/// The network threads that carry the channels and servers of its queues. A process needs only one.
 pub struct TrevrpcRuntime(Runtime);
 
-/// A client: channels, calls and their events. Every function that takes one may be called from any
+/// Channels, servers, calls and their events. Every function that takes one may be called from any
 /// thread, at the same time as others, except `trevrpc_queue_free`. A program that has an event loop
 /// on each of several threads gives each a queue of its own.
 pub struct TrevrpcQueue(Queue);
 
-/// A method, which any number of calls on any channel can be of.
+/// A method, which any number of calls on any channel, and of servers, can be of.
 pub struct TrevrpcMethod(Arc<Method>);
 
 impl From<Event> for TrevrpcEvent {
@@ -472,6 +514,37 @@ fn nanoseconds(duration: Option<Duration>) -> u64 {
     duration.map_or(TREVRPC_UNKNOWN, |duration| {
         u64::try_from(duration.as_nanos()).unwrap_or(TREVRPC_UNKNOWN)
     })
+}
+
+impl From<ConnectionStats> for TrevrpcStats {
+    fn from(stats: ConnectionStats) -> Self {
+        let count = |count: Option<u64>| count.unwrap_or(TREVRPC_UNKNOWN);
+        Self {
+            transport: transport_number(stats.transport),
+            smoothed_rtt: nanoseconds(stats.smoothed_rtt),
+            min_rtt: nanoseconds(stats.min_rtt),
+            latest_rtt: nanoseconds(stats.latest_rtt),
+            rtt_variation: nanoseconds(stats.rtt_variation),
+            congestion_window: count(stats.congestion_window),
+            bytes_sent: count(stats.bytes_sent),
+            packets_sent: count(stats.packets_sent),
+            bytes_lost: count(stats.bytes_lost),
+            packets_lost: count(stats.packets_lost),
+        }
+    }
+}
+
+/// The `TrevrpcTransport` of a connection.
+const fn transport_number(transport: Option<TransportKind>) -> u32 {
+    match transport {
+        None => 0,
+        Some(TransportKind::Quic) => 1,
+        Some(TransportKind::Qmux) => 2,
+        Some(TransportKind::Http3) => 3,
+        Some(TransportKind::Http2) => 4,
+        Some(TransportKind::WebTransport) => 5,
+        Some(TransportKind::WebSocket) => 6,
+    }
 }
 
 impl TrevrpcMessages {
@@ -672,8 +745,7 @@ unsafe fn call_options(options: &TrevrpcCallOptions) -> Result<CallOptions, Trev
     if let Some(timeout) = millis(options.timeout_ms) {
         call = call.with_timeout(timeout);
     }
-    if options.has_priority != 0 {
-        let priority = Priority::new(to_urgency(options.urgency)?, options.incremental != 0);
+    if let Some(priority) = priority(options.has_priority, options.urgency, options.incremental)? {
         call = call.with_priority(priority);
     }
     if options.priority_updates != 0 {
@@ -687,6 +759,54 @@ unsafe fn call_options(options: &TrevrpcCallOptions) -> Result<CallOptions, Trev
 
 fn count(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// How messages are compressed at `level`, or the default for 0.
+///
+/// # Safety
+///
+/// `dictionaries` points to `len` dictionaries, unless it is null, and what they point to is valid.
+unsafe fn compression(
+    level: i32,
+    dictionaries: *const TrevrpcDictionary,
+    len: usize,
+) -> Result<Compression, TrevrpcResult> {
+    let mut compression = Compression::new().with_level(level);
+    // SAFETY: the caller's.
+    for dictionary in unsafe { array(dictionaries, len) }? {
+        // SAFETY: the caller's.
+        let (data, messages) = unsafe {
+            (
+                dictionary.data.as_slice()?,
+                texts(dictionary.messages, dictionary.messages_len)?,
+            )
+        };
+        compression = compression.with_dictionary(Dictionary::new(data).with_messages(messages));
+    }
+    Ok(compression)
+}
+
+/// The `len` texts at `items`.
+///
+/// # Safety
+///
+/// `items` points to `len` texts whose bytes are valid, unless it is null.
+unsafe fn texts(items: *const TrevrpcBytes, len: usize) -> Result<Vec<String>, TrevrpcResult> {
+    // SAFETY: the caller's.
+    let items = unsafe { array(items, len) }?;
+    items
+        .iter()
+        // SAFETY: the caller's.
+        .map(|item| unsafe { item.to_text() })
+        .collect()
+}
+
+/// The priority of a call, if it `has` one.
+fn priority(has: u32, urgency: u32, incremental: u32) -> Result<Option<Priority>, TrevrpcResult> {
+    if has == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Priority::new(to_urgency(urgency)?, incremental != 0)))
 }
 
 /// What a channel is connected with.
@@ -704,32 +824,20 @@ unsafe fn connect_options(
         _ => return Err(TrevrpcResult::InvalidArgument),
     };
     // SAFETY: the caller's.
-    let (url, server_name, roots, tcp_host, metadata, dictionaries) = unsafe {
+    let (url, server_name, roots, tcp_host, metadata, compression) = unsafe {
         (
             options.url.to_text()?,
             options.server_name.to_text()?,
             options.root_certificates.as_slice()?.to_vec(),
             options.tcp_host.to_text()?,
             read_metadata(options.metadata, options.metadata_len)?,
-            array(options.dictionaries, options.dictionaries_len)?,
+            compression(
+                options.compression_level,
+                options.dictionaries,
+                options.dictionaries_len,
+            )?,
         )
     };
-    let mut compression = Compression::new().with_level(options.compression_level);
-    for dictionary in dictionaries {
-        // SAFETY: the caller's.
-        let (data, messages) = unsafe {
-            (
-                dictionary.data.as_slice()?,
-                array(dictionary.messages, dictionary.messages_len)?,
-            )
-        };
-        let messages = messages.iter().map(|name| {
-            // SAFETY: the caller's.
-            unsafe { name.to_text() }
-        });
-        let messages = messages.collect::<Result<Vec<_>, _>>()?;
-        compression = compression.with_dictionary(Dictionary::new(data).with_messages(messages));
-    }
     let mut config = ChannelConfig::new()
         .with_transport_policy(policy)
         .with_congestion_control(congestion_control(options.congestion_control)?)
@@ -808,8 +916,8 @@ pub extern "C" fn trevrpc_runtime_new(worker_threads: u32) -> *mut TrevrpcRuntim
 }
 
 /// Stops the runtime's threads. Free its queues first: what they start afterwards ends at once.
-/// Waits up to 1.25 seconds, and usually far less, for servers to hear that their channels closed
-/// and for the threads to end.
+/// Waits up to 1.25 seconds, and usually far less, for the peers of channels and servers to hear that
+/// these closed, and for the threads to end.
 ///
 /// A host name lookup that the system holds up for longer keeps its thread until it returns, in
 /// the library's code. So do not unload the library afterwards: that would crash the process.
@@ -854,7 +962,8 @@ pub unsafe extern "C" fn trevrpc_queue_new(runtime: *const TrevrpcRuntime) -> *m
     Box::into_raw(Box::new(TrevrpcQueue(queue)))
 }
 
-/// Cancels the calls of a queue, closes its channels and frees it, without waiting for anything.
+/// Cancels the calls of a queue, closes its channels, stops its servers and frees it, without waiting
+/// for anything. Servers of other queues go on without it.
 /// Events and messages that were taken stay valid; the others are gone.
 ///
 /// # Safety
@@ -871,7 +980,7 @@ pub unsafe extern "C" fn trevrpc_queue_free(queue: *mut TrevrpcQueue) {
 /// no more. Waits up to `timeout_ms` milliseconds for the first; 0 returns at once, as a game's frame
 /// wants. Each event is then the caller's to release.
 ///
-/// Events of one channel or call arrive in order.
+/// Events of one channel, server or call arrive in order.
 ///
 /// # Safety
 ///
@@ -1024,25 +1133,7 @@ pub unsafe extern "C" fn trevrpc_channel_stats(
         if stats.is_null() {
             return Err(TrevrpcResult::InvalidArgument);
         }
-        let read = queue.stats(channel)?;
-        let count = |count: Option<u64>| count.unwrap_or(TREVRPC_UNKNOWN);
-        let read = TrevrpcStats {
-            transport: match read.transport {
-                None => 0,
-                Some(TransportKind::Qmux) => 2,
-                // A native client has no other.
-                Some(_) => 1,
-            },
-            smoothed_rtt: nanoseconds(read.smoothed_rtt),
-            min_rtt: nanoseconds(read.min_rtt),
-            latest_rtt: nanoseconds(read.latest_rtt),
-            rtt_variation: nanoseconds(read.rtt_variation),
-            congestion_window: count(read.congestion_window),
-            bytes_sent: count(read.bytes_sent),
-            packets_sent: count(read.packets_sent),
-            bytes_lost: count(read.bytes_lost),
-            packets_lost: count(read.packets_lost),
-        };
+        let read = queue.stats(channel)?.into();
         // SAFETY: the caller's; it is not null.
         unsafe { stats.write(read) };
         Ok(())
@@ -1173,11 +1264,12 @@ pub unsafe extern "C" fn trevrpc_call_start(
     })
 }
 
-/// Takes the response messages of a streaming call that arrived, all at once, and writes them to
-/// `messages`: none, if none did. They are then the caller's to release, and the call says with a
-/// `READABLE` event when there are more, or that it ended.
+/// Takes the messages of a streaming call that arrived, all at once, and writes them to `messages`:
+/// none, if none did. They are the responses, or the requests of a call to a server. They are then the
+/// caller's to release, and the call says with a `READABLE` event when there are more, or that they
+/// ended.
 ///
-/// A call reads up to 128 messages or 1 MiB ahead of this, and then holds its server back. So only
+/// A call reads up to 128 messages or 1 MiB ahead of this, and then holds its peer back. So only
 /// take messages when there is somebody to have them.
 ///
 /// # Safety
@@ -1221,7 +1313,8 @@ pub unsafe extern "C" fn trevrpc_messages_release(messages: *mut TrevrpcMessages
     unsafe { free(taken.buffer) }
 }
 
-/// Sends an encoded message on a client- or bidirectional-streaming call. It copies the message and
+/// Sends an encoded message on a client- or bidirectional-streaming call, or a response of a call to a
+/// server whose method streams them. It copies the message and
 /// never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once
 /// the call takes messages again. `options` may be null.
 ///
@@ -1258,7 +1351,7 @@ pub unsafe extern "C" fn trevrpc_call_send(
 ///
 /// Groups last: a message of a group below `before_group` that is still queued, or sent later, is
 /// dropped as well. So give every message of the call a group, or none. Without a group, messages
-/// that are still queued in the client are not abandoned.
+/// that are still queued here are not abandoned.
 ///
 /// It reaches only the messages that `TrevrpcMessageOptions` describes, and does nothing for the
 /// others.
@@ -1287,7 +1380,7 @@ pub unsafe extern "C" fn trevrpc_call_supersede(
 }
 
 /// Changes the priority of a streaming call among those of its connection, which the call's options
-/// say with `priority_updates`: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
+/// say with `priority_updates`, or of the responses of a call to a server: `urgency` is from 0, the most urgent, to 7, and `incremental` nonzero
 /// to share the connection with calls as urgent instead of taking turns.
 ///
 /// # Safety
@@ -1309,7 +1402,7 @@ pub unsafe extern "C" fn trevrpc_call_set_priority(
 }
 
 /// Finishes the requests of a client- or bidirectional-streaming call, after the messages it took. The
-/// server may still send.
+/// server may still send. A call to a server ends with `trevrpc_call_end` instead.
 ///
 /// # Safety
 ///
@@ -1324,7 +1417,8 @@ pub unsafe extern "C" fn trevrpc_call_finish(
 }
 
 /// Cancels a call, and drops the messages that were not taken. Its `CALL_ENDED` event follows, with
-/// the code CANCELLED (1) unless the call ended first.
+/// the code CANCELLED (1) unless the call ended first. A call to a server ends with
+/// `trevrpc_call_end` instead.
 ///
 /// # Safety
 ///

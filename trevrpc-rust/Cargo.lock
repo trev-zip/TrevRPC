@@ -3049,6 +3049,7 @@ dependencies = [
  "cbindgen",
  "csbindgen",
  "futures-util",
+ "rcgen",
  "tempfile",
  "tokio",
  "trev-quinn",

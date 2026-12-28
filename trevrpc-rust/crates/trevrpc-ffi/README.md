@@ -1,19 +1,34 @@
 # trevrpc-ffi
 
-A prototype of the TrevRPC client behind a C ABI, for Unity (the C# package in [`unity/`](unity)), Unreal (through [`include/trevrpc.h`](include/trevrpc.h)) and Nim ([`trevrpc-nim`](../../../trevrpc-nim), a prototype too). It carries encoded messages, so a game brings its own protobuf library. It is not published, and its ABI may change.
+A prototype of the TrevRPC client and server behind a C ABI, for Unity (the C# package in [`unity/`](unity)), Unreal (through [`include/trevrpc.h`](include/trevrpc.h)) and Nim ([`trevrpc-nim`](../../../trevrpc-nim), a prototype too). It carries encoded messages, so a game brings its own protobuf library. It is not published, and its ABI may change.
 
 ## Model
 
-- **A runtime and its queues.** `TrevrpcRuntime` owns the network threads, and a process needs only one. A `TrevrpcQueue` on it owns channels, calls and their events, for whoever polls it: a game has one, and a program with an event loop on each of several threads has one for each. Channels and calls are numbers that are never reused, so using one that has ended returns `ENDED` instead of touching freed memory.
-- **Methods** are made once, with what the schema says about them, and any number of calls are started with them. One function, `trevrpc_call_start`, starts unary, client-, server- and bidirectional-streaming calls.
+- **A runtime and its queues.** `TrevrpcRuntime` owns the network threads, and a process needs only one. A `TrevrpcQueue` on it owns channels, servers, calls and their events, for whoever polls it: a game has one, and a program with an event loop on each of several threads has one for each. Channels, servers and calls are numbers that are never reused, so using one that has ended returns `ENDED` instead of touching freed memory.
+- **Methods** are made once, with what the schema says about them, and any number of calls are started with them, and any number of servers take calls of them. One function, `trevrpc_call_start`, starts unary, client-, server- and bidirectional-streaming calls.
 - **No callbacks into the application.** Functions return at once. What happens later arrives as events, which the application takes with `trevrpc_queue_poll` on a thread of its choice, such as once per frame on the game thread. No network thread runs the application's code, except for one optional function: `trevrpc_queue_set_wake` takes one that wakes an event loop when events arrive, for applications that wait for other things too.
 - **Messages come in batches.** A `READABLE` event says that a streaming call has messages, and `trevrpc_call_receive` takes all of them at once. A unary call has its response in its last event.
-- **One last event.** Every channel gets exactly one `CHANNEL_CLOSED` and every call exactly one `CALL_ENDED`, however it ended, and nothing after it. Before that, a channel says when it lost its connection and when it has one again.
+- **One last event.** Every channel gets exactly one `CHANNEL_CLOSED`, every server one `SERVER_STOPPED` and every call that this side started one `CALL_ENDED`, however it ended, and nothing after it. Before that, a channel says when it lost its connection and when it has one again.
 - **Memory.** Functions copy what they are given before they return. Events and messages own their data until they are released, even after the queue and the runtime are freed.
 - **Backpressure.** A send never waits: it returns `WOULD_BLOCK`, and `SEND_READY` follows. A streaming call reads up to 128 messages or 1 MiB ahead of `trevrpc_call_receive`, and then holds its server back. So a binding that polls everything at once takes a call's messages only when somebody wants them.
 - **Reloads.** Freeing the queue and the runtime ends everything and stops the threads, so an engine can reload its code in the middle of a call and start again with new ones. A host name lookup that the system holds up for more than a second keeps its thread until it returns, so keep the library itself loaded: unloading it then would crash the process.
 
-What it shares with the runtimes of the Python and Swift clients is in [`trevrpc-binding`](../trevrpc-binding): the streaming calls, methods, how channels connect, and TLS sessions.
+What it shares with the runtimes of the other languages is in [`trevrpc-binding`](../trevrpc-binding): the streaming calls, methods, how channels connect, TLS sessions, and how servers listen and take calls.
+
+## Servers
+
+`trevrpc_server_start` takes the certificate, the methods and the limits of a server, and says with `SERVER_LISTENING` that it takes calls, or with `SERVER_STOPPED` why it does not. It takes calls over native QUIC and QMux over TLS, and, when asked to, over HTTP/3 and HTTP/2 for Cronet and over WebTransport and WebSocket for browsers.
+
+- **A call arrives as an event,** `CALL_RECEIVED`, with its request message if the method has only one. Otherwise `READABLE` and `trevrpc_call_receive` give the requests, as they do a client's responses, until `REQUESTS_ENDED`.
+- **`trevrpc_call_send` sends responses** of a method that streams them, with the same backpressure and options as requests.
+- **`trevrpc_call_end` ends a call,** with the only response of a method that has one, or with a status. Nothing more is heard of the call then. A call that ends before, as its client cancelled it, its deadline passed or the server stops, says so with `CALL_ENDED`.
+- **Calls take turns among queues.** A server is given one queue for each thread that handles calls, or handles them all on its own. The functions of a call take the queue that it arrived in.
+- **Limits of concurrent calls** count calls and not their handlers: a handler that goes on after its call ended no longer counts.
+- **Certificates** are PEM, and `trevrpc_server_set_certificate` replaces one while the server runs. `trevrpc_development_certificate_new` makes one for local development.
+
+There are no hooks yet for authorization, interceptors, metrics or HTTP requests that are no calls. A binding can check the metadata of a call before it runs the handler.
+
+The servers' functions make the shared library 16 MB instead of 10 MB on Linux. Games that only call servers build it without them, with `--no-default-features`.
 
 ## State that newer state replaces
 
@@ -53,19 +68,19 @@ client.Dispose();
 Handlers run inside `Poll`, on the thread that calls it. What it takes to set up:
 
 - **Install it as a local package**, by copying `unity/` into the project's `Packages` folder. It has no `.meta` files, which Unity writes for a local package, but without which it ignores the files of one installed from a Git URL.
-- **Build the native library** for each platform and add it to the project, with its platform and CPU in the import settings. The package has none. `cargo build --release -p trevrpc-ffi --target aarch64-linux-android` builds Android's, with the NDK's `aarch64-linux-android24-clang` as the linker and the C compiler.
+- **Build the native library** for each platform and add it to the project, with its platform and CPU in the import settings. The package has none. `cargo build --release -p trevrpc-ffi --no-default-features --target aarch64-linux-android` builds Android's, with the NDK's `aarch64-linux-android24-clang` as the linker and the C compiler.
 - **Android:** set **Internet Access** to **Require** in the player settings, since Unity adds the permission by itself only for its own network APIs. Set the minimum API level to 24 or higher, and build for ARM64.
 - **iOS** links the static library. Neither it nor Windows or macOS has been tried.
 
 ## Not there yet
 
-A server. In the Unity package also client- and server-streaming calls, call priorities, compression and connection stats, which the C ABI has.
+In the Unity package, servers, client- and server-streaming calls, call priorities, compression and connection stats, which the C ABI has. A server's messages do not say when they arrived.
 
 The static library exposes the symbols of the zstd it bundles, which can clash with an engine's own copy. The shared library exports only `trevrpc_*`.
 
 ## Tests
 
-`cargo test -p trevrpc-ffi` compiles [`tests/client.c`](tests/client.c) against the header and both libraries and runs it against a server, and [`tests/reconnect.rs`](tests/reconnect.rs) takes the server away from a channel over QUIC and TCP. After changing the ABI, write the C and C# declarations again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-ffi --test header`.
+`cargo test -p trevrpc-ffi` compiles [`tests/client.c`](tests/client.c) and [`tests/server.c`](tests/server.c) against the header and both libraries. It runs the first against a server, and the second serves and calls itself. It also checks the header, and [`tests/reconnect.rs`](tests/reconnect.rs) takes the server away from a channel over QUIC and TCP. After changing the ABI, write the C and C# declarations again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-ffi --test header`.
 
 [`tests/csharp/client`](tests/csharp/client) does the same for the Unity package, and needs the .NET 11 SDK. The `trevrpc-rust-test` check runs it, and so does:
 
@@ -73,4 +88,4 @@ The static library exposes the symbols of the zstd it bundles, which can clash w
 nix shell nixpkgs#dotnet-sdk_11 -c cargo test -p trevrpc-ffi --test unity -- --ignored
 ```
 
-[`tests/nim.rs`](tests/nim.rs) does the same for [`trevrpc-nim`](../../../trevrpc-nim), and needs Nim 2.2 and chronos. No check runs it yet.
+[`tests/nim.rs`](tests/nim.rs) does the same for the client and the server of [`trevrpc-nim`](../../../trevrpc-nim), and needs Nim 2.2 and chronos. No check runs it yet.

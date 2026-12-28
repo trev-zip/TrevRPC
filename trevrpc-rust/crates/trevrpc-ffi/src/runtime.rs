@@ -1,10 +1,10 @@
-//! The threads that carry channels, and the TLS configurations these share.
+//! The threads that carry channels and servers, and the TLS configurations these share.
 
 use std::time::Duration;
 
 use quinn::rustls::{ClientConfig, RootCertStore};
 use tokio::runtime::{Builder, Handle};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use trevrpc::Status;
 use trevrpc::client::Channel;
 use trevrpc_binding::{Configs, add_roots, block_sigpipe, lock};
@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 /// How long freeing a runtime waits for its threads. A name lookup that takes longer keeps its thread
 /// until the system answers.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long it waits for a server to tell its clients that it stops.
+const SERVER_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Whom a channel trusts.
 #[derive(Clone, PartialEq, Eq)]
@@ -49,22 +52,32 @@ impl Trust {
 /// What the queues of a runtime use of it. They may outlive it: what they start then ends at once.
 pub struct Threads {
     pub handle: Handle,
-    /// The channels that are telling their servers that they closed.
+    /// The channels and servers that are telling their peers that they closed.
     closing: Mutex<JoinSet<()>>,
 }
 
 impl Threads {
     /// Closes `channel` without waiting until its server was told, which freeing the runtime does.
     pub fn close(&self, channel: &Channel) {
+        // A thread of the runtime does it, which closing connections wants. This one cannot enter the
+        // runtime when the process exits: the data that takes is gone then.
         let channel = channel.clone();
+        self.finish(async move { trevrpc_binding::close(&channel).await });
+    }
+
+    /// Leaves `server`, which was told to stop, to itself. Freeing the runtime waits for it, but no
+    /// longer than for a channel.
+    pub fn close_server(&self, server: JoinHandle<()>) {
+        self.finish(async {
+            let _ = tokio::time::timeout(SERVER_TIMEOUT, server).await;
+        });
+    }
+
+    /// Has freeing the runtime wait for `told`.
+    fn finish(&self, told: impl Future<Output = ()> + Send + 'static) {
         let mut closing = lock(&self.closing);
         while closing.try_join_next().is_some() {}
-        // Closing connections wants the runtime, which this thread cannot enter when the process
-        // exits: the data that takes is gone then.
-        closing.spawn_on(
-            async move { trevrpc_binding::close(&channel).await },
-            &self.handle,
-        );
+        closing.spawn_on(told, &self.handle);
     }
 }
 

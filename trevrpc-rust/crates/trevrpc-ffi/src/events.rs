@@ -14,15 +14,16 @@ use crate::TrevrpcEventKind;
 /// Something that happened, whose details are only looked up once it is polled: what a streaming call
 /// has then, rather than when it was queued.
 pub enum Item {
-    /// A channel has a connection, or lost it.
-    Channel {
+    /// A channel has a connection, or lost it, or a server listens.
+    Changed {
         kind: TrevrpcEventKind,
-        channel: u64,
+        handle: u64,
         user_data: u64,
     },
-    /// A channel ended.
-    Closed {
-        channel: u64,
+    /// A channel or a server ended, as `kind` says.
+    Ended {
+        kind: TrevrpcEventKind,
+        handle: u64,
         user_data: u64,
         status: Status,
     },
@@ -32,11 +33,15 @@ pub enum Item {
         user_data: u64,
         result: Result<ResponseEnvelope<Bytes>, Status>,
     },
-    /// Something that a streaming call waited for happened.
+    /// Something that a call waited for happened.
     Call(Waiter),
+    /// A call to a server arrived, with its request message if it has only one.
+    Incoming { call: u64, body: Bytes },
+    /// A call to a server ended before it was answered.
+    Cancelled { call: u64, status: Status },
 }
 
-/// What a streaming call waits for.
+/// What a call waits for.
 #[derive(Clone, Copy)]
 pub struct Waiter {
     pub call: u64,
