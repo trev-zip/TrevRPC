@@ -450,6 +450,34 @@ class FallbackTest(ServerTest):
                 await self.expect(channel.connect(), Code.UNAVAILABLE)
 
 
+def has_early_data(datagram: bytes) -> bool:
+    """Whether a datagram from a client has a 0-RTT packet. It may follow an Initial one, when there
+    was a call to send before the connection first sent anything."""
+    index = 0
+
+    def varint() -> int:
+        nonlocal index
+        size = 1 << (datagram[index] >> 6)
+        value = int.from_bytes(datagram[index : index + size], "big")
+        index += size
+        return value & ((1 << (8 * size - 2)) - 1)
+
+    # Packets with a long header, which say how long they are. Padding may follow them.
+    while index < len(datagram) and datagram[index] & 0x80:
+        packet_type = datagram[index] >> 4 & 0x3
+        if packet_type == 1:
+            return True
+        index += 5  # with the version
+        for _ in range(2):  # the connection IDs
+            index += 1 + datagram[index]
+        if packet_type == 0:
+            token = varint()
+            index += token
+        length = varint()
+        index += length
+    return False
+
+
 class Relay(asyncio.DatagramProtocol):
     """A UDP relay to the server for one connection that sends early data. It holds the server's
     datagrams until the client sent a 0-RTT packet, and what the client sends after it heard from
@@ -479,8 +507,7 @@ class Relay(asyncio.DatagramProtocol):
             self._from_server.append(data)
         else:
             self._client = addr
-            # A long header of the type 0-RTT.
-            self._early |= data[0] & 0xB0 == 0x90
+            self._early |= has_early_data(data)
             self._from_client.append(data)
         self._forward()
 
@@ -503,6 +530,35 @@ class Relay(asyncio.DatagramProtocol):
     def close(self) -> None:
         if self._transport is not None:
             self._transport.close()
+
+
+class RelayTest(unittest.TestCase):
+    # Packets with long headers for a connection with the IDs "d" and "s".
+    INITIAL = b"\xc0\0\0\0\1\1d\1s" + b"\5token" + b"\x40\7payload"
+    EARLY = b"\xd0\0\0\0\1\1d\1s" + b"\7payload"
+
+    def test_finds_early_data_behind_other_packets(self) -> None:
+        for datagram, early in (
+            (self.INITIAL, False),
+            (self.INITIAL + bytes(100), False),
+            (self.EARLY, True),
+            (self.INITIAL + self.EARLY, True),
+            (self.INITIAL + self.INITIAL + self.EARLY + bytes(100), True),
+            (b"\x40dpayload", False),
+        ):
+            with self.subTest(datagram=datagram):
+                self.assertIs(has_early_data(datagram), early)
+
+    def test_passes_the_answers_on_once_there_is_early_data(self) -> None:
+        transport = mock.Mock(spec=asyncio.DatagramTransport)
+        client, server = ("127.0.0.1", 1), ("127.0.0.1", 2)
+        relay = Relay(server[1])
+        relay._transport = transport
+        relay.datagram_received(self.INITIAL, client)
+        relay.datagram_received(b"answer", server)
+        transport.sendto.assert_called_once_with(self.INITIAL, server)
+        relay.datagram_received(self.INITIAL + self.EARLY, client)
+        transport.sendto.assert_called_with(b"answer", client)
 
 
 class SessionTest(ServerTest):
