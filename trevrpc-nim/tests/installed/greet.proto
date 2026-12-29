@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package greet.v1;
+
+import "trevrpc/options.proto";
+
+service Greeter {
+  rpc Greet(GreetRequest) returns (GreetReply) {
+    option (trevrpc.method) = {early_data: true};
+  }
+}
+
+message GreetRequest {
+  string name = 1;
+}
+
+message GreetReply {
+  string text = 1;
+}

@@ -186,6 +186,45 @@ jobs:
             packages.x86_64-linux.trevrpc-kotlin.protovalidate
             packages.x86_64-linux.trevrpc-kotlin.protovalidate-javalite
 
+  nim:
+    # zizmor: ignore[excessive-permissions]
+    name: trevrpc-nim
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Initialize
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
+        with:
+          token: ${{ secrets.DOCTOR_TOKEN }}
+          github_token: ${{ secrets.GH_TOKEN }}
+          niks3_url: https://niks3.trev.zip
+          fetch_depth: 0
+          shell: release
+
+      # The static library for each platform, all cross-compiled here, whose archives the released
+      # archives.nim names (see trevrpc-nim/native/release.nix).
+      - name: Upload the runtime
+        run: .forgejo/scripts/upload-registry.sh trevrpc-nim-release
+        env:
+          PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+
+      # Nimble has no registry of packages' files, only of their repositories, and installs a package
+      # from a tag of one that has nothing else: trev.zip/llc/trevrpc-nim, to which the script pushes
+      # trevrpc-nim/ as its own history, with the release's tag.
+      - name: Release to its repository
+        run: >-
+          .forgejo/scripts/mirror.sh trevrpc-nim https://trev.zip/llc/trevrpc-nim.git
+          trevrpc-nim-release src/trevrpc/archives.nim
+        env:
+          MIRROR_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
+
+      - name: Release to Forgejo
+        run: flake-release
+        env:
+          GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          DELETE_OLD_RELEASE_ARTIFACTS: 2
+          PACKAGES: packages.x86_64-linux.trevrpc-nim-release
+
   python:
     # zizmor: ignore[excessive-permissions]
     name: trevrpc-py
@@ -265,7 +304,7 @@ jobs:
       # The static library with every platform's build, all cross-compiled here, which the released
       # Package.swift names (see trevrpc-swift/native/release.nix).
       - name: Upload the runtime
-        run: .forgejo/scripts/upload-swift-native.sh
+        run: .forgejo/scripts/upload-registry.sh trevrpc-swift-release
         env:
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
 
@@ -284,7 +323,9 @@ jobs:
       # so the script pushes it to github.com/trev-zip/trevrpc-swift as its own history, with the
       # release's tag (see the script for how main and reruns are handled).
       - name: Mirror to GitHub
-        run: .forgejo/scripts/mirror-swift.sh
+        run: >-
+          .forgejo/scripts/mirror.sh trevrpc-swift git@github.com:trev-zip/trevrpc-swift.git
+          trevrpc-swift-release Package.swift
         env:
           # A deploy key with write access to the mirror only.
           MIRROR_KEY: ${{ secrets.SWIFT_MIRROR_KEY }}

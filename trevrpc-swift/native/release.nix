@@ -1,11 +1,13 @@
 # What a release of trevrpc-swift publishes: the package's source, whose Package.swift names the bundle
-# with every platform's library by its URL and checksum, and as `archive`, that bundle.
-# flake-release puts the source in the Forgejo Swift registry, and .forgejo/scripts/release-swift.sh
-# uploads the archive and tags the GitHub mirror.
+# with every platform's library by its URL and checksum, and as `uploads`, that bundle's archive by its
+# path in Forgejo's generic package registry. flake-release puts the source in the Forgejo Swift
+# registry, .forgejo/scripts/upload-registry.sh uploads the archive, and .forgejo/scripts/mirror.sh
+# tags the GitHub mirror.
 {
   lib,
   stdenvNoCC,
   callPackage,
+  linkFarm,
   runCommand,
   zip,
   unzip,
@@ -20,7 +22,8 @@ let
   inherit (trevrpc-swift) version;
   name = "TrevRPCNative.artifactbundle.zip";
   # A package of Forgejo's generic registry, which takes a file once and lets everyone read it.
-  url = "https://trev.zip/api/packages/llc/generic/trevrpc-swift-native/${version}/${name}";
+  path = "trevrpc-swift-native/${version}/${name}";
+  url = "https://trev.zip/api/packages/llc/generic/${path}";
 
   licenses = callPackage ../../nix/licenses { } {
     name = "trevrpc-swift-third-party-licenses";
@@ -99,7 +102,8 @@ stdenvNoCC.mkDerivation {
   '';
 
   passthru = {
-    inherit archive bundle url;
+    inherit bundle;
+    uploads = linkFarm "trevrpc-swift-uploads" { ${path} = archive; };
     # The trevrpc-swift-release check has the library of the platform it runs on.
     packageCheck = !cross;
   };

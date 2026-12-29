@@ -5,10 +5,14 @@
   lib,
   stdenv,
   trev,
+  windows,
   licenseFile,
+  # Only the static library and the header, with link-time optimization: what trevrpc-nim downloads, as
+  # the package trevrpc-nim-native (see trevrpc-nim/native).
+  forNim ? false,
 }:
 trev.libs.mkRustPackage (final: {
-  pname = "trevrpc-ffi";
+  pname = if forNim then "trevrpc-nim-native" else "trevrpc-ffi";
   version = "0.0.0";
 
   src = lib.fileset.toSource {
@@ -28,8 +32,17 @@ trev.libs.mkRustPackage (final: {
   cargoLock.lockFile = ../../Cargo.lock;
   cargoBuildFlags = [
     "--package=trevrpc-ffi"
-    "--features=test-server"
-  ];
+  ]
+  ++ lib.optionals (!forNim) [ "--features=test-server" ];
+  # rustc optimizes no library at link time that it makes an rlib of too, which is seven times the size.
+  postPatch = lib.optionalString forNim ''
+    substituteInPlace crates/trevrpc-ffi/Cargo.toml --replace-fail \
+      'crate-type = ["cdylib", "staticlib", "rlib"]' 'crate-type = ["staticlib"]'
+  '';
+  env = lib.optionalAttrs forNim {
+    CARGO_PROFILE_RELEASE_LTO = "fat";
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
+  };
   # The bundled libzstd, as crates.io users get.
   dontCargoUseSystemLibs = true;
   # The trevrpc-rust-test check runs the crate's tests, and trevrpc-nim's its own.
@@ -39,17 +52,27 @@ trev.libs.mkRustPackage (final: {
     runHook preInstall
     release=$(dirname "$(find target -path '*/release/libtrevrpc_ffi.a' | head -n1)")
     install -Dm644 -t "$out/lib" "$release/libtrevrpc_ffi.a"
+  ''
+  + lib.optionalString (!forNim) ''
     install -Dm755 -t "$out/lib" "$release/libtrevrpc_ffi${stdenv.hostPlatform.extensions.sharedLibrary}"
     install -Dm755 -t "$out/libexec" "$release/test_ffi_client"
+  ''
+  + ''
     cp -R crates/trevrpc-ffi/include "$out/include"
     runHook postInstall
   '';
+
+  # What nixpkgs' GCC links every program for Windows with, which trevrpc-nim's release makes one of. The
+  # library itself needs no more than any GCC there has.
+  passthru = lib.optionalAttrs stdenv.hostPlatform.isMinGW {
+    threads = lib.getLib windows.mcfgthreads;
+  };
 
   meta = {
     description = "TrevRPC's Rust client and server behind a C ABI";
     homepage = "https://trev.zip/llc/TrevRPC";
     license = lib.licenses.mit;
-    platforms = lib.platforms.unix;
+    platforms = lib.platforms.unix ++ lib.optionals forNim lib.platforms.windows;
     sourceProvenance = [ lib.sourceTypes.fromSource ];
     maintainers = [ lib.maintainers.spotdemo4 ];
   };

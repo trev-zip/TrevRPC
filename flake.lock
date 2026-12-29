@@ -106,11 +106,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798457201,
-        "narHash": "sha256-G9cy9WLcrzdxG40bngqXA9gdowuhLeOyOOmMLCPXL24=",
+        "lastModified": 1798544719,
+        "narHash": "sha256-GX/xOLmuUolaYZ8LEXQwscgV7Iw1CiNnU573aZC1mf8=",
         "owner": "spotdemo4",
         "repo": "trevpkgs",
-        "rev": "d6beea7769788ff7ffdb3bc95af5b0345f89783c",
+        "rev": "d9e835bd860986efa440178f85a26d749940acbf",
         "type": "github"
       },
       "original": {

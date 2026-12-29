@@ -8,7 +8,7 @@
 }:
 trev.libs.mkNimPackage {
   pname = "trevrpc-nim-interop";
-  version = "0.0.0";
+  version = "1.14.1";
 
   src = lib.fileset.toSource {
     root = ../../.;

@@ -1,6 +1,6 @@
 # trevrpc-ffi
 
-A prototype of the TrevRPC client and server behind a C ABI, for Unity (the C# package in [`unity/`](unity)), Unreal (through [`include/trevrpc.h`](include/trevrpc.h)) and Nim ([`trevrpc-nim`](../../../trevrpc-nim), a prototype too). It carries encoded messages, so a game brings its own protobuf library. It is not published, and its ABI may change.
+A prototype of the TrevRPC client and server behind a C ABI, for Unity (the C# package in [`unity/`](unity)), Unreal (through [`include/trevrpc.h`](include/trevrpc.h)) and Nim ([`trevrpc-nim`](../../../trevrpc-nim), whose releases have it as a static library). It carries encoded messages, so a game brings its own protobuf library. It is not published by itself, and its ABI may change.
 
 ## Model
 

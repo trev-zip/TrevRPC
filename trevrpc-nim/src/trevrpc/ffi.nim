@@ -2,6 +2,8 @@
 ## too, so a field or function that changed there does not compile here. A struct that Nim makes must
 ## have all of its fields here, or those that are missing are not zeroed.
 
+import ./native
+
 {.push raises: [], gcsafe.}
 
 const header = "trevrpc.h"
