@@ -1347,7 +1347,7 @@ Latency at p99, in milliseconds, Cubic / BBRv3; for the streams, of a whole call
 | 20 ms, about 1% loss | 188 / 69    | 173 / 56    | 1,026 / 75      | 1,157 / 156     | 40 / 40     | 27.2 / 20.4        |
 | 20 ms, about 3% loss | 337 / 157   | 325 / 182   | 1,484 / 495     | 1,694 / 1,050   | 50 / 43     | 27.3 / 20.3        |
 
-- **BBRv3 fills LTE's downlink, where Cubic leaves about a third of it unused.** It downloads 55% more, with a third of the latency at p99. The gain depends on Cubic, whose runs ranged from 1.2k to 2.1k messages per second, while BBRv3's were all within 2% of 2.3k. Uploads there are 4% slower in the table, but that did not repeat a day later: eight more runs of 20 s came to 584 against 579 messages per second, and five of 40 s to 580 against 574.
+- **BBRv3 fills LTE's downlink, where Cubic leaves about a third of it unused.** It downloads 55% more, with a third of the latency at p99. The gain depends on Cubic, whose runs ranged from 1.2k to 2.1k messages per second, while BBRv3's were all within 2% of 2.3k. Uploads there are 4% slower in the table, but that did not repeat a day later: eight more runs of 20 s came to 584 messages per second with Cubic and 579 with BBRv3, and five of 40 s to 580 with Cubic and 574 with BBRv3.
 - **Bursts of loss that are not congestion cost it far less.** Calls run about 1.6 to 2.3 times as fast, uploads 2-8 times and downloads 5-13 times. These two links have no rate limit, so there is always more bandwidth for BBRv3 to find; a real link's rate caps the gain. Its rates also vary more from run to run: 6.8k to 15.1k uploaded messages per second at about 1% loss.
 - **On Wi-Fi, while roaming, on 5G and without loss, the two are close.** Every rate is within 4%, and all but one within 2%.
 - **Small calls on LTE have a longer tail with it.** `unary` calls take 209 ms at p99 against 145 ms, and `bidi` round trips 202 against 159 ms. They make 2% fewer calls. That is BBRv3 [measuring the round trip](#where-bbrv3-trails-cubic), and takes enough calls in flight to keep the uplink full.
@@ -1356,9 +1356,9 @@ Latency at p99, in milliseconds, Cubic / BBRv3; for the streams, of a whole call
 
 ### Where BBRv3 trails Cubic
 
-To find out why, a session on 2026-12-29 repeated those cells, with builds of BBRv3 that had one part of it switched off or changed at a time. The gaps that remain follow from its design.
+To find out why, a session on 2026-12-29 repeated those cells, with builds of BBRv3 that had one part of it switched off or changed at a time. The gaps that remain follow from its design. The figures here are that session's own, those of unchanged BBRv3 included, so compare them with each other rather than with the tables above and below.
 
-**Small calls on LTE.** When no round trip has come close to the shortest one for 10 s, BBRv3 sends less for at least 200 ms, to let the queue drain and measure the path without it. With 64 `unary` calls in flight, which is more than the uplink holds, the calls themselves keep a queue there, so this happens every 10 s and shows up in the slowest 1%: they took 210 ms, against Cubic's 161 ms, and 118 ms with the measurement switched off. Fewer calls leave the queue empty often enough to do without it. Latency at p99 in milliseconds, the median of three runs of 40 s, or five for 64 calls:
+**Small calls on LTE.** When no round trip has come close to the shortest one for 10 s, BBRv3 sends less for at least 200 ms, to let the queue drain and measure the path without it. With 64 `unary` calls in flight, which is more than the uplink holds, the calls themselves keep a queue there, so this happens every 10 s and shows up in the slowest 1%: they took 210 ms, against Cubic's 161 ms, and 118 ms with the measurement switched off. But the measurement also drains the queue for others: in an earlier session, with calls like these next to a BBRv3 download on the 10 Mbit/s link with a 10 BDP queue, leaving it out raised the median of a small call on a third connection from 98 to 133 ms (three runs, on `trev-quinn` 0.1.2 with most of the later changes). Fewer calls leave the queue empty often enough to do without it. Latency at p99 in milliseconds, the median of three runs of 40 s, or five for 64 calls:
 
 | Calls in flight | Cubic | BBRv3 |
 | --------------- | ----- | ----- |
@@ -1369,7 +1369,7 @@ To find out why, a session on 2026-12-29 repeated those cells, with builds of BB
 | 48              | 129   | 141   |
 | 64              | 161   | 210   |
 
-**Downloads on LTE while driving.** BBRv3 looks for more bandwidth every 2-3 s, an interval that the draft chose to share links with Reno and Cubic, so it misses part of what the link offers for a second or two. Looking every 0.5 s closed the gap, but next to a Cubic flow on the 50 Mbit/s link with a 1 BDP queue [below](#sharing-a-link), BBRv3 then took 85% instead of 64%.
+**Downloads on LTE while driving.** BBRv3 looks for more bandwidth at least every 2-3 s, and sooner only on paths that hold few packets. The draft chose that pace to share links with Reno and Cubic. So it can miss part of what the link offers for a second or two. Looking every 0.5 s closed the gap, but next to a Cubic flow on the 50 Mbit/s link with a 1 BDP queue [below](#sharing-a-link), BBRv3 then took 85% instead of this session's 64%.
 
 **Messages at a fixed rate on LTE while driving.** An echo that takes longer than 500 ms counts as lost and is not part of p99, and about 15% are, because the link's rate falls near zero for a while. The controller that loses more of them therefore looks better at p99, which here is Cubic. Counted over all messages sent, as many arrive in time with BBRv3 as with Cubic, or more. The share of messages back within a time, as the median of ten runs of 20 s:
 
@@ -1380,7 +1380,7 @@ To find out why, a session on 2026-12-29 repeated those cells, with builds of BB
 | Datagrams | Cubic      | 79.8%  | 81.5%  | 83.1%  | 83.9%  |
 | Datagrams | BBRv3      | 79.8%  | 82.0%  | 84.2%  | 85.8%  |
 
-**A deep queue next to Cubic.** BBRv3 keeps at most about two bandwidth-delay products in flight, while Cubic fills the queue. With three instead, its share of the 10 Mbit/s link with a 10 BDP queue rose from 28% to 38%, as medians of five runs, but with two BBRv3 flows on it a small call took 127 ms instead of 91 ms.
+**A deep queue next to Cubic.** BBRv3 keeps at most about two bandwidth-delay products in flight, while Cubic fills the queue. With three instead, its share of the 10 Mbit/s link with a 10 BDP queue rose from this session's 28% to 38%, as medians of five runs, but with two BBRv3 flows on it a small call took 127 ms instead of 91 ms.
 
 ### Sharing a link
 
