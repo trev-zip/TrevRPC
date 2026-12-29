@@ -347,6 +347,43 @@ class CommandTest(unittest.TestCase):
             netem.tree_commands(netem.parse("delay 1ms"), [4433])[3:],
         )
 
+    def test_a_port_further_away_gets_a_band_of_its_own(self) -> None:
+        profile = netem.parse("delay 20ms up rate 100mbit down rate 10mbit limit 50")
+        plain = netem.tree_commands(profile, [1, 2, 3, 4])
+        prio, up, down, near, far, *filters = netem.tree_commands(
+            profile, [1, 2, 3, 4], {2: 0.14, 3: 0.14, 4: 0.005}
+        )
+
+        self.assertEqual(["prio", "bands", "5"], prio[8:11])
+        # The profile's own bands stay as they are, with the bypass past them.
+        self.assertEqual(["priomap", *["2"] * 16], prio[11:])
+        self.assertEqual(plain[1:3], [up, down])
+        self.assertEqual(["parent", "10:4", "handle", "40:", "netem"], near[5:10])
+        # The last delay wins, and the rest of the profile's arguments apply.
+        self.assertEqual(["delay", "20ms", "rate", "100mbit", "delay", "5ms"], near[12:])
+        self.assertEqual(["parent", "10:5", "handle", "41:"], far[5:9])
+        self.assertEqual(["delay", "140ms"], far[-2:])
+        # Only what the servers receive takes the detour: what they send shares one queue.
+        bands = {(int(one[-4]), one[-5]): one[-1] for one in filters if "ip" in one}
+        self.assertEqual(
+            {1: "10:1", 2: "10:5", 3: "10:5", 4: "10:4"},
+            {port: band for (port, end), band in bands.items() if end == "dport"},
+        )
+        self.assertEqual({"10:2"}, {band for (_, end), band in bands.items() if end == "sport"})
+
+    def test_only_a_split_profile_that_does_not_change_its_bands_has_detours(self) -> None:
+        for profile in (
+            "delay 1ms",
+            "delay 1ms up rate 1mbit pause 1s every 5s",
+            "delay 1ms up rate 1mbit episode 1s every 5s delay 9ms",
+            "delay 1ms trace lte up limit 9",
+        ):
+            with self.subTest(profile=profile), self.assertRaisesRegex(RunnerError, "detours"):
+                _ = netem.tree_commands(netem.parse(profile), [1], {1: 0.1})
+        many = {port: port / 1000 for port in range(1, 15)}
+        with self.assertRaisesRegex(RunnerError, "at most 13"):
+            _ = netem.tree_commands(netem.parse("delay 1ms up rate 1mbit"), many, many)
+
     def test_a_trace_puts_a_shaper_under_each_netem(self) -> None:
         commands = netem.tree_commands(netem.parse("delay 1ms trace lte up limit 450"), [4433])
 
@@ -755,6 +792,33 @@ def namespace_probe(traces: str) -> dict[str, float]:
     return found
 
 
+def detour_probe() -> dict[str, float]:
+    """Runs inside new user and network namespaces, as the runner does: says how long a packet
+    takes to a server and back, for one with the link's own delays and one further away."""
+    client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    client.settimeout(10)
+    servers = {name: socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for name in ("near", "far")}
+    for server in servers.values():
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(10)
+    ports = {name: cast(int, server.getsockname()[1]) for name, server in servers.items()}
+    profile = "delay 20ms up rate 100mbit down rate 10mbit"
+    link = netem.Link()
+    link.configure([profile])
+    link.serve(ports.values(), {ports["far"]: 0.2})
+    link.apply(profile)
+    found: dict[str, float] = {}
+    for name, server in servers.items():
+        sent = time.monotonic()
+        _ = client.sendto(b"ping", server.getsockname())
+        _, sender = cast(tuple[bytes, object], server.recvfrom(64))
+        found[f"{name}_up"] = time.monotonic() - sent
+        _ = server.sendto(b"pong", cast(tuple[str, int], sender))
+        _ = client.recv(64)
+        found[f"{name}_trip"] = time.monotonic() - sent
+    return found
+
+
 # Linux's UDP_SEGMENT, from linux/udp.h, which Python's socket module does not name.
 UDP_SEGMENT = 103
 
@@ -915,6 +979,16 @@ class NamespaceTest(unittest.TestCase):
         # Each datagram of a batch is a packet of its own to the link, which can lose it alone.
         self.assertEqual({"small_held": [2], "small": [135, 24],
                           "large_held": [3], "large": [PAYLOAD, PAYLOAD, 100]}, found)  # fmt: skip
+
+    def test_a_server_further_away_adds_its_delay_on_the_way_up(self) -> None:
+        found = cast(dict[str, float], run_in_namespace(self, "detour_probe"))
+
+        self.assertGreaterEqual(found["near_up"], 0.02)
+        self.assertLess(found["near_up"], 0.2)
+        self.assertGreaterEqual(found["far_up"], 0.2)
+        # Down, both cross the same 20 ms.
+        self.assertGreaterEqual(found["near_trip"], 0.04)
+        self.assertGreaterEqual(found["far_trip"], 0.22)
 
     def test_only_server_traffic_crosses_the_emulated_link(self) -> None:
         found = cast(dict[str, float | None], run_in_namespace(self, "bypass_probe"))

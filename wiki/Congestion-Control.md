@@ -14,13 +14,14 @@ BBRv3 is **experimental**: the draft is, and so is its implementation. TrevRPC's
 - **It helps** downloads over LTE, by about half, and links that lose packets in bursts without being congested, where it carried 1.6-13 times as much.
 - **It makes little difference** on Wi-Fi, while roaming, on 5G and on a link without loss, where the rates are within 4% of each other, and for uploads over LTE. Messages sent at a fixed rate arrived as soon as with Cubic, or sooner, except on Wi-Fi and while roaming, where neither was consistently ahead.
 - **It costs a little** in two cases on LTE. When small calls alone kept the uplink full, their slowest 1% took 200-210 instead of 145-160 ms, because BBRv3 sends less for a moment every 10 s to measure the round trip. With half as many calls, there was no difference. And while driving, downloads were 6% slower, because it can take 2-3 s to look for more bandwidth.
-- **Next to a Cubic flow** it takes about 57-67% of a link with a short queue, and 32-42% of one with a deep queue.
+- **Next to a Cubic flow** it takes about 60-75% of a link with a short queue. In front of a deep queue it has 27-37% in the first 30 s, and 53-61% after a minute.
+- **Next to a flow with another round trip,** it can take most of the link: [with 160 ms next to 40 ms](Benchmarks.md#sharing-a-link), 66-91% in front of a deep queue, whatever controller the other has. A Cubic flow with 160 ms next to a BBRv3 flow with 40 ms gets 7% in front of a short queue.
 - **Alone on a link,** it keeps a deep queue almost empty, where Cubic fills it.
 
-These costs [follow from BBRv3's design](Benchmarks.md#where-bbrv3-trails-cubic): changing the parts of it that cause them made it take more from a Cubic flow, or kept other flows waiting longer. So Cubic stays the default, and which one to expect more from depends on the link and the traffic:
+These costs [follow from BBRv3's design](Benchmarks.md#where-bbrv3-trails-cubic): changing the parts of it that cause them made it take more from a Cubic flow, or kept other flows waiting longer. And a server that sends with BBRv3 can crowd out other flows on the same link, those of other applications included. So Cubic stays the default, and which one to expect more from depends on the link and the traffic:
 
 - **BBRv3** for downloads over LTE, except while driving, for links that lose packets without being congested, and where a connection has a link with a deep queue to itself and latency matters.
-- **Cubic** for many small calls at once that keep a slow uplink full, and for connections that compete with other downloads or uploads in front of a deep queue.
+- **Cubic** for many small calls at once that keep a slow uplink full, for downloads or uploads of less than half a minute that compete with others in front of a deep queue, and where sharing a link evenly matters more than speed.
 
 Each end's controller only affects what that end sends, so to try BBRv3, set it on the server for downloads to clients on LTE or lossy links, and on the client for uploads over lossy links. Measure it on your own network before you rely on it.
 

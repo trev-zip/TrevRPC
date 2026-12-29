@@ -1354,6 +1354,8 @@ Latency at p99, in milliseconds, Cubic / BBRv3; for the streams, of a whole call
 - **On LTE while driving, downloads are 6% slower,** since the link's rate changes faster than BBRv3 looks for more bandwidth. Messages at a fixed rate have a higher p99 there, but [no fewer of them arrive in time](#where-bbrv3-trails-cubic).
 - **Elsewhere, messages at a fixed rate arrive as soon as with Cubic, or sooner,** except on Wi-Fi and while roaming, where the runs vary most and neither is consistently ahead. On LTE, p99 is 69-70 ms against 73-76 ms. Under bursts of loss, datagrams take 20 ms against 27 ms, and messages on a stream 40-43 against 40-50 ms.
 
+The [`link` table](#compression) shows no difference either, on a 100 Mbit/s link with a 20 ms round trip: over five runs of each on 2026-12-29, 14 of its 15 cells for Rust over QUIC are within 1.5% of each other, 12 of them within about 1%. Uploads of uncompressed 4 KiB messages were 4% slower with BBRv3 at the median, 1,528 against 1,588 messages per second, but the runs overlap.
+
 ### Where BBRv3 trails Cubic
 
 To find out why, a session on 2026-12-29 repeated those cells, with builds of BBRv3 that had one part of it switched off or changed at a time. The gaps that remain follow from its design. The figures here are that session's own, those of unchanged BBRv3 included, so compare them with each other rather than with the tables above and below.
@@ -1380,28 +1382,76 @@ To find out why, a session on 2026-12-29 repeated those cells, with builds of BB
 | Datagrams | Cubic      | 79.8%  | 81.5%  | 83.1%  | 83.9%  |
 | Datagrams | BBRv3      | 79.8%  | 82.0%  | 84.2%  | 85.8%  |
 
-**A deep queue next to Cubic.** BBRv3 keeps at most about two bandwidth-delay products in flight, while Cubic fills the queue. With three instead, its share of the 10 Mbit/s link with a 10 BDP queue rose from this session's 28% to 38%, as medians of five runs, but with two BBRv3 flows on it a small call took 127 ms instead of 91 ms.
+**A deep queue next to Cubic, at first.** BBRv3 keeps at most about two bandwidth-delay products in flight, while Cubic fills the queue, so it starts with less than half of the link, and [catches up](#sharing-a-link) after half a minute. With three instead, its share of the 10 Mbit/s link with a 10 BDP queue, from 5 s to 35 s after the start, rose from this session's 28% to 38%, as medians of five runs, but with two BBRv3 flows on it a small call took 127 ms instead of 91 ms.
 
 ### Sharing a link
 
-[`trevrpc-bench-fairness`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#congestion-controllers) runs downloads with different controllers at once through one link with a 40 ms round trip, next to a probe that makes one small call at a time:
+[`trevrpc-bench-fairness`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#congestion-controllers) runs downloads with different controllers at once through one link, next to a probe that makes one small call at a time. "TCP" is QMux with the kernel's Cubic. The round trip is 40 ms unless noted, and a queue of 1 BDP, one bandwidth-delay product, holds another 40 ms. All runs are of `trev-quinn` 0.1.4 on the [bench host](#the-bench-host), on 2026-12-29 unless noted:
 
 ```sh
-nix run .#trevrpc-bench-fairness -- --repeat 5 \
-  --flows cubic,bbr3,tcp,cubic+cubic,bbr3+bbr3,bbr3+cubic,cubic+bbr3,bbr3+tcp,tcp+bbr3,cubic+tcp,tcp+cubic
+nix run .#trevrpc-bench-fairness -- --repeat 5 --warmup 0 --duration 150 \
+  --flows bbr3+cubic,bbr3+tcp,cubic+tcp,5xbbr3+5xcubic,bbr3~160ms+cubic
+nix run .#trevrpc-bench-fairness -- --repeat 5 --duration 60 --flows bbr3@15s+cubic
 ```
 
-"TCP" is QMux with the kernel's Cubic. A queue of 1 BDP, one bandwidth-delay product, holds 40 ms. The share of the link that the first of the two got, as the median and range of ten runs of 30 s, five in each order, which made no difference:
+The other groups in the tables are written the same way.
+
+**Shares take up to a minute to settle.** The share of the link that the first of two flows gets, in the first 30 s and from 60 s to 150 s, as medians of five runs with the range of the latter:
 
 | Link               | BBRv3 next to Cubic | BBRv3 next to TCP | Cubic next to TCP |
 | ------------------ | ------------------- | ----------------- | ----------------- |
-| 50 Mbit/s, 0.5 BDP | 67% (63-71)         | 66% (64-73)       | 53% (44-63)       |
-| 50 Mbit/s, 1 BDP   | 67% (59-72)         | 73% (59-77)       | 58% (49-67)       |
-| 10 Mbit/s, 1 BDP   | 57% (55-61)         | 52% (45-61)       | 48% (40-54)       |
-| 50 Mbit/s, 5 BDP   | 42% (33-45)         | 44% (29-55)       | 77% (71-79)       |
-| 10 Mbit/s, 10 BDP  | 32% (23-37)         | 35% (27-40)       | 73% (69-75)       |
+| 50 Mbit/s, 0.5 BDP | 66%, 68% (67-68)    | 65%, 66% (60-69)  | 55%, 48% (46-54)  |
+| 50 Mbit/s, 1 BDP   | 61%, 73% (70-76)    | 69%, 73% (67-78)  | 66%, 51% (49-67)  |
+| 10 Mbit/s, 1 BDP   | 58%, 59% (54-61)    | 58%, 57% (49-61)  | 52%, 48% (48-55)  |
+| 50 Mbit/s, 5 BDP   | 37%, 61% (56-70)    | 40%, 64% (59-68)  | 78%, 51% (50-52)  |
+| 10 Mbit/s, 10 BDP  | 27%, 53% (51-59)    | 29%, 66% (61-73)  | 77%, 54% (53-56)  |
 
-The probe's latency in milliseconds, the median of the runs' medians, of which 40 are the round trip and the rest is the queue:
+- **In front of a short queue, BBRv3 takes more than its half,** 57-73%, from the start.
+- **In front of a deep queue, it starts with 27-40% and ends with 53-66%,** because it loses sight of the real round trip. Cubic keeps the queue from ever draining, and BBRv3 forgets the shortest round trip it saw after 10 s, so it takes the queue for a part of the path: in traces of three runs on each of the two links, its estimate went from 40 ms to 60-270 ms, and what it kept in flight rose with it. A build of BBRv3 that never raised its estimate ended with 1-5% of the link. So its share there rests on a wrong estimate, and it does not keep the queue short.
+- **TrevRPC's Cubic starts with about three quarters of the link next to the kernel's when the queue is deep,** and ends with about half.
+
+**Many flows.** Ten flows, some with each controller, and the share of the first kind together from 60 s to 150 s. An equal share is 50% for five of ten flows, and 10% for one:
+
+| Flows               | 50 Mbit/s, 1 BDP | 50 Mbit/s, 5 BDP | 10 Mbit/s, 10 BDP |
+| ------------------- | ---------------- | ---------------- | ----------------- |
+| 5 BBRv3 and 5 Cubic | 72% (72-73)      | 57% (56-65)      | 50% (50-51)       |
+| 5 BBRv3 and 5 TCP   | 73% (70-74)      | 65% (64-70)      | 63% (57-74)       |
+| 1 BBRv3 and 9 Cubic | 21% (20-23)      | 40% (36-40)      | 18% (16-22)       |
+| 1 Cubic and 9 BBRv3 | 5% (5-5)         | 34% (31-35)      | 32% (29-35)       |
+
+- **Five and five share about as one and one do,** except on the 10 Mbit/s link with a 1 BDP queue, where five BBRv3 flows next to five Cubic ones got 47%, against one flow's 59%.
+- **One flow among nine of the other kind can take several times its share** when the queue is deep: one BBRv3 flow 1.8-4 times, and one Cubic flow more than 3 times. When it is short, one BBRv3 flow takes twice its share, and one Cubic flow half.
+- **Ten of a kind share evenly,** and the slowest flow gets 84-96% of an equal share with BBRv3, and 85-93% with Cubic. BBRv3 keeps the deep queues shorter: a small call takes 103 ms against Cubic's 215 ms on the 50 Mbit/s link, and 145 against 393 ms on the 10 Mbit/s one. With a 1 BDP queue, both fill it, at 76-77 ms.
+
+**Late joiners.** One flow starts 15 s after the other. The share it has in the first 10 s, from 20 s to 30 s and from 50 s to 60 s after it started, as medians of five runs:
+
+| Joins, next to       | 50 Mbit/s, 1 BDP | 50 Mbit/s, 5 BDP | 10 Mbit/s, 1 BDP | 10 Mbit/s, 10 BDP |
+| -------------------- | ---------------- | ---------------- | ---------------- | ----------------- |
+| BBRv3, next to BBRv3 | 30%, 42%, 48%    | 22%, 46%, 49%    | 38%, 50%, 50%    | 41%, 52%, 50%     |
+| Cubic, next to Cubic | 21%, 40%, 52%    | 21%, 33%, 43%    | 52%, 50%, 49%    | 30%, 39%, 48%     |
+| TCP, next to TCP     | 34%, 49%, 52%    | 18%, 34%, 45%    | 34%, 46%, 47%    | 13%, 34%, 46%     |
+| BBRv3, next to Cubic | 32%, 74%, 72%    | 31%, 70%, 57%    | 47%, 57%, 56%    | 27%, 52%, 59%     |
+| Cubic, next to BBRv3 | 23%, 23%, 26%    | 69%, 35%, 46%    | 34%, 42%, 41%    | 74%, 61%, 47%     |
+
+- **In front of a deep queue, BBRv3 lets a newcomer of its kind in sooner than Cubic does.** It has 46-52% from 20 s to 30 s, where Cubic's has 33-39% and takes about a minute. In front of a short one, neither is consistently sooner.
+- **Next to the other kind, a newcomer ends near the share it has when both start together,** though Cubic takes 69-74% of a deep queue's link from BBRv3 at first.
+
+**Unequal round trips.** One flow has a round trip of 160 ms and the other of 40 ms. The share of the one with 160 ms, from 60 s to 150 s:
+
+| 160 ms, next to 40 ms | 50 Mbit/s, 1 BDP | 50 Mbit/s, 5 BDP | 10 Mbit/s, 10 BDP |
+| --------------------- | ---------------- | ---------------- | ----------------- |
+| BBRv3, next to BBRv3  | 52% (49-53)      | 84% (82-87)      | 88% (87-88)       |
+| Cubic, next to Cubic  | 58% (46-61)      | 38% (35-42)      | 51% (45-54)       |
+| TCP, next to TCP      | 34% (29-35)      | 34% (33-38)      | 41% (40-41)       |
+| BBRv3, next to Cubic  | 79% (78-81)      | 90% (89-91)      | 66% (63-66)       |
+| BBRv3, next to TCP    | 79% (77-79)      | 91% (90-92)      | 66% (64-68)       |
+| Cubic, next to BBRv3  | 7% (5-7)         | 9% (4-25)        | 41% (33-46)       |
+| TCP, next to BBRv3    | 6% (5-7)         | 35% (4-52)       | 42% (22-60)       |
+
+- **In front of a deep queue, BBRv3 favors the longer round trip,** where Cubic and TCP favor the shorter one or neither. What BBRv3 keeps in flight grows with the round trip, so the flow with 160 ms ends with 84-91% on the 50 Mbit/s link with a 5 BDP queue, whatever is next to it, and with 88% on the 10 Mbit/s one next to another BBRv3 flow.
+- **A Cubic or TCP flow with the longer round trip gets 6-7% next to BBRv3 when the queue is short.** Next to its own kind it gets 58% and 34%.
+
+The probe's latency in milliseconds, the median of the runs' medians, of which 40 are the round trip and the rest is the queue. These are from 2026-12-28, five runs of 30 s for each flow alone and each order of two:
 
 | Link               | Cubic alone | BBRv3 alone | TCP alone | Cubic + Cubic | BBRv3 + BBRv3 | BBRv3 + Cubic |
 | ------------------ | ----------- | ----------- | --------- | ------------- | ------------- | ------------- |
@@ -1411,12 +1461,9 @@ The probe's latency in milliseconds, the median of the runs' medians, of which 4
 | 50 Mbit/s, 5 BDP   | 201         | 41          | 204       | 205           | 85            | 193           |
 | 10 Mbit/s, 10 BDP  | 249         | 42          | 376       | 366           | 92            | 349           |
 
-- **The queue decides who gets more.** With room for one round trip or less, BBRv3 takes more than its half, about 50-75%. A deep queue Cubic keeps full, while BBRv3 bounds what it has in flight by the bandwidth and round trip it measures, and gets about 30-45%.
 - **Alone, BBRv3 leaves the queue almost empty,** where Cubic fills it: 41-42 ms against 201-249 ms in front of the deep ones. Next to a Cubic flow that advantage is gone, since the other flow fills the queue for both. A flow alone carries within 2% of the same either way.
-- **Two flows with the same controller share evenly,** at 49-53% for BBRv3 and 48-57% for Cubic at the median.
-- **TrevRPC's Cubic takes about three quarters of the link from the kernel's when the queue is deep,** and about half when it is short.
-- **Shares vary from run to run,** by up to 26 points. Compare medians of several runs.
-- **Limits.** Two flows that start together, with the same round trip, on an emulated link. Many flows, late joiners and unequal round trips have not been measured.
+- **Shares vary from run to run,** in front of a deep queue also within a run. Compare medians of several long runs.
+- **Limits.** Downloads that always have more to send, on emulated links that drop only what their queue has no room for.
 
 ## Metadata cost
 

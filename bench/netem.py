@@ -25,6 +25,10 @@ blocked and lets them go when released. A profile with a trace puts a tbf under 
 shaper, whose rate the trace steps, and a plug under each shaper, which stays released; see
 `changes`.
 
+Servers can be further away than others behind the same bottleneck: `Link.serve` takes a delay of
+its own for what some ports receive, which then crosses a netem in a band of its own, past the
+first three, with the upstream's other arguments. What they send shares the downstream's queue.
+
 The runner builds the profile's qdiscs anew before each run of a client, so that no run starts
 behind the queue, or at the rate, that the one before left.
 
@@ -60,7 +64,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -93,6 +97,8 @@ BYPASS_BAND_INDEX = "2"
 UP_SHAPER, DOWN_SHAPER = "22:", "32:"
 UP_NETEM, DOWN_NETEM = "20:", "30:"
 UP_PLUG, DOWN_PLUG = "21:", "31:"
+# The most bands a prio qdisc has, and how many of them every profile has.
+MAX_BANDS, BANDS = 16, 3
 # What a plug may hold while blocked, in bytes: far more than any profile's queue.
 PLUG_LIMIT = 100_000_000
 # The directory of the traces a profile's `trace` names.
@@ -482,15 +488,46 @@ def plug_command(direction: str, action: str) -> list[str]:
     return ["tc", "qdisc", "change", "dev", "lo", "handle", handle, "plug", action]
 
 
-def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
+def detour_commands(
+    netem: Profile, uplinks: Mapping[int, float]
+) -> tuple[list[list[str]], dict[int, str]]:
+    """Adds a band with a netem for each distinct delay of `uplinks`, which has the delay in
+    seconds of what goes to each port in place of the profile's. Returns the commands, and each
+    port's band."""
+    delays = sorted(set(uplinks.values()))
+    if not delays:
+        return [], {}
+    # What a pause, an episode or a trace changes are the qdiscs of the profile's own bands.
+    if not netem.split or any((netem.pause, netem.episode, netem.trace)):
+        raise RunnerError(
+            "only a profile with `up` or `down`, and no pause, episode or trace, has detours"
+        )
+    if len(delays) > MAX_BANDS - BANDS:
+        raise RunnerError(f"at most {MAX_BANDS - BANDS} different detours fit")
+    commands: list[list[str]] = []
+    bands: dict[float, str] = {}
+    for index, delay in enumerate(delays):
+        bands[delay] = f"{PRIO}{BANDS + index + 1:x}"
+        commands.append([
+            "tc", "qdisc", "add", "dev", "lo", "parent", bands[delay], "handle", f"{40 + index}:",
+            "netem", "limit", str(NETEM_LIMIT), *netem.up, "delay", f"{delay * 1000:g}ms",
+        ])  # fmt: skip
+    return commands, {port: bands[delay] for port, delay in uplinks.items()}
+
+
+def tree_commands(
+    netem: Profile, ports: Iterable[int], uplinks: Mapping[int, float] | None = None
+) -> list[list[str]]:
     """Builds the profile's qdiscs: the prio qdisc at the root, each netem band's netem with the
     profile's arguments for its direction, a shaper under each netem if the profile has a trace,
     a released plug under each shaper, or under each netem if the profile pauses, and the filters
     of each server port. A shaper holds what comes until the trace's first step sets its rate, as
-    the client starts."""
+    the client starts. `uplinks` has the delays of what some of the ports receive, see
+    `detour_commands`."""
+    detours, bands = detour_commands(netem, uplinks or {})
     prio = [
         "tc", "qdisc", "add", "dev", "lo", "root", "handle", PRIO,
-        "prio", "bands", "3", "priomap", *[BYPASS_BAND_INDEX] * 16,
+        "prio", "bands", str(BANDS + len(detours)), "priomap", *[BYPASS_BAND_INDEX] * 16,
     ]  # fmt: skip
     netems = [netem_command("add", "up", netem.up), netem_command("add", "down", netem.down)]
     shaped = netem.trace is not None
@@ -512,8 +549,12 @@ def tree_commands(netem: Profile, ports: Iterable[int]) -> list[list[str]]:
                 ],
                 plug_command(direction, "release_indefinite"),
             ]  # fmt: skip
-    filters = [command for port in ports for command in direction_commands(port, netem.split)]
-    return [prio, *netems, *shapers, *plugs, *filters]
+    filters = [
+        command
+        for port in ports
+        for command in direction_commands(port, netem.split, bands.get(port, UP_BAND))
+    ]
+    return [prio, *netems, *detours, *shapers, *plugs, *filters]
 
 
 # Removes the prio qdisc with its shapers, netems, plugs and filters. A profile's qdiscs are
@@ -536,11 +577,12 @@ def port_filters(
     ]  # fmt: skip
 
 
-def direction_commands(port: int, split: bool) -> list[list[str]]:
-    """Sends what a server receives on `port` to the upstream band, and what it sends from it to
-    the downstream band if the profile splits the directions, or else to the upstream one too."""
+def direction_commands(port: int, split: bool, up: str = UP_BAND) -> list[list[str]]:
+    """Sends what a server receives on `port` to the upstream band, or the band `up`, and what it
+    sends from it to the downstream band if the profile splits the directions, or else to the
+    upstream one too."""
     return [
-        *port_filters(port, "dport", DIRECTION_PRIORITIES, ["flowid", UP_BAND]),
+        *port_filters(port, "dport", DIRECTION_PRIORITIES, ["flowid", up]),
         *port_filters(
             port, "sport", DIRECTION_PRIORITIES, ["flowid", DOWN_BAND if split else UP_BAND]
         ),
@@ -667,6 +709,7 @@ class Link:
         self._run = run
         self._reserve = reserve if reserve is not None else _reserve_ports
         self._ports: list[int] = []
+        self._uplinks: dict[int, float] = {}
         # The profile whose qdiscs are built, if any.
         self._profile: str | None = None
 
@@ -709,10 +752,12 @@ class Link:
             for command in [*outage_start([PROBE_PORT]), *OUTAGE_END]:
                 self._run(command)
 
-    def serve(self, ports: Iterable[int]) -> None:
+    def serve(self, ports: Iterable[int], uplinks: Mapping[int, float] | None = None) -> None:
         """Points the direction filters, and outages, at a newly started server's ports, from the
-        next build of a profile's qdiscs on."""
+        next build of a profile's qdiscs on. `uplinks` has the delay, in seconds, of what goes to
+        some of the ports, for servers further away than the others."""
         self._ports = sorted(set(ports))
+        self._uplinks = dict(uplinks or {})
         self._reserve(self._ports)
 
     def apply(self, netem: str) -> None:
@@ -721,7 +766,7 @@ class Link:
         if self._profile is not None:
             self._run(REMOVE_TREE)
         self._profile = None
-        for command in tree_commands(parsed, self._ports):
+        for command in tree_commands(parsed, self._ports, self._uplinks):
             self._run(command)
         self._profile = netem
 

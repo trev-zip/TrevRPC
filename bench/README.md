@@ -570,27 +570,45 @@ next to it, which `fairness.py` measures:
 ```text
 nix run .#trevrpc-bench-fairness -- --repeat 3
 nix run .#trevrpc-bench-fairness -- --links 50mbit-1bdp --flows bbr3+cubic,cubic+cubic
+nix run .#trevrpc-bench-fairness -- --flows 5xbbr3+5xcubic,bbr3@15s+cubic,bbr3~160ms+cubic
 bench/fairness.py --binary CMD [--links LIST] [--flows LIST] [--duration SECONDS]
                   [--warmup SECONDS] [--repeat N] [--out DIR]
 ```
 
-Each run starts the flows of one group at once over one emulated link (Linux
-only), each a `server-stream` download of 1 KiB messages from a server of its
-own, so that the servers' controllers fill the same queue. A flow is `cubic`
-or `bbr3`, over QUIC, or `tcp`, over QMux with the kernel's TCP. Next to them
-a probe makes one small unary call after another, whose latency is the 40 ms
-round trip plus the queue. The links are named after the rate downloads share
-and what their queue holds in bandwidth-delay products: `10mbit-10bdp` has room
-for 400 ms. The summary has a row for each link and group: the median rate of
-each flow's payload, the first flow's share of the total with its range over
-the runs, and the probe's latencies. `results.jsonl` has one record per run,
-with every client's own result.
+Each run has the flows of one group on one emulated link (Linux only), each a
+`server-stream` download of 1 KiB messages from a server of its own, so that
+the servers' controllers fill the same queue. A flow is `cubic` or `bbr3`, over
+QUIC, or `tcp`, over QMux with the kernel's TCP. Next to them a probe makes one
+small unary call after another, whose latency is the 40 ms round trip plus the
+queue. The links are named after the rate downloads share and what their queue
+holds in bandwidth-delay products: `10mbit-10bdp` has room for 400 ms. The
+summary has a row for each link and group: the median rate of each flow's
+payload, the first flow's share of the total with its range over the runs, what
+the slowest flow got in percent of an equal share, the probe's latencies, and
+the first flow's share in each 10 s of the window. `results.jsonl` has one
+record per run, with every client's own result and its timeline of messages per
+second.
+
+A flow of a group is `[COUNTx]KIND[~ROUND_TRIPms][@STARTs]`:
+
+- `5xbbr3+5xcubic` runs ten flows. Rates and shares are then those of all flows
+  of a kind together.
+- `bbr3~160ms+cubic` gives the first flow a round trip of 160 ms. The rest
+  above the 40 ms is on its way up, where nothing queues, so both flows still
+  share the downlink's queue. The shortest is 20 ms, the way down.
+- `bbr3@15s+cubic` starts the first flow 15 s after the other. The window then
+  opens as the last flow starts, so the shares over time show how it catches up.
+
+Shares can take a minute to settle: in front of a deep queue, BBRv3 starts well
+below its later share next to Cubic, and the Rust runtime's Cubic well above its
+own next to TCP. `--warmup 0 --duration 150` shows both.
 
 A download is calls of 100 messages, as many at once as fill the link and its
-queue one and a half times. Longer or more calls would take a slow flow more
-than 10 s each, and the client leaves out what a call received if it still runs
-10 s after the window. A run fails if that may have happened, which the time
-its client took tells, or if a client or server fails. Either ends the session.
+queue one and a half times, or shorter calls and less at once for each of more
+than three flows. Longer or more calls would take a slow flow more than 10 s
+each, and the client leaves out what a call received if it still runs 10 s
+after the window. A run fails if that may have happened, which the time its
+client took tells, or if a client or server fails. Either ends the session.
 
 ### Android emulator
 

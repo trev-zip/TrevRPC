@@ -81,7 +81,8 @@ pub enum CongestionControl {
     /// benchmarks it was faster than Cubic for downloads over LTE and under bursts of loss, and
     /// about level elsewhere, with a longer tail for small calls that fill LTE's uplink, and
     /// slightly slower downloads on LTE while driving. Next to a Cubic flow it took more than half
-    /// of a link with a short queue, and less than half of one with a deep queue.
+    /// of a link with a short queue. In front of a deep queue it took less than half at first, and
+    /// more after a minute. A flow with a longer round trip than others took most of such a link.
     Bbr3,
 }
 
