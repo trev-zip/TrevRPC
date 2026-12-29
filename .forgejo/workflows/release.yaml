@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -87,7 +87,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -115,7 +115,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -157,7 +157,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -192,7 +192,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -222,7 +222,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -254,7 +254,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -295,7 +295,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -337,7 +337,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           token: ${{ secrets.DOCTOR_TOKEN }}
           github_token: ${{ secrets.GH_TOKEN }}
@@ -366,7 +366,7 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - name: Initialize
-        uses: spotdemo4/nix-init@41cacdffdb2a65db20e461866dd39267c64cd346 # v1.89.0
+        uses: spotdemo4/nix-init@dbc9885abc0a51182bacc4f491e8fc8b497b9f8c # v1.90.0
         with:
           github_token: ${{ secrets.GH_TOKEN }}
           niks3_url: https://niks3.trev.zip
