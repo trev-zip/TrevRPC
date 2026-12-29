@@ -38,7 +38,9 @@ proc cacheDirectory(): string =
 
 proc canRun(): bool =
   ## Whether Nim runs programs now, which `nim check` and nimsuggest do not. They need no library.
-  gorgeEx("echo yes").output.strip == "yes"
+  # Only a shell has echo on Windows, where Nim starts programs without one.
+  const command = if buildOS == "windows": "cmd /c echo yes" else: "echo yes"
+  gorgeEx(command).output.strip == "yes"
 
 proc usesMusl(): bool =
   ## Whether the C library is musl. Nim has no name for it, but `-d:musl` is what programs define.

@@ -1,6 +1,6 @@
 # trevrpc-nim
 
-A TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](../trevrpc-rust), through the C ABI of [`trevrpc-ffi`](../trevrpc-rust/crates/trevrpc-ffi). It is early: any release may change its API. Protos are imported as they are, without generating files first, with [`protobuf-nim`](https://trev.zip/llc/protobuf-nim) for their messages.
+A TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust), through the C ABI of [`trevrpc-ffi`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-ffi). It is early: any release may change its API. Protos are imported as they are, without generating files first, with [`protobuf-nim`](https://trev.zip/llc/protobuf-nim) for their messages.
 
 ## Installing
 
@@ -155,7 +155,7 @@ A server whose handlers run on several threads, for which the C ABI is ready, a 
 
 ## Tests
 
-The [interop tests](../interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
+The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
 
 `tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and `tests/schema.nim` tests the options of methods. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
