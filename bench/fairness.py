@@ -20,6 +20,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -183,10 +184,17 @@ def client_command(
     ]  # fmt: skip
 
 
-def measure(command: list[str], log: Path, deadline: float) -> run.Result:
-    """Runs a bench client, logging to `log`, and returns its result."""
+def measure(command: list[str], log: Path, until: float, deadline: float) -> run.Result:
+    """Runs a bench client, logging to `log`, and returns its result. Its window ends `until`
+    seconds after it connected, and it is stopped after `deadline`.
+
+    It fails if the client may have cut off a call, whose messages the result then lacks. The client
+    exits once every call ended, so one that exits sooner cut none off, however slow its calls
+    were: a flow that gets little of the link is a result, not a failure."""
+    started = time.monotonic()
     with log.open("w", encoding="utf-8") as stderr:
         completed = run_with_deadline(command, deadline, stdout=subprocess.PIPE, stderr=stderr)
+    elapsed = time.monotonic() - started
     if completed.returncode is None:
         raise RunnerError(f"timed out after {deadline:g}s (see {log})")
     if completed.returncode != 0:
@@ -197,8 +205,8 @@ def measure(command: list[str], log: Path, deadline: float) -> run.Result:
         raise RunnerError(f"printed an invalid result ({error}): {completed.stdout}") from error
     if result.errors != 0 or result.msgs == 0:
         raise RunnerError(f"reported errors or no messages: {completed.stdout.strip()}")
-    if result.p99_us is None or result.p99_us >= STRAGGLER_GRACE * 1e6:
-        raise RunnerError(f"its calls took too long to all be counted: {completed.stdout.strip()}")
+    if elapsed >= until + STRAGGLER_GRACE:
+        raise RunnerError(f"may have cut off calls that took too long: {completed.stdout.strip()}")
     return result
 
 
@@ -286,7 +294,11 @@ class Runner:
             ):
                 pending = [
                     pool.submit(
-                        measure, command, self.out / f"{cell}-{index}.log", self.until + GRACE
+                        measure,
+                        command,
+                        self.out / f"{cell}-{index}.log",
+                        self.until,
+                        self.until + GRACE,
                     )
                     for index, command in enumerate(commands)
                 ]

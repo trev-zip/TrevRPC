@@ -9,6 +9,7 @@ from unittest import mock
 
 import fairness
 import netem
+import run
 from harness import Certificate, RunnerError, Server
 
 
@@ -67,33 +68,42 @@ class ArgumentsTest(unittest.TestCase):
 
 
 class MeasureTest(unittest.TestCase):
-    def fails(self, script: str, reason: str, deadline: float = 60) -> None:
-        """Checks that measuring a client that runs `script` fails with `reason`. The deadline
-        leaves a loaded machine time to run it."""
-        with (
-            tempfile.TemporaryDirectory() as temporary,
-            self.assertRaisesRegex(RunnerError, reason),
-        ):
-            _ = fairness.measure(["sh", "-c", script], Path(temporary) / "client.log", deadline)
+    # A flow that got so little of the link that its calls took longer than the grace, or that none
+    # finished inside the window.
+    SLOW = tuple(
+        f'{{"scenario":"server-stream","transport":"quic","size":1024,"concurrency":8,{calls},'
+        '"errors":0,"msgs":5,"ops_per_sec":1,"msgs_per_sec":5,"bytes_per_sec":5120}'
+        for calls in ('"ops":1,"latency_us":{"p50":1,"p99":15000000}', '"ops":0')
+    )
+
+    def measure(self, script: str, until: float = 60, deadline: float = 60) -> run.Result:
+        """Measures a client that runs `script`. The defaults leave a loaded machine time for it."""
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "client.log"
+            return fairness.measure(["sh", "-c", script], log, until, deadline)
 
     def test_a_client_that_fails_stops_the_run(self) -> None:
-        self.fails("exit 3", "exited 3")
-        self.fails("echo nonsense", "invalid result")
+        for script, reason in (("exit 3", "exited 3"), ("echo nonsense", "invalid result")):
+            with self.subTest(script=script), self.assertRaisesRegex(RunnerError, reason):
+                _ = self.measure(script)
 
     def test_a_client_that_hangs_stops_the_run(self) -> None:
         # Without a core dump from the SIGQUIT that a late client gets.
-        self.fails("ulimit -c 0; exec sleep 60", "timed out", deadline=0.5)
+        with self.assertRaisesRegex(RunnerError, "timed out"):
+            _ = self.measure("ulimit -c 0; exec sleep 60", deadline=0.5)
 
-    def test_calls_that_the_client_may_have_cut_off_stop_the_run(self) -> None:
-        for latency in ('"latency_us":{"p50":1,"p99":10000000},', ""):
-            ops = 1 if latency else 0
-            result = (
-                f'{{"scenario":"server-stream","transport":"quic","size":1024,"concurrency":8,'
-                f'{latency}"ops":{ops},"errors":0,"msgs":5,"ops_per_sec":1,"msgs_per_sec":5,'
-                f'"bytes_per_sec":5120}}'
-            )
+    def test_a_flow_with_little_of_the_link_is_a_result(self) -> None:
+        for result in self.SLOW:
             with self.subTest(result=result):
-                self.fails(f"echo '{result}'", "too long to all be counted")
+                self.assertEqual(5120, self.measure(f"echo '{result}'").bytes_per_sec)
+
+    def test_a_client_that_may_have_cut_off_calls_stops_the_run(self) -> None:
+        for result in self.SLOW:
+            with (
+                self.subTest(result=result),
+                self.assertRaisesRegex(RunnerError, "may have cut off calls"),
+            ):
+                _ = self.measure(f"echo '{result}'", until=-fairness.STRAGGLER_GRACE)
 
 
 class SummaryTest(unittest.TestCase):

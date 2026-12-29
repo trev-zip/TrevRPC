@@ -589,8 +589,8 @@ with every client's own result.
 A download is calls of 100 messages, as many at once as fill the link and its
 queue one and a half times. Longer or more calls would take a slow flow more
 than 10 s each, and the client leaves out what a call received if it still runs
-10 s after the window. A run whose calls take that long at p99 fails, and so
-does one whose client or server fails; either ends the session.
+10 s after the window. A run fails if that may have happened, which the time
+its client took tells, or if a client or server fails. Either ends the session.
 
 ### Android emulator
 

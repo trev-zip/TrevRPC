@@ -79,9 +79,9 @@ pub enum CongestionControl {
     ///
     /// The draft is experimental, and so is the controller (from `trev-quinn`). In `TrevRPC`'s
     /// benchmarks it was faster than Cubic for downloads over LTE and under bursts of loss, and
-    /// about level elsewhere, with longer tails for small messages on some links. Next to a Cubic
-    /// flow it took more than half of a link with a short queue, and less than half of one with a
-    /// deep queue.
+    /// about level elsewhere, with a longer tail for small calls on LTE, and for messages sent at
+    /// a fixed rate on LTE while driving. Next to a Cubic flow it took more than half of a link
+    /// with a short queue, and less than half of one with a deep queue.
     Bbr3,
 }
 

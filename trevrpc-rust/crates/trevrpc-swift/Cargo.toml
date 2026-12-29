@@ -22,7 +22,7 @@ workspace = true
 bytes = "1"
 futures-util = "0.3"
 # For the rustls that trevrpc uses.
-quinn = { package = "trev-quinn", version = "0.1.2", default-features = false }
+quinn = { package = "trev-quinn", version = "0.1.4", default-features = false }
 # The system's trust: Security.framework on Apple's platforms, which knows the roots that a device's
 # owner or its MDM added, and the certificates that OpenSSL would find on Linux.
 rustls-platform-verifier = { version = "0.7.1", default-features = false }

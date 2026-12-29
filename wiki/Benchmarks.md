@@ -1321,37 +1321,38 @@ nix run .#trevrpc-bench -- --table access --congestion-control bbr3
 nix run .#trevrpc-bench -- --table lossy --congestion-control bbr3
 ```
 
-They come from a session of their own on the [bench host](#the-bench-host) on 2026-12-28, with [#1396](https://trev.zip/llc/TrevRPC/pulls/1396), as medians of three runs, each variant on two cores while the others ran on the rest. Compare the two controllers with each other, not with the other tables. Messages per second, Cubic / BBRv3:
+They come from a session of their own on the [bench host](#the-bench-host) on 2026-12-28, with the BBRv3 of `trev-quinn` 0.1.4, as medians of five runs, each on two cores while others ran on the rest. Compare the two controllers with each other, not with the other tables. Messages per second, Cubic / BBRv3:
 
-| Link                 | `unary`     | `bidi`       | `server-stream` | `client-stream` |
-| -------------------- | ----------- | ------------ | --------------- | --------------- |
-| Wi-Fi                | 1.8k / 1.7k | 1.8k / 1.8k  | 7.3k / 7.4k     | 4.3k / 4.5k     |
-| Wi-Fi, roaming       | 1.5k / 1.5k | 1.5k / 1.5k  | 6.5k / 6.3k     | 3.9k / 3.9k     |
-| LTE                  | 543 / 531   | 560 / 549    | 1.6k / 2.2k     | 582 / 557       |
-| LTE, driving         | 475 / 475   | 477 / 480    | 665 / 635       | 514 / 486       |
-| 5G                   | 870 / 857   | 870 / 858    | 4.5k / 4.4k     | 1.4k / 1.3k     |
-| 20 ms, no loss       | 3.2k / 3.1k | 3.2k / 3.2k  | 31.7k / 31.5k   | 31.5k / 31.1k   |
-| 20 ms, about 1% loss | 937 / 2.0k  | 1,000 / 2.0k | 1.1k / 17.3k    | 1.1k / 8.8k     |
-| 20 ms, about 3% loss | 633 / 1.2k  | 633 / 1.1k   | 765 / 4.0k      | 646 / 1.3k      |
+| Link                 | `unary`     | `bidi`      | `server-stream` | `client-stream` |
+| -------------------- | ----------- | ----------- | --------------- | --------------- |
+| Wi-Fi                | 1.8k / 1.8k | 1.8k / 1.8k | 7.5k / 7.4k     | 4.5k / 4.4k     |
+| Wi-Fi, roaming       | 1.6k / 1.5k | 1.5k / 1.5k | 6.5k / 6.6k     | 3.9k / 4.0k     |
+| LTE                  | 545 / 534   | 561 / 551   | 1.5k / 2.3k     | 587 / 563       |
+| LTE, driving         | 474 / 475   | 478 / 480   | 664 / 626       | 479 / 476       |
+| 5G                   | 869 / 870   | 870 / 870   | 4.5k / 4.5k     | 1.4k / 1.4k     |
+| 20 ms, no loss       | 3.2k / 3.2k | 3.2k / 3.2k | 31.7k / 31.7k   | 31.5k / 31.5k   |
+| 20 ms, about 1% loss | 981 / 2.0k  | 987 / 2.3k  | 1.2k / 15.6k    | 1.1k / 9.0k     |
+| 20 ms, about 3% loss | 600 / 1.1k  | 622 / 997   | 713 / 3.5k      | 641 / 1.5k      |
 
 Latency at p99, in milliseconds, Cubic / BBRv3; for the streams, of a whole call of 10 messages:
 
-| Link                 | `unary`   | `bidi`    | `server-stream` | `client-stream` | `paced`   | `unreliable-paced` |
-| -------------------- | --------- | --------- | --------------- | --------------- | --------- | ------------------ |
-| Wi-Fi                | 284 / 261 | 270 / 269 | 340 / 345       | 574 / 424       | 337 / 316 | 311 / 335          |
-| Wi-Fi, roaming       | 340 / 341 | 373 / 339 | 777 / 759       | 846 / 910       | 466 / 445 | 329 / 316          |
-| LTE                  | 130 / 240 | 155 / 232 | 710 / 466       | 1,748 / 1,383   | 73 / 101  | 72 / 110           |
-| LTE, driving         | 502 / 501 | 491 / 490 | 2,937 / 2,848   | 2,274 / 2,010   | 277 / 275 | 278 / 324          |
-| 5G                   | 225 / 224 | 225 / 223 | 268 / 314       | 807 / 707       | 229 / 229 | 229 / 228          |
-| 20 ms, no loss       | 20 / 24   | 20 / 21   | 20 / 20         | 21 / 24         | 20 / 25   | 20 / 24            |
-| 20 ms, about 1% loss | 195 / 67  | 181 / 69  | 913 / 86        | 1,110 / 217     | 40 / 50   | 27 / 29            |
-| 20 ms, about 3% loss | 345 / 150 | 340 / 152 | 1,511 / 506     | 2,228 / 1,175   | 59 / 79   | 27 / 39            |
+| Link                 | `unary`     | `bidi`      | `server-stream` | `client-stream` | `paced`     | `unreliable-paced` |
+| -------------------- | ----------- | ----------- | --------------- | --------------- | ----------- | ------------------ |
+| Wi-Fi                | 247 / 278   | 289 / 256   | 331 / 335       | 410 / 414       | 310 / 325   | 347 / 307          |
+| Wi-Fi, roaming       | 342 / 332   | 409 / 388   | 769 / 784       | 1,012 / 854     | 452 / 443   | 316 / 325          |
+| LTE                  | 145 / 209   | 159 / 202   | 972 / 334       | 1,646 / 1,331   | 76 / 70     | 73 / 69            |
+| LTE, driving         | 511 / 500   | 495 / 489   | 2,883 / 2,877   | 2,030 / 2,220   | 281 / 309   | 275 / 329          |
+| 5G                   | 225 / 223   | 225 / 223   | 267 / 269       | 796 / 656       | 228 / 225   | 228 / 224          |
+| 20 ms, no loss       | 20.2 / 20.2 | 20.2 / 20.2 | 20.4 / 20.3     | 20.5 / 20.5     | 20.4 / 20.4 | 20.3 / 20.3        |
+| 20 ms, about 1% loss | 188 / 69    | 173 / 56    | 1,026 / 75      | 1,157 / 156     | 40 / 40     | 27.2 / 20.4        |
+| 20 ms, about 3% loss | 337 / 157   | 325 / 182   | 1,484 / 495     | 1,694 / 1,050   | 50 / 43     | 27.3 / 20.3        |
 
-- **BBRv3 fills LTE's downlink, where Cubic leaves a third of it unused.** It downloads 45% more, with a third less latency at p99. Uploads there are level in rate.
-- **Bursts of loss that are not congestion cost it far less.** Calls run about twice as fast, uploads 2-8 times and downloads 5-15 times. These two links have no rate limit, so there is always more bandwidth for BBRv3 to find; a real link's rate caps the gain. Its rates also vary more from run to run: 5.0k to 10.7k uploaded messages per second at about 1% loss.
-- **On Wi-Fi, while roaming, and on LTE while driving, the two are close.** Every cell is within 6%, and the ranges of the streams' three runs overlap.
-- **Elsewhere BBRv3 costs a little.** It makes 1-3% fewer small calls on Wi-Fi, LTE and 5G, and carries 1-2% less in streams on 5G and on the link without loss.
-- **Small and paced messages often have a longer tail with it.** On LTE, `unary` calls take 240 ms at p99 against 130 ms, `bidi` round trips 232 against 155 ms, and paced messages 101-110 against 72-73 ms. Paced messages also arrive later under bursts of loss, where the streams gain most: at about 3% loss, 79 against 59 ms on a stream and 39 against 27 ms in datagrams, and at about 1%, 50 against 40 ms on a stream. Without any loss, `unary` and paced messages take 24-25 against 20 ms. Why has not been looked into.
+- **BBRv3 fills LTE's downlink, where Cubic leaves about a third of it unused.** It downloads 55% more, with a third of the latency at p99. The gain depends on Cubic, whose runs ranged from 1.2k to 2.1k messages per second, while BBRv3's were all within 2% of 2.3k. Uploads there are 4% slower.
+- **Bursts of loss that are not congestion cost it far less.** Calls run about 1.6 to 2.3 times as fast, uploads 2-8 times and downloads 5-13 times. These two links have no rate limit, so there is always more bandwidth for BBRv3 to find; a real link's rate caps the gain. Its rates also vary more from run to run: 6.8k to 15.1k uploaded messages per second at about 1% loss.
+- **On Wi-Fi, while roaming, on 5G and without loss, the two are close.** Every rate is within 4%, and all but one within 2%.
+- **Small calls on LTE have a longer tail with it.** `unary` calls take 209 ms at p99 against 145 ms, and `bidi` round trips 202 against 159 ms. They make 2% fewer calls.
+- **On LTE while driving, it is a little behind.** Downloads are 6% slower, and messages at a fixed rate take 309 ms at p99 against 281 ms on a stream, and 329 against 275 ms in datagrams.
+- **Elsewhere, messages at a fixed rate arrive as soon as with Cubic, or sooner,** except on Wi-Fi and while roaming, where the runs vary most and neither is consistently ahead. On LTE, p99 is 69-70 ms against 73-76 ms. Under bursts of loss, datagrams take 20 ms against 27 ms, and messages on a stream 40-43 against 40-50 ms.
 
 ### Sharing a link
 
@@ -1366,27 +1367,27 @@ nix run .#trevrpc-bench-fairness -- --repeat 5 \
 
 | Link               | BBRv3 next to Cubic | BBRv3 next to TCP | Cubic next to TCP |
 | ------------------ | ------------------- | ----------------- | ----------------- |
-| 50 Mbit/s, 0.5 BDP | 67% (59-70)         | 64% (53-70)       | 55% (49-65)       |
-| 50 Mbit/s, 1 BDP   | 64% (59-76)         | 69% (59-79)       | 55% (49-68)       |
-| 10 Mbit/s, 1 BDP   | 60% (57-62)         | 55% (47-62)       | 46% (41-57)       |
-| 50 Mbit/s, 5 BDP   | 42% (34-46)         | 41% (37-55)       | 79% (71-80)       |
-| 10 Mbit/s, 10 BDP  | 29% (25-37)         | 32% (25-38)       | 73% (52-75)       |
+| 50 Mbit/s, 0.5 BDP | 67% (63-71)         | 66% (64-73)       | 53% (44-63)       |
+| 50 Mbit/s, 1 BDP   | 67% (59-72)         | 73% (59-77)       | 58% (49-67)       |
+| 10 Mbit/s, 1 BDP   | 57% (55-61)         | 52% (45-61)       | 48% (40-54)       |
+| 50 Mbit/s, 5 BDP   | 42% (33-45)         | 44% (29-55)       | 77% (71-79)       |
+| 10 Mbit/s, 10 BDP  | 32% (23-37)         | 35% (27-40)       | 73% (69-75)       |
 
 The probe's latency in milliseconds, the median of the runs' medians, of which 40 are the round trip and the rest is the queue:
 
 | Link               | Cubic alone | BBRv3 alone | TCP alone | Cubic + Cubic | BBRv3 + BBRv3 | BBRv3 + Cubic |
 | ------------------ | ----------- | ----------- | --------- | ------------- | ------------- | ------------- |
-| 50 Mbit/s, 0.5 BDP | 50          | 41          | 51        | 55            | 51            | 52            |
-| 50 Mbit/s, 1 BDP   | 67          | 41          | 67        | 73            | 56            | 64            |
-| 10 Mbit/s, 1 BDP   | 67          | 42          | 70        | 72            | 59            | 67            |
-| 50 Mbit/s, 5 BDP   | 202         | 41          | 204       | 205           | 82            | 192           |
-| 10 Mbit/s, 10 BDP  | 248         | 42          | 376       | 358           | 92            | 362           |
+| 50 Mbit/s, 0.5 BDP | 50          | 41          | 51        | 55            | 50            | 52            |
+| 50 Mbit/s, 1 BDP   | 67          | 41          | 67        | 73            | 54            | 61            |
+| 10 Mbit/s, 1 BDP   | 67          | 42          | 70        | 72            | 60            | 67            |
+| 50 Mbit/s, 5 BDP   | 201         | 41          | 204       | 205           | 85            | 193           |
+| 10 Mbit/s, 10 BDP  | 249         | 42          | 376       | 366           | 92            | 349           |
 
-- **The queue decides who gets more.** With room for one round trip or less, BBRv3 takes more than its half, about 55-70%. A deep queue Cubic keeps full, while BBRv3 bounds what it has in flight by the bandwidth and round trip it measures, and gets about 30-40%.
-- **Alone, BBRv3 leaves the queue almost empty,** where Cubic fills it: 41-42 ms against 202-248 ms in front of the deep ones. Next to a Cubic flow that advantage is gone, since the other flow fills the queue for both. A flow alone carries within 2% of the same either way.
-- **Two flows with the same controller share evenly,** at 50% for BBRv3 and 45-50% for Cubic at the median.
+- **The queue decides who gets more.** With room for one round trip or less, BBRv3 takes more than its half, about 50-75%. A deep queue Cubic keeps full, while BBRv3 bounds what it has in flight by the bandwidth and round trip it measures, and gets about 30-45%.
+- **Alone, BBRv3 leaves the queue almost empty,** where Cubic fills it: 41-42 ms against 201-249 ms in front of the deep ones. Next to a Cubic flow that advantage is gone, since the other flow fills the queue for both. A flow alone carries within 2% of the same either way.
+- **Two flows with the same controller share evenly,** at 49-53% for BBRv3 and 48-57% for Cubic at the median.
 - **TrevRPC's Cubic takes about three quarters of the link from the kernel's when the queue is deep,** and about half when it is short.
-- **Shares vary from run to run,** by up to 25 points. Compare medians of several runs.
+- **Shares vary from run to run,** by up to 26 points. Compare medians of several runs.
 - **Limits.** Two flows that start together, with the same round trip, on an emulated link. Many flows, late joiners and unequal round trips have not been measured.
 
 ## Metadata cost

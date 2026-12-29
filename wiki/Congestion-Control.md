@@ -11,10 +11,10 @@ The runtimes on the Rust runtime (Rust, Node.js, Erlang, Gleam, Elixir, Python, 
 
 BBRv3 is **experimental**: the draft is, and so is its implementation. TrevRPC's changes to Cubic do not apply to it. In [TrevRPC's measurements](Benchmarks.md#congestion-control), on emulated links:
 
-- **It helps** downloads over LTE, by 45%, and links that lose packets in bursts without being congested, where it carried 2-15 times as much.
-- **It makes little difference** on Wi-Fi, while roaming, on LTE while driving, and on 5G, where it often carries 1-3% less. LTE uploads don't gain either.
-- **Its tail is longer** for small calls on LTE, and for messages sent at a fixed rate on LTE and on the links with bursts of loss: for real-time traffic there, Cubic delivered the slowest 1% sooner.
-- **Next to a Cubic flow** it takes about 60-67% of a link with a short queue, and 30-40% of one with a deep queue.
+- **It helps** downloads over LTE, by about half, and links that lose packets in bursts without being congested, where it carried 1.6-13 times as much.
+- **It makes little difference** on Wi-Fi, while roaming, on 5G and on a link without loss, where the rates are within 4% of each other.
+- **It costs a little** on LTE otherwise: the slowest 1% of small calls took 200-210 instead of 145-160 ms, and uploads were 4% slower. While driving, downloads were 6% slower, and the slowest 1% of messages sent at a fixed rate took 10-20% longer. On Wi-Fi and while roaming, neither was consistently ahead for those messages. On the other links, they arrived as soon as with Cubic, or sooner.
+- **Next to a Cubic flow** it takes about 57-67% of a link with a short queue, and 32-42% of one with a deep queue.
 - **Alone on a link,** it keeps a deep queue almost empty, where Cubic fills it.
 
 So Cubic stays the default. Each end's controller only affects what that end sends, so to try BBRv3, set it on the server for downloads to clients on cellular or lossy links, and on the client for uploads over lossy links. Measure it on your own network before you rely on it.

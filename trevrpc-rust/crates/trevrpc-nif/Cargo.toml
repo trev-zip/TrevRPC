@@ -26,7 +26,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 # Quinn's types only; trevrpc enables its rustls integration.
-quinn = { package = "trev-quinn", version = "0.1.2", default-features = false, features = [
+quinn = { package = "trev-quinn", version = "0.1.4", default-features = false, features = [
   "runtime-tokio",
 ] }
 rustler = "0.39"
