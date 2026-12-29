@@ -11,6 +11,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use super::backup_paths::BackupPaths;
 use super::early::EarlyGeneration;
 use super::pool::{DEFAULT_CROWDED_DIAL_WAIT, QuicPool};
 use super::resolve::{Route, Target, happy_eyeballs, resolve_host};
@@ -257,6 +258,8 @@ pub struct Dialer {
     /// Whether QUIC connections that resume a session send early data; see
     /// [`super::ChannelConfig::with_early_data`].
     pub(crate) early_data: bool,
+    /// The backup paths that every QUIC connection keeps open, or `None` without multipath.
+    pub(crate) backup_paths: Option<BackupPaths>,
 }
 
 impl Dialer {

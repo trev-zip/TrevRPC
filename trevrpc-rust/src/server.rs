@@ -1133,6 +1133,7 @@ pub struct ServerOptions {
     address_validation: AddressValidation,
     early_data: bool,
     congestion_control: CongestionControl,
+    multipath: bool,
 }
 
 /// When the QUIC endpoint asks a client to prove its address with a Retry packet before the
@@ -1184,6 +1185,7 @@ impl Default for ServerOptions {
             address_validation: AddressValidation::Off,
             early_data: false,
             congestion_control: CongestionControl::Cubic,
+            multipath: true,
         }
     }
 }
@@ -1307,6 +1309,30 @@ impl ServerOptions {
     #[must_use]
     pub const fn with_congestion_control(mut self, control: CongestionControl) -> Self {
         self.congestion_control = control;
+        self
+    }
+
+    /// Returns whether clients may use several paths on a QUIC connection; see
+    /// [`ServerOptions::with_multipath`].
+    #[must_use]
+    pub const fn multipath(&self) -> bool {
+        self.multipath
+    }
+
+    /// Lets clients use several paths on a QUIC connection (RFC 10069), such as one over Wi-Fi and
+    /// one over a cellular network, so that calls go on when the network they use fails; on by
+    /// default. Data takes one path at a time. Only clients open paths
+    /// ([`Channel::set_backup_addrs`](crate::client::Channel::set_backup_addrs)), and those that do
+    /// not support it, such as browsers and Go clients, connect as without it and cost the server
+    /// nothing more. [`Server::quic_config`] carries it, so set this before that is called.
+    ///
+    /// Every path of a connection has to reach this server, so a UDP load balancer in front of
+    /// several must send them to the same one, although they come from different addresses. A path
+    /// that reaches another server is never used. [`RequestContext::remote_addr`] is the client's
+    /// address on the path in use, and changes with it.
+    #[must_use]
+    pub const fn with_multipath(mut self, multipath: bool) -> Self {
+        self.multipath = multipath;
         self
     }
 

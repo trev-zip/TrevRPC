@@ -39,6 +39,7 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::{Notify, watch};
 
+use super::backup_paths::{BackupPaths, KeptPaths};
 use super::race::{Dialer, EarlySlot, QuicDial};
 use super::{CallInfo, QuicTransport, RpcTransport, StreamingRpcTransport};
 use crate::sync::RwLockExt as _;
@@ -131,10 +132,17 @@ struct Member {
     rtt_micros: AtomicU64,
     /// One of the pool's minimum, which never closes for being idle.
     pinned: bool,
+    /// Keeps the connection's backup paths open, with multipath.
+    _backup_paths: Option<KeptPaths>,
 }
 
 impl Member {
-    fn new(transport: QuicTransport, pinned: bool) -> Arc<Self> {
+    fn new(
+        transport: QuicTransport,
+        pinned: bool,
+        backup_paths: Option<&BackupPaths>,
+    ) -> Arc<Self> {
+        let backup_paths = backup_paths.map(|paths| paths.keep(transport.connection()));
         let bytes = AtomicU64::new(udp_bytes(transport.connection()));
         let rtt_micros = AtomicU64::new(rtt_micros(transport.connection()));
         Arc::new(Self {
@@ -146,6 +154,7 @@ impl Member {
             bytes,
             rtt_micros,
             pinned,
+            _backup_paths: backup_paths,
         })
     }
 
@@ -225,7 +234,7 @@ impl QuicPool {
         let max = dialer.max_quic_connections.max(1);
         let pool = Self {
             inner: Arc::new(Pool {
-                primary: Member::new(primary, true),
+                primary: Member::new(primary, true, dialer.backup_paths.as_ref()),
                 added: RwLock::new(Vec::new()),
                 max,
                 min: dialer.min_quic_connections.clamp(1, max),
@@ -538,7 +547,11 @@ impl Pool {
                 transport.connection().close(0_u32.into(), IDLE_REASON);
                 return;
             }
-            let member = Member::new(transport, open < pool.min);
+            let member = Member::new(
+                transport,
+                open < pool.min,
+                pool.dialer.backup_paths.as_ref(),
+            );
             added.push(Arc::clone(&member));
             member
         };

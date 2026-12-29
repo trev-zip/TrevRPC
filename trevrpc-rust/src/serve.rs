@@ -14,7 +14,7 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::early_data::Handshake;
 use crate::quic::{
-    MAX_CONNECTION_RECEIVE_WINDOW, ServerConnection, connection_receive_window,
+    MAX_CONNECTION_RECEIVE_WINDOW, MAX_PATHS, ServerConnection, connection_receive_window,
     frame_receive_window, negotiated_protocol, saturating_usize_to_u64, varint,
 };
 use crate::server::{Server, ServerOptions};
@@ -99,6 +99,9 @@ impl Server {
             self.options().congestion_control(),
         ));
         apply_transport_limits(&mut transport, self.options());
+        if self.options().multipath() {
+            transport.max_concurrent_paths(MAX_PATHS);
+        }
         config.transport_config(Arc::new(transport));
         Ok(config)
     }

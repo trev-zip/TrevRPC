@@ -16,6 +16,8 @@ mod datagrams;
 mod early_data;
 mod message_streams;
 mod message_timing;
+#[cfg(target_os = "linux")]
+mod multipath;
 mod priority;
 mod quinn_integration;
 mod rate_limit;

@@ -69,6 +69,13 @@ pub fn client_receive_windows(max_frame_size: usize) -> (u64, u64) {
 /// the interval to a server whose idle timeout is the shorter one.
 const MAX_CLIENT_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
+/// How many paths (RFC 10069) a connection may have at once when multipath is on, on either end: the
+/// one it was made on, [`crate::client::MAX_BACKUP_PATHS`] backups, and one that is being replaced,
+/// which counts until a while after it was abandoned. Each costs the server connection IDs as soon as
+/// a client that has multipath on connects, and a congestion controller and the like once it is
+/// open.
+pub const MAX_PATHS: u32 = 4;
+
 /// How often a client whose connections have an idle timeout of its own, `idle_timeout`, sends
 /// keep-alives, QUIC or `QMux`: often enough that a lost or late answer does not end a connection.
 /// A zero timeout is none.

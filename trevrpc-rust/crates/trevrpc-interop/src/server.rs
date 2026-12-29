@@ -763,6 +763,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     server.set_options(
         ServerOptions::new()
             .with_congestion_control(connect::congestion_control(flags)?)
+            .with_multipath(connect::multipath(flags, true)?)
             .with_compression(connect::compression(flags)?)
             .with_webtransport_enabled(true)
             .with_webtransport_admission(Some(WebTransportAdmission::new(admit_webtransport)))

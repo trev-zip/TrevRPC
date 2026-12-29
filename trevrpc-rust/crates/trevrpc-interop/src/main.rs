@@ -3,11 +3,12 @@
 //! ```text
 //! trevrpc-interop-rust server --cert <pem> --key <pem> [--host 127.0.0.1] [--port 0]
 //!                             [--web-root <dir>] [--dictionary <file>] [--connection-threads 0]
-//!                             [--congestion-control cubic|bbr3]
+//!                             [--congestion-control cubic|bbr3] [--multipath on|off]
 //! trevrpc-interop-rust client --addr <host:port> --ca <pem> [--server-name localhost]
 //!                             [--transport quic|tcp|auto] [--tcp-addr <host:port>]
 //!                             [--expect-transport quic|qmux] [--dictionary <file>]
 //!                             [--scenarios <name,...>] [--early-addr <host:port>]
+//!                             [--multipath off|on]
 //! trevrpc-interop-rust bench --addr <host:port> [--tcp-addr <host:port>] --ca <pem>
 //!                            [--server-name localhost] --transport quic|tcp
 //!                            --scenario unary|server-stream|client-stream|bidi|
@@ -26,7 +27,7 @@
 //!                            [--dictionary <file>] [--min-quic-connections 1]
 //!                            [--validation none|standard|cel] [--client-validation off|on]
 //!                            [--slow-us 0] [--timeline-ms 0]
-//!                            [--congestion-control cubic|bbr3]
+//!                            [--congestion-control cubic|bbr3] [--multipath off|on]
 //! ```
 //!
 //! The `bench` subcommand follows `bench/README.md`.
@@ -70,6 +71,7 @@ async fn main() -> ExitCode {
                 "dictionary",
                 "connection-threads",
                 "congestion-control",
+                "multipath",
             ],
         )
         .map(Command::Server),
@@ -85,6 +87,7 @@ async fn main() -> ExitCode {
                 "dictionary",
                 "scenarios",
                 "early-addr",
+                "multipath",
             ],
         )
         .and_then(|flags| {
@@ -119,6 +122,7 @@ async fn main() -> ExitCode {
                 "slow-us",
                 "timeline-ms",
                 "congestion-control",
+                "multipath",
             ],
         )
         .map(Command::Bench),

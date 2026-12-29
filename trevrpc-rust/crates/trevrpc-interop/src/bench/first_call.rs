@@ -60,6 +60,7 @@ pub(super) async fn measure(
     };
     let config = ChannelConfig::new()
         .with_congestion_control(connect::congestion_control(flags)?)
+        .with_multipath(connect::multipath(flags, false)?)
         .with_compression(connect::compression(flags)?)
         .with_transport_policy(TransportPolicy::QuicOnly)
         .with_connection_metadata(params.connection_metadata())

@@ -26,7 +26,9 @@ use crate::sync::MutexExt;
 ///
 /// - Native QUIC and `WebTransport` connections read their QUIC connection's stats from
 ///   quinn, which has every field. Before the first round-trip time sample, the round-trip times are
-///   the initial guess of RFC 9002.
+///   the initial guess of RFC 9002. With several paths (see
+///   [`Channel::set_backup_addrs`](crate::client::Channel::set_backup_addrs)), everything but the
+///   bytes sent is that of the path in use, so the counts of packets can go down when it changes.
 /// - The TCP fallbacks (`QMux` over TLS and `QMux` over `WebSocket`) read the kernel's
 ///   `TCP_INFO` on Linux, which has no latest RTT sample, and `TCP_CONNECTION_INFO` on Apple's
 ///   platforms, which has no minimum RTT, and the others in whole milliseconds. Elsewhere, and once

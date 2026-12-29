@@ -88,7 +88,7 @@ Every runtime has the same fields, and each one may be unknown:
 
 What a call or channel reports depends on its transport:
 
-- **Native QUIC and WebTransport** read the numbers of their QUIC connection, which the calls on it share. quic-go has every field; it can take a loss back when a packet declared lost arrives after all, so its loss counts can go down. quinn, which every runtime built on trevrpc-rust uses (Rust, Erlang, Python, Kotlin, Swift and Node.js), has every field too, and its loss counts only go up. Browsers report what `WebTransport.getStats()` has: Chromium has the smoothed and minimum RTT, the RTT variation and the sent and lost counts, but no latest RTT or congestion window, and its bytes sent are payload bytes without retransmissions. QMux over WebSocket in a browser reports only the transport.
+- **Native QUIC and WebTransport** read the numbers of their QUIC connection, which the calls on it share. quic-go has every field; it can take a loss back when a packet declared lost arrives after all, so its loss counts can go down. quinn, which every runtime built on trevrpc-rust uses (Rust, Erlang, Python, Kotlin, Swift and Node.js), has every field too, and its loss counts only go up while the connection stays on one [path](#backup-paths). Browsers report what `WebTransport.getStats()` has: Chromium has the smoothed and minimum RTT, the RTT variation and the sent and lost counts, but no latest RTT or congestion window, and its bytes sent are payload bytes without retransmissions. QMux over WebSocket in a browser reports only the transport.
 - **The [TCP fallbacks](TCP-Fallback.md)** (QMux over TLS and QMux over WebSocket) read the kernel's `TCP_INFO` on Linux, which has every field but the latest RTT. The Rust runtime, and those that run on it, read `TCP_CONNECTION_INFO` on Apple platforms, which has every field but the minimum RTT, in whole milliseconds. Elsewhere they report only the transport, as does a TCP call that outlives its connection.
 
 Behind a [trusted proxy](Operations-Limits-and-Security.md#client-addresses), the stats describe the connection between the proxy and the server, not the client's own path.
@@ -171,6 +171,27 @@ Path migration preserves a living QUIC connection; reconnection replaces a dead 
 - **Browsers:** the platform owns path changes.
 
 Migration depends on peer transport parameters, routing, NAT behavior, and load-balancer connection-ID support. A failed migration can close the generation and trigger a normal reconnect.
+
+### Backup Paths
+
+Migration needs somebody to notice that the network changed. With multipath QUIC ([RFC 10069](https://www.rfc-editor.org/rfc/rfc10069)), a Rust channel can instead keep further paths to the server open, such as one over a cellular network next to the one over Wi-Fi. When the path in use stops working, its connection goes on over another by itself, on the same generation: calls do not fail, and what their streams had in flight is sent again. Messages that went as [datagrams](Protocol-and-Wire-Format.md#datagram-messages), in unreliable directions, are never sent again, so those under way when the path failed are lost.
+
+```rust
+let channel = Channel::builder("https://example.com")?
+    .config(ChannelConfig::new().with_multipath(true))
+    .connect()
+    .await?;
+channel.set_backup_addrs([second_interface_ip])?;
+```
+
+- **Which ends support it.** The servers on the Rust runtime (Rust, Erlang, Node.js and Nim) do by default; `ServerOptions::with_multipath(false)` turns it off in Rust. Channels leave it off unless `ChannelConfig::with_multipath` turns it on, which only Rust channels have so far. The Go server and client and browsers do not support it. When either end does not, a connection has one path. On the [bench host](Benchmarks.md#the-bench-host), having it on made no measurable difference to throughput, latency or CPU time, and took the server about 5 KiB more for each connection whose client has it on too.
+- **`Channel::set_backup_addrs`** names the local addresses, two at most, that each of the channel's QUIC connections keeps a backup path from. It replaces the ones before and can be called at any time. The channel opens the paths again after a reconnect, and tries one that fails again after a second at first and a minute at most, so an address may be named before an interface has it. IPv4 addresses are used with servers reached over IPv4, and IPv6 addresses with those reached over IPv6.
+- **It is failover, not more bandwidth.** All data takes one path at a time: the connection's first while that works, and that again once it does.
+- **How fast it notices.** A path is given up after two probe timeouts in a row, which takes a few round trips, and only while something is being sent. A backup path that stopped working is not noticed until it is needed, and nothing keeps it alive in a NAT on the way.
+- **The system routes the packets.** A backup path has its own source address, and the system's routing decides which interface its packets leave through. Linux sends them all through the default route unless a rule says otherwise, such as `ip rule add from 198.51.100.7 table 100` with a default route through the second interface in table 100. Android ties a network to a socket rather than to an address, so there backup paths do not reach another network yet.
+- **An endpoint of your own**, for `Channel::connect_with_config`, must be bound to the unspecified address (`0.0.0.0` or `[::]`).
+- **Load balancers** in front of several servers must send every path of a connection to the same one, although the paths come from different addresses. A path that reaches another server is never used.
+- **What handlers see.** A client's address is that of the path in use when it is read, so it can change during a call, as with migration. The [connection stats](#connection-stats) are those of the path in use too, except the bytes sent, which are the connection's.
 
 ## Shutdown
 

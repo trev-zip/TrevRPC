@@ -28,6 +28,7 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+mod backup_paths;
 mod builder;
 pub mod call;
 mod call_end;
@@ -44,6 +45,7 @@ mod resolve;
 mod upload;
 
 pub use crate::{ConnectionStats, TransportKind};
+pub use backup_paths::MAX_BACKUP_PATHS;
 pub use builder::ChannelBuilder;
 pub use call::{Call, bidirectional_streaming, client_streaming, server_streaming, unary};
 pub use channel::{

@@ -1,10 +1,11 @@
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
 
+use super::backup_paths::BackupPaths;
 use super::pool::{
     DEFAULT_BYTE_RATE, DEFAULT_CALL_RATE, DEFAULT_CROWDED_DIAL_WAIT, DEFAULT_IDLE_TIMEOUT,
     default_max_connections,
@@ -148,6 +149,7 @@ pub struct ChannelConfig {
     idle_timeout: Option<Duration>,
     early_data: bool,
     congestion_control: CongestionControl,
+    multipath: bool,
 }
 
 impl ChannelConfig {
@@ -178,6 +180,7 @@ impl ChannelConfig {
             idle_timeout: None,
             early_data: false,
             congestion_control: CongestionControl::Cubic,
+            multipath: false,
         }
     }
 
@@ -217,6 +220,25 @@ impl ChannelConfig {
     #[must_use]
     pub const fn congestion_control(&self) -> CongestionControl {
         self.congestion_control
+    }
+
+    /// Lets the channel's QUIC connections use several paths to the server (RFC 10069), when the
+    /// server does too
+    /// ([`ServerOptions::with_multipath`](crate::server::ServerOptions::with_multipath), on by
+    /// default); off by default. The channel then keeps the backup paths of [`Channel::set_backup_addrs`] open, so
+    /// that its calls go on when the network they use fails. With a server that does not support
+    /// it, connections have one path, as without it. [`Self::quic_config`] carries it, so set this
+    /// before that is called.
+    #[must_use]
+    pub const fn with_multipath(mut self, multipath: bool) -> Self {
+        self.multipath = multipath;
+        self
+    }
+
+    /// Returns whether QUIC connections may use several paths.
+    #[must_use]
+    pub const fn multipath(&self) -> bool {
+        self.multipath
     }
 
     /// Lets messages travel compressed with the dictionaries of `compression`; see
@@ -505,6 +527,9 @@ impl ChannelConfig {
             transport.enable_segmentation_offload(false);
         }
         transport.max_concurrent_bidi_streams(0_u8.into());
+        if self.multipath {
+            transport.max_concurrent_paths(crate::quic::MAX_PATHS);
+        }
         transport.max_concurrent_uni_streams(crate::message_flow::INCOMING_STREAM_CREDIT.into());
         if let Some(timeout) = self.idle_timeout {
             transport.keep_alive_interval(crate::quic::client_keep_alive(timeout));
@@ -706,6 +731,7 @@ impl Channel {
             quic_crowded_dial_wait: config.quic_crowded_dial_wait,
             quic_failed_at: Arc::default(),
             early_data: config.early_data,
+            backup_paths: config.multipath.then(BackupPaths::new),
         };
         let transport = dialer.dial_early().await?;
         let initial_state = ChannelState {
@@ -754,6 +780,41 @@ impl Channel {
     /// was.
     pub fn set_connection_metadata(&self, metadata: Metadata) -> Result<()> {
         self.inner.dialer.connection_metadata.set(metadata)
+    }
+
+    /// Sets the local addresses that each of the channel's QUIC connections keeps a backup path
+    /// from, at most [`MAX_BACKUP_PATHS`](super::MAX_BACKUP_PATHS), such as that of a second
+    /// network interface. It replaces those set before, for the connections there are and every
+    /// later one; none closes the backup paths.
+    ///
+    /// A connection sends everything on one path, and its first one while that works, so backup
+    /// paths add no bandwidth. When it stops working, which takes two probe timeouts in a row to
+    /// notice, whatever its streams left undelivered is sent on a backup path, and calls go on
+    /// there. They move back once the first path works again. Datagrams, which carry the messages
+    /// of [`Delivery::Unreliable`](crate::Delivery::Unreliable) directions, are not sent again, so
+    /// those that were under way are lost.
+    ///
+    /// A path that cannot be opened, or that ends, is tried again after a second at first and a
+    /// minute at most, so an address may be named before an interface has it. Addresses of the
+    /// other family than the server's are passed over. Nothing keeps an unused backup path alive
+    /// in a NAT on the way, and nothing notices that it stopped working until it is needed.
+    ///
+    /// The channel's endpoint must be bound to the unspecified address, as those of
+    /// [`Channel::builder`] are. Whether a packet from an address leaves through the interface that
+    /// has it is up to the system's routing: Linux needs a rule for it (`ip rule add from ADDRESS
+    /// table TABLE`), or sends everything through the default route.
+    ///
+    /// # Errors
+    ///
+    /// `FailedPrecondition` without [`ChannelConfig::with_multipath`], and `InvalidArgument` for too
+    /// many addresses or one that no interface can have. The addresses stay as they were then.
+    pub fn set_backup_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> Result<()> {
+        let Some(paths) = &self.inner.dialer.backup_paths else {
+            return Err(Error::from(Status::failed_precondition(
+                "backup paths need ChannelConfig::with_multipath",
+            )));
+        };
+        paths.set(addrs)
     }
 
     /// Returns the latest lifecycle state.
@@ -967,7 +1028,8 @@ impl Channel {
     /// change: for a channel that resolves a host name, the endpoint of its most recent QUIC
     /// connection.
     ///
-    /// Rebinding is endpoint-wide and does not itself change the channel generation.
+    /// Rebinding is endpoint-wide and does not itself change the channel generation. Backup paths
+    /// (see [`Self::set_backup_addrs`]) go on through the new socket.
     ///
     /// # Errors
     ///

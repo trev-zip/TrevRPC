@@ -275,10 +275,9 @@ impl QuicEndpoint {
         let mut socket = runtime.wrap_udp_socket(socket)?;
         let mut clients = None;
         if !trusted.is_empty() {
-            let trusted_clients = Arc::new(ProxiedClients::default());
+            let trusted_clients = Arc::new(ProxiedClients::new(trusted));
             socket = Box::new(ProxiedSocket {
                 inner: socket,
-                trusted,
                 clients: Arc::clone(&trusted_clients),
                 flows: Flows::default(),
             });
@@ -403,14 +402,17 @@ impl UdpSender for TrackedSender {
 /// The client of one QUIC connection behind trusted proxies.
 pub(crate) struct ProxiedPeer {
     clients: Arc<ProxiedClients>,
-    /// The connection's remote address when its client was last looked up, and the client.
+    /// The connection's remote address when its client was last found, and the client.
     last: Mutex<(SocketAddr, SocketAddr)>,
 }
 
 impl ProxiedPeer {
     /// Looks up the client of `connection`, which has completed its handshake.
     pub(crate) fn new(clients: Arc<ProxiedClients>, connection: &quinn::Connection) -> Self {
-        let peer = connection.remote_address();
+        Self::at(clients, connection.remote_address())
+    }
+
+    fn at(clients: Arc<ProxiedClients>, peer: SocketAddr) -> Self {
         let client = clients.client_of(peer).unwrap_or(peer);
         Self {
             clients,
@@ -422,11 +424,19 @@ impl ProxiedPeer {
     /// address name, or that address itself. It is looked up when the connection has completed
     /// its handshake, and again only when its remote address changes, so a header forged later in
     /// the name of the proxy does not move a connection to another client.
+    ///
+    /// With several paths, the server may turn to one that nothing arrived on for so long that its
+    /// client was forgotten. Until something does, the client is the one from before.
     pub(crate) fn client_addr(&self, connection: &quinn::Connection) -> SocketAddr {
-        let peer = connection.remote_address();
+        self.client_at(connection.remote_address())
+    }
+
+    fn client_at(&self, peer: SocketAddr) -> SocketAddr {
         let mut last = self.last.lock_unpoisoned();
-        if last.0 != peer {
-            *last = (peer, self.clients.client_of(peer).unwrap_or(peer));
+        if last.0 != peer
+            && let Some(client) = self.clients.client_of(peer)
+        {
+            *last = (peer, client);
         }
         let client = last.1;
         drop(last);
@@ -492,15 +502,30 @@ impl RetryPolicy {
 
 /// The addresses that trusted proxies forward datagrams from, and the clients their PROXY
 /// headers name.
-#[derive(Default)]
 pub(crate) struct ProxiedClients {
+    trusted: Vec<IpPrefix>,
+    /// Those that datagrams arrived from lately. One whose header names no client is its own.
     clients: RwLock<HashMap<SocketAddr, SocketAddr>>,
 }
 
 impl ProxiedClients {
-    /// The client the datagrams from `peer` were last forwarded for, or `None` when their headers
-    /// name none.
+    fn new(trusted: Vec<IpPrefix>) -> Self {
+        Self {
+            trusted,
+            clients: RwLock::default(),
+        }
+    }
+
+    fn trusts(&self, peer: SocketAddr) -> bool {
+        tcp::trusts(&self.trusted, peer.ip())
+    }
+
+    /// The client the datagrams from `peer` were last forwarded for, which is `peer` itself when
+    /// it is no trusted proxy or their headers name none, or `None` when none arrived lately.
     fn client_of(&self, peer: SocketAddr) -> Option<SocketAddr> {
+        if !self.trusts(peer) {
+            return Some(peer);
+        }
         self.clients.read_unpoisoned().get(&peer).copied()
     }
 
@@ -521,7 +546,6 @@ impl ProxiedClients {
 /// are not read for one, and sends go to the socket unchanged.
 struct ProxiedSocket {
     inner: Box<dyn AsyncUdpSocket>,
-    trusted: Vec<IpPrefix>,
     clients: Arc<ProxiedClients>,
     flows: Flows,
 }
@@ -531,7 +555,7 @@ impl fmt::Debug for ProxiedSocket {
         formatter
             .debug_struct("ProxiedSocket")
             .field("inner", &self.inner)
-            .field("trusted", &self.trusted)
+            .field("trusted", &self.clients.trusted)
             .finish_non_exhaustive()
     }
 }
@@ -550,7 +574,7 @@ impl AsyncUdpSocket for ProxiedSocket {
         let count = ready!(self.inner.poll_recv(context, bufs, meta))?;
         let mut received = None;
         for (buf, meta) in bufs.iter_mut().zip(meta.iter_mut()).take(count) {
-            if !tcp::trusts(&self.trusted, meta.addr.ip()) {
+            if !self.clients.trusts(meta.addr) {
                 continue;
             }
             let now = *received.get_or_insert_with(Instant::now);
@@ -579,8 +603,7 @@ impl AsyncUdpSocket for ProxiedSocket {
 #[derive(Default)]
 struct Flows {
     by_peer: HashMap<SocketAddr, Flow>,
-    /// Clients changed since they were last published, `None` for an address forgotten or whose
-    /// header names no client.
+    /// Clients changed since they were last published, `None` for an address forgotten.
     changes: Vec<(SocketAddr, Option<SocketAddr>)>,
     last_sweep: Option<Instant>,
     /// The datagrams dropped since the last report, the last of them from this address for this
@@ -592,8 +615,8 @@ struct Flows {
 
 /// One address of a trusted proxy.
 struct Flow {
-    /// The client the last header named, or `None` when it named none.
-    client: Option<SocketAddr>,
+    /// The client the last header named, or the address itself when it named none.
+    client: SocketAddr,
     seen: Instant,
 }
 
@@ -653,13 +676,13 @@ impl Flows {
         now: Instant,
     ) -> Result<usize, &'static str> {
         let (client, header_len) = proxy_protocol::parse_datagram(datagram)?;
-        let client = client.map(canonical_addr);
+        let client = client.map_or(peer, canonical_addr);
         let flows_len = self.by_peer.len();
         match self.by_peer.get_mut(&peer) {
             Some(flow) => {
                 if flow.client != client {
                     flow.client = client;
-                    self.changes.push((peer, client));
+                    self.changes.push((peer, Some(client)));
                 }
                 flow.seen = now;
             }
@@ -668,9 +691,7 @@ impl Flows {
             }
             None => {
                 self.by_peer.insert(peer, Flow { client, seen: now });
-                if client.is_some() {
-                    self.changes.push((peer, client));
-                }
+                self.changes.push((peer, Some(client)));
             }
         }
         Ok(header_len)
@@ -692,7 +713,7 @@ impl Flows {
             let changes = &mut self.changes;
             self.by_peer.retain(|peer, flow| {
                 let live = now.saturating_duration_since(flow.seen) <= FLOW_TIMEOUT;
-                if !live && flow.client.is_some() {
+                if !live {
                     changes.push((*peer, None));
                 }
                 live
@@ -723,14 +744,15 @@ impl Flows {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     use quinn::udp::RecvMeta;
 
     use super::{
-        AddressValidation, FLOW_TIMEOUT, Flows, MAX_FLOWS, ProxiedClients, RetryPolicy,
-        SWEEP_INTERVAL, SocketClosing, bind_retrying, bind_retrying_while,
+        AddressValidation, FLOW_TIMEOUT, Flows, MAX_FLOWS, ProxiedClients, ProxiedPeer,
+        RetryPolicy, SWEEP_INTERVAL, SocketClosing, bind_retrying, bind_retrying_while,
     };
 
     fn addr(text: &str) -> SocketAddr {
@@ -957,6 +979,11 @@ mod tests {
         header
     }
 
+    /// The clients of trusted proxies on loopback, where [`PROXY`] is.
+    fn proxied_clients() -> ProxiedClients {
+        ProxiedClients::new(vec!["127.0.0.0/8".parse().unwrap()])
+    }
+
     fn datagram(client: &str, payload: &[u8]) -> Vec<u8> {
         let mut datagram = header(client, 0);
         datagram.extend_from_slice(payload);
@@ -986,7 +1013,7 @@ mod tests {
 
     #[test]
     fn strips_one_datagram_and_names_its_client() {
-        let clients = ProxiedClients::default();
+        let clients = proxied_clients();
         let mut flows = Flows::default();
         let now = Instant::now();
         let got = strip(&mut flows, datagram("203.0.113.7:4242", b"quic"), 0, now);
@@ -1008,7 +1035,36 @@ mod tests {
         local.extend_from_slice(b"quic");
         assert_eq!(strip(&mut flows, local, 0, now), [b"quic".to_vec()]);
         flows.finish(now, &clients);
-        assert_eq!(clients.client_of(addr(PROXY)), None);
+        assert_eq!(clients.client_of(addr(PROXY)), Some(addr(PROXY)));
+
+        // An address that is no trusted proxy is its own client.
+        let direct = addr("203.0.113.9:1");
+        assert_eq!(clients.client_of(direct), Some(direct));
+    }
+
+    /// A connection may turn to a path on its own, before anything arrives there again.
+    #[test]
+    fn a_connection_keeps_its_client_until_the_next_one_is_known() {
+        let clients = Arc::new(proxied_clients());
+        let mut flows = Flows::default();
+        let now = Instant::now();
+        strip(&mut flows, datagram("203.0.113.7:4242", b"quic"), 0, now);
+        flows.finish(now, &clients);
+        let peer = ProxiedPeer::at(Arc::clone(&clients), addr(PROXY));
+        let first = addr("203.0.113.7:4242");
+        assert_eq!(peer.client_at(addr(PROXY)), first);
+
+        let other = addr("127.0.0.1:5001");
+        assert_eq!(peer.client_at(other), first);
+        let mut buf = datagram("198.51.100.7:1", b"quic");
+        let mut meta = meta_from(other, buf.len(), 0);
+        flows.strip(&mut buf, &mut meta, now);
+        flows.finish(now, &clients);
+        assert_eq!(peer.client_at(other), addr("198.51.100.7:1"));
+
+        // One that no longer comes through a proxy is known at once.
+        let direct = addr("203.0.113.9:1");
+        assert_eq!(peer.client_at(direct), direct);
     }
 
     #[test]
@@ -1026,7 +1082,7 @@ mod tests {
             Vec::<Vec<u8>>::new()
         );
         assert_eq!(flows.dropped, 1);
-        flows.finish(now, &ProxiedClients::default());
+        flows.finish(now, &proxied_clients());
         assert_eq!(flows.dropped, 0, "the drop was reported");
     }
 
@@ -1083,7 +1139,7 @@ mod tests {
 
     #[test]
     fn forgets_quiet_addresses() {
-        let clients = ProxiedClients::default();
+        let clients = proxied_clients();
         let mut flows = Flows::default();
         let start = Instant::now();
         let quiet = addr("127.0.0.1:5000");
@@ -1133,10 +1189,11 @@ mod tests {
         let now = Instant::now();
         for port in 0..MAX_FLOWS {
             let [a, b, c, d] = u32::try_from(port).unwrap().to_be_bytes();
+            let peer = SocketAddr::from(([127, b, c, d], u16::from(a)));
             flows.by_peer.insert(
-                SocketAddr::from(([127, b, c, d], u16::from(a))),
+                peer,
                 super::Flow {
-                    client: None,
+                    client: peer,
                     seen: now,
                 },
             );

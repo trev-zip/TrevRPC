@@ -41,6 +41,20 @@ pub async fn channel(flags: &Flags) -> Result<(Channel, quinn::Endpoint), BoxErr
     channel_with(flags, |config| config).await
 }
 
+/// Whether `--multipath` lets QUIC connections use several paths, or `default` without the flag.
+///
+/// # Errors
+///
+/// Returns an error for anything but `on` and `off`.
+pub fn multipath(flags: &Flags, default: bool) -> Result<bool, BoxError> {
+    match flags.get("multipath") {
+        None => Ok(default),
+        Some("off") => Ok(false),
+        Some("on") => Ok(true),
+        Some(other) => Err(format!("unknown --multipath {other:?}").into()),
+    }
+}
+
 /// The congestion controller that `--congestion-control` names, or the default.
 ///
 /// # Errors
@@ -68,6 +82,7 @@ pub async fn channel_with(
     };
     let mut config = ChannelConfig::new()
         .with_congestion_control(congestion_control(flags)?)
+        .with_multipath(multipath(flags, false)?)
         .with_compression(compression(flags)?)
         .with_transport_policy(policy)
         .with_tcp_fallback(tls.clone());
