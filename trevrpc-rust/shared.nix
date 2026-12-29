@@ -4,8 +4,9 @@
 # once instead of once for each runtime.
 #
 # What is released are the packages trevrpc-erlang-native, trevrpc-js-addon, trevrpc-kotlin-native,
-# trevrpc-py-native and trevrpc-swift-native, which build their library on its own for each platform,
-# all but Python's with link-time optimization. trevrpc-ffi, whose output is ffi, is not released yet.
+# trevrpc-py-native, trevrpc-swift-native and trevrpc-nim-native, which build their library on its own
+# for each platform, all but Python's with link-time optimization. The output of the latter is ffi, which
+# is trevrpc-ffi's too.
 {
   lib,
   stdenv,

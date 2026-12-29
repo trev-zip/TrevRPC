@@ -1,20 +1,10 @@
 import std/os
 
-# The C header and the static library of trevrpc-ffi, and the executable that runs the tests, with a
-# server for the client's: those in the directory that TREVRPC_FFI names, or what cargo built in this checkout.
+# The build of trevrpc-ffi that this checkout uses: the directory that TREVRPC_FFI names, or what cargo
+# built. The former also has the executable that runs the tests, with a server for the client's.
 let
   ffi = getEnv("TREVRPC_FFI")
   rust = thisDir() / "../trevrpc-rust"
-  includes =
-    if ffi.len > 0:
-      ffi / "include"
-    else:
-      rust / "crates/trevrpc-ffi/include"
-  library =
-    if ffi.len > 0:
-      ffi / "lib/libtrevrpc_ffi.a"
-    else:
-      rust / "target/debug/libtrevrpc_ffi.a"
   testClient =
     if ffi.len > 0:
       ffi / "libexec/test_ffi_client"
@@ -22,8 +12,8 @@ let
       rust / "target/debug/test_ffi_client"
 
 switch("path", thisDir() / "src")
-switch("passC", "-I" & includes)
-switch("passL", library & " -lm -lpthread -ldl")
+if ffi.len > 0:
+  switch("define", "trevrpcFfi=" & ffi)
 
 task test, "compile the tests, as debug and as release builds, and run them":
   let dir = thisDir() / "build"

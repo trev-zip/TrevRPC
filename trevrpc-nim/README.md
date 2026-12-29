@@ -1,6 +1,25 @@
 # trevrpc-nim
 
-A prototype of a TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](../trevrpc-rust), through the C ABI of [`trevrpc-ffi`](../trevrpc-rust/crates/trevrpc-ffi). It is not published. Protos are imported as they are, without generating files first, with [`protobuf-nim`](https://trev.zip/llc/protobuf-nim) for their messages.
+A TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust), through the C ABI of [`trevrpc-ffi`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-ffi). It is early: any release may change its API. Protos are imported as they are, without generating files first, with [`protobuf-nim`](https://trev.zip/llc/protobuf-nim) for their messages.
+
+## Installing
+
+```sh
+nimble add https://trev.zip/llc/trevrpc-nim
+```
+
+`protoc` has to be there too, with the protos that come with it, which Alpine has in `protobuf-dev` and Debian in `libprotobuf-dev`.
+
+The first time that a program with it is compiled, a release downloads its native library, a static one of 6 MB, checks its SHA-256, and keeps it in the user's cache directory, such as `~/.cache/trevrpc-nim`. Programs need no other file where they run. The library is there for:
+
+| `-d:trevrpcTarget=`                       | Systems                                                           |
+| ----------------------------------------- | ----------------------------------------------------------------- |
+| `x86_64-linux-gnu`, `aarch64-linux-gnu`   | Linux with glibc 2.34 or later, such as Ubuntu 22.04 or Debian 12 |
+| `x86_64-linux-musl`, `aarch64-linux-musl` | Linux with musl, such as Alpine, and static programs              |
+| `aarch64-macos`                           | macOS on Apple silicon                                            |
+| `x86_64-windows`                          | Windows, with the GCC (MinGW) that Nim uses there                 |
+
+It is the one for the system that Nim compiles for, also when cross-compiling, for which musl is `-d:musl`. The define picks another one. The download takes `curl` or `wget`, or PowerShell on Windows. Where compiling has no network, unpack the archive that `src/trevrpc/archives.nim` names for the system, and name its directory, relative to the program's main file, with `-d:trevrpcFfi=`.
 
 ## Services
 
@@ -25,7 +44,7 @@ message GreetReply {
 
 `importProto "greet.proto"` runs `protoc`, which must be on `PATH` or be named with `-d:protoc=`, while Nim compiles. It gives the messages and, for each service, its methods, such as `GreeterGreet`, and a client, `GreeterClient`. Where a message, an enum or a type of this library has that name, they are called `GreeterGreetMethod` and `GreeterClientService`. To name a type that a method has from another proto, import that proto too.
 
-The options of methods, [`trevrpc/options.proto`](../proto/trevrpc/options.proto), are followed: compression, priority, delivery and early data. A proto that has any needs a directory with that file among its `roots`, or in `-d:protoRoots=`. As in every language, the `compression` option leaves out messages with a field marked `debug_redact`, but the dictionaries of a channel or server still apply to them. Options that a method cannot have are an error, here of the compiler.
+The options of methods, [`trevrpc/options.proto`](src/trevrpc/protos/trevrpc/options.proto), are followed: compression, priority, delivery and early data. That file comes with the package, for every proto to import. As in every language, the `compression` option leaves out messages with a field marked `debug_redact`, but the dictionaries of a channel or server still apply to them. Options that a method cannot have are an error, here of the compiler.
 
 ## Client
 
@@ -132,11 +151,11 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-A server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, validation, and answering HTTP requests that are no calls, as a server of web pages does. It has only been tried on Linux with Nim 2.2 and its default memory management, ORC.
+A server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, validation, and answering HTTP requests that are no calls, as a server of web pages does. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
-The [interop tests](../interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
+The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
 
 `tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and `tests/schema.nim` tests the options of methods. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
@@ -148,3 +167,7 @@ nim test
 ```
 
 `TREVRPC_FFI` names a directory with another build of the library, such as the output of `nix build .#trevrpc-ffi`.
+
+## Releases
+
+Nimble installs a package from the tags of its repository, and takes every tag that ends in a version for one of them, which this repository has for each of its packages. So the release workflow pushes this directory to [llc/trevrpc-nim](https://trev.zip/llc/trevrpc-nim), as a history of its own, with the release's tag. There, `src/trevrpc/archives.nim` names the native library's archives, in Forgejo's package registry, by their URL and checksum. In this repository, and on the `main` of that one, it names none: a checkout uses what cargo built in it. [`native/release.nix`](native/release.nix) makes both, and compiles [a program](tests/installed) with them for each platform: `nix build .#trevrpc-nim-release`. The checks do so for the platform they run on.

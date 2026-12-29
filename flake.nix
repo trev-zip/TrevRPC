@@ -170,6 +170,7 @@
             trevrpc-py-native = shared.python;
             trevrpc-swift-native = shared.swift;
             trevrpc-ffi = shared.ffi;
+            trevrpc-nim-native = shared.ffi;
           }
           // runtimePackages checked;
       in
@@ -741,15 +742,26 @@
             trevrpc-swift-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-swift {
               inherit licenseFile;
             };
+            # What the release publishes: the package's source with the URL of its runtime.
+            trevrpc-swift-release = pkgs.callPackage ./trevrpc-swift/native/release.nix {
+              inherit (self.packages.${system}) trevrpc-swift trevrpc-swift-native;
+            };
 
             # nim
             # The C ABI of trevrpc-rust, which trevrpc-nim runs on.
             trevrpc-ffi = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-ffi {
               inherit licenseFile;
             };
-            # What the release publishes: the package's source with the URL of its runtime.
-            trevrpc-swift-release = pkgs.callPackage ./trevrpc-swift/native/release.nix {
-              inherit (self.packages.${system}) trevrpc-swift trevrpc-swift-native;
+            # Its static library alone, whose cross builds, such as trevrpc-nim-native.x86_64-w64-mingw32,
+            # are what trevrpc-nim downloads.
+            trevrpc-nim-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-ffi {
+              inherit licenseFile;
+              forNim = true;
+            };
+            # What the release publishes: the package's source with the URLs of those archives.
+            trevrpc-nim-release = pkgs.callPackage ./trevrpc-nim/native/release.nix {
+              inherit licenseFile;
+              inherit (self.packages.${system}) trevrpc-nim trevrpc-nim-native;
             };
 
             # code generator
@@ -799,6 +811,7 @@
                   trevrpc-erlang-platforms
                   trevrpc-js-native
                   trevrpc-kotlin
+                  trevrpc-nim-release
                   trevrpc-py-wheels
                   trevrpc-swift-release
                   ;
@@ -806,6 +819,7 @@
                   trevrpc-cli-npm
                   trevrpc-cli-pypi
                   trevrpc-kotlin
+                  trevrpc-nim-release
                   trevrpc-py-wheels
                   trevrpc-swift-release
                 ]

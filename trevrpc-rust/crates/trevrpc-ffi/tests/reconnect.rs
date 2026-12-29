@@ -37,7 +37,8 @@ const QMUX: u32 = 2;
 const UNAVAILABLE: u32 = 14;
 
 /// A server that listens on UDP and TCP at `addr`, whose port may be 0, until its task is aborted.
-fn listen(
+/// Other sockets may have either port, so this tries again, with another pair if the port is 0.
+async fn listen(
     certificate: &DevelopmentCertificate,
     addr: SocketAddr,
 ) -> (SocketAddr, quinn::Endpoint, JoinHandle<()>) {
@@ -48,9 +49,16 @@ fn listen(
     let config = server
         .quic_config(certificate.server_config())
         .expect("a QUIC configuration");
-    let endpoint = quinn::Endpoint::server(config, addr).expect("an endpoint");
-    let addr = endpoint.local_addr().expect("a local address");
-    let listener = trevrpc::tcp::bind(addr).expect("the TCP port of the same number");
+    let bind = || {
+        let listener = trevrpc::tcp::bind(addr)?;
+        let addr = listener.local_addr()?;
+        let endpoint = quinn::Endpoint::server(config.clone(), addr)?;
+        Ok((addr, endpoint, listener))
+    };
+    let (addr, endpoint, listener) =
+        trevrpc::udp::bind_retrying(Duration::from_secs(10), std::future::pending(), bind)
+            .await
+            .expect("a UDP and a TCP port of the same number");
     let tcp = TcpFallback::new(listener, server.tcp_tls_config(certificate.server_config()));
     let serving = server.serve_with_tcp(endpoint.clone(), tcp, std::future::pending());
     let task = tokio::spawn(async move {
@@ -155,7 +163,7 @@ async fn reconnects(transport: u32) {
     let certificate = DevelopmentCertificate::new().expect("a certificate");
     let roots = certificate.pem().expect("a PEM certificate");
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let (addr, endpoint, serving) = listen(&certificate, loopback);
+    let (addr, endpoint, serving) = listen(&certificate, loopback).await;
 
     let runtime = trevrpc_runtime_new(1);
     // SAFETY: the runtime was just made.
@@ -214,7 +222,7 @@ async fn reconnects(transport: u32) {
         (TrevrpcEventKind::CallEnded, UNAVAILABLE, Vec::new()),
         "nobody answers"
     );
-    let (_, endpoint, serving) = listen(&certificate, addr);
+    let (_, endpoint, serving) = listen(&certificate, addr).await;
     let (kind, ..) = queue.next().await;
     assert_eq!(kind, TrevrpcEventKind::ChannelConnected);
     queue.call(channel, method, b"second");

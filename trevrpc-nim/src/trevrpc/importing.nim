@@ -1,8 +1,11 @@
 ## `importProto`, which imports the services of a proto with its messages.
 
-import std/[compilesettings, macros, os]
+import std/[compilesettings, macros, os, strutils]
 import protobuf_nim/importing
 import ./services
+
+const bundled = currentSourcePath().parentDir.replace('\\', '/') & "/protos"
+  ## Has `trevrpc/options.proto`, a copy of the one in proto/, for protos to import.
 
 macro importServicesFor*(
     path: static string, roots: static openArray[string], importer: static string
@@ -10,7 +13,9 @@ macro importServicesFor*(
   ## What `importProto` is for the file `importer`.
   let project = querySetting(projectPath)
   result = newTree(nnkImportStmt)
-  for module in modulesOf(path, importer.parentDir, project, roots, [servicesCompanion]):
+  for module in modulesOf(
+    path, importer.parentDir, project, roots, [servicesCompanion], [bundled]
+  ):
     result.add newLit(module)
 
 template importProto*(path: static string, roots: static openArray[string] = []) =
@@ -27,4 +32,6 @@ template importProto*(path: static string, roots: static openArray[string] = [])
   ## ) -> Future[GreetReply] {.async.}:
   ##   return GreetReply(message: "Hello, " & request.name)
   ## ```
+  ##
+  ## `trevrpc/options.proto` is there for it to import, in every root.
   importServicesFor(path, roots, instantiationInfo(-1, fullPaths = true).filename)
