@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use crate::framed::{self, FrameRead, RequestFrame};
 use crate::priority::PriorityUpdates;
-use crate::server::{CancellationSource, RequestBudget};
+use crate::server::{CancellationSource, CancellationToken, RequestBudget};
 use crate::transport_error::{self, TransportFailureKind};
 use crate::{BoxStream, Code, Error, Priority, Result, Status};
 use crate::{latest, queue};
@@ -63,6 +63,11 @@ impl RequestPumpFailure {
             Self::ConnectionLost(_) => Some(CancellationSource::ConnectionLost),
             Self::Protocol(_) => None,
         }
+    }
+
+    /// Records this failure for the call's context.
+    pub(crate) fn record(&self, cancellation: &CancellationToken) {
+        cancellation.requests_failed(self.cancellation_source(), self.status());
     }
 
     pub(crate) const fn response_writable(&self) -> bool {
@@ -434,11 +439,26 @@ impl Drop for RequestPump {
     }
 }
 
+/// Where a pump says what becomes of the request side.
+struct PumpReport {
+    state: watch::Sender<RequestPumpState>,
+    cancellation: CancellationToken,
+}
+
+impl PumpReport {
+    /// The requests failed. The call's context has it first, before anybody else hears of it.
+    fn failed(&self, failure: &RequestPumpFailure) {
+        failure.record(&self.cancellation);
+        let _ = self.state.send(RequestPumpState::Failed(failure.clone()));
+    }
+}
+
 pub fn start_request_pump<R>(
     reader: R,
     input_kind: RequestInputKind,
     max_frame_size: usize,
     budget: RequestBudget,
+    cancellation: CancellationToken,
 ) -> (BoxStream<Bytes>, RequestPump)
 where
     R: RequestPumpReader,
@@ -452,7 +472,10 @@ where
         max_frame_size,
         budget,
         body_tx,
-        state_tx,
+        PumpReport {
+            state: state_tx,
+            cancellation,
+        },
         settle_rx,
     ));
     let body = Box::pin(futures_util::stream::unfold(
@@ -475,7 +498,7 @@ async fn run_request_pump<R>(
     max_frame_size: usize,
     budget: RequestBudget,
     body_tx: queue::Sender<Result<Bytes>>,
-    state_tx: watch::Sender<RequestPumpState>,
+    report: PumpReport,
     mut settle_rx: latest::Receiver<Option<RequestPumpSettle>>,
 ) -> RequestPumpOutcome
 where
@@ -484,28 +507,21 @@ where
     let mut reader = PumpReaderGuard::new(reader);
     let outcome = match input_kind {
         RequestInputKind::Unary => {
-            run_unary_pump::<R>(
-                &mut reader,
-                max_frame_size,
-                budget,
-                &state_tx,
-                &mut settle_rx,
-            )
-            .await
+            run_unary_pump::<R>(&mut reader, max_frame_size, budget, &report, &mut settle_rx).await
         }
         RequestInputKind::Streaming => {
             run_streaming_pump::<R>(
                 &mut reader,
                 max_frame_size,
                 budget,
-                &body_tx,
-                &state_tx,
+                body_tx,
+                &report,
                 &mut settle_rx,
             )
             .await
         }
     };
-    let _ = state_tx.send(RequestPumpState::Settled(outcome));
+    let _ = report.state.send(RequestPumpState::Settled(outcome));
     outcome
 }
 
@@ -513,7 +529,7 @@ async fn run_unary_pump<R>(
     reader: &mut PumpReaderGuard<R>,
     max_frame_size: usize,
     mut budget: RequestBudget,
-    state_tx: &watch::Sender<RequestPumpState>,
+    report: &PumpReport,
     settle_rx: &mut latest::Receiver<Option<RequestPumpSettle>>,
 ) -> RequestPumpOutcome
 where
@@ -544,7 +560,7 @@ where
             reader.settled = true;
             RequestPumpOutcome::CleanFin
         }
-        Err(error) => fail_and_wait(reader, classify_error(error), state_tx, settle_rx, None).await,
+        Err(error) => fail_and_wait(reader, classify_error(error), report, settle_rx, None).await,
     }
 }
 
@@ -553,8 +569,8 @@ async fn run_streaming_pump<R>(
     reader: &mut PumpReaderGuard<R>,
     max_frame_size: usize,
     mut budget: RequestBudget,
-    body_tx: &queue::Sender<Result<Bytes>>,
-    state_tx: &watch::Sender<RequestPumpState>,
+    body_tx: queue::Sender<Result<Bytes>>,
+    report: &PumpReport,
     settle_rx: &mut latest::Receiver<Option<RequestPumpSettle>>,
 ) -> RequestPumpOutcome
 where
@@ -584,7 +600,7 @@ where
             }
             error = stream_failed(stream_failure.as_ref()) => {
                 let failure = RequestPumpFailure::Protocol(error.into_status());
-                return fail_and_wait(reader, failure, state_tx, settle_rx, None).await;
+                return fail_and_wait(reader, failure, report, settle_rx, None).await;
             }
             event = reader.reader().backpressure_event() => {
                 match event {
@@ -593,7 +609,7 @@ where
                         return fail_and_wait(
                             reader,
                             RequestPumpFailure::PeerReset(status),
-                            state_tx,
+                            report,
                             settle_rx,
                             None,
                         ).await;
@@ -603,7 +619,7 @@ where
                         return fail_and_wait(
                             reader,
                             RequestPumpFailure::ConnectionLost(status),
-                            state_tx,
+                            report,
                             settle_rx,
                             None,
                         ).await;
@@ -622,7 +638,7 @@ where
             frame = reader.reader().read_request_frame(max_frame_size, &mut budget) => frame,
             error = stream_failed(stream_failure.as_ref()) => {
                 let failure = RequestPumpFailure::Protocol(error.into_status());
-                return fail_and_wait(reader, failure, state_tx, settle_rx, Some(permit)).await;
+                return fail_and_wait(reader, failure, report, settle_rx, Some(permit)).await;
             }
         };
 
@@ -630,25 +646,46 @@ where
             Ok(Some(body)) => {
                 if let Err(error) = budget.charge_message(body.len()) {
                     let failure = RequestPumpFailure::Protocol(error.into_status());
-                    return fail_and_wait(reader, failure, state_tx, settle_rx, Some(permit)).await;
+                    return fail_and_wait(reader, failure, report, settle_rx, Some(permit)).await;
                 }
                 let size = body.len();
                 permit.send(Ok(body), size);
             }
             Ok(None) => {
                 reader.settled = true;
+                drop(body_tx);
+                if let Some(failure) = &stream_failure {
+                    watch_streams(failure, report, settle_rx).await;
+                }
                 return RequestPumpOutcome::CleanFin;
             }
             Err(error) => {
                 return fail_and_wait(
                     reader,
                     classify_error(error),
-                    state_tx,
+                    report,
                     settle_rx,
                     Some(permit),
                 )
                 .await;
             }
+        }
+    }
+}
+
+/// Watches the message streams of a call whose own stream ended cleanly until the call is settled.
+/// Those that are still on their way can fail the call as well as those that came before.
+async fn watch_streams(
+    failure: &crate::message_flow::Failure,
+    report: &PumpReport,
+    settle_rx: &mut latest::Receiver<Option<RequestPumpSettle>>,
+) {
+    tokio::select! {
+        biased;
+        _ = settle_rx.changed() => {}
+        error = failure.failed() => {
+            report.failed(&RequestPumpFailure::Protocol(error.into_status()));
+            let _ = settle_rx.changed().await;
         }
     }
 }
@@ -665,7 +702,7 @@ async fn stream_failed(failure: Option<&crate::message_flow::Failure>) -> Error 
 async fn fail_and_wait<R>(
     reader: &mut PumpReaderGuard<R>,
     failure: RequestPumpFailure,
-    state_tx: &watch::Sender<RequestPumpState>,
+    report: &PumpReport,
     settle_rx: &mut latest::Receiver<Option<RequestPumpSettle>>,
     permit: Option<queue::Permit<'_, Result<Bytes>>>,
 ) -> RequestPumpOutcome
@@ -677,7 +714,7 @@ where
         RequestPumpFailure::ConnectionLost(_) => RequestPumpOutcome::ConnectionLost,
         RequestPumpFailure::Protocol(_) => RequestPumpOutcome::LocallyStopped,
     };
-    let _ = state_tx.send(RequestPumpState::Failed(failure.clone()));
+    report.failed(&failure);
     if let Some(permit) = permit {
         permit.send(Err(Error::from(failure.status().clone())), 0);
     }
@@ -776,13 +813,12 @@ mod tests {
         frame_type,
     };
     use crate::queue;
-    use crate::server::RequestBudget;
+    use crate::server::{CancellationToken, RequestBudget};
     use crate::{Code, Error, Result, RpcRequest, RpcStatus, Status};
 
     use super::{
         RequestInputKind, RequestPumpFailure, RequestPumpReader, RequestPumpSettle,
         RequestPumpState, RequestTransportEvent, UnaryRequestEnd, classify_error,
-        start_request_pump as start_pump,
     };
 
     /// Starts a pump with no request limits.
@@ -792,6 +828,16 @@ mod tests {
         max_frame_size: usize,
     ) -> (crate::BoxStream<bytes::Bytes>, super::RequestPump) {
         start_pump(reader, kind, max_frame_size, RequestBudget::new(None, None))
+    }
+
+    fn start_pump<R: RequestPumpReader>(
+        reader: R,
+        kind: RequestInputKind,
+        max_frame_size: usize,
+        budget: RequestBudget,
+    ) -> (crate::BoxStream<bytes::Bytes>, super::RequestPump) {
+        let cancellation = CancellationToken::new();
+        super::start_request_pump(reader, kind, max_frame_size, budget, cancellation)
     }
 
     struct TestReader {
@@ -1520,6 +1566,40 @@ mod tests {
             1,
             "and stops it at its time bound"
         );
+    }
+
+    /// The message streams that the end of a call's own stream announces can come after it.
+    #[tokio::test]
+    async fn a_message_stream_that_fails_after_the_request_ended_fails_the_call() {
+        let io = test_io();
+        let stream_failure = crate::message_flow::Failure::default();
+        let mut budget = RequestBudget::new(None, None);
+        budget.stream_failure = Some(stream_failure.clone());
+        let cancellation = CancellationToken::new();
+        let (mut body, mut pump) =
+            super::start_request_pump(io.reader, streaming(), 1024, budget, cancellation.clone());
+        drop(io.writer);
+        // The end reaches the handler without waiting for the message streams.
+        assert!(body.next().await.is_none());
+
+        stream_failure.fail(Error::from(Status::resource_exhausted("too large")));
+        let failure = tokio::time::timeout(Duration::from_secs(5), pump.failure())
+            .await
+            .expect("the call fails");
+        assert!(matches!(failure, RequestPumpFailure::Protocol(_)));
+        assert_eq!(failure.status().code(), Code::ResourceExhausted);
+        assert_eq!(
+            cancellation
+                .request_failure()
+                .map(|failure| failure.status.code()),
+            Some(Code::ResourceExhausted)
+        );
+        assert_eq!(
+            pump.settle(RequestPumpSettle::ResponseCommitted).await,
+            super::RequestPumpOutcome::CleanFin
+        );
+        // The stream had ended, so there was nothing to stop.
+        assert_eq!(io.stops.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

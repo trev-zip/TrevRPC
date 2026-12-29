@@ -54,8 +54,11 @@ export interface ServerContext {
   readonly earlyData: boolean;
   /**
    * Aborts when the call ends before its handler does, with a TrevRpcError that says why: the
-   * client cancelled it (`Cancelled`), its deadline passed (`DeadlineExceeded`), or its connection
-   * was lost or the server stops (`Unavailable`). Pass it to what the handler waits for.
+   * client cancelled it (`Cancelled`), its deadline passed (`DeadlineExceeded`), its connection was
+   * lost or the server stops (`Unavailable`), or a request was refused, such as one that is too large.
+   * Receiving requests fails with the same error, after this aborted. They can also fail without
+   * this, as when they time out, and the handler can still answer then. Pass it to what the handler
+   * waits for.
    */
   readonly signal: AbortSignal;
   /** How long the client still waits, in milliseconds, or undefined for a call without timeout. */

@@ -297,12 +297,15 @@ impl Batch {
             }
             Event::Cancelled { id, reason } => {
                 self.event(11, id);
-                self.words.push(match reason {
-                    Cancelled::Client => 0.0,
-                    Cancelled::Deadline => 1.0,
-                    Cancelled::ConnectionLost => 2.0,
-                    Cancelled::Shutdown => 3.0,
-                });
+                let (reason, status) = match reason {
+                    Cancelled::Client => (0.0, None),
+                    Cancelled::Deadline => (1.0, None),
+                    Cancelled::ConnectionLost => (2.0, None),
+                    Cancelled::Shutdown => (3.0, None),
+                    Cancelled::Refused(status) => (4.0, Some(status)),
+                };
+                self.words.push(reason);
+                self.status(status.unwrap_or_else(Status::ok));
             }
             Event::Request { id, server, head } => {
                 self.event(12, id);

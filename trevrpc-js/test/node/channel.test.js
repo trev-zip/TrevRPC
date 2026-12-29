@@ -522,6 +522,43 @@ test("a response that comes after the client left is cancelled", async (t) => {
   await cancelled.promise;
 });
 
+test("a client that leaves while it sends a request aborts its signal, and is no error", async (t) => {
+  const started = Promise.withResolvers();
+  const left = Promise.withResolvers();
+  const errors = [];
+  const { tcpPort, server } = await serve(
+    t,
+    {},
+    {
+      http: true,
+      onError: (error) => errors.push(error),
+      async fetch(request) {
+        started.resolve();
+        try {
+          return new Response(await request.text());
+        } catch (error) {
+          left.resolve({ isAborted: request.signal.aborted, reason: request.signal.reason, error });
+          throw error;
+        }
+      },
+    },
+  );
+  const https = await import("node:https");
+  const { pem } = server.developmentCertificate;
+  const target = { host: "127.0.0.1", port: tcpPort, servername: "localhost", ca: pem };
+  const request = https.request({ ...target, method: "POST" });
+  request.on("error", () => {});
+  request.write("the start of a body");
+  await started.promise;
+  request.destroy();
+  const { isAborted, reason, error } = await left.promise;
+  assert.ok(isAborted);
+  assert.equal(error, reason);
+  assert.ok(failsWith(Code.Cancelled)(reason));
+  await server.close();
+  assert.deepEqual(errors, []);
+});
+
 test("a channel that reconnects keeps the process running only for who waits for it", async (t) => {
   const { cert, key } = await certificate();
   const start = async (listen) => {

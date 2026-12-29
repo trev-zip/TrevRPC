@@ -9,7 +9,7 @@ import { hold, release } from "./keep-alive.js";
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 2;
+const Abi = 3;
 
 /** What a send did; see `sent` in the addon. */
 export const Sent = Object.freeze({ Done: 0, Wait: 1, Closed: 2 });
@@ -23,6 +23,8 @@ export const CancelReason = Object.freeze({
   Deadline: 1,
   ConnectionLost: 2,
   Shutdown: 3,
+  /** The server refused a request, with the error that comes with this. */
+  Refused: 4,
 });
 
 let bridge;
@@ -235,7 +237,8 @@ class Bridge {
       }
       case 11: {
         const reason = batch.number();
-        target?.cancelled(reason);
+        const status = batch.bytes();
+        target?.cancelled(reason, unmarshalStatus(status).error);
         break;
       }
       case 12: {

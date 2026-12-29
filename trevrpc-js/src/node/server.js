@@ -707,8 +707,8 @@ class ServerCall {
   }
 
   /** The call ended before its handler did: whatever the handler waits for or asks for fails. */
-  cancelled(reason) {
-    const error = this.#context.cancel(reason);
+  cancelled(reason, refusal) {
+    const error = this.#context.cancel(reason, refusal);
     this.#fail(error);
     this.#incoming?.fail(error);
     this.room();

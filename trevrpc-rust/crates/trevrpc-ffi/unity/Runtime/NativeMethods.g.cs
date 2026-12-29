@@ -845,7 +845,9 @@ namespace TrevRpc.Native
         ///  every call that this side started gets exactly once.
         ///
         ///  A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
-        ///  cancelled it (1) or is gone (14), its deadline passed (4), or the server stops (14).
+        ///  cancelled it (1) or is gone (14), its deadline passed (4), the server stops (14), or the
+        ///  library refused a request, with the code that it answered with, such as 8 for one that is too
+        ///  large and 3 for one that is not valid.
         /// </summary>
         CallEnded = 5,
         /// <summary>

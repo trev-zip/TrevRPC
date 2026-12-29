@@ -5,7 +5,7 @@ import test from "node:test";
 
 import { DroppableEcho } from "../../build/interop/gen/unreliable_pb.js";
 import { withCodecs } from "../../src/codec.js";
-import { Sent } from "../../src/node/bridge.js";
+import { Sent, nativeBridge } from "../../src/node/bridge.js";
 import { HttpExchange } from "../../src/node/http.js";
 import { Incoming } from "../../src/node/incoming.js";
 import { Code, TrevRpcError, createClient } from "../../src/node/index.js";
@@ -514,6 +514,140 @@ test("leaving the loop over the responses cancels the call, and ends its generat
   }
   await ended.promise;
   await assert.rejects(stream.status, failsWith(Code.Cancelled));
+});
+
+for (const [transport, kind] of [
+  ["quic", "clientStream"],
+  ["quic", "bidi"],
+  ["qmux", "clientStream"],
+  ["qmux", "bidi"],
+]) {
+  test(`the end of a ${kind} call over ${transport} is one event, with why`, async (t) => {
+    // What a handler waiting for requests sees, whichever of the addon's tasks hears of the end first.
+    const adopt = t.mock.method(nativeBridge(), "adopt");
+    let heard;
+    const handler = async (requests, { signal }) => {
+      const error = await requests.recv().catch((thrown) => thrown);
+      heard.resolve({ error, isAborted: signal.aborted, reason: signal.reason });
+      return {};
+    };
+    const served = await serve(
+      t,
+      {
+        clientStream: handler,
+        async *bidi(requests, context) {
+          yield await handler(requests, context);
+        },
+      },
+      { maxFrameSize: 2000 },
+    );
+    const channel = await dial(t, served, { transports: [transport] });
+    const client = createClient(Echo, channel, { maxFrameSize: 10_000 });
+    for (let round = 0; round < 40; round += 1) {
+      for (const [ends, code] of [
+        [({ controller }) => controller.abort(), Code.Cancelled],
+        [({ call }) => call.send({ message: "x".repeat(5000) }), Code.ResourceExhausted],
+      ]) {
+        heard = Promise.withResolvers();
+        const controller = new AbortController();
+        const before = adopt.mock.callCount();
+        const call = await client[kind]({ signal: controller.signal });
+        call.status.catch(() => {});
+        await until(() => adopt.mock.callCount() > before, "the call's arrival");
+        const [, arrived] = adopt.mock.calls.at(-1).arguments;
+        const ended = t.mock.method(arrived, "ended");
+        ends({ controller, call })?.catch(() => {});
+        const { error, isAborted, reason } = await heard.promise;
+        assert.ok(isAborted);
+        assert.equal(error, reason);
+        assert.equal(reason.code, code, String(reason));
+        assert.equal(ended.mock.callCount(), 0);
+      }
+    }
+  });
+}
+
+test("a refused request on a message stream ends its call", async (t) => {
+  // Its own stream ends right after, which mostly arrives later. The other order has a test in Rust.
+  let heard;
+  const served = await serve(
+    t,
+    {},
+    {
+      maxFrameSize: 2000,
+      services: [
+        [
+          DroppableEcho,
+          {
+            async *bidi(requests, { signal }) {
+              yield { message: "started" };
+              const error = await requests.recv().catch((thrown) => thrown);
+              heard.resolve({ error, isAborted: signal.aborted, reason: signal.reason });
+              yield { message: "too late" };
+            },
+          },
+        ],
+      ],
+    },
+  );
+  const channel = await dial(t, served, { transports: ["quic"] });
+  const client = createClient(DroppableEcho, channel, { maxFrameSize: 10_000 });
+  for (let round = 0; round < 40; round += 1) {
+    heard = Promise.withResolvers();
+    const call = await client.bidi();
+    call.status.catch(() => {});
+    assert.equal((await call.recv()).message, "started");
+    call.send({ message: "x".repeat(5000) }).catch(() => {});
+    call.closeSend().catch(() => {});
+    const { error, isAborted, reason } = await heard.promise;
+    assert.ok(isAborted, String(error));
+    assert.equal(error, reason);
+    assert.equal(reason.code, Code.ResourceExhausted, String(reason));
+    await assert.rejects(async () => {
+      for await (const _ of call);
+    }, failsWith(Code.ResourceExhausted));
+  }
+});
+
+test("a handler can answer requests that time out, which do not end its call", async (t) => {
+  const heard = Promise.withResolvers();
+  const echo = await echoClient(
+    t,
+    {
+      async clientStream(requests, { signal }) {
+        const error = await requests.recv().catch((thrown) => thrown);
+        heard.resolve({ error, isAborted: signal.aborted });
+        return { message: "answered" };
+      },
+    },
+    { streamIdleTimeoutMs: 100 },
+  );
+  const call = await echo.clientStream();
+  const { error, isAborted } = await heard.promise;
+  assert.ok(failsWith(Code.Unavailable, "request stream idle timeout")(error));
+  assert.equal(isAborted, false);
+  assert.equal((await call.closeAndRecv()).message, "answered");
+});
+
+test("the signal says that the client's connection was lost", async (t) => {
+  const started = Promise.withResolvers();
+  const reasons = [];
+  const served = await serve(t, {
+    unary: async (_request, { signal }) => {
+      started.resolve();
+      await aborted(signal);
+      reasons.push(signal.reason);
+      return {};
+    },
+  });
+  const channel = await dial(t, served, { transports: ["quic"] });
+  createClient(Echo, channel)
+    .unary({})
+    .catch(() => {});
+  await started.promise;
+  channel.close();
+  await until(() => reasons.length === 1, "the end of the call");
+  assert.ok(failsWith(Code.Unavailable, "the client's connection was lost")(reasons[0]));
 });
 
 test("a deadline ends the call on both sides", async (t) => {

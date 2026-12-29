@@ -134,9 +134,14 @@ export class HttpExchange {
     this.#touch();
   }
 
+  /** The request body ended. It fails only with the client's stream, so the client is gone then. */
   ended({ error }) {
-    this.#incoming.end(error);
-    this.#touch();
+    if (error === undefined) {
+      this.#incoming.end(undefined);
+      this.#touch();
+    } else {
+      this.cancelled();
+    }
   }
 
   #touch() {

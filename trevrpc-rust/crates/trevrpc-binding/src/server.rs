@@ -231,12 +231,25 @@ impl Listening {
 }
 
 /// Why a call ended before it was answered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Cancelled {
     Client,
     Deadline,
     ConnectionLost,
     Shutdown,
+    /// The server refused a request, such as one that is too large, and answered with this.
+    Refused(Status),
+}
+
+impl From<CancellationSource> for Cancelled {
+    fn from(source: CancellationSource) -> Self {
+        match source {
+            CancellationSource::Deadline => Self::Deadline,
+            CancellationSource::PeerReset => Self::Client,
+            CancellationSource::ConnectionLost => Self::ConnectionLost,
+            CancellationSource::ServerShutdown => Self::Shutdown,
+        }
+    }
 }
 
 /// How the other language hears what becomes of a call.
@@ -341,6 +354,20 @@ impl<H> ServerCall<H> {
 
     pub const fn handler(&self) -> &H {
         &self.handler
+    }
+
+    /// Why the call ended, if it did before its handler. Whoever reads the requests knows from this
+    /// whether an error of theirs is the end of the call, or one that the handler may still answer,
+    /// such as that of the stream idle timeout.
+    pub fn cancelled(&self) -> Option<Cancelled> {
+        if let Some(source) = self.context.cancellation_source() {
+            return Some(source.into());
+        }
+        let failure = self.context.request_failure()?;
+        Some(match failure.source {
+            Some(source) => source.into(),
+            None => Cancelled::Refused(failure.status.clone()),
+        })
     }
 
     /// Whether the runtime is done with the call.
@@ -482,12 +509,10 @@ impl<H: Handler> Drop for Dispatched<H> {
         if let Some(requests) = self.requests.take() {
             requests.abort();
         }
-        let cancelled = cancelled.then(|| match self.call.context.cancellation_source() {
-            Some(CancellationSource::Deadline) => Cancelled::Deadline,
-            Some(CancellationSource::ConnectionLost) => Cancelled::ConnectionLost,
-            Some(CancellationSource::ServerShutdown) => Cancelled::Shutdown,
+        let cancelled = cancelled.then(|| match self.call.cancelled() {
+            Some(cancelled) => cancelled,
             None if self.stopping.load(Ordering::Acquire) => Cancelled::Shutdown,
-            Some(CancellationSource::PeerReset) | None => Cancelled::Client,
+            None => Cancelled::Client,
         });
         self.call.handler.gone(cancelled, waiting);
     }

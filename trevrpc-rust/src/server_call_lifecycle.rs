@@ -150,6 +150,8 @@ impl ResponseWriter for FakeWriter {
 enum RequestFailure {
     /// The client resets the request stream.
     Reset,
+    /// The connection is lost.
+    Lost,
     /// The request fails with this protocol error.
     Protocol(Status),
     /// The client finishes the request stream in the middle of a frame.
@@ -182,6 +184,9 @@ impl FrameRead for FakeReader {
                 error_code: quinn::VarInt::from_u32(1),
                 final_size: 0,
             })),
+            RequestFailure::Lost => Err(Error::transport(quinn::ReadError::ConnectionLost(
+                quinn::ConnectionError::TimedOut,
+            ))),
             RequestFailure::Protocol(status) => Err(Error::from(status.clone())),
             RequestFailure::Truncated => Err(framed::unexpected_eof()),
         }
@@ -516,6 +521,148 @@ ends_report!(
     RpcKind::ServerStreaming,
     Ending::Shutdown
 );
+
+/// Why a call ended, as its context says: what cancelled it, and the code its requests failed with.
+type Why = (Option<CancellationSource>, Option<Code>);
+
+fn why(context: &RequestContext) -> Why {
+    let failure = context.request_failure();
+    (
+        context.cancellation_source(),
+        failure.map(|failure| failure.status.code()),
+    )
+}
+
+/// Tells `why` its call ended when it is dropped, as the handlers of other languages are told by what
+/// is dropped with the runtime's side of their call.
+struct AsksWhy {
+    context: RequestContext,
+    why: Arc<Mutex<Option<Why>>>,
+}
+
+impl Drop for AsksWhy {
+    fn drop(&mut self) {
+        *self.why.lock().expect("lock") = Some(why(&self.context));
+    }
+}
+
+/// Ends a call that is still in its handler with `end`, and checks what the call's context says when
+/// the handler is dropped.
+async fn dropped_handler_knows_why(
+    kind: RpcKind,
+    failure: RequestFailure,
+    end: impl FnOnce(&Harness),
+    expected: Why,
+) {
+    let entered = Arc::new(Notify::new());
+    let heard = Arc::new(Mutex::new(None));
+    let mut server = Server::new();
+    if kind == RpcKind::Unary {
+        let (entered, heard) = (Arc::clone(&entered), Arc::clone(&heard));
+        server.route_with_context(PATH, move |context, _body| {
+            let why = Arc::clone(&heard);
+            let entered = Arc::clone(&entered);
+            async move {
+                let _asks = AsksWhy { context, why };
+                entered.notify_one();
+                pending::<Result<Vec<u8>>>().await
+            }
+        });
+    } else {
+        let (entered, heard) = (Arc::clone(&entered), Arc::clone(&heard));
+        server.route_streaming_with_context(PATH, kind, move |context, _body, requests| {
+            let why = Arc::clone(&heard);
+            let entered = Arc::clone(&entered);
+            async move {
+                let _asks = AsksWhy { context, why };
+                let _requests = requests;
+                entered.notify_one();
+                pending::<Result<crate::BoxStream<Vec<u8>>>>().await
+            }
+        });
+    }
+    let setup = Setup {
+        failure,
+        ..Setup::new(kind)
+    };
+    let mut harness = serve(server, Observed::default(), setup).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the handler runs");
+    end(&harness);
+    ends(&mut harness).await;
+    assert_eq!(*heard.lock().expect("lock"), Some(expected), "{kind:?}");
+}
+
+#[tokio::test]
+async fn a_dropped_handler_knows_why_its_call_ended() {
+    let fail = |harness: &Harness| harness.fail.notify_one();
+    let stop = |harness: &Harness| harness.stop.notify_one();
+    let shut_down = |harness: &Harness| harness.shutdown.send(true).expect("shutdown");
+    let refused = || RequestFailure::Protocol(Status::resource_exhausted("too large"));
+    let (reset, lost) = (|| RequestFailure::Reset, || RequestFailure::Lost);
+    let peer = Some(CancellationSource::PeerReset);
+    let connection = Some(CancellationSource::ConnectionLost);
+    let stopping = Some(CancellationSource::ServerShutdown);
+    for kind in [RpcKind::Unary, RpcKind::BidirectionalStreaming] {
+        dropped_handler_knows_why(kind, reset(), fail, (peer, Some(Code::Cancelled))).await;
+        dropped_handler_knows_why(kind, lost(), fail, (connection, Some(Code::Unavailable))).await;
+        // The server refuses the request, which is no cancellation.
+        let too_large = (None, Some(Code::ResourceExhausted));
+        dropped_handler_knows_why(kind, refused(), fail, too_large).await;
+        dropped_handler_knows_why(kind, reset(), stop, (peer, None)).await;
+        dropped_handler_knows_why(kind, reset(), shut_down, (stopping, None)).await;
+    }
+}
+
+/// Whoever reads a call's requests, on another task than the call's too, finds in its context whether
+/// an error of theirs ended the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_context_knows_how_the_requests_failed_before_their_reader_does() {
+    use futures_util::StreamExt as _;
+
+    for (failure, code) in [
+        (RequestFailure::Reset, Code::Cancelled),
+        (RequestFailure::Lost, Code::Unavailable),
+        (
+            RequestFailure::Protocol(Status::resource_exhausted("too large")),
+            Code::ResourceExhausted,
+        ),
+    ] {
+        let (heard, mut reads) = tokio::sync::mpsc::unbounded_channel();
+        let mut server = Server::new();
+        let kind = RpcKind::BidirectionalStreaming;
+        server.route_streaming_with_context(PATH, kind, move |context, _body, mut requests| {
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                let error = requests
+                    .next()
+                    .await
+                    .expect("an error")
+                    .expect_err("no message");
+                let known = context
+                    .request_failure()
+                    .map(|failure| failure.status.code());
+                heard
+                    .send((error.into_status().code(), known))
+                    .expect("the test waits");
+            });
+            pending::<Result<crate::BoxStream<Vec<u8>>>>()
+        });
+        let setup = Setup {
+            failure,
+            ..Setup::new(kind)
+        };
+        let mut harness = serve(server, Observed::default(), setup).await;
+        harness.fail.notify_one();
+        let read = tokio::time::timeout(Duration::from_secs(5), reads.recv());
+        assert_eq!(
+            read.await.expect("the requests fail"),
+            Some((code, Some(code)))
+        );
+        ends(&mut harness).await;
+    }
+}
 
 /// A call whose response does not fit the frame limit.
 async fn oversized_response(kind: RpcKind) -> Harness {

@@ -495,9 +495,21 @@ fn forward(call: Arc<ServerCall>, mut requests: BoxStream<bytes::Bytes>) -> Abor
                     .map(|next| next.map(|message| message.map(|body| (body, None))))
             })
             .await;
-        queue.push(Event::End {
-            id: *id,
-            status: end.map_or_else(trevrpc::Error::into_status, |()| Status::ok()),
+        let id = *id;
+        queue.push(match end {
+            Ok(()) => Event::End {
+                id,
+                status: Status::ok(),
+            },
+            // One event for the end of the call, so that no handler sees its requests fail with it
+            // before its signal aborts.
+            Err(error) => call.cancelled().map_or_else(
+                || Event::End {
+                    id,
+                    status: error.into_status(),
+                },
+                |reason| Event::Cancelled { id, reason },
+            ),
         });
     });
     task.abort_handle()

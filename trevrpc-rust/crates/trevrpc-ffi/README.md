@@ -22,7 +22,7 @@ What it shares with the runtimes of the other languages is in [`trevrpc-binding`
 
 - **A call arrives as an event,** `CALL_RECEIVED`, with its request message if the method has only one. Otherwise `READABLE` and `trevrpc_call_receive` give the requests, as they do a client's responses, until `REQUESTS_ENDED`.
 - **`trevrpc_call_send` sends responses** of a method that streams them, with the same backpressure and options as requests.
-- **`trevrpc_call_end` ends a call,** with the only response of a method that has one, or with a status. Nothing more is heard of the call then. A call that ends before, as its client cancelled it, its deadline passed or the server stops, says so with `CALL_ENDED`.
+- **`trevrpc_call_end` ends a call,** with the only response of a method that has one, or with a status. Nothing more is heard of the call then. A call that ends before, as its client cancelled it, its deadline passed, the server stops or the library refused a request, such as one that is too large, says so with `CALL_ENDED`.
 - **Calls take turns among queues.** A server is given one queue for each thread that handles calls, or handles them all on its own. The functions of a call take the queue that it arrived in.
 - **Limits of concurrent calls** count calls and not their handlers: a handler that goes on after its call ended no longer counts.
 - **Certificates** are PEM, and `trevrpc_server_set_certificate` replaces one while the server runs. `trevrpc_development_certificate_new` makes one for local development.

@@ -50,7 +50,7 @@ use crate::message_flow::{
     Accepted, Failure, Inbox, Incoming, Lookup, Router, StreamLink, StreamSender, Supersede,
 };
 use crate::message_timing::{self, Arrived};
-use crate::server::RequestBudget;
+use crate::server::{CancellationToken, RequestBudget};
 use crate::sync::MutexExt as _;
 use crate::wake_gate::Gated;
 use crate::{
@@ -1608,9 +1608,10 @@ pub struct MergedRequests {
     requests: Gated<BoxStream<Bytes>>,
     datagrams: Option<queue::Receiver<Arrived>>,
     stragglers: Stragglers,
-    /// Set when a message stream fails the call, which the end of the request side surfaces: the
-    /// request pump watches it only while it reads the call's stream.
+    /// Set when a message stream fails the call, which the end of the request side surfaces.
     failure: Failure,
+    /// The call's, whose context has a failure of a message stream before the requests yield it.
+    cancellation: CancellationToken,
     requests_done: bool,
     /// Alternates which source is polled first, so neither starves the other.
     datagrams_first: bool,
@@ -1624,8 +1625,10 @@ impl MergedRequests {
         requests: BoxStream<Bytes>,
         datagrams: queue::Receiver<Arrived>,
         expected: Expected,
+        cancellation: CancellationToken,
     ) -> BoxStream<Bytes> {
         Box::pin(Self {
+            cancellation,
             requests: Gated::new(requests),
             datagrams: Some(datagrams),
             failure: expected.failure.clone(),
@@ -1677,12 +1680,16 @@ impl MergedRequests {
             // The call failed: nothing more is delivered.
             return Poll::Ready(None);
         };
+        // The wait is polled first: the messages of every datagram it has counted are queued, and a
+        // failure that ended it is there.
+        let over = self.stragglers.poll_over(cx).is_ready();
         if let Some(error) = self.failure.get() {
             self.datagrams = None;
+            // The pump may not have seen it yet.
+            let status = error.clone().into_status();
+            self.cancellation.requests_failed(None, &status);
             return Poll::Ready(Some(Err(error)));
         }
-        // The wait is polled first: the messages of every datagram it has counted are queued.
-        let over = self.stragglers.poll_over(cx).is_ready();
         if let Some(message) = datagrams.try_recv() {
             return Poll::Ready(Some(Ok(message.body)));
         }
@@ -1824,6 +1831,13 @@ impl MergedResponses {
         }
     }
 
+    /// Ends the response with `error`, which failed the call.
+    fn fail(&mut self, error: crate::Error) -> Poll<Option<Result<ResponseFrame>>> {
+        self.failed = true;
+        self.datagrams = None;
+        Poll::Ready(Some(Err(error)))
+    }
+
     /// Whether the call is to wait for announced datagrams before it ends: its STATUS arrived,
     /// and it delivers datagram messages.
     const fn awaits_stragglers(&self) -> bool {
@@ -1852,9 +1866,7 @@ impl Stream for MergedResponses {
         }
         // A message stream that fails the call ends the response with its error.
         if let Poll::Ready(error) = this.failure.poll(cx) {
-            this.failed = true;
-            this.datagrams = None;
-            return Poll::Ready(Some(Err(error)));
+            return this.fail(error);
         }
         this.datagrams_first = !this.datagrams_first;
         loop {
@@ -1862,9 +1874,12 @@ impl Stream for MergedResponses {
                 ResponsePhase::Ended => return this.frames.poll_next_unpin(cx),
                 ResponsePhase::Draining(_) => {
                     // The wait is polled first: the messages of every datagram it has counted
-                    // are queued.
+                    // are queued, and a failure that ended it is there.
                     let over =
                         !this.awaits_stragglers() || this.stragglers.poll_over(cx).is_ready();
+                    if let Some(error) = this.failure.get() {
+                        return this.fail(error);
+                    }
                     if let Some(message) = this.next_queued() {
                         return Poll::Ready(Some(Ok(message.into_frame())));
                     }
@@ -2766,6 +2781,15 @@ mod tests {
         assert!(client.reader.lock_unpoisoned().is_some());
     }
 
+    /// The requests of a call whose context nobody asks.
+    fn merge(
+        stream: BoxStream<Bytes>,
+        requests: queue::Receiver<Arrived>,
+        expected: Expected,
+    ) -> BoxStream<Bytes> {
+        MergedRequests::boxed(stream, requests, expected, CancellationToken::new())
+    }
+
     /// A request stream the test feeds by hand.
     fn channel_stream<T: Send + 'static>() -> (mpsc::UnboundedSender<Result<T>>, BoxStream<T>) {
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -2782,7 +2806,7 @@ mod tests {
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
         let count = flow.datagram_messages.clone();
-        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
+        let mut merged = merge(stream, requests, flow.expected.clone());
 
         stream_tx.send(Ok(Bytes::from_static(b"s1"))).unwrap();
         fake.arrive_for(1, b"d1");
@@ -2811,7 +2835,7 @@ mod tests {
         let demux = server(&fake);
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (_stream_tx, stream) = channel_stream::<Bytes>();
-        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
+        let mut merged = merge(stream, requests, flow.expected.clone());
         let reader = CountAtWake::new(flow.datagram_messages.clone());
         let waker = Waker::from(Arc::clone(&reader));
         let pending = merged.poll_next_unpin(&mut Context::from_waker(&waker));
@@ -2829,7 +2853,7 @@ mod tests {
         let demux = server(&fake);
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
-        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
+        let mut merged = merge(stream, requests, flow.expected.clone());
 
         fake.arrive_for(1, b"queued");
         settle().await;
@@ -2856,7 +2880,7 @@ mod tests {
         let demux = server(&fake);
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
-        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
+        let mut merged = merge(stream, requests, flow.expected.clone());
 
         stream_tx
             .send(Err(Error::from(Status::cancelled("reset"))))
@@ -2887,7 +2911,7 @@ mod tests {
         let (requests, flow) = requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
         let announced = flow.expected.announced();
-        let merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
+        let merged = merge(stream, requests, flow.expected.clone());
         MergedCall {
             fake,
             _demux: demux,
@@ -3034,7 +3058,7 @@ mod tests {
         let (requests, flow) = requests_of(demux.open_server_flow(9, BIDI, &Accept::None).unwrap());
         let (stream_tx, stream) = channel_stream::<Bytes>();
         flow.expected.announced().set(2);
-        let mut merged = MergedRequests::boxed(stream, requests, flow.expected.clone());
+        let mut merged = merge(stream, requests, flow.expected.clone());
         drop(stream_tx);
 
         let (delivered, elapsed) = read_to_end(&mut merged).await;
@@ -3449,7 +3473,7 @@ mod tests {
             requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let expected = Expected::new(true);
         let (stream_tx, stream) = channel_stream::<Bytes>();
-        let mut merged = MergedRequests::boxed(stream, requests, expected.clone());
+        let mut merged = merge(stream, requests, expected.clone());
         expected.announced_streams().set(2);
         drop(stream_tx);
         let reading = tokio::spawn(async move { read_to_end(&mut merged).await });
@@ -3473,19 +3497,26 @@ mod tests {
             requests_of(demux.open_server_flow(1, BIDI, &Accept::None).unwrap());
         let expected = Expected::new(true);
         let (stream_tx, stream) = channel_stream::<Bytes>();
-        let mut merged = MergedRequests::boxed(stream, requests, expected.clone());
+        let cancellation = CancellationToken::new();
+        let context = cancellation.clone();
+        let mut merged =
+            MergedRequests::boxed(stream, requests, expected.clone(), cancellation.clone());
         expected.announced_streams().set(2);
         drop(stream_tx);
         let reading = tokio::spawn(async move {
             // The end of the requests is the failure of the stream that came after it.
-            merged
+            let error = merged
                 .next()
                 .await
                 .expect("an item")
-                .expect_err("the failure")
+                .expect_err("the failure");
+            // Whoever hears of it finds in the call's context that it ended the call.
+            assert!(context.request_failure().is_some());
+            error
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!reading.is_finished());
+        assert!(cancellation.request_failure().is_none());
         expected
             .failure
             .fail(crate::Error::from(crate::Status::internal("a bad stream")));
@@ -3493,6 +3524,96 @@ mod tests {
         expected.counted.wake();
         let error = reading.await.unwrap();
         assert_eq!(error.status().code(), crate::Code::Internal);
+    }
+
+    /// Fails calls from another thread, as the tasks that read their message streams do.
+    struct Failing {
+        calls: std::sync::mpsc::SyncSender<Expected>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Failing {
+        /// Enough for the failure to come at every moment of a poll.
+        const ROUNDS: usize = 10_000;
+
+        fn start() -> Self {
+            let (calls, to_fail) = std::sync::mpsc::sync_channel::<Expected>(0);
+            let thread = std::thread::spawn(move || {
+                for expected in to_fail {
+                    expected
+                        .failure
+                        .fail(crate::Error::from(crate::Status::internal("a bad stream")));
+                    expected.counted.wake();
+                }
+            });
+            Self { calls, thread }
+        }
+
+        /// Has a call with `expected` fail about now, and polls `merged`, which waits for a message
+        /// stream until then, for its next item.
+        fn race<T>(&self, expected: Expected, merged: &mut BoxStream<T>) -> Option<Result<T>> {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(merged.poll_next_unpin(&mut cx).is_pending());
+            self.calls.send(expected).expect("the thread runs");
+            loop {
+                if let Poll::Ready(item) = merged.poll_next_unpin(&mut cx) {
+                    return item;
+                }
+                std::hint::spin_loop();
+            }
+        }
+
+        fn stop(self) {
+            drop(self.calls);
+            self.thread.join().expect("the thread ends");
+        }
+    }
+
+    /// A message stream can fail the call at any moment of the poll that looks for the end of the
+    /// requests. They must never end as if they were complete.
+    #[test]
+    fn a_message_stream_that_fails_as_the_wait_ends_never_ends_the_requests_cleanly() {
+        let failing = Failing::start();
+        for round in 0..Failing::ROUNDS {
+            let (_messages, requests) = queue::channel(queue::MESSAGES);
+            let expected = Expected::new(true);
+            expected.announced_streams().set(1);
+            let stream: BoxStream<Bytes> = Box::pin(futures_util::stream::empty());
+            let mut merged = merge(stream, requests, expected.clone());
+            let end = failing.race(expected, &mut merged);
+            assert!(
+                matches!(end, Some(Err(_))),
+                "round {round}: the requests ended cleanly"
+            );
+        }
+        failing.stop();
+    }
+
+    /// The same for a response, whose `OK` would say that all of its messages were delivered.
+    #[tokio::test]
+    async fn a_message_stream_that_fails_as_the_wait_ends_never_ends_the_response_cleanly() {
+        let fake = Fake::new(&[], 1200);
+        let demux = Demux::client(fake.clone(), None, MAX_FRAME);
+        let failing = Failing::start();
+        for round in 0..Failing::ROUNDS {
+            let flow = demux
+                .open_client_flow(BIDI, MethodDelivery::UNRELIABLE, Accept::None)
+                .unwrap();
+            // With message streams, which this flow has none of.
+            let expected = Expected::new(true);
+            expected.announced_streams().set(1);
+            let frames: BoxStream<ResponseFrame> =
+                Box::pin(futures_util::stream::iter([Ok(headers()), Ok(ok())]));
+            let mut merged =
+                MergedResponses::boxed(frames, flow.responses, expected.clone(), flow.guard);
+            assert_eq!(merged.next().await.unwrap().unwrap(), headers());
+            let end = failing.race(expected, &mut merged);
+            assert!(
+                matches!(end, Some(Err(_))),
+                "round {round}: the response ended cleanly"
+            );
+        }
+        failing.stop();
     }
 
     #[tokio::test(start_paused = true)]

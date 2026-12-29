@@ -431,6 +431,7 @@ impl Handler for Reports {
             Cancelled::Deadline => Status::deadline_exceeded("the deadline passed"),
             Cancelled::ConnectionLost => Status::unavailable("the connection was lost"),
             Cancelled::Shutdown => Status::unavailable("the server stops"),
+            Cancelled::Refused(status) => status,
         };
         let call = self.id;
         self.events.push(Item::Cancelled { call, status });

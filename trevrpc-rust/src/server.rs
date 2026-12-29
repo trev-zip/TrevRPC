@@ -3,7 +3,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -349,9 +349,24 @@ impl CancellationSource {
     }
 }
 
+/// How the requests of a call failed in a way that ended the call; see
+/// [`RequestContext::request_failure`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RequestFailure {
+    /// What cancelled the call, or `None` if the server refused a request, such as one that is too
+    /// large.
+    pub source: Option<CancellationSource>,
+    /// The status that the requests fail with, and the call too if the server refused a request.
+    pub status: Status,
+}
+
 #[derive(Debug)]
 struct CancellationState {
     source: watch::Sender<Option<CancellationSource>>,
+    /// How the requests failed. Apart from the source, as they can also fail once the call was
+    /// answered, which then does not cancel it.
+    request_failure: OnceLock<RequestFailure>,
 }
 
 /// A cloneable, first-writer-wins RPC cancellation signal.
@@ -373,6 +388,7 @@ impl CancellationToken {
         Self {
             state: Arc::new(CancellationState {
                 source: watch::channel(None).0,
+                request_failure: OnceLock::new(),
             }),
         }
     }
@@ -408,6 +424,19 @@ impl CancellationToken {
 
     fn subscribe(&self) -> watch::Receiver<Option<CancellationSource>> {
         self.state.source.subscribe()
+    }
+
+    /// How the requests failed, if that ended the call; see [`RequestContext::request_failure`].
+    pub(crate) fn request_failure(&self) -> Option<&RequestFailure> {
+        self.state.request_failure.get()
+    }
+
+    /// Records how the requests failed, unless they had. That does not cancel the call.
+    pub(crate) fn requests_failed(&self, source: Option<CancellationSource>, status: &Status) {
+        self.state.request_failure.get_or_init(|| RequestFailure {
+            source,
+            status: status.clone(),
+        });
     }
 
     pub(crate) fn cancel(&self, source: CancellationSource) -> bool {
@@ -949,6 +978,15 @@ impl RequestContext {
             self.cancellation.cancel(CancellationSource::Deadline);
         }
         self.cancellation.source()
+    }
+
+    /// Returns how the call's requests failed, if that ended the call: the client reset them, its
+    /// connection was lost, or the server refused one. It is known before the requests yield the
+    /// error and before the handler is dropped for it. Errors that leave the call to its handler, such
+    /// as that of the stream idle timeout, are not among them.
+    #[must_use]
+    pub fn request_failure(&self) -> Option<&RequestFailure> {
+        self.cancellation.request_failure()
     }
 
     /// Returns whether the call was cancelled or its deadline elapsed.

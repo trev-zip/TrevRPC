@@ -447,18 +447,18 @@ where
         let response = tokio::select! {
             biased;
             response = server.handle_request_with_cancellation(request, body, cancellation, info, &mut call.completion) => response,
-            failure = request_end.failure() => {
+            failure = recorded(request_end.failure(), &call.cancellation, |failure| failure_source(failure, &call.cancellation)) => {
                 if let Some(settle) = call.fail_request(&failure) {
                     request_end.settle(settle);
                     return;
                 }
                 Err(failure.status().clone())
             },
-            stopped = call.send.stopped() => {
+            stopped = recorded(call.send.stopped(), &call.cancellation, stop_source) => {
                 request_end.settle(call.response_stopped(&stopped));
                 return;
             }
-            _ = call.shutdown.changed() => {
+            _ = recorded(call.shutdown.changed(), &call.cancellation, |_| Some(CancellationSource::ServerShutdown)) => {
                 request_end.settle(call.shut_down());
                 return;
             }
@@ -681,12 +681,7 @@ impl<W: ResponseWriter> Call<W> {
     /// Ends the call because the client stopped reading its response, or the connection was lost.
     fn response_stopped(&mut self, stopped: &Result<()>) -> RequestPumpSettle {
         tracing::debug!("client stopped the response stream before the RPC completed");
-        let source = if stopped.is_ok() {
-            CancellationSource::PeerReset
-        } else {
-            CancellationSource::ConnectionLost
-        };
-        self.abandon(Some(source), RequestPumpSettle::ResponseStopped)
+        self.abandon(stop_source(stopped), RequestPumpSettle::ResponseStopped)
     }
 
     /// Ends the call because the server is shutting down. The client sees a cancelled call: a
@@ -855,6 +850,41 @@ impl<W: ResponseWriter> Drop for Call<W> {
     }
 }
 
+/// Waits for `end`, an event that ends a call in its handler, and records its `source` in the call's
+/// `cancellation` at once. A select drops the handler as soon as an arm of it is ready, before the
+/// code of that arm runs, and what is dropped with the handler may ask the call's context why.
+async fn recorded<T>(
+    end: impl Future<Output = T>,
+    cancellation: &CancellationToken,
+    source: impl FnOnce(&T) -> Option<CancellationSource>,
+) -> T {
+    let end = end.await;
+    if let Some(source) = source(&end) {
+        cancellation.cancel(source);
+    }
+    end
+}
+
+/// Why a unary call ended whose request failed with `failure`, which this records for the call's
+/// context, as a pump does for the calls that have one.
+fn failure_source(
+    failure: &RequestPumpFailure,
+    cancellation: &CancellationToken,
+) -> Option<CancellationSource> {
+    failure.record(cancellation);
+    failure.cancellation_source()
+}
+
+/// Why a call ended whose client stopped reading its response, or lost its connection, as
+/// [`ResponseWriter::stopped`] says.
+#[expect(clippy::unnecessary_wraps, reason = "what `recorded` takes")]
+const fn stop_source(stopped: &Result<()>) -> Option<CancellationSource> {
+    Some(match stopped {
+        Ok(()) => CancellationSource::PeerReset,
+        Err(_) => CancellationSource::ConnectionLost,
+    })
+}
+
 /// Runs `operation` on a call's response unless the call's `deadline` passes or the server begins
 /// shutting down first.
 ///
@@ -964,6 +994,7 @@ async fn handle_streaming_rpc<W, R>(
         RequestInputKind::for_rpc_kind(request.rpc_kind()),
         max_frame_size,
         budget,
+        cancellation.clone(),
     );
     // The flow is unregistered when the call ends, however it ends.
     let (
@@ -978,7 +1009,12 @@ async fn handle_streaming_rpc<W, R>(
             let message_streams = flow.stream_messages.clone();
             let stream_count = flow.expected.announced_streams();
             let request_body = match flow.requests {
-                Some(datagrams) => MergedRequests::boxed(request_body, datagrams, flow.expected),
+                Some(datagrams) => MergedRequests::boxed(
+                    request_body,
+                    datagrams,
+                    flow.expected,
+                    cancellation.clone(),
+                ),
                 None => request_body,
             };
             let delivery = server.route_delivery(&request.method).responses;
@@ -1037,19 +1073,25 @@ async fn handle_streaming_rpc<W, R>(
             },
             &mut call.completion,
         ) => response,
-        failure = request_pump.failure() => {
+        failure = recorded(
+            request_pump.failure(),
+            &call.cancellation,
+            RequestPumpFailure::cancellation_source,
+        ) => {
             if let Some(settle) = call.fail_request(&failure) {
                 let _ = request_pump.settle(settle).await;
                 return;
             }
             crate::stream::from_iter([ResponseFrame::Status(failure.status().clone())])
         },
-        stopped = call.send.stopped() => {
+        stopped = recorded(call.send.stopped(), &call.cancellation, stop_source) => {
             let settle = call.response_stopped(&stopped);
             let _ = request_pump.settle(settle).await;
             return;
         }
-        _ = call.shutdown.changed() => {
+        _ = recorded(call.shutdown.changed(), &call.cancellation, |_| {
+            Some(CancellationSource::ServerShutdown)
+        }) => {
             let settle = call.shut_down();
             let _ = request_pump.settle(settle).await;
             return;
