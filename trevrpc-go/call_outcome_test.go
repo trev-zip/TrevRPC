@@ -451,6 +451,7 @@ func stalledWriteServer(parent context.Context, t *testing.T, kind RPCKind) (*Li
 	metrics := &recordingMetrics{}
 	server := NewServer()
 	options := DefaultServerOptions()
+	options.EnableHTTP = true
 	options.MaxFrameSize = frameLimit
 	options.MaxStreamMessages = -1
 	options.MaxStreamBodySize = -1
@@ -516,30 +517,42 @@ func TestDeadlineEndsACallWhoseClientStoppedReading(t *testing.T) {
 }
 
 // The same client holds the call for as long as nothing ends it. The shutdown
-// of the server does.
+// of the server does, over HTTP as well.
 func TestShutdownEndsACallWhoseClientStoppedReading(t *testing.T) {
-	parent, shutdown := context.WithCancel(context.Background())
-	t.Cleanup(shutdown)
-	listener, pki, metrics := stalledWriteServer(parent, t, RPCKindServerStreaming)
-	request := newWireRequest("/example.Greeter/Call")
-	request.Kind = RPCKindServerStreaming
-	dialStalledClient(t, listener, pki, request)
-	// Wait for the call to be stalled in a write: its request slot is held and
-	// nothing ends it.
-	eventually(t, "the call to hold its request slot", func() bool { return len(listener.runtime.requestLimit) == 1 })
-	time.Sleep(200 * time.Millisecond)
-	if _, finished := metrics.snapshot(); len(finished) != 0 {
-		t.Fatalf("the call finished before the shutdown: %v", finished)
-	}
+	for _, transport := range []string{"native", "http3", "http2"} {
+		t.Run(transport, func(t *testing.T) {
+			parent, shutdown := context.WithCancel(context.Background())
+			t.Cleanup(shutdown)
+			listener, pki, metrics := stalledWriteServer(parent, t, RPCKindServerStreaming)
+			request := newWireRequest("/example.Greeter/Call")
+			request.Kind = RPCKindServerStreaming
+			if transport == "native" {
+				dialStalledClient(t, listener, pki, request)
+			} else {
+				response, err := rawHTTPClients(t, pki, listener)[transport](t.Context(), bytes.NewReader(finiteRequestBytes(t, request)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = response.Body.Close() })
+			}
+			// Wait for the call to be stalled in a write: its request slot is held
+			// and nothing ends it.
+			eventually(t, "the call to hold its request slot", func() bool { return len(listener.runtime.requestLimit) == 1 })
+			time.Sleep(200 * time.Millisecond)
+			if _, finished := metrics.snapshot(); len(finished) != 0 {
+				t.Fatalf("the call finished before the shutdown: %v", finished)
+			}
 
-	startedAt := time.Now()
-	shutdown()
-	event := waitForFinished(t, metrics)
-	if elapsed := time.Since(startedAt); elapsed > 3*time.Second {
-		t.Fatalf("shutdown took %v to end the stalled call, GracefulShutdownTimeout is %v", elapsed, DefaultServerOptions().GracefulShutdownTimeout)
+			startedAt := time.Now()
+			shutdown()
+			event := waitForFinished(t, metrics)
+			if elapsed := time.Since(startedAt); elapsed > 3*time.Second {
+				t.Fatalf("shutdown took %v to end the stalled call, GracefulShutdownTimeout is %v", elapsed, DefaultServerOptions().GracefulShutdownTimeout)
+			}
+			if event.Code != CodeUnavailable {
+				t.Fatalf("finished %v (%v), want Unavailable", event.Code, event.Err)
+			}
+			eventually(t, "the request slot to be released", func() bool { return len(listener.runtime.requestLimit) == 0 })
+		})
 	}
-	if event.Code != CodeUnavailable {
-		t.Fatalf("finished %v (%v), want Unavailable", event.Code, event.Err)
-	}
-	eventually(t, "the request slot to be released", func() bool { return len(listener.runtime.requestLimit) == 0 })
 }

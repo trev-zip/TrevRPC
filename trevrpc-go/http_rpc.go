@@ -35,6 +35,8 @@ type httpConnState struct {
 	// requestWatcher watches the request sides of an HTTP/3 connection's calls;
 	// see requestWatch.
 	requestWatcher requestWatcher
+	// requests counts the requests in progress on an HTTP/3 connection.
+	requests requestDrain
 }
 
 type httpConnStateKey struct{}
@@ -152,6 +154,9 @@ type httpBody struct {
 	stream *http3.Stream
 	// requestWatcher is the connection's, set with stream.
 	requestWatcher *requestWatcher
+	// abortStopped says that the watch of trevrpcAbortOnContext has ended.
+	abortMu      sync.Mutex
+	abortStopped bool
 }
 
 func (b *httpBody) Read(p []byte) (int, error) { return b.body.Read(p) }

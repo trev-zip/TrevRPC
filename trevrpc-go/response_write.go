@@ -62,10 +62,29 @@ func boundResponseWrites(ctx, requestCtx context.Context, stream rpcStream) {
 }
 
 // SetWriteDeadline bounds the writes to the response, if the HTTP server
-// supports it. It belongs to the goroutine of the HTTP handler: the response
-// writer must not be used once the handler returns, so no watcher of a context
-// calls it. A client that leaves ends the request's context and fails the
-// writes by itself.
+// supports it. The response writer must not be used once the HTTP handler
+// returns, so only its goroutine and the watch of trevrpcAbortOnContext, which
+// ends before, call it.
 func (b *httpBody) SetWriteDeadline(deadline time.Time) error {
 	return b.controller.SetWriteDeadline(deadline)
+}
+
+// trevrpcAbortOnContext gives a write that waits for the client
+// responseWriteGrace more once ctx ends, in which the STATUS can still go out.
+func (b *httpBody) trevrpcAbortOnContext(ctx context.Context) func() {
+	stop := context.AfterFunc(ctx, func() {
+		b.trevrpcCancelRead()
+		b.abortMu.Lock()
+		defer b.abortMu.Unlock()
+		if !b.abortStopped {
+			_ = b.SetWriteDeadline(time.Now().Add(responseWriteGrace))
+		}
+	})
+	return func() {
+		stop()
+		// A watch that has fired may still be about to use the response writer.
+		b.abortMu.Lock()
+		b.abortStopped = true
+		b.abortMu.Unlock()
+	}
 }

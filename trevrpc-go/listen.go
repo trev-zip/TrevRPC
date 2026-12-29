@@ -296,8 +296,9 @@ func (l *Listener) stopAccepting() error {
 // them GOAWAY and, once their streams have ended, leaves each open for up to
 // a second for the client to close it, within GracefulShutdownTimeout. Some
 // clients close the connection as soon as GOAWAY arrives with no streams open;
-// others, such as Go's, may keep Serve waiting for that second. QUIC,
-// QMux and WebSocket connections close once their RPCs have ended.
+// others, such as Go's, may keep Serve waiting for that second. So may the
+// clients of HTTP/3 connections that were serving a request of HTTPFallback.
+// Other QUIC, QMux and WebSocket connections close once their RPCs have ended.
 //
 // The contexts of handlers, interceptors and authorizers carry the values of
 // ctx, such as a logger, but not its cancellation: cancelling ctx shuts the

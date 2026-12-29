@@ -97,7 +97,7 @@ server.start(server.Config(..config, http: True, webtransport: True, http_fallba
 - **Protocols.** A fallback turns on `h3` on the UDP socket and `h2` and `http/1.1` on the TCP listener, even with HTTP and WebTransport disabled; then TrevRPC claims no path and the fallback receives every HTTP request. Native QUIC and QMux over TLS are unchanged.
 - **`Alt-Svc`.** HTTP/1.1 and HTTP/2 fallback responses advertise HTTP/3 with `Alt-Svc: h3=":<udp port>"; ma=86400`, so browsers move to HTTP/3 after their first page load. The advertised port can be overridden for servers behind a proxy (see [TCP Fallback](TCP-Fallback.md)). A fallback may set its own `Alt-Svc`.
 - **Limits.** A fallback request takes a stream slot of its HTTP/2 or HTTP/3 connection like an RPC, so a connection at `MaxConcurrentStreamsPerConnection` answers it with `503`. It does not count toward `MaxConcurrentRequests`, admission does not apply to it, and it shares the connection limit and timeouts of its connection. Rust and Erlang close HTTP/1.1 connections that stay idle for 10 seconds.
-- **Shutdown.** Fallback requests get the same graceful shutdown timeout as RPCs; Go cancels their contexts when shutdown begins, and Erlang answers new ones with `503`.
+- **Shutdown.** Fallback requests get the same graceful shutdown timeout as RPCs; Go cancels their contexts when shutdown begins, and Erlang answers new ones with `503`. While a Go server waits for the requests of an HTTP/3 connection, fallback requests and RPCs alike, it answers new requests on that connection with `503`, WebTransport `CONNECT` included. It also sends a `GOAWAY`, so that clients open a new connection instead, unless `EnableWebTransport` is set: webtransport-go cannot send one.
 
 ## Misdirected Requests
 

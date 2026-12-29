@@ -4,11 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 )
 
 const http3TestTimeout = 2 * time.Second
@@ -250,5 +256,132 @@ func TestHTTP3UnaryRoundTripAndStreamSaturation(t *testing.T) {
 	frames := readTestFrames(t, recorder.Body.Bytes(), DefaultMaxFrameSize)
 	if len(frames) != 2 || frames[0].Kind != frameTypeMessage || string(frames[0].Body) != "reply:request" || frames[1].Kind != frameTypeStatus || CodeFromUint32(frames[1].Status) != CodeOK {
 		t.Fatalf("unary response = %#v, want MESSAGE reply and OK STATUS", frames)
+	}
+}
+
+// While a shutdown waits for a request of an HTTP/3 connection, that request
+// runs to its end, and new ones on the connection are refused: with a GOAWAY,
+// after which the client sends none, or a 503 where webtransport-go serves the
+// connection, which cannot send one. A client that does not close the connection
+// then has http3Linger to receive the end of the response.
+func TestShutdownRefusesNewRequestsOnABusyHTTP3Connection(t *testing.T) {
+	for name, test := range map[string]struct {
+		webTransport bool
+		// deaf is a client that does not read the server's control stream, and
+		// so ignores a GOAWAY.
+		deaf bool
+	}{
+		"goaway":                              {},
+		"ignored goaway":                      {deaf: true},
+		"with webtransport":                   {webTransport: true},
+		"with webtransport and a deaf client": {webTransport: true, deaf: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pki := newTestPKI(t)
+			started, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			releaseHandler := sync.OnceFunc(func() { close(release) })
+			var late atomic.Int64
+			server := NewServer()
+			options := server.Options()
+			options.EnableHTTP = true
+			options.EnableWebTransport = test.webTransport
+			options.HTTPFallback = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/busy" {
+					late.Add(1)
+					return
+				}
+				close(started)
+				<-r.Context().Done()
+				close(cancelled)
+				<-release
+				_, _ = io.WriteString(w, "finished")
+			})
+			server.SetOptions(options)
+			parent, shutdown := context.WithCancel(t.Context())
+			defer shutdown()
+			listener := serveTestListenerContext(parent, t, server, ListenOptions{TLSConfig: pki.server})
+			// Before the listener's cleanup, which waits for the handler.
+			t.Cleanup(releaseHandler)
+
+			ctx, cancel := context.WithTimeout(t.Context(), rpcTestTimeout)
+			defer cancel()
+			conn, err := quic.DialAddr(ctx, listener.Addr().String(), http3.ConfigureTLSConfig(pki.client.Clone()), withTestHandshakeTimeout(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.CloseWithError(0, "") }()
+			var client http.RoundTripper
+			if test.deaf {
+				client = (&http3.Transport{}).NewRawClientConn(conn)
+			} else {
+				client = (&http3.Transport{}).NewClientConn(conn)
+			}
+			get := func(path string) (int, string, error) {
+				request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost"+path, nil)
+				if err != nil {
+					return 0, "", err
+				}
+				response, err := client.RoundTrip(request)
+				if err != nil {
+					return 0, "", err
+				}
+				defer func() { _ = response.Body.Close() }()
+				body, err := io.ReadAll(response.Body)
+				return response.StatusCode, string(body), err
+			}
+			await := func(what string, event <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-event:
+				case <-ctx.Done():
+					t.Fatalf("timed out waiting for %s", what)
+				}
+			}
+
+			busy := make(chan error, 1)
+			go func() {
+				status, body, err := get("/busy")
+				if err == nil && (status != http.StatusOK || body != "finished") {
+					err = fmt.Errorf("status %d with %q", status, body)
+				}
+				busy <- err
+			}()
+			await("the request to start", started)
+			shutdown()
+			await("the request's context to end", cancelled)
+
+			if test.webTransport {
+				if status, _, err := get("/late"); err != nil || status != http.StatusServiceUnavailable {
+					t.Fatalf("a new request got status %d, %v; want 503", status, err)
+				}
+			} else {
+				// The GOAWAY may take a moment to arrive. The server rejects the
+				// requests of a client that ignores it.
+				eventually(t, "new requests to fail", func() bool {
+					status, _, err := get("/late")
+					if err == nil && status != http.StatusServiceUnavailable {
+						t.Fatalf("a new request got status %d, want 503", status)
+					}
+					return err != nil
+				})
+			}
+			if err := conn.Context().Err(); err != nil {
+				t.Fatalf("the connection closed with a request in progress: %v", context.Cause(conn.Context()))
+			}
+			if late.Load() != 0 {
+				t.Fatal("a new request reached its handler")
+			}
+			released := time.Now()
+			releaseHandler()
+			if err := <-busy; err != nil {
+				t.Fatalf("the request in progress: %v", err)
+			}
+			if test.deaf {
+				await("the server to close the connection", conn.Context().Done())
+				if open := time.Since(released); open < http3Linger {
+					t.Fatalf("the connection closed %v after the response, want at least %v", open, http3Linger)
+				}
+			}
+		})
 	}
 }

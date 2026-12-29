@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -26,26 +27,21 @@ func (s httpResettableStream) resetRequest(uint64) {
 	_ = s.CloseWithError(errors.New("upload abandoned"))
 }
 
-// openHTTPTestStreams returns a function per HTTP version that sends a request
-// to listener whose body is the client's side of a stream.
-func openHTTPTestStreams(t *testing.T, pki testPKI, listener *Listener) map[string]func(context.Context) (resettableTestStream, error) {
+// startHTTPCall is a raw client of an HTTP version: it sends body as an RPC
+// request to the listener it was made for, and returns the response.
+type startHTTPCall func(ctx context.Context, body io.Reader) (*http.Response, error)
+
+// rawHTTPClients returns a client of listener per HTTP version.
+func rawHTTPClients(t *testing.T, pki testPKI, listener *Listener) map[string]startHTTPCall {
 	t.Helper()
-	open := func(roundTripper http.RoundTripper, addr string) func(context.Context) (resettableTestStream, error) {
-		return func(ctx context.Context) (resettableTestStream, error) {
-			body, writer := io.Pipe()
+	start := func(roundTripper http.RoundTripper, addr string) startHTTPCall {
+		return func(ctx context.Context, body io.Reader) (*http.Response, error) {
 			request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+DefaultHTTPPath, body)
 			if err != nil {
 				return nil, err
 			}
 			request.Header.Set("Content-Type", httpContentType)
-			go func() {
-				// The response stays open: the client gives up its upload alone.
-				if response, err := roundTripper.RoundTrip(request); err == nil {
-					_, _ = io.Copy(io.Discard, response.Body)
-					_ = response.Body.Close()
-				}
-			}()
-			return httpResettableStream{writer}, nil
+			return roundTripper.RoundTrip(request)
 		}
 	}
 	http3Transport := &http3.Transport{TLSClientConfig: pki.client.Clone()}
@@ -54,10 +50,31 @@ func openHTTPTestStreams(t *testing.T, pki testPKI, listener *Listener) map[stri
 	protocols.SetHTTP2(true)
 	http2Transport := &http.Transport{TLSClientConfig: pki.client.Clone(), Protocols: protocols}
 	t.Cleanup(http2Transport.CloseIdleConnections)
-	return map[string]func(context.Context) (resettableTestStream, error){
-		"http3": open(http3Transport, listener.Addr().String()),
-		"http2": open(http2Transport, listener.TCPAddr().String()),
+	return map[string]startHTTPCall{
+		"http3": start(http3Transport, listener.Addr().String()),
+		"http2": start(http2Transport, listener.TCPAddr().String()),
 	}
+}
+
+// openHTTPTestStreams returns a function per HTTP version that sends a request
+// to listener whose body is the client's side of a stream.
+func openHTTPTestStreams(t *testing.T, pki testPKI, listener *Listener) map[string]func(context.Context) (resettableTestStream, error) {
+	t.Helper()
+	streams := map[string]func(context.Context) (resettableTestStream, error){}
+	for version, start := range rawHTTPClients(t, pki, listener) {
+		streams[version] = func(ctx context.Context) (resettableTestStream, error) {
+			body, writer := io.Pipe()
+			go func() {
+				// The response stays open: the client gives up its upload alone.
+				if response, err := start(ctx, body); err == nil {
+					_, _ = io.Copy(io.Discard, response.Body)
+					_ = response.Body.Close()
+				}
+			}()
+			return httpResettableStream{writer}, nil
+		}
+	}
+	return streams
 }
 
 // requestHabit is what a handler does with its requests before it waits for
@@ -96,6 +113,49 @@ func requestHabits() []requestHabit {
 	}
 }
 
+// habitMethods are the methods that registerHabits registers for each habit, and
+// the kinds of their calls.
+var habitMethods = map[string]RPCKind{"Upload": RPCKindClientStreaming, "Chat": RPCKindBidirectionalStreaming}
+
+func habitPath(method string, habit int) string { return testPath(method + string(rune('A'+habit))) }
+
+// registerHabits registers the methods for each of requestHabits, whose
+// handlers call handle and then succeed.
+func registerHabits(server *Server, handle func(context.Context, requestHabit, MessageStream[*testMessage])) {
+	for i, habit := range requestHabits() {
+		RegisterClientStreaming(server, habitPath("Upload", i), newTestMessage, func(ctx context.Context, requests MessageStream[*testMessage]) (*testMessage, error) {
+			handle(ctx, habit, requests)
+			return &testMessage{}, nil
+		})
+		RegisterBidirectionalStreaming(server, habitPath("Chat", i), newTestMessage, func(ctx context.Context, requests MessageStream[*testMessage]) (MessageStream[*testMessage], error) {
+			handle(ctx, habit, requests)
+			return newEmptyStream[*testMessage](), nil
+		})
+	}
+}
+
+// startHabitCall opens a stream and sends the request of a method of
+// registerHabits on it, with as many messages as the habit asks for. flow is the
+// call's datagram flow, or 0.
+func startHabitCall(ctx context.Context, t *testing.T, open func(context.Context) (resettableTestStream, error), method string, habit int, flow uint64) resettableTestStream {
+	t.Helper()
+	stream, err := open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := newWireRequest(habitPath(method, habit))
+	request.Kind = habitMethods[method]
+	request.DatagramFlow = flow
+	messages := []string{encodedTestMessage(t, "first")}
+	for range requestHabits()[habit].unread {
+		messages = append(messages, encodedTestMessage(t, "unread"))
+	}
+	if _, err := stream.Write(testRequestBytes(t, request, messages...)); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	return stream
+}
+
 // TestPeerResetOfTheRequestStreamCancelsAHandlerThatDoesNotReceive resets the
 // request side alone of streaming calls whose handlers wait for something
 // other than their next request: the context of each ends all the same, and the
@@ -105,57 +165,35 @@ func TestPeerResetOfTheRequestStreamCancelsAHandlerThatDoesNotReceive(t *testing
 	waiting := make(chan error, 1)
 	cancelled := make(chan struct{}, 1)
 	var capture *finishedCapture
-	habits := requestHabits()
 	listener := startTestListenerWith(t, pki, nil, func(server *Server) {
 		capture = newFinishedCapture(server)
-		for i, habit := range habits {
-			wait := func(ctx context.Context, requests MessageStream[*testMessage]) {
-				waiting <- habit.use(requests)
-				select {
-				case <-ctx.Done():
-					cancelled <- struct{}{}
-				case <-time.After(rpcTestTimeout):
-				}
+		registerHabits(server, func(ctx context.Context, habit requestHabit, requests MessageStream[*testMessage]) {
+			waiting <- habit.use(requests)
+			select {
+			case <-ctx.Done():
+				cancelled <- struct{}{}
+			case <-time.After(rpcTestTimeout):
 			}
-			RegisterClientStreaming(server, testPath("Upload"+string(rune('A'+i))), newTestMessage, func(ctx context.Context, requests MessageStream[*testMessage]) (*testMessage, error) {
-				wait(ctx, requests)
-				return &testMessage{}, nil
-			})
-			RegisterBidirectionalStreaming(server, testPath("Chat"+string(rune('A'+i))), newTestMessage, func(ctx context.Context, requests MessageStream[*testMessage]) (MessageStream[*testMessage], error) {
-				wait(ctx, requests)
-				return newEmptyStream[*testMessage](), nil
-			})
-		}
+		})
 	})
 	transports := openRawTestStreams(t, pki, listener)
 	maps.Copy(transports, openHTTPTestStreams(t, pki, listener))
 	// The requests of a call with a flow are read by a goroutine of their own.
 	transports["quic with datagrams"] = transports["quic"]
-	var flow uint64
+	var flows uint64
 
 	for name, openStream := range transports {
-		for i, habit := range habits {
-			for method, kind := range map[string]RPCKind{"Upload": RPCKindClientStreaming, "Chat": RPCKindBidirectionalStreaming} {
+		for i, habit := range requestHabits() {
+			for method := range habitMethods {
 				t.Run(name+"/"+method+"/"+habit.name, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), rpcTestTimeout)
 					defer cancel()
-					stream, err := openStream(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
-					request := newWireRequest(testPath(method + string(rune('A'+i))))
-					request.Kind = kind
+					var flow uint64
 					if name == "quic with datagrams" {
-						flow++
-						request.DatagramFlow = flow
+						flows++
+						flow = flows
 					}
-					messages := []string{encodedTestMessage(t, "first")}
-					for range habit.unread {
-						messages = append(messages, encodedTestMessage(t, "unread"))
-					}
-					if _, err := stream.Write(testRequestBytes(t, request, messages...)); err != nil {
-						t.Fatalf("write request: %v", err)
-					}
+					stream := startHabitCall(ctx, t, openStream, method, i, flow)
 					select {
 					case err := <-waiting:
 						if err != nil {
@@ -177,6 +215,126 @@ func TestPeerResetOfTheRequestStreamCancelsAHandlerThatDoesNotReceive(t *testing
 				})
 			}
 		}
+	}
+}
+
+// TestShutdownEndsCallsWhoseHandlersDoNotReceive shuts a server down while the
+// request sides of its calls are watched for resets, on every transport with a
+// watch. Every call ends once, as Unavailable unless its client reset it first,
+// and the server stops, whether the resets arrive before the shutdown, while
+// the handlers still run after it, or not at all.
+func TestShutdownEndsCallsWhoseHandlersDoNotReceive(t *testing.T) {
+	// probes is long enough for the watch to look at every call.
+	const probes = requestProbeInterval + requestProbeInterval/2
+	for name, test := range map[string]struct {
+		// resetBefore and resetAfter say when the clients reset their request
+		// sides, if they do.
+		resetBefore, resetAfter bool
+		// outlive makes the handlers run on past GracefulShutdownTimeout.
+		outlive bool
+	}{
+		"without a reset":                     {},
+		"reset just before":                   {resetBefore: true},
+		"reset while handlers wind up":        {resetAfter: true},
+		"handlers outlive the timeout":        {outlive: true},
+		"reset, handlers outlive the timeout": {resetBefore: true, outlive: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pki := newTestPKI(t)
+			metrics := &recordingMetrics{}
+			var server *Server
+			waiting := make(chan error)
+			finish := make(chan struct{})
+			finishHandlers := sync.OnceFunc(func() { close(finish) })
+			defer finishHandlers()
+			var cancelled atomic.Int64
+			listener, stop := serveForShutdownTest(t, pki, func(s *Server) {
+				server = s
+				if test.outlive {
+					options := s.Options()
+					options.GracefulShutdownTimeout = 100 * time.Millisecond
+					s.SetOptions(options)
+				}
+				s.SetMetrics(metrics)
+				registerHabits(s, func(ctx context.Context, habit requestHabit, requests MessageStream[*testMessage]) {
+					waiting <- habit.use(requests)
+					<-ctx.Done()
+					cancelled.Add(1)
+					<-finish
+				})
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), rpcTestTimeout)
+			defer cancel()
+
+			transports := openRawTestStreams(t, pki, listener)
+			transports["http3"] = openHTTPTestStreams(t, pki, listener)["http3"]
+			var streams []resettableTestStream
+			start := func(open func(context.Context) (resettableTestStream, error), method string, habit int, flow uint64) {
+				streams = append(streams, startHabitCall(ctx, t, open, method, habit, flow))
+				select {
+				case err := <-waiting:
+					if err != nil {
+						t.Fatalf("handler: %v", err)
+					}
+				case <-ctx.Done():
+					t.Fatal("the handler never ran")
+				}
+			}
+			for method := range habitMethods {
+				for habit := range requestHabits() {
+					for _, open := range transports {
+						start(open, method, habit, 0)
+					}
+					start(transports["quic"], method, habit, uint64(len(streams)+1))
+				}
+			}
+			calls := int64(len(streams))
+			reset := func() {
+				for _, stream := range streams {
+					stream.resetRequest(streamErrorCancelled)
+				}
+			}
+
+			if test.resetBefore {
+				reset()
+			}
+			switch {
+			case test.resetAfter:
+				go func() {
+					defer finishHandlers()
+					if waitUntil(func() bool { return cancelled.Load() == calls }) {
+						reset()
+						time.Sleep(probes)
+					}
+				}()
+			case !test.outlive:
+				finishHandlers()
+			}
+			stop()
+			if test.outlive {
+				// The watches of calls that still run find closed connections.
+				time.Sleep(probes)
+				finishHandlers()
+			}
+
+			waitForServerExecutionCount(t, server, 0)
+			var finished []RPCFinished
+			eventually(t, "every call to finish", func() bool {
+				_, finished = metrics.snapshot()
+				return int64(len(finished)) >= calls
+			})
+			if got := cancelled.Load(); int64(len(finished)) != calls || got != calls {
+				t.Fatalf("%d calls finished and %d handlers saw their context end, want %d", len(finished), got, calls)
+			}
+			for _, event := range finished {
+				if event.Code != CodeUnavailable && (!test.resetBefore || event.Code != CodeCancelled) {
+					t.Errorf("%s over %v finished %v (%v)", event.Method, event.Transport, event.Code, event.Err)
+				}
+			}
+			if held := len(listener.runtime.requestLimit); held != 0 {
+				t.Fatalf("%d request slots are still held", held)
+			}
+		})
 	}
 }
 
