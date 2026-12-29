@@ -24,7 +24,7 @@ server.addService(Greeter, {
 await server.listen({ port: 4433 });
 ```
 
-The [JavaScript guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#server) covers servers, handlers, interceptors and the browser transports.
+The [JavaScript guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#server) covers servers, handlers, interceptors and the browser transports. With [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect), handlers can be [Effect](https://effect.website) effects and streams.
 
 ## Development
 

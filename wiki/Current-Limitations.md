@@ -51,14 +51,14 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 [Message streams](Protocol-and-Wire-Format.md#message-streams) carry droppable directions, and the messages of unreliable directions that do not fit a datagram, between Go, Rust and Erlang (Gleam, Elixir) peers and the JavaScript, Python, Kotlin and Swift clients, on native QUIC and WebTransport. Every runtime reads `request_delivery` and `response_delivery`, and calls work between all of them, reliably and in order on the call's stream wherever message streams are not used:
 
-- **JavaScript's Effect adapter** takes a call's requests as a `Stream` and has no `supersedeRequests`, so its calls cannot supersede their requests.
+- **JavaScript's Effect clients** take a call's requests as a `Stream` and have no `supersedeRequests`, so their calls cannot supersede their requests. Handlers of [Effect servers](JavaScript-Guide.md#effect-servers) can supersede their responses.
 - **Order among a call's streams:** quinn and quic-go schedule the message streams of one priority in turns (quic-go sends a non-incremental call's oldest first), and a browser sends the streams of one `sendOrder` in an order of its choosing: a call's older message streams do not always go first.
 
 [Datagram messages](Protocol-and-Wire-Format.md#datagram-messages) for unreliable directions are used only on native QUIC and WebTransport. Everywhere else the same calls work, reliably, over the stream:
 
 - **HTTP/3 request streams:** RFC 9297 HTTP datagrams are not used, because no TrevRPC client speaks HTTP/3.
 - **Extension number:** `trevrpc.method` uses extension field `58247` from the in-house range and is not yet in protobuf's global extension registry.
-- **[Arrival timing](Connection-Lifecycle.md#message-arrival-timing):** JavaScript's Effect adapter, Kotlin's response flows (and so its generated clients), and the batch receives (`recvAvailable()` and `batches()` in JavaScript) return messages without their timing; only the timed receives of call objects and streams have it.
+- **[Arrival timing](Connection-Lifecycle.md#message-arrival-timing):** JavaScript's Effect clients, Kotlin's response flows (and so its generated clients), and the batch receives (`recvAvailable()` and `batches()` in JavaScript) return messages without their timing; only the timed receives of call objects and streams have it.
 - Runtimes expose how many request messages arrived as datagrams per call. Handlers and channels can also read the [stats of their connection](Connection-Lifecycle.md#connection-stats), but browsers have no congestion window, and no runtime counts the datagrams it dropped.
 
 ## Call Priority

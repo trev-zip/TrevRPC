@@ -708,7 +708,7 @@
               inherit (self.packages.${system}) trevrpc-js;
             };
             trevrpc-js-effect = pkgs.callPackage ./trevrpc-js/effect {
-              inherit (self.packages.${system}) trevrpc-js;
+              inherit (self.packages.${system}) trevrpc-js trevrpc-js-server;
             };
             trevrpc-js-proto-import = pkgs.callPackage ./trevrpc-js/proto-import {
               inherit (self.packages.${system}) trevrpc-js trevrpc-cli;

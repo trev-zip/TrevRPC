@@ -4,16 +4,7 @@ import { Context, Effect, Stream } from "effect";
 
 import { Echo, EchoRequestSchema, type EchoResponse } from "../../build/test/gen/echo_pb.js";
 import { createEffectClient, toTrevRpcError, type EffectClient } from "../../src/index.js";
-
-/** Accepts a value only if its type is exactly `Expected`. */
-function exact<Expected>() {
-  return <Actual>(
-    _value: Actual,
-    ..._mismatch: (<T>() => T extends Actual ? 1 : 2) extends <T>() => T extends Expected ? 1 : 2
-      ? []
-      : [never]
-  ) => {};
-}
+import { exact } from "./exact.js";
 
 declare const transport: Transport;
 type EchoRequestInit = MessageInitShape<typeof EchoRequestSchema>;

@@ -67,6 +67,16 @@ in
     '';
   };
 
+  # The tests of the Effect adapter's server, which need the addon, as trevrpc-js-interop-node runs
+  # those of the server itself.
+  effect-node = {
+    src = packages.trevrpc-js-effect.overrideAttrs { __darwinAllowLocalNetworking = true; };
+    script = ''
+      npm run build
+      NODE_PATH=${packages.trevrpc-js-native}/lib/node_modules npm run test:node
+    '';
+  };
+
   # As effect-lint.
   protovalidate-lint = {
     src = packages.trevrpc-js-protovalidate;

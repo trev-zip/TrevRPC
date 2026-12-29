@@ -1,14 +1,9 @@
-import { Code, TrevRpcError, createClient } from "@trevrpc/client";
-import { Cause, Effect, Stream } from "effect";
+import { createClient } from "@trevrpc/client";
+import { Effect, Stream } from "effect";
 
-/** Returns a `TrevRpcError` as is, and wraps anything else in one with `Code.Unknown`. */
-export function toTrevRpcError(error) {
-  if (error instanceof TrevRpcError) {
-    return error;
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return new TrevRpcError(Code.Unknown, message, undefined, { cause: error });
-}
+import { messageStream, toTrevRpcError } from "./convert.js";
+
+export { toTrevRpcError } from "./convert.js";
 
 /**
  * Creates a client for `service`, a service descriptor of protobuf-es, whose calls
@@ -49,7 +44,7 @@ function liftServerStreaming(call) {
       Effect.gen(function* () {
         const signal = yield* abortOnClose;
         const responses = yield* open(() => call(request, withSignal(options, signal)));
-        return responseStream(responses);
+        return messageStream(responses);
       }),
     );
 }
@@ -84,25 +79,11 @@ function liftBidirectionalStreaming(call) {
         );
         // The responses decide when the stream ends: their end stops an unfinished upload,
         // while a failed request stream fails the whole stream.
-        return Stream.merge(responseStream(stream), Stream.drain(Stream.fromEffect(sending)), {
+        return Stream.merge(messageStream(stream), Stream.drain(Stream.fromEffect(sending)), {
           haltStrategy: "left",
         });
       }),
     );
-}
-
-/**
- * The stream of a call's response messages, in which each chunk holds the messages that
- * `recvAvailable()` returns together: those that arrived in the same network reads. Pulling a
- * chunk costs one promise turn however many messages it holds. Ending the stream does not cancel
- * the call; the signal that `abortOnClose` provides does.
- */
-function responseStream(call) {
-  const pull = Effect.tryPromise({
-    try: () => call.recvAvailable(),
-    catch: toTrevRpcError,
-  }).pipe(Effect.flatMap((batch) => (batch === undefined ? Cause.done() : Effect.succeed(batch))));
-  return Stream.fromPull(Effect.succeed(pull));
 }
 
 /**

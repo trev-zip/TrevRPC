@@ -1,6 +1,6 @@
 # @trevrpc/effect
 
-[Effect](https://effect.website) adapter for the TrevRPC browser client, [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client): it makes clients whose calls are effects and streams.
+[Effect](https://effect.website) adapter for TrevRPC in JavaScript: clients on [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client), for browsers and Node.js, whose calls are effects and streams, and [servers](#servers) on [`@trevrpc/server`](https://www.npmjs.com/package/@trevrpc/server), for Node.js, whose handlers are.
 
 > **Versioning:** this package has a version of its own. Each release depends on the `@trevrpc/client` release it was built
 > with, and every `@trevrpc/client` release is followed by one of this package. The TrevRPC runtimes share one version, and
@@ -9,7 +9,10 @@
 
 ```sh
 npm install @trevrpc/effect @trevrpc/client @bufbuild/protobuf effect
+npm install @trevrpc/server @effect/platform-node # for servers only
 ```
+
+## Clients
 
 ```ts
 import { createChannel } from "@trevrpc/client";
@@ -50,6 +53,42 @@ const replies = greeter.chat(
 - **Chunks.** Each chunk of a response stream holds the messages that arrived together, those of the [client's](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#errors-cancellation-and-streams) `batches()`, so chunk boundaries follow the network: `Stream.runForEachArray(responses, (chunk) => ...)` handles every message that has arrived in one go, and costs one effect per chunk rather than one per message. A chunk is never empty, and a failure comes after the chunk of the messages before it.
 - **Rendering.** Response streams deliver buffered messages without returning to the event loop, as the client does; see [Rendering long streams](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#rendering-long-streams) before rendering a long stream, and update a view once per chunk.
 
+## Servers
+
+`@trevrpc/effect/server` makes the server a `Layer`. It needs `@trevrpc/server`, and a browser cannot import it.
+
+```ts
+import { NodeRuntime } from "@effect/platform-node";
+import { serverLayer, service } from "@trevrpc/effect/server";
+import { Effect, Layer, Stream } from "effect";
+
+import { Greeter } from "./gen/greeter/v1/greeter_pb.js";
+
+const ServerLive = serverLayer({
+  tls: { cert, key },
+  listen: { port: 4433 },
+  services: [
+    service(Greeter, {
+      sayHello: ({ name }) => Effect.succeed({ message: `hello, ${name}` }),
+      chat: (requests) => Stream.map(requests, ({ text }) => ({ text: text.toUpperCase() })),
+    }),
+  ],
+});
+
+NodeRuntime.runMain(Layer.launch(ServerLive));
+```
+
+`service(descriptor, handlers, options?)` pairs a service descriptor with one handler per RPC, named by its `localName`; an RPC without one is `Unimplemented`. Each also gets the [context](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#server) of `@trevrpc/server`'s handlers:
+
+| RPC kind                | Handler                                                                                   |
+| ----------------------- | ----------------------------------------------------------------------------------------- |
+| unary                   | `(request, context) => Effect<Response, TrevRpcError, R>`                                 |
+| server streaming        | `(request, context) => Stream<Response, TrevRpcError, R>`                                 |
+| client streaming        | `(requests: Stream<Request, TrevRpcError>, context) => Effect<Response, TrevRpcError, R>` |
+| bidirectional streaming | `(requests: Stream<Request, TrevRpcError>, context) => Stream<Response, TrevRpcError, R>` |
+
+`serverLayer(options)` takes the `services`, `listen` for where to listen, and the options of `createServer`. Its layer requires what the handlers do, and provides `TrevRpcServer`, with the `address` it listens on and the plain `server`. The [JavaScript guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#effect-servers) covers errors, cancellation, scopes and shutdown.
+
 ## Development
 
 The package is developed against the trevrpc-js of this checkout, which it links as `file:..`, so install that first:
@@ -58,9 +97,10 @@ The package is developed against the trevrpc-js of this checkout, which it links
 npm ci --prefix ..
 npm ci
 npm run check      # format check, lint, typecheck, tests
-npm test           # the tests alone, after npm run build
+npm test           # the client's tests alone, after npm run build
+npm run test:node  # the server's, on the addon built from the checkout (see ../native/README.md)
 ```
 
 `npm run bench` measures what a server stream costs per message and how many chunks it arrives in, over the same in-memory server (options: `--messages`, `--size`, `--chunk`, `--runs`).
 
-The tests run the real client against the in-memory server of trevrpc-js's own tests. `nix build .#trevrpc-js-effect` runs them against the built trevrpc-js, and checks the published files.
+The client's tests run the real client against the in-memory server of trevrpc-js's own tests. `nix build .#trevrpc-js-effect` runs them against the built trevrpc-js, and checks the published files. The server's tests in `test/node/` need the addon, so a check of their own runs them, `nix build .#checks.x86_64-linux.trevrpc-js-effect-node`.

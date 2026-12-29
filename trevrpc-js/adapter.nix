@@ -17,6 +17,9 @@
   files ? [ ],
   # The other npm packages of this checkout that it links, by name, besides trevrpc-js.
   siblings ? { },
+  # The directories, next to the adapter's, of the siblings that run on trevrpc-js itself. The tests
+  # link them from this checkout and not built, as the built ones bring another copy of trevrpc-js.
+  siblingSources ? { },
   # Programs that its build or tests run, besides protoc.
   tools ? [ ],
   # The names the adapter exports.
@@ -136,7 +139,9 @@ buildNpmPackage (final: {
     mkdir -p node_modules/@trevrpc
     ln -s ../../.. node_modules/@trevrpc/client
     ${lib.concatMapStrings (name: ''
-      ln -s ${moduleOf name} node_modules/${name}
+      ln -s ${
+        if siblingSources ? ${name} then "../../../${siblingSources.${name}}" else moduleOf name
+      } node_modules/${name}
     '') (lib.attrNames siblings)}
   '';
 

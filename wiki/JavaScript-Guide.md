@@ -16,7 +16,7 @@ The TrevRPC runtimes share one version, and runtimes of the same version are com
 | [`@trevrpc/zstd`](https://www.npmjs.com/package/@trevrpc/zstd)                                   | `npm install @trevrpc/zstd`                                      | Standalone libzstd as WebAssembly: dictionaries, one-shot frames and streams flushed per message                     |
 | [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`          | `protoc` plugin: protobuf-es's messages and services, with [message codecs](#message-codecs) that the services carry |
 | [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`                   | [Imports `.proto` files](#import-proto-files) in TypeScript and Vite without generated files                         |
-| [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                             | [Effect](#effect) clients whose calls are effects and streams                                                        |
+| [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                             | [Effect](#effect) clients and [servers](#effect-servers), whose calls and handlers are effects and streams           |
 | [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate`     | Checks requests against [protovalidate](#request-validation) rules before sending                                    |
 
 npm installs `@trevrpc/native` with `@trevrpc/client` and `@trevrpc/server`, and with it the addon for your platform (about 5 MB), which only Node.js loads. A project that is only ever a web app can leave it out of the client with `npm install --omit=optional`. `@trevrpc/server` depends on `@trevrpc/client` at exactly its own version, whose Node.js runtime it runs on.
@@ -464,7 +464,7 @@ try {
 
 ### Effect
 
-The separate package `@trevrpc/effect` makes clients for [Effect](https://effect.website), so TrevRPC itself does not depend on it:
+The separate package `@trevrpc/effect` makes clients, and [servers](#effect-servers) in Node.js, for [Effect](https://effect.website), so TrevRPC itself does not depend on it:
 
 ```sh
 npm install @trevrpc/effect effect
@@ -669,6 +669,59 @@ They do not see calls of methods the server does not have, which are `Unimplemen
 `listen({ host, port, tcpPort, tcp })` resolves with the ports. `close()` cancels the calls that run, and resolves once they ended and the UDP socket is closed, or a second later if the socket is still busy with connections that are closing. While it is, a server of the same process that listens on its port tries the port again for up to 5 seconds.
 
 ACME, metrics, OpenTelemetry and rate limiting, which the other servers have, are not there yet.
+
+### Effect servers
+
+With [`@trevrpc/effect`](#effect), the server is a `Layer`, and its handlers are effects and streams. `@trevrpc/effect/server` runs on `@trevrpc/server`, so a browser cannot import it either.
+
+```sh
+npm install @trevrpc/effect effect @trevrpc/server @trevrpc/client @bufbuild/protobuf
+```
+
+```ts
+import { Code, TrevRpcError } from "@trevrpc/client";
+import { serverLayer, service } from "@trevrpc/effect/server";
+import { Effect, Layer, Stream } from "effect";
+
+const GreeterService = service(Greeter, {
+  // Unary: an effect of the response, which can use services.
+  sayHello: ({ name }) =>
+    Effect.gen(function* () {
+      const users = yield* Users;
+      if (!(yield* users.exists(name))) {
+        return yield* Effect.fail(new TrevRpcError(Code.NotFound, "no such user"));
+      }
+      return { message: `hello, ${name}` };
+    }),
+  // Server streaming: a stream of the responses.
+  lotsOfReplies: ({ name }) =>
+    Stream.range(0, 2).pipe(Stream.map((index) => ({ message: `hello ${index}, ${name}` }))),
+  // Client streaming: an effect that takes the requests as a stream.
+  lotsOfGreetings: (requests) =>
+    Stream.runCollect(requests).pipe(
+      Effect.map((all) => ({ message: `hello, ${all.map(({ name }) => name).join(" and ")}` })),
+    ),
+  // Bidirectional streaming: both.
+  bidiHello: (requests) => Stream.map(requests, ({ name }) => ({ message: `hello, ${name}` })),
+});
+
+const ServerLive = serverLayer({
+  tls: { cert, key },
+  listen: { port: 4433 },
+  services: [GreeterService],
+}).pipe(Layer.provide(UsersLive));
+```
+
+- **`service(descriptor, handlers, options)`** takes what `addService()` takes, with Effect handlers. They get the call's [context](#server) as their second argument, as plain handlers do.
+- **`serverLayer(options)`** takes the options of `createServer()`, the `services`, and `listen` for the options of `listen()`. It is built once clients can connect, and fails with a `TrevRpcError` if the server cannot listen. It requires what the handlers require, and provides `TrevRpcServer`, whose `address` has the ports and whose `server` is the plain one, for `setCertificate()` and `developmentCertificate`.
+- **Errors:** handlers can only fail with a `TrevRpcError`, so the compiler points at every other error that is not turned into a status yet. Defects go to `onError`, which is an effect here and gets the whole `Cause`, and the client learns only that the call failed as `Internal`. By default the cause is logged, with the method as the annotation `rpc.method`.
+- **Cancellation:** the end of a call interrupts its handler, whether the client cancelled it, its deadline passed, its connection was lost or the server stops.
+- **Scope:** each call has its own `Scope`, which closes when its effect or stream is over, so a handler can use `Effect.acquireRelease` as it is.
+- **Shutdown:** releasing the layer closes the server, interrupts the handlers and waits for their finalizers, so the services they use are released after them. It waits for `shutdownTimeoutMs` at the most, then logs a warning and goes on without what still runs. `close()` of the plain server does not wait for handlers.
+- **Streams:** each chunk of a request stream holds the requests that arrived together, as `batches()` does. The server pulls the next chunk of a response stream only while the client keeps up.
+- **Priority and supersession:** the server reads `setMessageOptions()` as it sends a message, so set the options in a `Stream.tap` at the end of the stream, which hands on one message at a time. Operators after it that buffer or run ahead, such as `Stream.buffer`, give the options to the wrong messages.
+
+Interceptors, validators and `fetch` are those of the plain server, and not effects.
 
 ## Development
 

@@ -133,10 +133,11 @@ runCommand "trevrpc-js-release-check"
     printf '%s\n' package/LICENSE package/README.md package/bin/protoc-gen-trevrpc-js \
       package/package.json package/src/plugin.js package/src/protoc-gen-es.js \
       | diff -u - "$out/trevrpc-js-protoc-gen.list"
-    for adapter in trevrpc-js-effect trevrpc-js-protovalidate; do
-      printf '%s\n' package/LICENSE package/README.md package/package.json \
-        package/src/index.d.ts package/src/index.js | diff -u - "$out/$adapter.list"
-    done
+    printf '%s\n' package/LICENSE package/README.md package/package.json package/src/convert.js \
+      package/src/index.d.ts package/src/index.js package/src/server.d.ts package/src/server.js \
+      | diff -u - "$out/trevrpc-js-effect.list"
+    printf '%s\n' package/LICENSE package/README.md package/package.json \
+      package/src/index.d.ts package/src/index.js | diff -u - "$out/trevrpc-js-protovalidate.list"
 
     # @trevrpc/server ships its entry point, which re-exports the server of @trevrpc/client, and
     # depends on that and the addon at exactly its own version, on whose internals it runs.

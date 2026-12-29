@@ -358,4 +358,4 @@ Over QUIC the frames of a droppable method may arrive in any order, or not at al
 
 - **Tags are a group and a layer.** A supersede selects older groups or higher layers; it cannot express other dependencies, such as spatial layers that depend on each other across groups. The runtime never infers dependencies itself, since it cannot read the application's frames.
 - **Priorities need a sender that schedules by them.** A frame's own urgency, like a call's, does nothing from the Go server over WebTransport, and browsers may ignore it ([Current Limitations](Current-Limitations.md#call-priority)). Datagrams, such as the audio of the `Listen` method above, have no priority at all.
-- **One client cannot shed what it sends.** The JavaScript client's Effect adapter, which takes a call's requests as a `Stream`, can neither tag its frames nor supersede them; see [Current Limitations](Current-Limitations.md#message-delivery).
+- **One client cannot shed what it sends.** JavaScript's Effect client, which takes a call's requests as a `Stream`, can neither tag its frames nor supersede them; see [Current Limitations](Current-Limitations.md#message-delivery).
