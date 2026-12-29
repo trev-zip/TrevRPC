@@ -59,6 +59,7 @@ type
     id: uint64
     run: Run ## The last one, or the one that the next start begins.
     stopping: Future[void].Raising([]) ## Nil unless the server is being stopped.
+    stops: uint64 ## How often `stop` was called.
     udpPort, tcpPort: uint16
     onError*: ErrorHandler
       ## Hears what a handler raised that was no `RpcError`, of which the client only hears that the
@@ -363,16 +364,19 @@ proc stop*(server: Server) {.async: (raises: []).} =
   ## Stops the server: tells its clients, cancels its handlers, and waits until these ended and its
   ## ports are free, also when it is being stopped already. It can be started again. A handler must
   ## not wait for this, which waits for it.
-  while not server.stopping.isNil:
-    await noCancel server.stopping
-  # A `start` that waited for the same may have come first, whose run is then stopped too.
+  # A `start` that still waits for an earlier stop gives up when it sees this.
+  inc server.stops
   await server.stop(server.run)
 
 proc start*(server: Server) {.async: (raises: [CancelledError, RpcError]).} =
   ## Listens, after which the server takes calls until it is stopped. Raises when it cannot, or when
   ## it is stopped before.
+  let stops = server.stops
   while not server.stopping.isNil:
     await noCancel server.stopping
+  # This goes on a while after the server stopped, when a later `start` may already have begun.
+  if server.stops != stops:
+    raise newRpcError(Cancelled, "the server was stopped")
   doAssert server.raw.isNil, "the server was started already"
   # One that did not end never began, and somebody may wait for it.
   if server.run.ended.isSome:

@@ -1,6 +1,6 @@
 ## Serves, and calls the server, on one event loop.
 
-import std/strutils
+import std/[os, strutils]
 import chronos
 import trevrpc, trevrpc/calls
 
@@ -403,20 +403,29 @@ proc testStops(certificate: DevelopmentCertificate) {.async.} =
   ## Whoever asks last wins, however stops and starts overlap.
   let server =
     newServer(ServerOptions(address: "127.0.0.1", developmentCertificate: certificate))
-  for turns in 0 .. 5:
+  # Once as fast as it goes, and once with the server's threads always done before the next turn, as
+  # when this thread is not scheduled for a while.
+  for step in 0 ..< 24:
+    let
+      turns = step mod 12
+      blocked = step >= 12
     await server.start()
     let
       joined = server.join()
       first = server.stop()
       starting = server.start()
     for _ in 0 ..< turns:
+      if blocked:
+        os.sleep(5)
       await sleepAsync(ZeroDuration)
     let
       second = server.stop()
       # Begins as soon as that stopped, when the one before may not have heard yet that it was.
       again = server.start()
     await second
-    doAssert first.finished
+    # Without a turn between them, the second waited for the same stop as the first.
+    doAssert first.finished or turns > 0
+    await first
     await joined
     # It listened before it was stopped, or did not get to.
     try:
