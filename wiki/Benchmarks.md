@@ -1369,7 +1369,7 @@ To find out why, a session on 2026-12-29 repeated those cells, with builds of BB
 | 48              | 129   | 141   |
 | 64              | 161   | 210   |
 
-**Downloads on LTE while driving.** BBRv3 looks for more bandwidth at least every 2-3 s, and sooner only on paths that hold few packets. The draft chose that pace to share links with Reno and Cubic. So it can miss part of what the link offers for a second or two. Looking every 0.5 s closed the gap, but next to a Cubic flow on the 50 Mbit/s link with a 1 BDP queue [below](#sharing-a-link), BBRv3 then took 85% instead of this session's 64%.
+**Downloads on LTE while driving.** BBRv3 looks for more bandwidth every 2-3 s, or sooner once as many round trips have passed as the path holds packets, up to 63. The draft chose that pace to share links with Reno and Cubic. So it can miss part of what the link offers for a second or two. Looking every 0.5 s closed the gap, but next to a Cubic flow on the 50 Mbit/s link with a 1 BDP queue [below](#sharing-a-link), BBRv3 then took 85% instead of this session's 64%.
 
 **Messages at a fixed rate on LTE while driving.** An echo that takes longer than 500 ms counts as lost and is not part of p99, and about 15% are, because the link's rate falls near zero for a while. The controller that loses more of them therefore looks better at p99, which here is Cubic. Counted over all messages sent, as many arrive in time with BBRv3 as with Cubic, or more. The share of messages back within a time, as the median of ten runs of 20 s:
 
