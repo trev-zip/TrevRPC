@@ -1,13 +1,13 @@
 {
-  "originHash" : "f18065577230cf6e70a5abef13d3e921991fd46d8af0389bd2001d56df2a4ea7",
+  "originHash" : "c345b21f60397c5ee883af0a81005b45ff96fa1b524e22ff4bdee7d77365c89a",
   "pins" : [
     {
       "identity" : "cel-swift",
       "kind" : "remoteSourceControl",
       "location" : "https://trev.zip/forks/cel-swift",
       "state" : {
-        "revision" : "669a52076e336e40fb86c5b3e4d20fb6322b8d09",
-        "version" : "0.1.2-fork.1"
+        "revision" : "530f65d2f2d11018ac1139d501e0723427396a11",
+        "version" : "0.1.2-fork.2"
       }
     },
     {
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://trev.zip/llc/protovalidate-swift",
       "state" : {
-        "revision" : "e627ac20f9922b0c2bc83a2b6556bf7869f41c66",
-        "version" : "0.1.1"
+        "revision" : "7d9f2edacc2bdec98505866a8dbc906bdf4f1cc4",
+        "version" : "0.1.2"
       }
     },
     {

@@ -14,7 +14,7 @@ let swiftSettings: [SwiftSetting] = [
 let package = Package(
     name: "trevrpc-swift",
     // The platforms that TrevRPCNative is built for, from the releases that have Synchronization.
-    platforms: [.macOS(.v15), .iOS(.v18)],
+    platforms: [.macOS(.v15), .iOS(.v18), .tvOS(.v18), .visionOS(.v2)],
     products: [
         .library(name: "TrevRPC", targets: ["TrevRPC"]),
         .library(name: "TrevRPCProtoValidate", targets: ["TrevRPCProtoValidate"]),
@@ -25,7 +25,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/apple/swift-protobuf", from: "1.44.0"),
         // protovalidate for TrevRPCProtoValidate; pre-1.0, so within a minor version.
-        .package(url: "https://trev.zip/llc/protovalidate-swift", .upToNextMinor(from: "0.1.1")),
+        .package(url: "https://trev.zip/llc/protovalidate-swift", .upToNextMinor(from: "0.1.2")),
     ],
     targets: [
         .target(
@@ -37,8 +37,8 @@ let package = Package(
             swiftSettings: swiftSettings,
             linkerSettings: [
                 .linkedLibrary("m", .when(platforms: [.linux])),
-                .linkedFramework("CoreFoundation", .when(platforms: [.macOS, .iOS])),
-                .linkedFramework("Security", .when(platforms: [.macOS, .iOS])),
+                .linkedFramework("CoreFoundation", .when(platforms: [.macOS, .iOS, .tvOS, .visionOS])),
+                .linkedFramework("Security", .when(platforms: [.macOS, .iOS, .tvOS, .visionOS])),
             ]
         ),
         // trevrpc-rust behind a C ABI, for every platform (see trevrpc-rust/crates/trevrpc-swift). In

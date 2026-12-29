@@ -5,7 +5,7 @@ TrevRPC is early-stage and has no external users yet. This page lists the curren
 ## Scope
 
 - **Servers:** Go, Rust, Erlang, with Gleam and Elixir on top of it, and JavaScript in [Node.js](JavaScript-Guide.md#server), on top of Rust. The Node.js server has no authorizer, metrics, rate limiting or ACME yet.
-- **Clients:** Go, Rust, Erlang, Python, Kotlin for Android, and [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) for iOS (native QUIC, with QMux over TLS as the TCP fallback), JavaScript in browsers (WebTransport, with QMux over WebSocket as the fallback) and in Node.js (native QUIC, with QMux over TLS). Each client speaks one primary transport and its own fallback; none speaks all of them.
+- **Clients:** Go, Rust, Erlang, Python, Kotlin for Android, and [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) for iOS, tvOS and visionOS (native QUIC, with QMux over TLS as the TCP fallback), JavaScript in browsers (WebTransport, with QMux over WebSocket as the fallback) and in Node.js (native QUIC, with QMux over TLS). Each client speaks one primary transport and its own fallback; none speaks all of them.
 - **Not provided:** servers in other languages, and client transports beyond those listed (for example, the native QUIC clients have no WebTransport transport).
 - **Generators:** Go, Rust, Erlang, Gleam, and Elixir have plugins that generate both servers and clients (the Erlang, Gleam, and Elixir ones generate messages through gpb as well); the Kotlin, Python, and Swift plugins generate clients only, Python's for the messages protobuf-py generates and Swift's for swift-protobuf's. JavaScript's client and server take the service descriptors protobuf-es generates; its TrevRPC plugin generates them, by running protobuf-es's generator, with message codecs that make messages encode and decode faster. The codecs cover proto3, proto2 and editions messages; messages with wrapper or `Struct` fields are left to protobuf-es.
 
@@ -46,6 +46,10 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 - **Throughput:** one event loop encodes, decodes and handles every message, so the Python client carries fewer small messages than the Rust client whose transport it runs on ([Benchmarks](Benchmarks.md#python)).
 - **Platforms:** there are wheels for Linux (x86-64 and ARM64, on glibc 2.34 or newer and on musl), macOS 14 or newer on Apple silicon, and Windows on x86-64, and no source distribution, so it does not install elsewhere. The free-threaded build of Python cannot load them.
 - **Leaving a stream early:** breaking out of an `async for` over responses does not cancel the call, since Python gives the iterator no signal; use the call as an `async with` block or call `aclose()`. A call that is dropped is cancelled when it is garbage-collected.
+
+## Swift
+
+- **Platforms:** the package builds for iOS 18, tvOS 18, visionOS 2 and macOS 15 or newer, and for Linux with glibc 2.34 or newer or with Swift's static Linux SDK. It does not support watchOS, where [Apple doesn't let BSD sockets work](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos), which every connection of the client uses.
 
 ## Message Delivery
 
@@ -106,7 +110,7 @@ Response headers (sent before the first message) and trailing metadata (sent wit
 
 ## Platform Evidence
 
-`nix flake check` runs in CI on Ubuntu 26.04 (Forgejo), with no macOS run. The desktop browser interop in it runs for Chromium and Firefox only on Linux, where the Playwright browsers are available. The Android emulator interop runs in a separate Forgejo workflow on Ubuntu 26.04 with KVM, Safari in another on macOS 27, and the Swift client in the iOS Simulator in a third on macOS 27. There is no Windows CI. The check builds and runs the native library of the Erlang, Node.js, Kotlin, Python, Swift and Nim runtimes for Linux with glibc on x86-64 only. `nix build .#trevrpc-cross`, which the `bump` workflow runs before a release, builds the ones for the other platforms, but doesn't run them. The Erlang one for Windows has only run under Wine, as a client over TCP. For Nim, it also compiles an example with the library of each platform. That program has run by hand on Linux (glibc and musl, on x86-64 and emulated ARM64) and macOS, and under Wine for Windows, as has the Windows build of Nim that compiled it. Nothing of it has run on Windows itself.
+`nix flake check` runs in CI on Ubuntu 26.04 (Forgejo), with no macOS run. The desktop browser interop in it runs for Chromium and Firefox only on Linux, where the Playwright browsers are available. The Android emulator interop runs in a separate Forgejo workflow on Ubuntu 26.04 with KVM, Safari in another on macOS 27, and the Swift client in the iOS Simulator in a third on macOS 27, which also builds the Swift package for tvOS and visionOS but does not run it there. There is no Windows CI. The check builds and runs the native library of the Erlang, Node.js, Kotlin, Python, Swift and Nim runtimes for Linux with glibc on x86-64 only. `nix build .#trevrpc-cross`, which the `bump` workflow runs before a release, builds the ones for the other platforms, but doesn't run them. The Erlang one for Windows has only run under Wine, as a client over TCP. For Nim, it also compiles an example with the library of each platform. That program has run by hand on Linux (glibc and musl, on x86-64 and emulated ARM64) and macOS, and under Wine for Windows, as has the Windows build of Nim that compiled it. Nothing of it has run on Windows itself.
 
 ## Releases
 

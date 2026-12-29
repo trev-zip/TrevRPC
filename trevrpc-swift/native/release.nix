@@ -51,6 +51,8 @@ let
         [
           trevrpc-swift-native.x86_64-unknown-linux-gnu
           trevrpc-swift-native.aarch64-unknown-linux-gnu
+          trevrpc-swift-native.x86_64-unknown-linux-musl
+          trevrpc-swift-native.aarch64-unknown-linux-musl
           trevrpc-swift-native.arm64-apple-darwin
         ]
       else
@@ -93,7 +95,7 @@ stdenvNoCC.mkDerivation {
     unzip -q ${archive} -d "$TMPDIR/bundle"
     cd "$TMPDIR/bundle/TrevRPCNative.artifactbundle"
     libraries=$(grep -oE '"[^"]+\.a"' info.json | tr -d '"')
-    test "$(wc -l <<<"$libraries")" = ${if cross then "7" else "1"}
+    test "$(wc -l <<<"$libraries")" = ${if cross then "14" else "1"}
     for library in $libraries; do
       grep -q trv_channel_new "$library"
     done

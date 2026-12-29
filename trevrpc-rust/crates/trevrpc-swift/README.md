@@ -5,7 +5,7 @@ The runtime of the Swift client, [`trevrpc-swift`](../../../trevrpc-swift): the 
 ## Building it
 
 - `trevrpc-swift/build-native.sh` builds it with cargo for a checkout, on the machine it runs on.
-- `nix build .#trevrpc-swift-native` builds it for Linux, and `.#trevrpc-swift-native.arm64-apple-darwin` for macOS, iOS and the iOS Simulator, on Linux too. nixpkgs has no standard library for iOS, so that build compiles one with `-Zbuild-std`. A static library needs no linker, and its C code only the headers of the macOS SDK's libc.
+- `nix build .#trevrpc-swift-native` builds it for Linux, and `.#trevrpc-swift-native.arm64-apple-darwin` for macOS, iOS, tvOS, visionOS and their simulators, on Linux too. `.#trevrpc-swift-native.x86_64-unknown-linux-musl` is the one for Swift's static Linux SDK. nixpkgs has no standard library for iOS, tvOS or visionOS, so that build compiles one with `-Zbuild-std`. A static library needs no linker, and its C code only the headers of the macOS SDK's libc.
 
 After changing `src/ffi.rs`, write the header again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-swift --test header`, and if a struct or a function changed, raise `TRV_ABI_VERSION`, which a test of the Swift package compares.
 

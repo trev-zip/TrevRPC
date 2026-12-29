@@ -40,12 +40,22 @@ targets: [
 SwiftPM downloads the static library with the package, from trev.zip, and checks it against the checksum in
 `Package.swift`. It has builds for:
 
-| Platform      | From       | Architectures                      |
-| ------------- | ---------- | ---------------------------------- |
-| iOS           | 18         | ARM64                              |
-| iOS Simulator | 18         | ARM64 and x86-64                   |
-| macOS         | 15         | ARM64 and x86-64                   |
-| Linux         | glibc 2.34 | ARM64 and x86-64, not Swift's musl |
+| Platform                 | From       | Architectures    |
+| ------------------------ | ---------- | ---------------- |
+| iOS                      | 18         | ARM64            |
+| iOS Simulator            | 18         | ARM64 and x86-64 |
+| tvOS                     | 18         | ARM64            |
+| tvOS Simulator           | 18         | ARM64 and x86-64 |
+| visionOS                 | 2          | ARM64            |
+| visionOS Simulator       | 2          | ARM64            |
+| macOS                    | 15         | ARM64 and x86-64 |
+| Linux                    | glibc 2.34 | ARM64 and x86-64 |
+| Swift's static Linux SDK |            | ARM64 and x86-64 |
+
+watchOS is not supported: Apple [does not let BSD sockets work on it][TN3135], which every connection of the client uses.
+The simulator doesn't enforce that, a watch does.
+
+[TN3135]: https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos
 
 The package needs Swift 6.4. The library adds a few megabytes to an app, and its licenses are in the bundle's
 `THIRD-PARTY-LICENSES`.
@@ -342,7 +352,8 @@ Some of what that means here:
 
 Not there yet:
 
-- tvOS, watchOS and visionOS, and Swift's static Linux SDK, which the static library has no builds for.
+- Tests on tvOS and visionOS, which the `ios` workflow only builds for, and with Swift's static Linux SDK, on which the
+  client has passed the interop matrix by hand on x86-64.
 - A transport over Network.framework, which iOS apps should prefer for its handling of network changes.
 
 ## Developing
@@ -374,7 +385,7 @@ GitHub mirror, which holds this directory alone.
 Set `SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0` for the tests: swift-testing captures a backtrace for every thrown error,
 and with this toolchain on Linux, unwinding through `Task.sleep` crashes the test runner.
 
-Building for iOS needs Xcode, and so a Mac, but the static library doesn't:
+Building for iOS, tvOS or visionOS needs Xcode, and so a Mac, but the static library doesn't:
 `nix build .#trevrpc-swift-native.arm64-apple-darwin` cross-compiles it on Linux. The Nix package builds the plugins and
 the interop client, and its check runs the tests, on Linux and on macOS. The
 `ios` workflow (`.forgejo/workflows/ios.yaml`) shows how to run the interop client in the iOS Simulator from the

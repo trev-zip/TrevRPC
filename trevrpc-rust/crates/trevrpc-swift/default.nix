@@ -13,7 +13,7 @@
   licenseFile,
 }:
 let
-  inherit (stdenv.hostPlatform) isDarwin;
+  inherit (stdenv.hostPlatform) isDarwin isMusl;
   pname = "trevrpc-swift-native";
   version = "1.14.1";
 
@@ -40,7 +40,7 @@ let
   };
 
   # Apple's platforms, by Swift's triple: Rust's target and clang's, with the oldest release that
-  # Package.swift supports.
+  # Package.swift supports. Without watchOS, where BSD sockets don't work (Apple's TN3135).
   apple = {
     arm64-apple-macosx = {
       rust = "aarch64-apple-darwin";
@@ -62,27 +62,44 @@ let
       rust = "x86_64-apple-ios";
       clang = "x86_64-apple-ios18.0-simulator";
     };
+    arm64-apple-tvos = {
+      rust = "aarch64-apple-tvos";
+      clang = "arm64-apple-tvos18.0";
+    };
+    arm64-apple-tvos-simulator = {
+      rust = "aarch64-apple-tvos-sim";
+      clang = "arm64-apple-tvos18.0-simulator";
+    };
+    x86_64-apple-tvos-simulator = {
+      rust = "x86_64-apple-tvos";
+      clang = "x86_64-apple-tvos18.0-simulator";
+    };
+    arm64-apple-xros = {
+      rust = "aarch64-apple-visionos";
+      clang = "arm64-apple-xros2.0";
+    };
+    arm64-apple-xros-simulator = {
+      rust = "aarch64-apple-visionos-sim";
+      clang = "arm64-apple-xros2.0-simulator";
+    };
   };
 
+  # Linux has one of its own for Swift's static Linux SDK, which is musl.
   triples =
     if isDarwin then
       lib.attrNames apple
     else
-      [ "${stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-gnu" ];
+      [
+        "${stdenv.hostPlatform.parsed.cpu.name}-${
+          if isMusl then "swift-linux-musl" else "unknown-linux-gnu"
+        }"
+      ];
 
   meta = {
     description = "The runtime of TrevRPC's Swift client, on trevrpc-rust";
     homepage = "https://trev.zip/llc/TrevRPC";
     license = lib.licenses.mit;
-    # Swift's other platforms have no glibc.
-    platforms = lib.filter (
-      system:
-      let
-        platform = lib.systems.elaborate system;
-      in
-      platform.isDarwin || platform.isGnu
-    ) (lib.platforms.linux ++ lib.platforms.darwin);
-    badPlatforms = [ lib.systems.inspect.patterns.isMusl ];
+    platforms = lib.platforms.linux ++ lib.platforms.darwin;
     sourceProvenance = [ lib.sourceTypes.fromSource ];
     maintainers = [ lib.maintainers.spotdemo4 ];
   };
@@ -90,8 +107,8 @@ let
   inherit (pkgsBuildBuild) rustc cargo rustPlatform;
   inherit (pkgsBuildBuild.llvmPackages) clang-unwrapped bintools-unwrapped;
 
-  # The crates of the workspace, and of the standard library, which nixpkgs builds for no iOS: Rust's
-  # own release has them next to its source.
+  # The crates of the workspace, and of the standard library, which nixpkgs builds for no iOS, tvOS or
+  # visionOS: Rust's own release has them next to its source.
   vendor =
     runCommand "${pname}-vendor"
       {
@@ -161,6 +178,8 @@ else
       RUSTFLAGS = "--remap-path-prefix=${vendor}=/cargo-vendor";
       MACOSX_DEPLOYMENT_TARGET = "15.0";
       IPHONEOS_DEPLOYMENT_TARGET = "18.0";
+      TVOS_DEPLOYMENT_TARGET = "18.0";
+      XROS_DEPLOYMENT_TARGET = "2.0";
     };
 
     configurePhase = ''
@@ -172,7 +191,7 @@ else
       [source.vendored-sources]
       directory = "${vendor}"
       EOF
-      # The cc crate takes no SDK for iOS whose path names macOS.
+      # The cc crate takes no SDK for another platform whose path names macOS.
       ln -s ${apple-sdk.sdkroot} "$CARGO_HOME/sdk"
       export SDKROOT="$CARGO_HOME/sdk"
       runHook postConfigure
@@ -189,11 +208,15 @@ else
       ''
         export CC_${name}=${lib.getExe clang-unwrapped} AR_${name}=${bintools-unwrapped}/bin/llvm-ar
         export CFLAGS_${name}="-target ${target.clang} -isysroot $SDKROOT"
-        cargo build --offline --frozen -j "$NIX_BUILD_CORES" -Zbuild-std=std,panic_unwind --release \
-          --package trevrpc-swift --lib --target ${target.rust}
       ''
     ) apple
+    # All at once: most of a target's build is its link-time optimization, which takes one core.
     + ''
+
+      cargo build --offline --frozen -j "$NIX_BUILD_CORES" -Zbuild-std=std,panic_unwind --release \
+        --package trevrpc-swift --lib ${
+          lib.concatMapStringsSep " " (target: "--target ${target.rust}") (lib.attrValues apple)
+        }
       runHook postBuild
     '';
 
