@@ -9,6 +9,7 @@ import { Worker } from "node:worker_threads";
 
 import { rolldown } from "rolldown";
 
+import { nativeBridge } from "../../src/node/bridge.js";
 import { Code, TrevRpcError, connect, createChannel, createClient } from "../../src/node/index.js";
 import { createServer } from "../../src/node/server.js";
 import { Echo, aborted, dial, echo as handlers, echoClient, serve, until } from "./support.js";
@@ -298,8 +299,72 @@ test("closing a server waits for the HTTP requests that fetch answers", async (t
   assert.equal(running, 0);
 });
 
+test("an HTTP request that the shutdown timeout cancels can still end, and is not reported", async (t) => {
+  const called = Promise.withResolvers();
+  const errors = [];
+  let isDone = false;
+  const { server, tcpPort } = await serve(
+    t,
+    {},
+    {
+      http: true,
+      shutdownTimeoutMs: 200,
+      onError: (error) => errors.push(error),
+      async fetch({ signal }) {
+        called.resolve();
+        await aborted(signal);
+        isDone = true;
+        return new Response();
+      },
+    },
+  );
+  const https = await import("node:https");
+  const { pem } = server.developmentCertificate;
+  https
+    .get({ host: "127.0.0.1", port: tcpPort, servername: "localhost", ca: pem })
+    .on("error", () => {});
+  await called.promise;
+  await server.close();
+  assert.ok(isDone);
+  assert.deepEqual(errors, []);
+});
+
+test("a server that failed rejects at once, but closing it waits for its handlers", async (t) => {
+  const called = Promise.withResolvers();
+  let isDone = false;
+  // What hears of the end of the server is the first that listen() registers.
+  const bridge = nativeBridge();
+  const register = t.mock.method(bridge, "register");
+  const served = await serve(t, {
+    async unary(_request, { signal }) {
+      called.resolve();
+      await aborted(signal);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      isDone = true;
+      return {};
+    },
+  });
+  const [ending] = register.mock.calls
+    .map((call) => call.arguments[0])
+    .filter((target) => Object.hasOwn(target, "failed"));
+  const client = createClient(Echo, await dial(t, served));
+  const pending = assert.rejects(client.unary({}), TrevRpcError);
+  await called.promise;
+  const failure = new TrevRpcError(Code.Unavailable, "the socket is gone");
+  ending.failed(failure);
+  const isFailure = (error) => error === failure;
+  await assert.rejects(served.server.closed, isFailure);
+  assert.equal(isDone, false);
+  await assert.rejects(served.server.close(), isFailure);
+  assert.equal(isDone, true);
+  await pending;
+  // It is closed, and serve() would only see it reject again.
+  served.server.close = async () => {};
+});
+
 test("a handler that ignores the end of its call delays the server's by its timeout", async (t) => {
   const called = Promise.withResolvers();
+  const errors = [];
   const served = await serve(
     t,
     {
@@ -308,7 +373,7 @@ test("a handler that ignores the end of its call delays the server's by its time
         return new Promise(() => {});
       },
     },
-    { shutdownTimeoutMs: 300 },
+    { shutdownTimeoutMs: 300, onError: (...reported) => errors.push(reported) },
   );
   const client = createClient(Echo, await dial(t, served));
   const pending = assert.rejects(client.unary({}), TrevRpcError);
@@ -318,6 +383,11 @@ test("a handler that ignores the end of its call delays the server's by its time
   const took = performance.now() - startedAt;
   // Timers may fire a little early.
   assert.ok(took > 290 && took < 5_000, `it took ${took} ms`);
+  // Told once, however often it is closed.
+  await served.server.close();
+  assert.equal(errors.length, 1);
+  assert.match(errors[0][0].message, /closed after 300 ms .* handlers that still ran: 1$/);
+  assert.equal(errors[0][1], undefined);
   await pending;
 });
 

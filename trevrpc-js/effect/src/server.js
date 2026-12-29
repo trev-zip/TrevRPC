@@ -8,6 +8,11 @@ import { messageStream, toTrevRpcError } from "./convert.js";
 
 /** The `shutdownTimeoutMs` of a server that sets none, which is that of trevrpc-rust. */
 const DefaultShutdownTimeoutMs = 30_000;
+/**
+ * How long `onError` has at least for what it is told as the server closes, such as that handlers
+ * outlived the shutdown timeout, which leaves no time of that.
+ */
+const ReportGraceMs = 1_000;
 /** The longest that a timer of JavaScript can wait. */
 const MaxTimerMs = 2 ** 31 - 1;
 
@@ -49,19 +54,19 @@ export function serverLayer({ services, listen, onError = logCause, ...options }
 }
 
 /**
- * Closes the server, which ends its calls and waits for their handlers, and then waits for the error
- * reports, for `timeoutMs` in all.
+ * Closes the server, which interrupts the handlers and waits for them, and then waits for what
+ * `onError` does, for `timeoutMs` in all, but for that at least `ReportGraceMs`.
  */
 function release(server, calls, timeoutMs = DefaultShutdownTimeoutMs) {
   return Effect.gen(function* () {
     const deadline = performance.now() + (timeoutMs === 0 ? Infinity : timeoutMs);
     // It rejects if the server had failed, which was reported then.
     yield* Effect.promise(() => server.close().catch(() => {}));
-    const left = yield* Effect.promise(() => calls.stop(deadline));
+    const left = yield* Effect.promise(() =>
+      calls.reported(Math.max(deadline, performance.now() + ReportGraceMs)),
+    );
     if (left > 0) {
-      yield* Effect.logWarning(
-        `the server stopped waiting after ${timeoutMs} ms for ${left} handlers and error reports that still run`,
-      );
+      yield* Effect.logWarning("the server closed while onError still ran");
     }
   });
 }
@@ -114,11 +119,8 @@ class Calls {
   #services;
   #fork;
   #onError;
-  /**
-   * What stops each effect or stream that runs, and returns a promise that settles once it cleaned
-   * up.
-   */
-  #running = new Set();
+  /** Promises of the reports that `onError` still handles. */
+  #reports = new Set();
 
   constructor(services, onError) {
     this.#services = services;
@@ -132,13 +134,7 @@ class Calls {
    */
   respond(handle, context) {
     return new Promise((resolve, reject) => {
-      const fiber = this.#fork(
-        this.#register(() => Effect.runPromise(Fiber.interrupt(fiber))).pipe(
-          Effect.andThen(Effect.suspend(handle)),
-          Effect.scoped,
-        ),
-        { signal: context.signal },
-      );
+      const fiber = this.#fork(Effect.scoped(Effect.suspend(handle)), { signal: context.signal });
       fiber.addObserver((exit) => {
         if (Exit.isSuccess(exit)) {
           resolve(exit.value);
@@ -154,34 +150,31 @@ class Calls {
    * iterates once, and returns from it when the call ends early, which interrupts the stream.
    */
   respondEach(handle, context) {
-    const responses = Stream.unwrap(
-      Effect.as(
-        this.#register(() => iterator.return()),
-        // Inside the registration, so that it is over after everything that the stream acquired.
-        Stream.scoped(Stream.suspend(handle)),
-      ),
-    ).pipe(Stream.catchCause((cause) => Stream.fail(this.#failure(cause, context))));
-    const iterator = Stream.toAsyncIterableWith(responses, this.#services)[Symbol.asyncIterator]();
-    return { [Symbol.asyncIterator]: () => iterator };
+    const responses = Stream.scoped(Stream.suspend(handle)).pipe(
+      Stream.catchCause((cause) => Stream.fail(this.#failure(cause, context))),
+    );
+    return Stream.toAsyncIterableWith(responses, this.#services);
   }
 
   /** Has the application's `onError` see an error that a client is only told of as an internal one. */
   report(cause, context) {
     const fiber = this.#fork(
-      // Waited for and not interrupted when the server stops.
-      this.#register(() => Effect.runPromise(Fiber.await(fiber))).pipe(
-        Effect.andThen(Effect.suspend(() => this.#onError(cause, context))),
+      Effect.suspend(() => this.#onError(cause, context)).pipe(
         Effect.catchCause((failure) => Effect.logError(failure)),
         Effect.scoped,
       ),
     );
+    const report = Effect.runPromise(Fiber.await(fiber)).then(() => {
+      this.#reports.delete(report);
+    });
+    this.#reports.add(report);
   }
 
   /**
-   * Interrupts what runs, and resolves once it cleaned up and what that reported was handled, or at
-   * `deadline`, a time of `performance.now()`. Returns how many still run then.
+   * Resolves once `onError` handled every report, or at `deadline`, a time of `performance.now()`.
+   * Returns how many it still handles then.
    */
-  async stop(deadline) {
+  async reported(deadline) {
     let timer;
     let isLate = false;
     const late = new Promise((resolve) => {
@@ -192,20 +185,11 @@ class Calls {
     }).then(() => {
       isLate = true;
     });
-    while (this.#running.size > 0 && !isLate) {
-      const stopped = Promise.allSettled(Array.from(this.#running, (stop) => stop()));
-      await Promise.race([stopped, late]);
+    while (this.#reports.size > 0 && !isLate) {
+      await Promise.race([Promise.all(this.#reports), late]);
     }
     clearTimeout(timer);
-    return this.#running.size;
-  }
-
-  /** Has `stop` stop what runs in the scope, until that closes. */
-  #register(stop) {
-    return Effect.acquireRelease(
-      Effect.sync(() => this.#running.add(stop)),
-      () => Effect.sync(() => this.#running.delete(stop)),
-    );
+    return this.#reports.size;
   }
 
   /**

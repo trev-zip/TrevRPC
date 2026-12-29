@@ -111,8 +111,9 @@ export interface EffectServerOptions<
   /**
    * Runs for each defect of a handler, and for each error that an interceptor or `fetch` threw and
    * that is no `TrevRpcError`, with the context of its call unless it was an HTTP request. Also runs,
-   * without a context, if the server stops because it failed. Logs the cause as an error by default,
-   * annotated with the call's method as `rpc.method`. It runs in a scope of its own.
+   * without a context, if the server stops because it failed, or closes while handlers still run.
+   * Logs the cause as an error by default, annotated with the call's method as `rpc.method`. It runs
+   * in a scope of its own.
    */
   onError?: (
     cause: Cause.Cause<unknown>,
@@ -144,9 +145,9 @@ export class TrevRpcServer extends TrevRpcServerBase {}
  *
  * Releasing it closes the server, which ends the calls that run, and waits until their handlers were
  * interrupted and their finalizers and `onError` ran, so the services they use are released after
- * them. It waits for `shutdownTimeoutMs` at the most, 30 seconds by default and without a limit if 0,
- * and then logs a warning and leaves what still runs behind. `Server.close()` on its own does not
- * wait for `onError`.
+ * them. It waits for `shutdownTimeoutMs` at the most, 30 seconds by default and without a limit if 0.
+ * It then leaves behind what still runs. `onError` is told if that is a handler, and has a second for
+ * it.
  */
 export function serverLayer<const Services extends readonly EffectService<any>[], R = never>(
   options: EffectServerOptions<Services, R>,

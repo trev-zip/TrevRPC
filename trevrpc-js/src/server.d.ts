@@ -235,7 +235,8 @@ export interface ServerOptions extends ServiceOptions {
   fetch?: (request: Request, info: { protocol: string }) => Awaitable<Response>;
   /**
    * Called with each error that a handler, an interceptor or `fetch` threw and that is no
-   * TrevRpcError, and with the call's context unless it was an HTTP request. Logs it with
+   * TrevRpcError, and with the call's context unless it was an HTTP request. Also called, without a
+   * context, if handlers still run when `shutdownTimeoutMs` has passed. Logs the error with
    * `console.error` by default.
    */
   onError?: (error: unknown, context?: ServerContext) => void;
@@ -352,8 +353,8 @@ export class Server {
    */
   close(): Promise<void>;
   /**
-   * Resolves once the server stopped, when `close()` does, and rejects if it stopped because it
-   * failed.
+   * Resolves once the server stopped, when `close()` does. Rejects at once if it stopped because it
+   * failed; `close()` waits for the handlers first and then rejects too.
    */
   readonly closed: Promise<void>;
 }

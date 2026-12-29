@@ -484,23 +484,25 @@ for (const [kind, call] of Object.entries({
   test(`releasing the layer gives up on a handler that never cleans up: ${kind}`, () =>
     run(
       Effect.gen(function* () {
-        const logged = [];
-        const logger = Logger.layer([Logger.make(({ message }) => logged.push(String(message)))]);
         const started = yield* Deferred.make();
         const stuck = Deferred.succeed(started, undefined).pipe(
           Effect.andThen(Effect.never),
           Effect.ensuring(Effect.never),
         );
         const scope = yield* Scope.make();
-        const { echo } = yield* serve(
+        const { echo, errors } = yield* serve(
           { unary: () => stuck, bidi: () => Stream.fromEffect(stuck) },
-          { scope, shutdownTimeoutMs: 200, layer: Layer.provide(logger) },
+          { scope, shutdownTimeoutMs: 200 },
         );
         const fiber = yield* Effect.forkChild(Effect.flip(call(echo)));
         yield* soon(Deferred.await(started));
         yield* soon(Scope.close(scope, Exit.void));
-        assert.equal(logged.length, 1);
-        assert.match(logged[0], /after 200 ms for 1 handlers/);
+        assert.equal(errors.length, 1);
+        assert.match(
+          Cause.squash(errors[0].cause).message,
+          /after 200 ms .* handlers that still ran: 1$/,
+        );
+        assert.equal(errors[0].context, undefined);
         yield* soon(Fiber.join(fiber));
       }),
     ));
@@ -527,6 +529,81 @@ test("releasing the layer waits for onError", () =>
       yield* soon(Deferred.await(reporting));
       yield* soon(Scope.close(scope, Exit.void));
       assert.ok(isReported);
+    }),
+  ));
+
+test("releasing the layer lets onError handle the report of a stuck handler", () =>
+  run(
+    Effect.gen(function* () {
+      const started = yield* Deferred.make();
+      let isReported = false;
+      const scope = yield* Scope.make();
+      const { echo } = yield* serve(
+        {
+          unary: () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.ensuring(Effect.never),
+            ),
+        },
+        {
+          scope,
+          shutdownTimeoutMs: 200,
+          onError: () =>
+            Effect.andThen(
+              Effect.sleep("50 millis"),
+              Effect.sync(() => (isReported = true)),
+            ),
+        },
+      );
+      const fiber = yield* Effect.forkChild(Effect.flip(echo.unary({})));
+      yield* soon(Deferred.await(started));
+      yield* soon(Scope.close(scope, Exit.void));
+      assert.ok(isReported);
+      yield* soon(Fiber.join(fiber));
+    }),
+  ));
+
+test("a stream whose response cannot be sent is closed", () =>
+  run(
+    Effect.gen(function* () {
+      const closed = yield* Deferred.make();
+      const { echo } = yield* serve({
+        serverStream: (_request, context) =>
+          Stream.fromEffect(
+            Effect.gen(function* () {
+              yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined));
+              // More than a call can have, which only sending them finds.
+              for (let index = 0; index < 65; index += 1) {
+                context.setResponseHeader(`header-${index}`, "value");
+              }
+              return {};
+            }),
+          ).pipe(Stream.concat(Stream.never)),
+      });
+      yield* failsWith(Stream.runDrain(echo.serverStream({})), Code.InvalidArgument);
+      yield* soon(Deferred.await(closed));
+    }),
+  ));
+
+test("releasing the layer gives up on an onError that never ends", () =>
+  run(
+    Effect.gen(function* () {
+      const logged = [];
+      const logger = Logger.layer([Logger.make(({ message }) => logged.push(String(message)))]);
+      const scope = yield* Scope.make();
+      const { echo } = yield* serve(
+        { unary: () => Effect.die(new Error("boom")) },
+        {
+          scope,
+          shutdownTimeoutMs: 200,
+          onError: () => Effect.never,
+          layer: Layer.provide(logger),
+        },
+      );
+      yield* failsWith(echo.unary({}), Code.Internal);
+      yield* soon(Scope.close(scope, Exit.void));
+      assert.deepEqual(logged, ["the server closed while onError still ran"]);
     }),
   ));
 

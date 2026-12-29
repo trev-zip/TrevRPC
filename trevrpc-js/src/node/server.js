@@ -86,10 +86,12 @@ export class Server {
   #exchanges = 0;
   /** Settles once no handler runs, while the stopped server waits for that. */
   #idle;
+  /** Settles once the stopped server waited for its handlers; see #handlersDone(). */
+  #waited;
 
   /**
    * Settles once the server stopped and its handlers are done, or had `shutdownTimeoutMs` for it.
-   * Rejects if the server stopped because it failed.
+   * Rejects at once if the server stopped because it failed.
    */
   closed = this.#closed.promise;
 
@@ -235,10 +237,15 @@ export class Server {
   }
 
   /**
-   * Waits until no handler runs, for what is left of the shutdown timeout at the most. The addon
-   * waited for the calls, but one that was cancelled is over for it before its handler is.
+   * Waits until no handler runs, for what is left of the shutdown timeout at the most, and reports
+   * those that still run then. The addon waited for the calls, but one that was cancelled is over
+   * for it before its handler is.
    */
-  async #handlersDone() {
+  #handlersDone() {
+    return (this.#waited ??= this.#waitForHandlers());
+  }
+
+  async #waitForHandlers() {
     if (!this.#hasHandlers) {
       return;
     }
@@ -246,13 +253,17 @@ export class Server {
     const now = performance.now();
     // It also stops by itself, if the system closes its socket.
     const left = (this.#closingAt ?? now) + timeout - now;
-    if (left <= 0) {
-      return;
-    }
     this.#idle = deferred();
-    const timer = setTimeout(() => this.#idle.resolve(), Math.min(left, Forever));
+    // With no time left too, so that handlers that end as soon as they are cancelled can do so.
+    const wait = Math.min(Math.max(left, 0), Forever);
+    const timer = setTimeout(() => this.#idle.resolve(), wait);
     await this.#idle.promise;
     clearTimeout(timer);
+    if (this.#hasHandlers) {
+      const count = this.#running + this.#exchanges;
+      const what = `handlers that still ran: ${count}`;
+      this.#report(new Error(`the server closed after ${timeout} ms without waiting for ${what}`));
+    }
   }
 
   get #hasHandlers() {
@@ -367,7 +378,12 @@ export class Server {
       // Closed before it listened, which it then never does.
       this.#stopped();
     }
-    await this.closed;
+    try {
+      await this.closed;
+    } finally {
+      // Not waited for yet if the server failed.
+      await this.#handlersDone();
+    }
   }
 
   // Events, which the bridge calls.
@@ -550,14 +566,14 @@ class ServerCall {
       if (this.#ended) {
         break;
       }
-      let body;
+      let wait;
       try {
-        body = this.#encode(value);
+        // Sending it fails too, such as for headers that are too large together.
+        wait = this.#respond(this.#encode(value));
       } catch (error) {
         void this.#leave();
         throw error;
       }
-      const wait = this.#respond(body);
       if (wait !== undefined) {
         await wait;
       }

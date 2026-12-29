@@ -1,5 +1,5 @@
-// What the server adapter relies on of the iterators that Effect makes of streams, which @trevrpc/server
-// drives: it stops iterating at the end without returning, and may return more than once.
+// What the server adapter relies on of the iterators that Effect makes of streams. @trevrpc/server
+// takes a handler for done, and may stop, once its iterator is done, failed, or returned.
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -27,6 +27,20 @@ test("an iterator that is done has run its stream's finalizers", async () => {
   assert.deepEqual(await iterator.next(), { done: false, value: 1 });
   assert.equal(isClosed, false);
   assert.equal((await iterator.next()).done, true);
+  assert.equal(isClosed, true);
+});
+
+test("an iterator that failed has run its stream's finalizers", async () => {
+  let isClosed = false;
+  const iterator = iterate(
+    Stream.concat(Stream.make(1), Stream.fail(new Error("boom"))),
+    Effect.andThen(
+      Effect.sleep("10 millis"),
+      Effect.sync(() => (isClosed = true)),
+    ),
+  );
+  await iterator.next();
+  await assert.rejects(iterator.next(), /boom/);
   assert.equal(isClosed, true);
 });
 
