@@ -37,6 +37,16 @@ let
     for crate in trevrpc-nif trevrpc-napi trevrpc-jni trevrpc-pyo3 trevrpc-swift; do
       cargo check -p "$crate" --lib --offline
     done
+    # That the crates beside trevrpc leave its crypto provider to the application, and have one when
+    # they are built on their own (see their manifests).
+    for crate in trevrpc-opentelemetry trevrpc-protovalidate; do
+      if cargo tree -p "$crate" -e normal --prefix none --offline | grep '^rind-rustls '; then
+        echo "$crate turns on trevrpc's rind feature" >&2
+        exit 1
+      fi
+      RUSTFLAGS="--cfg trevrpc_standalone" \
+        cargo tree -p "$crate" -e normal --prefix none --offline | grep '^rind-rustls '
+    done
     # Without servers, as games build it.
     cargo check -p trevrpc-ffi --lib --no-default-features --offline
     # Rustdoc's lints, such as broken intra-doc links. trevrpc also on its own with its default

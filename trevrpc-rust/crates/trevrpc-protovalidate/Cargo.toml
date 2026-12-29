@@ -12,6 +12,9 @@ categories = ["network-programming", "encoding"]
 # The Nix package of the source, and tests that read the repository's protos.
 exclude = ["default.nix", "tests"]
 
+[package.metadata.docs.rs]
+rustc-args = ["--cfg", "trevrpc_standalone"]
+
 [lints]
 workspace = true
 
@@ -20,9 +23,19 @@ prost = "0.14.4"
 prost-protovalidate = "0.7.0"
 prost-types = "0.14.4"
 tracing = "0.1.44"
-trevrpc = { version = "1.14.1", path = "../.." }
+# Without its default features, so that the application's own dependency on trevrpc picks the crypto
+# provider: features add up, and the default provider, rind, would win over the one it picked.
+trevrpc = { version = "1.14.1", path = "../..", default-features = false }
+
+# trevrpc does not build without a provider, so what builds this crate on its own sets this cfg: docs.rs,
+# and cargo publish in the release workflow. Cargo's resolver 1 turns rind on without the cfg too, so
+# applications need resolver 2 or later to pick another provider.
+[target.'cfg(trevrpc_standalone)'.dependencies]
+trevrpc = { version = "1.14.1", path = "../..", default-features = false, features = ["rind"] }
 
 [dev-dependencies]
 protox = "0.10.0"
 # Captures the warning of a rule that cannot be evaluated for an empty message.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+# With a crypto provider, for the tests.
+trevrpc = { path = "../.." }

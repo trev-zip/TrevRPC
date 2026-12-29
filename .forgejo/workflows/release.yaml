@@ -271,9 +271,13 @@ jobs:
 
       # libprotoc, the protobuf compiler of the cli's trevrpc, keeps its own version and depends on
       # none of the others. cargo publish builds it against the release shell's protobuf.
+      #
+      # cargo publish builds each crate on its own, where trevrpc-opentelemetry and
+      # trevrpc-protovalidate need the cfg to have a crypto provider (see their Cargo.toml).
       - name: Release to Forgejo and crates.io
         run: flake-release
         env:
+          RUSTFLAGS: --cfg trevrpc_standalone
           GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
