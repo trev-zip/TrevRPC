@@ -9,7 +9,7 @@ import { hold, release } from "./keep-alive.js";
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 1;
+const Abi = 2;
 
 /** What a send did; see `sent` in the addon. */
 export const Sent = Object.freeze({ Done: 0, Wait: 1, Closed: 2 });

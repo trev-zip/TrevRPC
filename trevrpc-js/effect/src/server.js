@@ -49,8 +49,8 @@ export function serverLayer({ services, listen, onError = logCause, ...options }
 }
 
 /**
- * Closes the server, which ends its calls without waiting for their handlers, and then waits for
- * those, for `timeoutMs` in all.
+ * Closes the server, which ends its calls and waits for their handlers, and then waits for the error
+ * reports, for `timeoutMs` in all.
  */
 function release(server, calls, timeoutMs = DefaultShutdownTimeoutMs) {
   return Effect.gen(function* () {

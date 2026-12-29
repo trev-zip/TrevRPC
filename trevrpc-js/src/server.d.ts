@@ -286,7 +286,10 @@ export interface ServerOptions extends ServiceOptions {
   streamIdleTimeoutMs?: number;
   /** How long a client may be silent before its connection is closed; 30 seconds by default. */
   connectionIdleTimeoutMs?: number;
-  /** How long `close()` waits for the calls it cancelled; 30 seconds by default. */
+  /**
+   * How long `close()` waits for the calls it cancelled and their handlers, and for the HTTP
+   * requests that `fetch` answers; 30 seconds by default.
+   */
   shutdownTimeoutMs?: number;
   /** Answers HTTP requests for another host than the connection's with 421; true by default. */
   misdirectedRequestCheck?: boolean;
@@ -351,10 +354,15 @@ export class Server {
     | undefined;
   /**
    * Stops the server: cancels the calls that run, whose contexts' signals abort, and resolves once
-   * they ended or `shutdownTimeoutMs` passed.
+   * their handlers are done, finally blocks included, or `shutdownTimeoutMs` passed. What handlers
+   * use, such as a database pool, can be closed then. A handler that awaits this waits for itself,
+   * until the timeout.
    */
   close(): Promise<void>;
-  /** Resolves once the server stopped, and rejects if it stopped because it failed. */
+  /**
+   * Resolves once the server stopped, when `close()` does, and rejects if it stopped because it
+   * failed.
+   */
   readonly closed: Promise<void>;
 }
 

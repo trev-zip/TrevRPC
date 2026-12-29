@@ -9,7 +9,7 @@ import { Sent } from "../../src/node/bridge.js";
 import { HttpExchange } from "../../src/node/http.js";
 import { Incoming } from "../../src/node/incoming.js";
 import { Code, TrevRpcError, createClient } from "../../src/node/index.js";
-import { Echo, dial, echoClient, serve, until } from "./support.js";
+import { Echo, aborted, dial, echoClient, serve, until } from "./support.js";
 
 const text = (value) => new TextDecoder().decode(value);
 const failsWith = (code, statusMessage) => (error) => {
@@ -20,7 +20,6 @@ const failsWith = (code, statusMessage) => (error) => {
   }
   return true;
 };
-const never = () => new Promise(() => {});
 
 for (const transport of ["quic", "qmux"]) {
   test(`every kind of call works over ${transport}`, async (t) => {
@@ -522,11 +521,11 @@ test("a deadline ends the call on both sides", async (t) => {
   const echo = await echoClient(t, {
     unary: (_request, received) => {
       context = received;
-      return never();
+      return aborted(received.signal);
     },
-    async *serverStream() {
+    async *serverStream(_request, { signal }) {
       yield {};
-      await never();
+      await aborted(signal);
     },
   });
   // Client and server each time the call, and the client starts first, so its cancel may reach the

@@ -341,6 +341,14 @@ impl NativeServer {
         Some(u32::try_from(limit).unwrap_or(u32::MAX))
     }
 
+    /// How many milliseconds the calls that run have to end once the server stops, or none for any
+    /// number.
+    #[napi(getter)]
+    pub fn shutdown_timeout(&self) -> Option<f64> {
+        let timeout = self.server.options().graceful_shutdown_timeout()?;
+        Some(timeout.as_secs_f64() * 1000.0)
+    }
+
     /// Stops the server, which cancels the calls that run.
     #[napi]
     pub fn stop(&self) {

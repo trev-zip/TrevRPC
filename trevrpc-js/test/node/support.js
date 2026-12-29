@@ -1,4 +1,6 @@
 // What the tests of Node.js share: servers with a development certificate, and channels to them.
+import { once } from "node:events";
+
 import { Echo } from "../../build/interop/gen/interop_pb.js";
 import { connect, createClient } from "../../src/node/index.js";
 import { createServer } from "../../src/node/server.js";
@@ -63,6 +65,13 @@ export async function dial(t, { url, tls, tcpPort }, options = {}) {
 export async function echoClient(t, handlers, { client, channel, ...options } = {}) {
   const served = await serve(t, handlers, options);
   return createClient(Echo, await dial(t, served, channel), client);
+}
+
+/** Settles once `signal` aborts: a server waits for its handlers, so one must not wait forever. */
+export async function aborted(signal) {
+  if (!signal.aborted) {
+    await once(signal, "abort");
+  }
 }
 
 /**

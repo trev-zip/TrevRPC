@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
@@ -10,7 +11,7 @@ import { rolldown } from "rolldown";
 
 import { Code, TrevRpcError, connect, createChannel, createClient } from "../../src/node/index.js";
 import { createServer } from "../../src/node/server.js";
-import { Echo, dial, echo as handlers, echoClient, serve, until } from "./support.js";
+import { Echo, aborted, dial, echo as handlers, echoClient, serve, until } from "./support.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const failsWith = (code) => (error) => error instanceof TrevRpcError && error.code === code;
@@ -191,6 +192,133 @@ test("a server stops with its calls, and says why it cannot start", async (t) =>
   assert.equal(reason.code, Code.Unavailable);
   await served.server.closed;
   await assert.rejects(served.server.listen(), failsWith(Code.FailedPrecondition));
+});
+
+test("closing a server waits for its handlers to clean up", async (t) => {
+  // Waits until its call is cancelled, and then takes a while to clean up.
+  let running = 0;
+  const cleansUp = async (signal) => {
+    running += 1;
+    try {
+      await aborted(signal);
+    } finally {
+      await sleep(100);
+      running -= 1;
+    }
+  };
+  // Its next() fails with the call, and only return() cleans up.
+  const iterator = (signal) => {
+    running += 1;
+    const next = async () => {
+      await aborted(signal);
+      throw signal.reason;
+    };
+    return {
+      next,
+      async return() {
+        await sleep(100);
+        running -= 1;
+        return { done: true, value: undefined };
+      },
+    };
+  };
+  const handlers = {
+    unary: (_request, { signal }) => cleansUp(signal),
+    clientStream: (_requests, { signal }) => cleansUp(signal),
+    serverStream: (_request, { signal }) => ({ [Symbol.asyncIterator]: () => iterator(signal) }),
+    async *bidi(_requests, { signal }) {
+      yield { message: "started" };
+      await cleansUp(signal);
+    },
+  };
+  const calls = [
+    (client) => client.unary({}),
+    async (client) => (await client.clientStream()).closeAndRecv(),
+    async (client) => {
+      for await (const _ of await client.serverStream({}));
+    },
+    async (client) => {
+      const call = await client.bidi();
+      await call.recv();
+      await call.recv();
+    },
+  ];
+  for (const [closes, options] of [
+    [({ server }) => server.close(), {}],
+    // Without a limit.
+    [({ server }) => server.close(), { shutdownTimeoutMs: 0 }],
+    [({ server }) => (void server.close(), server.closed), {}],
+  ]) {
+    const served = await serve(t, handlers, options);
+    const client = createClient(Echo, await dial(t, served));
+    const pending = calls.map((call) => assert.rejects(call(client), TrevRpcError));
+    await until(
+      () => running === calls.length,
+      () => `${calls.length} handlers, not ${running},`,
+    );
+    await closes(served);
+    assert.equal(running, 0);
+    await Promise.all(pending);
+  }
+});
+
+test("closing a server waits for the HTTP requests that fetch answers", async (t) => {
+  let running = 0;
+  const fetch = ({ url, signal }) => {
+    running += 1;
+    if (new URL(url).pathname === "/answer") {
+      return aborted(signal).then(async () => {
+        await sleep(100);
+        running -= 1;
+        return new Response();
+      });
+    }
+    const cancel = async () => {
+      await sleep(100);
+      running -= 1;
+    };
+    return new Response(new ReadableStream({ cancel }));
+  };
+  const { server, tcpPort } = await serve(t, {}, { http: true, fetch });
+  const https = await import("node:https");
+  const ca = server.developmentCertificate.pem;
+  const requests = ["/answer", "/body"].map((path) => {
+    const target = { host: "127.0.0.1", port: tcpPort, path, servername: "localhost", ca };
+    return https
+      .request(target)
+      .on("error", () => {})
+      .end();
+  });
+  await until(() => running === 2, "the arrival of the requests");
+  // The clients leave, so that the server itself has nothing more to wait for.
+  for (const request of requests) {
+    request.destroy();
+  }
+  await server.close();
+  assert.equal(running, 0);
+});
+
+test("a handler that ignores the end of its call delays the server's by its timeout", async (t) => {
+  const called = Promise.withResolvers();
+  const served = await serve(
+    t,
+    {
+      unary: () => {
+        called.resolve();
+        return new Promise(() => {});
+      },
+    },
+    { shutdownTimeoutMs: 300 },
+  );
+  const client = createClient(Echo, await dial(t, served));
+  const pending = assert.rejects(client.unary({}), TrevRpcError);
+  await called.promise;
+  const startedAt = performance.now();
+  await served.server.close();
+  const took = performance.now() - startedAt;
+  // Timers may fire a little early.
+  assert.ok(took > 290 && took < 5_000, `it took ${took} ms`);
+  await pending;
 });
 
 test("closing a server that is about to listen stops that", async (t) => {
@@ -385,7 +513,7 @@ test("a worker that ends takes its calls with it", async (t) => {
   const { url } = await serve(t, {
     unary: (_request, context) => {
       contexts.push(context);
-      return new Promise(() => {});
+      return aborted(context.signal);
     },
   });
   const script = `

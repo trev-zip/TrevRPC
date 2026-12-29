@@ -1,7 +1,7 @@
 // Keeps the process running while something is awaited, which the addon's threads do not.
 
-/** The delay of a timer that only keeps the process running. */
-const Forever = 2 ** 31 - 1;
+/** The longest delay of a timer, 24 days, for one that only keeps the process running. */
+export const Forever = 2 ** 31 - 1;
 
 let timer;
 let holds = 0;

@@ -39,6 +39,8 @@ export class HttpExchange {
   #room;
   /** The reader of the response body, which stops once the client is gone. */
   #reader;
+  /** Settles once the body cleaned up, after the client was gone. */
+  #left;
 
   constructor(bridge, id, head, report) {
     this.#bridge = bridge;
@@ -49,6 +51,7 @@ export class HttpExchange {
     this.#incoming = new Incoming(bridge.native, id, (body) => body);
   }
 
+  /** Answers the request with what `fetch` returns, and resolves once that is done. */
   async run(fetch) {
     try {
       const response = await fetch(this.#request(), { protocol: this.#head.protocol });
@@ -63,6 +66,7 @@ export class HttpExchange {
         this.#end(true);
       }
     }
+    await this.#left;
   }
 
   #request() {
@@ -158,7 +162,7 @@ export class HttpExchange {
     this.#end(true);
     this.#controller.abort(error);
     this.#incoming.fail(error);
-    this.#reader?.cancel(error).catch(() => {});
+    this.#left = this.#reader?.cancel(error).catch(() => {});
     this.room();
   }
 }

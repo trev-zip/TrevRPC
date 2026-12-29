@@ -27,7 +27,7 @@ import { bytesOf, nativeCompression } from "./channel.js";
 import { CallContext } from "./context.js";
 import { HttpExchange } from "./http.js";
 import { Incoming } from "./incoming.js";
-import { hold, release } from "./keep-alive.js";
+import { Forever, hold, release } from "./keep-alive.js";
 import { methodOptions } from "./session.js";
 import { Turns } from "./turns.js";
 import { marshalStatus } from "./wire.js";
@@ -77,13 +77,20 @@ export class Server {
   #closed = deferred();
   /** Whether listen() was called and did not fail. */
   #isListening = false;
-  /** Whether close() was called. */
-  #isClosing = false;
+  /** When close() was first called, by performance.now(), once it was. */
+  #closingAt;
   /** The handlers that run, of cancelled calls too, and the most that may. */
   #running = 0;
   #maxRunning;
+  /** The HTTP requests that `fetch` answers, those that were given up too. */
+  #exchanges = 0;
+  /** Settles once no handler runs, while the stopped server waits for that. */
+  #idle;
 
-  /** Settles once the server stopped, and rejects if that is because it failed. */
+  /**
+   * Settles once the server stopped and its handlers are done, or had `shutdownTimeoutMs` for it.
+   * Rejects if the server stopped because it failed.
+   */
   closed = this.#closed.promise;
 
   constructor(options) {
@@ -169,7 +176,7 @@ export class Server {
    * server keeps the process running until it is closed.
    */
   async listen({ host = "::", port = 0, tcpPort, tcp = true } = {}) {
-    if (this.#isListening || this.#isClosing) {
+    if (this.#isListening || this.#closingAt !== undefined) {
       throw failedPrecondition("the server listens already or was closed");
     }
     this.#isListening = true;
@@ -181,7 +188,7 @@ export class Server {
       address = await this.#bind(ip, port, tcp, tcpPort);
     } catch (error) {
       this.#isListening = false;
-      if (this.#isClosing) {
+      if (this.#closingAt !== undefined) {
         // close() waits for this attempt, after which nothing runs.
         this.#stopped();
       }
@@ -193,7 +200,7 @@ export class Server {
   }
 
   #checkOpen() {
-    if (this.#isClosing) {
+    if (this.#closingAt !== undefined) {
       throw failedPrecondition("the server was closed");
     }
   }
@@ -205,7 +212,8 @@ export class Server {
       release();
     };
     const id = this.#bridge.register({
-      done: () => {
+      done: async () => {
+        await this.#handlersDone();
         end();
         this.#stopped();
       },
@@ -223,6 +231,38 @@ export class Server {
     } catch (error) {
       end();
       throw error;
+    }
+  }
+
+  /**
+   * Waits until no handler runs, for what is left of the shutdown timeout at the most. The addon
+   * waited for the calls, but one that was cancelled is over for it before its handler is.
+   */
+  async #handlersDone() {
+    if (!this.#hasHandlers) {
+      return;
+    }
+    const timeout = this.#native.shutdownTimeout ?? Infinity;
+    const now = performance.now();
+    // It also stops by itself, if the system closes its socket.
+    const left = (this.#closingAt ?? now) + timeout - now;
+    if (left <= 0) {
+      return;
+    }
+    this.#idle = deferred();
+    const timer = setTimeout(() => this.#idle.resolve(), Math.min(left, Forever));
+    await this.#idle.promise;
+    clearTimeout(timer);
+  }
+
+  get #hasHandlers() {
+    return this.#running > 0 || this.#exchanges > 0;
+  }
+
+  /** A handler is done, and perhaps the last one that the server waits for. */
+  #handlerDone() {
+    if (!this.#hasHandlers) {
+      this.#idle?.resolve();
     }
   }
 
@@ -316,11 +356,11 @@ export class Server {
   }
 
   /**
-   * Stops accepting calls, cancels those that run, and resolves once the server stopped, which is
-   * after `shutdownTimeoutMs` at the latest.
+   * Stops accepting calls, cancels those that run, and resolves once the server stopped and their
+   * handlers are done, which it waits for until `shutdownTimeoutMs` passed.
    */
   async close() {
-    this.#isClosing = true;
+    this.#closingAt ??= performance.now();
     if (this.#isListening) {
       // Not made yet while listen() looks its host up, which then goes no further.
       this.#native?.stop();
@@ -364,6 +404,7 @@ export class Server {
       await call.run(body);
     } finally {
       this.#running -= 1;
+      this.#handlerDone();
     }
   }
 
@@ -371,7 +412,18 @@ export class Server {
   request(id, head) {
     const exchange = new HttpExchange(this.#bridge, id, head, (error) => this.#report(error));
     this.#bridge.adopt(id, exchange);
-    void exchange.run(this.#fetch);
+    void this.#answer(exchange);
+  }
+
+  /** Runs `fetch` for a request. */
+  async #answer(exchange) {
+    this.#exchanges += 1;
+    try {
+      await exchange.run(this.#fetch);
+    } finally {
+      this.#exchanges -= 1;
+      this.#handlerDone();
+    }
   }
 
   /** Reports an error that a client is only told of as an internal one. */
@@ -452,6 +504,8 @@ class ServerCall {
       runFinishes(finishes, error);
       this.#fail(error);
     }
+    // The client need not wait for this, but the handler is not done before.
+    await this.#left;
   }
 
   /** Runs the call but for its end, and returns the encoded response of one that has a single one. */

@@ -146,7 +146,7 @@ export class TrevRpcServer extends TrevRpcServerBase {}
  * interrupted and their finalizers and `onError` ran, so the services they use are released after
  * them. It waits for `shutdownTimeoutMs` at the most, 30 seconds by default and without a limit if 0,
  * and then logs a warning and leaves what still runs behind. `Server.close()` on its own does not
- * wait for handlers.
+ * wait for `onError`.
  */
 export function serverLayer<const Services extends readonly EffectService<any>[], R = never>(
   options: EffectServerOptions<Services, R>,
