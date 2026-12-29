@@ -1786,11 +1786,13 @@ async fn field_compressed_calls_work_over_quic_and_qmux() -> TestResult {
     let (server, _) = spawn_server(Compression::new()).await?;
     for policy in [TransportPolicy::QuicOnly, TransportPolicy::TcpOnly] {
         let (_endpoint, channel) = compressed_channel(&server, policy).await?;
-        // Field compression starts with the message after the server's answer, the second.
-        ensure_eq!(
-            ping_pong(&channel, STREAM).await?.as_slice(),
-            b"5",
-            "{policy:?}"
+        // Field compression starts with the message after the server's answer: the second, or the
+        // first when the answer arrives before it is sent. Zstd alone would start with the third.
+        let compressed = ping_pong(&channel, STREAM).await?;
+        ensure!(
+            matches!(compressed.as_slice(), b"5" | b"6"),
+            "{policy:?}: {} requests arrived stream-compressed",
+            String::from_utf8_lossy(&compressed)
         );
     }
     // Either side without field compression stream-compresses with zstd alone, from the third

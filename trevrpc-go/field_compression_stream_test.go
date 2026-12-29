@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/quic-go/quic-go/quicvarint"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -33,11 +34,67 @@ func streamTestClient(t testing.TB, dialed Transport) (*streamClient, *streamBud
 	return dialed.(*streamClient), newStreamBudget(0, defaultClientStreamCompressionMemory, nil)
 }
 
+// answerHoldingOpener keeps each call from reading its response until it has
+// written its first message. A client field-compresses its requests from the
+// ANSWER on, which may otherwise arrive before the first one is encoded.
+type answerHoldingOpener struct{ inner streamOpener }
+
+func (o answerHoldingOpener) openStream(ctx context.Context) (clientStream, error) {
+	stream, err := o.inner.openStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &answerHoldingStream{clientStream: stream, ctx: ctx, messageSent: make(chan struct{})}, nil
+}
+
+type answerHoldingStream struct {
+	clientStream
+	ctx context.Context
+	// sent is what was written up to the first message, and messageSent is
+	// closed once that was written.
+	sent        []byte
+	messageSent chan struct{}
+	released    bool
+}
+
+func (s *answerHoldingStream) Write(p []byte) (int, error) {
+	if !s.released {
+		s.sent = append(s.sent, p...)
+		if s.released = pastFirstFrame(s.sent); s.released {
+			close(s.messageSent)
+		}
+	}
+	return s.clientStream.Write(p)
+}
+
+func (s *answerHoldingStream) Read(p []byte) (int, error) {
+	select {
+	case <-s.messageSent:
+		return s.clientStream.Read(p)
+	case <-s.ctx.Done():
+		return 0, s.ctx.Err()
+	}
+}
+
+// pastFirstFrame reports whether data goes on after its first frame, which is
+// the REQUEST in what a client sends.
+func pastFirstFrame(data []byte) bool {
+	_, typeLen, err := quicvarint.Parse(data)
+	if err != nil {
+		return false
+	}
+	length, lengthLen, err := quicvarint.Parse(data[typeLen:])
+	return err == nil && uint64(len(data)-typeLen-lengthLen) > length
+}
+
 // fieldChat runs a bidirectional call that waits for each of streamTestMessages
-// echoes, so that the ANSWER arrives before the second request, and returns how
-// many requests arrived stream-compressed and how many of them field-compressed.
+// echoes, and returns how many requests arrived stream-compressed and how many
+// of them field-compressed. The client reads the ANSWER after it sent the first
+// request and before it sends the second.
 func fieldChat(t *testing.T, transport Transport) (compressed, fields int64) {
 	t.Helper()
+	client, _ := streamTestClient(t, transport)
+	client.opener = answerHoldingOpener{client.opener}
 	chat, err := BidirectionalStreaming[*wrapperspb.StringValue](t.Context(), transport, testPath("StreamChat"), newStringValue, WithStreamCompression(StreamCompression{Requests: true, Responses: true}))
 	if err != nil {
 		t.Fatal(err)
@@ -1032,8 +1089,9 @@ const replayFieldBudget = 300 << 10
 // with room for a request direction's field decoder but not for its zstd
 // context refuses the optimistic call it cannot stream-decode, and answers the
 // replay with field compression alone, which the replayed call then uses. The
-// call waits for each echo, which always comes after the replay's ANSWER on the
-// same stream, so every request after the first travels field-compressed.
+// replay repeats the first request ahead of its ANSWER, and the call waits for
+// each echo, which comes after it, so every request but the first travels
+// field-compressed.
 func TestACallRefusedForZstdIsReplayedWithFieldCompression(t *testing.T) {
 	zstdDecoder := zstd.StreamDecoderCost(zstd.StreamWindowLog)
 	if replayFieldBudget < fieldDecoderMemory+fieldReservationStep || replayFieldBudget >= zstdDecoder {
@@ -1062,12 +1120,9 @@ func TestACallRefusedForZstdIsReplayedWithFieldCompression(t *testing.T) {
 			mu, log := streamClientFor(client, budget)
 			before := authorizer.calls.Load()
 
-			// fieldChat waits for each echo before the next send.
 			compressed, fields := fieldChat(t, channel)
-			// Every message after the first echo travels field-compressed; the first does too
-			// when the replay is answered before it is sent.
-			if least := int64(streamTestMessages - 1); fields < least || compressed != fields {
-				t.Fatalf("%d requests arrived stream-compressed, %d of them field-compressed, want at least %d, all field-compressed", compressed, fields, least)
+			if want := int64(streamTestMessages - 1); compressed != want || fields != want {
+				t.Fatalf("%d requests arrived stream-compressed, %d of them field-compressed, want %d of both", compressed, fields, want)
 			}
 			mu.Lock()
 			defer mu.Unlock()
