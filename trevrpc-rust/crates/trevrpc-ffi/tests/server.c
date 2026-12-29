@@ -510,8 +510,10 @@ static void test_cancelled(Test *test) {
     handle = call(test, UNARY, "slow", &options, &queue, &answer);
     ended(test, handle, DEADLINE_EXCEEDED, "");
     event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_ENDED, answer);
-    if (event.code != DEADLINE_EXCEEDED) fprintf(stderr, "code %u\n", event.code);
-    CHECK(event.code == DEADLINE_EXCEEDED || event.code == CANCELLED);
+    /* The client's cancellation can arrive before the server's own deadline passes. */
+    bool expected = event.code == DEADLINE_EXCEEDED || event.code == CANCELLED;
+    if (!expected) fprintf(stderr, "code %u\n", event.code);
+    CHECK(expected);
     trevrpc_event_release(&event);
 }
 
