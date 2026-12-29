@@ -104,6 +104,7 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 	datagrams := l.newDatagramMux(conn, 0)
 	defer datagrams.close()
 	connectionMetadata := new(connectionMetadataStore)
+	requestWatches := new(requestWatcher)
 	handshake := pendingHandshake(conn)
 	l.serveStreams(l.ctx, streamAcceptor{
 		accept: func(ctx context.Context) (rpcStream, context.Context, error) {
@@ -118,6 +119,7 @@ func (l *Listener) serveNative(conn *quic.Conn) {
 			draining := newDrainingStream(ctx, stream, stream.SetReadDeadline, func() { stream.CancelRead(streamErrorCancelled) })
 			draining.datagrams = datagrams
 			draining.connectionMetadata = connectionMetadata
+			draining.requestWatcher = requestWatches
 			draining.peer = peer.callPeer(TransportQUIC)
 			draining.priorityStream = stream
 			if handshake != nil {

@@ -134,7 +134,9 @@ func (q *responseReadAhead) start() {
 		q.timer = time.NewTimer(q.idleTimeout)
 		q.timer.Stop()
 	}
-	go q.run()
+	// The handler's Recv runs deep enough that a new goroutine would grow its
+	// stack for every call.
+	q.lease.goRun(q.run)
 }
 
 func notify(wake chan struct{}) {

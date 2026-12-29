@@ -44,6 +44,9 @@ type drainingStream struct {
 	// connectionMetadata is the connection metadata the server keeps for the
 	// stream's connection or session.
 	connectionMetadata *connectionMetadataStore
+	// requestWatcher watches the request sides of the connection's or session's
+	// calls; see requestWatch.
+	requestWatcher *requestWatcher
 	// peer is the client of the stream's connection or session.
 	peer callPeer
 	// priorityStream is the transport stream, nil on a transport without
@@ -117,22 +120,51 @@ func (s *drainingStream) Read(data []byte) (int, error) {
 	s.mu.Unlock()
 
 	read, err := s.rw.Read(data)
+	if s.finishRead(err) && !errors.Is(err, io.EOF) {
+		err = errRequestAborted
+	}
+	return read, err
+}
 
+// finishRead accounts for a read that returned err, and reports whether it
+// failed on a request side that was aborted.
+func (s *drainingStream) finishRead(err error) (aborted bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.readers--
 	if err != nil {
-		ended := endsRequestSide(err)
-		if s.request == requestAborted && !errors.Is(err, io.EOF) {
-			err = errRequestAborted
-		}
-		if ended && (s.request == requestOpen || s.request == requestAborted) {
+		aborted = s.request == requestAborted
+		if endsRequestSide(err) && (s.request == requestOpen || s.request == requestAborted) {
 			s.request = requestEnded
 		}
 	}
 	if s.readers == 0 && s.idle != nil {
 		s.idle.Broadcast()
 	}
+	return aborted
+}
+
+func (s *drainingStream) trevrpcRequestProbe() (io.Reader, *requestWatcher) {
+	return requestProbe{s}, s.requestWatcher
+}
+
+// requestProbe reads the transport stream of a drainingStream for a
+// requestWatch: also after an abort, when the handler's reads fail whatever the
+// client did, but not once the drain reads it.
+type requestProbe struct{ stream *drainingStream }
+
+func (p requestProbe) Read(data []byte) (int, error) {
+	s := p.stream
+	s.mu.Lock()
+	if s.request == requestDraining {
+		s.mu.Unlock()
+		return 0, errRequestAborted
+	}
+	s.readers++
 	s.mu.Unlock()
+
+	read, err := s.rw.Read(data)
+	s.finishRead(err)
 	return read, err
 }
 

@@ -34,6 +34,7 @@ func (l *Listener) openServerQMux(timeout context.Context, conn qmux.RecordConn)
 // until it ends.
 func (l *Listener) serveQMuxSession(session *qmux.Session, peer callPeer, onClosed func(error)) {
 	connectionMetadata := new(connectionMetadataStore)
+	requestWatches := new(requestWatcher)
 	l.serveStreams(l.ctx, streamAcceptor{
 		accept: func(ctx context.Context) (rpcStream, context.Context, error) {
 			stream, err := session.AcceptStream(ctx)
@@ -42,6 +43,7 @@ func (l *Listener) serveQMuxSession(session *qmux.Session, peer callPeer, onClos
 			}
 			draining := newDrainingStream(ctx, stream, stream.SetReadDeadline, func() { stream.CancelRead(streamErrorCancelled) })
 			draining.connectionMetadata = connectionMetadata
+			draining.requestWatcher = requestWatches
 			draining.peer = peer
 			draining.priorityStream = stream
 			return draining, stream.Context(), nil

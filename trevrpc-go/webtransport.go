@@ -72,6 +72,7 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 	datagrams := l.newDatagramMux(session, datagramOverhead)
 	defer datagrams.close()
 	connectionMetadata := new(connectionMetadataStore)
+	requestWatches := new(requestWatcher)
 	l.serveStreams(l.ctx, streamAcceptor{
 		accept: func(ctx context.Context) (rpcStream, context.Context, error) {
 			stream, err := session.AcceptStream(ctx)
@@ -81,6 +82,7 @@ func (l *Listener) handleWebTransport(w http.ResponseWriter, r *http.Request) {
 			draining := newDrainingStream(ctx, stream, stream.SetReadDeadline, func() { stream.CancelRead(streamErrorCancelled) })
 			draining.datagrams = datagrams
 			draining.connectionMetadata = connectionMetadata
+			draining.requestWatcher = requestWatches
 			draining.peer = peer.callPeer(TransportWebTransport)
 			return draining, stream.Context(), nil
 		},

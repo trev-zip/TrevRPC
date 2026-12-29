@@ -42,7 +42,11 @@ func requestReadStatus(ctx context.Context, err error) error {
 		}
 	}
 	if resetByPeer(err) {
-		return Cancelled("RPC cancelled by the client")
+		return requestResetStatus()
 	}
 	return transportStatus(err)
 }
+
+// requestResetStatus is the status of a call whose client reset its request
+// side before its end.
+func requestResetStatus() *Status { return Cancelled("RPC cancelled by the client") }

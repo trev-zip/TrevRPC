@@ -31,8 +31,8 @@ func contextStatus(ctx context.Context) *Status {
 	if errors.Is(cause, errServerShutdown) {
 		return serverShutdownStatus()
 	}
-	// A server-streaming call that its request stream failed (see
-	// requestTail) ends as that failure says.
+	// A streaming call that its request stream failed (see requestTail and
+	// requestWatch) ends as that failure says.
 	if status, ok := errors.AsType[*Status](cause); ok {
 		return status.clone()
 	}

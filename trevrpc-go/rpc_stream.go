@@ -295,12 +295,12 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 			}
 		}
 	}
-	// A server-streaming call runs while its request stream is still open, so
-	// a protocol error or reset on what is left of it fails the call through
-	// the cause of its context.
+	// A streaming call runs while its request stream is still open, so a reset
+	// of it fails the call through the cause of its context, and so does a
+	// protocol error on what is left of a server-streaming request.
 	callCtx := ctx
 	var failCall context.CancelCauseFunc
-	if request.rpcKind() == RPCKindServerStreaming {
+	if request.rpcKind() != RPCKindUnary {
 		callCtx, failCall = context.WithCancelCause(ctx)
 		defer failCall(nil)
 	}
@@ -350,7 +350,7 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	} else {
 		reader.chargeMessages = true
 		reader.readAhead = true
-		if failCall != nil {
+		if request.rpcKind() == RPCKindServerStreaming {
 			// The reader is the tail's alone from here.
 			tail = readRequestTail(requestCtx, reader, failCall)
 			defer tail.stop(stream)
@@ -361,6 +361,8 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 		}
 		if request.rpcKind() == RPCKindClientStreaming || request.rpcKind() == RPCKindBidirectionalStreaming {
 			upload = requests
+			requests.watch = watchRequest(stream, failCall)
+			defer requests.watch.stop()
 			if requests.merge != nil {
 				// Ends the goroutine that reads the request ahead of a call
 				// with a flow, however the call ends.
@@ -671,6 +673,9 @@ type rpcRequestStream struct {
 	reader              *frameReader
 	cancelReadOnContext func(context.Context) func()
 	cancelRead          func()
+	// watch cancels the call once the client resets the request side, also
+	// while nothing receives; nil for a stream without one.
+	watch *requestWatch
 	// merge is set for a call that receives its request messages as datagrams
 	// as well; see requestMerge.
 	merge *requestMerge
@@ -720,8 +725,16 @@ func (s *rpcRequestStream) Recv() ([]byte, error) {
 		return s.recvMerged()
 	}
 
-	next, err := s.reader.next()
+	next, err := s.next()
 	return s.receive(next, err)
+}
+
+// next reads the next frame of the request stream.
+func (s *rpcRequestStream) next() (frame, error) {
+	s.watch.beginRead()
+	next, err := s.reader.next()
+	s.watch.endRead(err)
+	return next, err
 }
 
 // receive turns the frame the reader returned into the result of Recv.
@@ -784,9 +797,10 @@ func newRequestMerge(ctx context.Context, flow *datagramFlow) *requestMerge {
 // readLoop reads the request frames. Once the request ended, the datagram
 // direction ends with it, after the datagrams a clean end counted arrived:
 // later datagrams are dropped.
-func (m *requestMerge) readLoop(reader *frameReader) {
+func (m *requestMerge) readLoop(requests *rpcRequestStream) {
+	reader := requests.reader
 	for {
-		next, err := reader.next()
+		next, err := requests.next()
 		terminal := err != nil || next.typ != frameTypeMessage
 		if terminal {
 			var datagrams, streams uint64
@@ -815,7 +829,7 @@ func (s *rpcRequestStream) recvMerged() ([]byte, error) {
 	sink := m.flow.sink
 	if m.items == nil {
 		m.items = make(chan requestItem)
-		go m.readLoop(s.reader)
+		go m.readLoop(s)
 	}
 	for {
 		if err := sink.failed(); err != nil {

@@ -32,6 +32,9 @@ type httpConnState struct {
 	quic *quicPeer
 	// stats reads the connection's stats, nil when it has none.
 	stats connectionStatsSource
+	// requestWatcher watches the request sides of an HTTP/3 connection's calls;
+	// see requestWatch.
+	requestWatcher requestWatcher
 }
 
 type httpConnStateKey struct{}
@@ -85,6 +88,9 @@ func (l *Listener) handleHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		// response body goes out the same, in DATA frames, but ends here
 		// rather than when the handler returns.
 		body.stream = streamer.HTTPStream()
+		if state, ok := r.Context().Value(httpConnStateKey{}).(*httpConnState); ok {
+			body.requestWatcher = &state.requestWatcher
+		}
 		defer endHTTP3Response(body.stream)
 	}
 	handleRPCStream(r.Context(), l.serveCtx, l.server, body, slot, l.workers)
@@ -144,6 +150,8 @@ type httpBody struct {
 	// response header was sent, which the response is written to instead of
 	// writer; nil over HTTP/2.
 	stream *http3.Stream
+	// requestWatcher is the connection's, set with stream.
+	requestWatcher *requestWatcher
 }
 
 func (b *httpBody) Read(p []byte) (int, error) { return b.body.Read(p) }
@@ -181,6 +189,17 @@ func (b *httpBody) trevrpcPriorityStream() rfc9218Stream {
 		return nil
 	}
 	return b.stream
+}
+
+// trevrpcRequestProbe returns the QUIC stream of an HTTP/3 request, because a
+// Read of the body waits for the next DATA frame. It returns no watcher over
+// HTTP/2, where a client resets both directions, which ends the request's
+// context.
+func (b *httpBody) trevrpcRequestProbe() (io.Reader, *requestWatcher) {
+	if b.stream == nil {
+		return nil, nil
+	}
+	return b.stream.QUICStream(), b.requestWatcher
 }
 
 // httpTransport returns the transport of an HTTP RPC request, which arrives
