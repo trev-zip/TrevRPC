@@ -24,12 +24,15 @@ direnv allow
 | `trevrpc-kotlin/` | Android client and its [packages](trevrpc-kotlin#packages): `core/`, `protovalidate/`, `protovalidate-javalite/`, `protoc-gen-trevrpc-kotlin/`; the Android interop app (`interop-android/`)                                                                                                                                                                                                                                                                                                                                          |
 | `trevrpc-erlang/` | Erlang runtime with its Gleam binding (`src/trevrpc/`) and its [packages](trevrpc-erlang#packages): `opentelemetry/`, `autocert/`, `protovalidate/`, `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/`, `protoc-gen-trevrpc-elixir/`; the interop executable (`interop/`)                                                                                                                                                                                                                                                     |
 | `trevrpc-py/`     | Python client and its [packages](trevrpc-py#installing): `protoc-gen-trevrpc-py/`; the interop client (`interop/`)                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `trevrpc-swift/`  | Swift client for iOS, also built and tested on Linux, on `trevrpc-rust/crates/trevrpc-swift` as a static library, and its [products](trevrpc-swift#products), with the plugin `protoc-gen-trevrpc-swift`; the interop client (`interop/`)                                                                                                                                                                                                                                                                                             |
 | `trevrpc-nim/`    | early Nim client and server on `trevrpc-rust/crates/trevrpc-ffi`, the Rust ones behind a C ABI (see its [README](trevrpc-nim/README.md))                                                                                                                                                                                                                                                                                                                                                                                              |
 | `cli/`            | `trevrpc`, the code generator: compiles protos without protoc and runs every language's generators, the Rust ones built in and TrevRPC's `protoc-gen-trevrpc-*` plugins as protoc runs them                                                                                                                                                                                                                                                                                                                                           |
 | `interop/`        | cross-runtime test suite                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `bench/`          | load benchmarks and the grpc-go and connect-go baselines                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `proto/`          | the options that protos import (`trevrpc/options.proto`; see its [README](proto/README.md))                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `testdata/`       | wire, QMux, and zstd golden vectors shared by the runtimes                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `web/`            | the website: a static SolidJS site that animates how TrevRPC works, with figures from the wiki's benchmarks, served by static-web-server and released as a container image (see its [README](web/README.md))                                                                                                                                                                                                                                                                                                                          |
+| `wiki/`           | the pages of the [project wiki](https://trev.zip/llc/TrevRPC/wiki), which the `wiki` workflow publishes when they reach `main`                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 ### run
 
@@ -191,6 +194,29 @@ files or metadata:
 nix build .#checks.x86_64-linux.trevrpc-py-release
 ```
 
+with [swift](https://www.swift.org/), in `trevrpc-swift/`, whose tests call a server in Rust (see its
+[README](trevrpc-swift/README.md#developing)). Run `build-native.sh` first, and again after changing `trevrpc-rust/`:
+
+```sh
+./build-native.sh
+(cd ../trevrpc-rust && cargo build --release -p trevrpc-pyo3 --features test-server)
+export TREVRPC_TEST_SERVER=$PWD/../trevrpc-rust/target/release/test_server
+SWT_SWIFT_ERROR_BACKTRACING_ENABLED=0 swift test
+```
+
+with [nim](https://nim-lang.org/), [nimble](https://github.com/nim-lang/nimble) and [nph](https://github.com/arnetheduck/nph), in `trevrpc-nim/`, whose tests use the library
+that cargo builds (see its [README](trevrpc-nim/README.md#tests)):
+
+```sh
+cargo build --manifest-path ../trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server
+nimble setup
+nim test
+nph --check src tests interop config.nims trevrpc.nimble
+for source in src/trevrpc.nim tests/client.nim tests/server.nim; do
+  nim check --hints:off --styleCheck:usages --styleCheck:error "$source"
+done
+```
+
 with the cross-runtime [interop](interop) suite:
 
 ```sh
@@ -232,6 +258,9 @@ nix build .#trevrpc-erlang-interop
 nix build .#trevrpc-erlang.gleam
 nix build .#trevrpc-py
 nix build .#trevrpc-py-interop
+nix build .#trevrpc-swift
+nix build .#trevrpc-nim
+nix build .#trevrpc-nim-interop
 ```
 
 ### release
