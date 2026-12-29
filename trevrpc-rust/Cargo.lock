@@ -2571,7 +2571,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -2924,9 +2924,9 @@ dependencies = [
 
 [[package]]
 name = "trev-quinn"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8814bd8e02e88fedbfa761fc880290575d83d728523dd013d41871ce3ffae03a"
+checksum = "570236a4266ff30fdc41cb2ec24b39c71253c68a1d96988480cac0eb5d5a118c"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2944,9 +2944,9 @@ dependencies = [
 
 [[package]]
 name = "trev-quinn-proto"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f111ff49f32e38ea803060fb7025890914ee511aba2359b0b14495bd6202aed1"
+checksum = "5344311ba59eb4e720e5ac39e0e221dce4ddbc94c99e60413f62dc7de25000b9"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2968,9 +2968,9 @@ dependencies = [
 
 [[package]]
 name = "trev-quinn-udp"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30bd2b1d39d6275223d164706c046e851f978f0585a2388d2f253663367fe6e7"
+checksum = "4faaf679c50dd9e39352f4fdb65eb0e42654aa6a0bef13ad1ffc158f5ca285f4"
 dependencies = [
  "cfg_aliases",
  "libc",
