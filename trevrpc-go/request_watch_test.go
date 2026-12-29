@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"maps"
-	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -14,68 +12,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
 )
-
-// httpResettableStream writes the body of an HTTP request. A body that fails
-// resets the request side alone over HTTP/3, and the whole stream over HTTP/2,
-// which cannot end one direction of it.
-type httpResettableStream struct{ *io.PipeWriter }
-
-func (httpResettableStream) Read([]byte) (int, error) { return 0, errors.New("not read") }
-func (s httpResettableStream) resetRequest(uint64) {
-	_ = s.CloseWithError(errors.New("upload abandoned"))
-}
-
-// startHTTPCall is a raw client of an HTTP version: it sends body as an RPC
-// request to the listener it was made for, and returns the response.
-type startHTTPCall func(ctx context.Context, body io.Reader) (*http.Response, error)
-
-// rawHTTPClients returns a client of listener per HTTP version.
-func rawHTTPClients(t *testing.T, pki testPKI, listener *Listener) map[string]startHTTPCall {
-	t.Helper()
-	start := func(roundTripper http.RoundTripper, addr string) startHTTPCall {
-		return func(ctx context.Context, body io.Reader) (*http.Response, error) {
-			request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+DefaultHTTPPath, body)
-			if err != nil {
-				return nil, err
-			}
-			request.Header.Set("Content-Type", httpContentType)
-			return roundTripper.RoundTrip(request)
-		}
-	}
-	http3Transport := &http3.Transport{TLSClientConfig: pki.client.Clone()}
-	t.Cleanup(func() { _ = http3Transport.Close() })
-	protocols := new(http.Protocols)
-	protocols.SetHTTP2(true)
-	http2Transport := &http.Transport{TLSClientConfig: pki.client.Clone(), Protocols: protocols}
-	t.Cleanup(http2Transport.CloseIdleConnections)
-	return map[string]startHTTPCall{
-		"http3": start(http3Transport, listener.Addr().String()),
-		"http2": start(http2Transport, listener.TCPAddr().String()),
-	}
-}
-
-// openHTTPTestStreams returns a function per HTTP version that sends a request
-// to listener whose body is the client's side of a stream.
-func openHTTPTestStreams(t *testing.T, pki testPKI, listener *Listener) map[string]func(context.Context) (resettableTestStream, error) {
-	t.Helper()
-	streams := map[string]func(context.Context) (resettableTestStream, error){}
-	for version, start := range rawHTTPClients(t, pki, listener) {
-		streams[version] = func(ctx context.Context) (resettableTestStream, error) {
-			body, writer := io.Pipe()
-			go func() {
-				// The response stays open: the client gives up its upload alone.
-				if response, err := start(ctx, body); err == nil {
-					_, _ = io.Copy(io.Discard, response.Body)
-					_ = response.Body.Close()
-				}
-			}()
-			return httpResettableStream{writer}, nil
-		}
-	}
-	return streams
-}
 
 // requestHabit is what a handler does with its requests before it waits for
 // its context.
@@ -177,7 +114,6 @@ func TestPeerResetOfTheRequestStreamCancelsAHandlerThatDoesNotReceive(t *testing
 		})
 	})
 	transports := openRawTestStreams(t, pki, listener)
-	maps.Copy(transports, openHTTPTestStreams(t, pki, listener))
 	// The requests of a call with a flow are read by a goroutine of their own.
 	transports["quic with datagrams"] = transports["quic"]
 	var flows uint64
@@ -267,7 +203,6 @@ func TestShutdownEndsCallsWhoseHandlersDoNotReceive(t *testing.T) {
 			defer cancel()
 
 			transports := openRawTestStreams(t, pki, listener)
-			transports["http3"] = openHTTPTestStreams(t, pki, listener)["http3"]
 			var streams []resettableTestStream
 			start := func(open func(context.Context) (resettableTestStream, error), method string, habit int, flow uint64) {
 				streams = append(streams, startHabitCall(ctx, t, open, method, habit, flow))

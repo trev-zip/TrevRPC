@@ -71,8 +71,7 @@ type HandlerContext struct {
 	// zero AddrPort when the transport does not know it.
 	RemoteAddr netip.AddrPort
 	// Transport is the transport the call arrived over: TransportQUIC,
-	// TransportQMux, TransportHTTP3, TransportHTTP2, TransportWebTransport or
-	// TransportWebSocket. Transport.TCPFallback reports whether that is a TCP
+	// TransportQMux, TransportWebTransport or TransportWebSocket. Transport.TCPFallback reports whether that is a TCP
 	// fallback for a client that could not use QUIC. It is "" for a context
 	// that NewHandlerContext built without one.
 	Transport TransportKind

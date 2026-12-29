@@ -75,7 +75,6 @@ impl NativeDevelopmentCertificate {
 /// zero turns a timeout or limit off.
 #[napi(object, object_to_js = false)]
 pub struct NativeServerOptions {
-    pub http: bool,
     pub web_transport: bool,
     /// Whether requests that are no calls go to JavaScript.
     pub fetch: bool,
@@ -115,7 +114,6 @@ fn server_options(options: &mut NativeServerOptions) -> Result<ServerOptions> {
         .with_congestion_control(convert::congestion_control(
             options.congestion_controller.as_deref(),
         )?)
-        .with_http_enabled(options.http)
         .with_webtransport_enabled(options.web_transport);
     if let Some(path) = &options.path {
         server = server.with_http_path(path);

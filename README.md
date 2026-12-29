@@ -21,7 +21,7 @@
 [![pypi](https://shields.trev.zip/pypi/v/trevrpc?logo=pypi&logoColor=%23bac2de&labelColor=%23313244&color=%233776AB)](https://pypi.org/project/trevrpc/)
 [![crates.io](https://shields.trev.zip/crates/v/trevrpc?labelColor=%23313244&color=%23D34516)](https://crates.io/crates/trevrpc)
 
-Protobuf RPC over QUIC, HTTP/3 & WebTransport, with TCP fallbacks, for Go, Rust, JavaScript, Kotlin, Erlang, Python, and Swift
+Protobuf RPC over QUIC & WebTransport, with TCP fallbacks, for Go, Rust, JavaScript, Kotlin, Erlang, Python, and Swift
 
 TrevRPC is an RPC framework like gRPC, but built on QUIC instead of HTTP/2. Write a protobuf service, generate
 typed clients and servers, and call it from native apps, browsers, and Android. Each RPC gets its own QUIC
@@ -49,7 +49,7 @@ messages as QUIC datagrams.
 - [zstd compression](https://trev.zip/llc/TrevRPC/wiki/Compression) with dictionaries trained on your own
   messages, and stream compression that compresses each message of a stream against the ones before it, both
   negotiated per connection
-- one UDP port for native QUIC, HTTP/3, and WebTransport, and one TCP port for every fallback
+- one UDP port for native QUIC and WebTransport, and one TCP port for every fallback
 - reconnecting client channels that race QUIC against TCP and fall back when UDP is blocked; RPCs are never
   retried, and a handler runs at most once for a call, unless its method opts into
   [0-RTT early data](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle#tls-resumption-and-0-rtt), which an
@@ -73,16 +73,16 @@ messages as QUIC datagrams.
 Servers are written in Go, Rust, Erlang, or JavaScript for Node.js. Clients prefer QUIC and fall back to TCP for networks that block UDP
 and browsers without WebTransport.
 
-| runtime                                         | server                                                    | client       | client fallback     |
-| ----------------------------------------------- | --------------------------------------------------------- | ------------ | ------------------- |
-| [Go](trevrpc-go)                                | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
-| [Rust](trevrpc-rust)                            | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
-| [JavaScript](trevrpc-js) (browsers)             | —                                                         | WebTransport | QMux over WebSocket |
-| [JavaScript](trevrpc-js) (Node.js)              | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
-| [Kotlin](trevrpc-kotlin) (Android)              | —                                                         | native QUIC  | QMux over TLS       |
-| [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, HTTP/3, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
-| [Python](trevrpc-py) (asyncio)                  | —                                                         | native QUIC  | QMux over TLS       |
-| [Swift](trevrpc-swift) (iOS, early)             | —                                                         | native QUIC  | QMux over TLS       |
+| runtime                                         | server                                            | client       | client fallback     |
+| ----------------------------------------------- | ------------------------------------------------- | ------------ | ------------------- |
+| [Go](trevrpc-go)                                | native QUIC, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [Rust](trevrpc-rust)                            | native QUIC, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [JavaScript](trevrpc-js) (browsers)             | —                                                 | WebTransport | QMux over WebSocket |
+| [JavaScript](trevrpc-js) (Node.js)              | native QUIC, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [Kotlin](trevrpc-kotlin) (Android)              | —                                                 | native QUIC  | QMux over TLS       |
+| [Erlang](trevrpc-erlang), with Gleam and Elixir | native QUIC, WebTransport, and every TCP fallback | native QUIC  | QMux over TLS       |
+| [Python](trevrpc-py) (asyncio)                  | —                                                 | native QUIC  | QMux over TLS       |
+| [Swift](trevrpc-swift) (iOS, early)             | —                                                 | native QUIC  | QMux over TLS       |
 
 The browser client is supported on Chromium, Firefox, and Safari with every server. See
 [TCP fallback](https://trev.zip/llc/TrevRPC/wiki/TCP-Fallback) for how the fallbacks are served and chosen.
@@ -104,7 +104,7 @@ message HelloRequest { string name = 1; }
 message HelloReply { string message = 1; }
 ```
 
-Serve it over native QUIC, HTTP/3, and WebTransport on UDP port 50051, and every fallback on TCP port 50051:
+Serve it over native QUIC and WebTransport on UDP port 50051, and every fallback on TCP port 50051:
 
 <details open>
 <summary>Go</summary>
@@ -436,7 +436,7 @@ the [wiki](https://trev.zip/llc/TrevRPC/wiki) has the full documentation:
   [Kotlin](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide),
   [Erlang, Gleam, and Elixir](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide), and
   [Python](https://trev.zip/llc/TrevRPC/wiki/Python-Guide)
-- transports: [HTTP/3 and HTTP/2](https://trev.zip/llc/TrevRPC/wiki/HTTP3),
+- transports: [HTTP fallback](https://trev.zip/llc/TrevRPC/wiki/HTTP-Fallback),
   [WebTransport](https://trev.zip/llc/TrevRPC/wiki/WebTransport), and
   [TCP fallback](https://trev.zip/llc/TrevRPC/wiki/TCP-Fallback)
 - [protocol and wire format](https://trev.zip/llc/TrevRPC/wiki/Protocol-and-Wire-Format)

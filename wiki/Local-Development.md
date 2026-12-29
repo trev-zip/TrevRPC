@@ -43,7 +43,7 @@ go run ./examples/greeter_server
 go run ./examples/greeter_client TrevRPC                                              # another shell
 ```
 
-The Rust server listens on `127.0.0.1:5000` and the Go server on `127.0.0.1:50051`. Both serve native QUIC, HTTP/3, and WebTransport (the Go server also serves the TCP fallbacks on the same port number; the Rust example is QUIC only), require the example bearer token, and write a self-signed certificate to `~/.config/trevrpc/trevrpc-example-cert.pem` (override with `TREVRPC_EXAMPLE_CERT`) for the client to trust. The Rust client takes an optional second argument with the server address.
+The Rust server listens on `127.0.0.1:5000` and the Go server on `127.0.0.1:50051`. Both serve native QUIC and WebTransport (the Go server also serves the TCP fallbacks on the same port number; the Rust example is QUIC only), require the example bearer token, and write a self-signed certificate to `~/.config/trevrpc/trevrpc-example-cert.pem` (override with `TREVRPC_EXAMPLE_CERT`) for the client to trust. The Rust client takes an optional second argument with the server address.
 
 Both servers use a development certificate (`DevelopmentCertificate`) and publish its hashes at `/trevrpc/certificate-hashes`, so a browser app can trust it through `fetchServerCertificateHashes: true` without any route or proxy of its own; see [Development certificates](WebTransport.md#development-certificates).
 
@@ -78,7 +78,7 @@ The `trevrpc-interop` package runs the Go, Rust, Erlang, Node.js and Nim servers
 - `--browser-lanes webtransport,websocket,fallback,app-webtransport,app-websocket` selects which browser lanes run (default: all).
 - `--out DIR` keeps per-cell logs (`<client>-to-<server>.log`) and server logs; otherwise a temporary directory is used.
 
-Each native client runs three cells per server: `X-to-S` (QUIC), `X-qmux-to-S` (QMux over TLS), and `X-fallback-to-S` (the QUIC address points at UDP port 24999, which nothing answers, so it must fall back to QMux). Each browser runs `B-webtransport-to-S` (WebTransport), `B-websocket-to-S` (WebSocket), `B-fallback-to-S`, and the app cells `B-app-webtransport-to-S` and `B-app-websocket-to-S`, which load the page from the server's own [HTTP fallback](HTTP3.md#serving-other-http-content), as a web app would, and run the scenarios from that origin over WebTransport and WebSocket. Chromium loads the app-webtransport page over HTTP/3; the other app cells load it over HTTP/2. See [`interop/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) for the contract.
+Each native client runs three cells per server: `X-to-S` (QUIC), `X-qmux-to-S` (QMux over TLS), and `X-fallback-to-S` (the QUIC address points at UDP port 24999, which nothing answers, so it must fall back to QMux). Each browser runs `B-webtransport-to-S` (WebTransport), `B-websocket-to-S` (WebSocket), `B-fallback-to-S`, and the app cells `B-app-webtransport-to-S` and `B-app-websocket-to-S`, which load the page from the server's own [HTTP fallback](HTTP-Fallback.md), as a web app would, and run the scenarios from that origin over WebTransport and WebSocket. Chromium loads the app-webtransport page over HTTP/3; the other app cells load it over HTTP/2. See [`interop/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) for the contract.
 
 ### `nix flake check`
 

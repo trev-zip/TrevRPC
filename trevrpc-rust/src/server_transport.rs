@@ -135,14 +135,13 @@ pub struct IncomingRequest {
 }
 
 /// Merges the connection metadata the REQUEST offers or refers to into its metadata, and stores
-/// an offered set in the connection's `store`, `None` for the ordinary HTTP mapping. It runs
-/// before anything reads the metadata.
+/// an offered set in the connection's `store`. It runs before anything reads the metadata.
 ///
 /// # Errors
 ///
 /// `InvalidArgument` for an invalid offer or an unknown reference.
 pub fn resolve_connection_metadata(
-    store: Option<&ConnectionMetadataStore>,
+    store: &ConnectionMetadataStore,
     incoming: &mut IncomingRequest,
 ) -> Result<()> {
     incoming.connection_metadata =

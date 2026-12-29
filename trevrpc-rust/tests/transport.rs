@@ -1,16 +1,13 @@
 //! The transport a call arrived over, which handlers, interceptors and authorizers read from the
-//! call's context on every serving path: native QUIC, `QMux` over TLS, HTTP/3, HTTP/2,
-//! `WebTransport` and `QMux` over `WebSocket`.
+//! call's context on every serving path: native QUIC, `QMux` over TLS, `WebTransport`
+//! and `QMux` over `WebSocket`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::greeter;
 use crate::support::{self, Serving, TestResult};
-use crate::tcp_integration::{
-    channel, http2_request, http2_sender, http3_exchange, http3_sender, unary_frame,
-    websocket_session,
-};
+use crate::tcp_integration::{channel, unary_frame, websocket_session};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use prost::Message;
@@ -203,7 +200,6 @@ async fn spawn_server() -> TestResult<(Serving, Recorder)> {
     let mut server = Server::new();
     server.set_options(
         ServerOptions::new()
-            .with_http_enabled(true)
             .with_webtransport_enabled(true)
             .with_webtransport_admission(Some(WebTransportAdmission::new(|_| true)))
             .with_graceful_shutdown_timeout(Some(Duration::from_millis(500))),
@@ -297,40 +293,6 @@ async fn webtransport_calls_see_webtransport() -> TestResult {
 }
 
 #[tokio::test]
-async fn http3_calls_see_http3() -> TestResult {
-    let (server, recorder) = spawn_server().await?;
-    let (_endpoint, mut sender) = http3_sender(&server, false).await?;
-    let request = http::Request::post(format!("https://localhost:{}/trevrpc", server.udp.port()))
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let (response, body) =
-        http3_exchange(&mut sender, request, Bytes::from(unary_frame("http3")?)).await?;
-    ensure_eq!(response.status(), http::StatusCode::OK);
-    ensure_eq!(reply_message(&body)?, "http3");
-    recorder
-        .ensure_seen_by_every_part(TransportKind::Http3)
-        .await?;
-    server.stop(TEST_TIMEOUT).await
-}
-
-#[tokio::test]
-async fn http2_calls_see_http2() -> TestResult {
-    let (server, recorder) = spawn_server().await?;
-    let sender = http2_sender(&server).await?;
-    let request = http::Request::post(format!("https://localhost:{}/trevrpc", server.tcp.port()))
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let (status, _, body) =
-        http2_request(&sender, request, Bytes::from(unary_frame("http2")?)).await?;
-    ensure_eq!(status, http::StatusCode::OK);
-    ensure_eq!(reply_message(&body)?, "http2");
-    recorder
-        .ensure_seen_by_every_part(TransportKind::Http2)
-        .await?;
-    server.stop(TEST_TIMEOUT).await
-}
-
-#[tokio::test]
 async fn qmux_over_websocket_calls_see_websocket() -> TestResult {
     let (server, recorder) = spawn_server().await?;
     let session = websocket_session(&server, "https://app.example.test", "qmux-02.trevrpc-1")
@@ -373,8 +335,6 @@ fn a_context_reports_no_transport_until_one_is_set() {
     for transport in [
         TransportKind::Quic,
         TransportKind::Qmux,
-        TransportKind::Http3,
-        TransportKind::Http2,
         TransportKind::WebTransport,
         TransportKind::WebSocket,
     ] {

@@ -67,17 +67,16 @@
 -type server_config() ::
     {config, inet:port_number(), binary(), binary(), option(pid()), option(gleam_resolver()),
         boolean(), [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()),
-        [binary()], [binary()], boolean(), boolean(), [binary()],
-        option(trevrpc_http_request:handler()), boolean(), boolean(), option(pos_integer()),
-        boolean(), trevrpc_server:congestion_control(), option(pos_integer()),
-        option(pos_integer()), option(pos_integer()), option(non_neg_integer()),
-        option(pos_integer()), option(validator()), option(gleam_authorizer()),
-        [trevrpc_server:interceptor()], boolean()}.
+        [binary()], [binary()], boolean(), [binary()], option(trevrpc_http_request:handler()),
+        boolean(), boolean(), option(pos_integer()), boolean(), trevrpc_server:congestion_control(),
+        option(pos_integer()), option(pos_integer()), option(pos_integer()),
+        option(non_neg_integer()), option(pos_integer()), option(validator()),
+        option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() ::
     {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata(), transport()}.
 %% The constructors of trevrpc/transport.Transport.
--type transport() :: quic | qmux | http3 | http2 | web_transport | web_socket.
+-type transport() :: quic | qmux | web_transport | web_socket.
 -type finished() :: {finished, binary(), binary(), binary(), status(), non_neg_integer()}.
 -type gleam_authorizer() :: fun((call_info()) -> result(nil)).
 -type gleam_resolver() ::
@@ -399,7 +398,7 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 -spec start(server_config()) -> {ok, pid()} | {error, binary()}.
 start(
     {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Routes, Tcp, TcpPort,
-        TrustedProxies, TrustedUdpProxies, Http, WebTransport, Origins, Fallback, MisdirectedCheck,
+        TrustedProxies, TrustedUdpProxies, WebTransport, Origins, Fallback, MisdirectedCheck,
         ValidateAll, ValidationRate, EarlyData, CongestionControl, MaxFrame, MaxStreams,
         MaxRequests, Grace, StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
 ) ->
@@ -434,7 +433,6 @@ start(
                     tcp => Tcp,
                     trusted_tcp_proxies => TrustedProxies,
                     trusted_udp_proxies => TrustedUdpProxies,
-                    http => Http,
                     webtransport => WebTransport,
                     webtransport_admission => trevrpc_admission:same_origin(Origins),
                     misdirected_request_check => MisdirectedCheck,

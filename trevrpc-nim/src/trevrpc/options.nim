@@ -14,10 +14,8 @@ type
     Auto = 0 ## QUIC, and QMux over TLS on TCP where UDP is blocked.
     Quic = 1
     Qmux = 2 ## QMux over TLS on TCP.
-    Http3 = 3 ## Of Cronet.
-    Http2 = 4 ## Of Cronet, on TCP.
-    WebTransport = 5 ## Of browsers.
-    WebSocket = 6 ## Of browsers, on TCP.
+    WebTransport = 3 ## Of browsers.
+    WebSocket = 4 ## Of browsers, on TCP.
 
   CongestionControl* = enum
     Cubic = 0
@@ -70,10 +68,9 @@ type
     certificate*, privateKey*: string
       ## The certificate and those that signed it, and its key, in PEM.
     developmentCertificate*: DevelopmentCertificate ## Instead of those.
-    http*: bool ## Whether to take calls over HTTP/3 and HTTP/2, for Cronet.
     webTransport*: bool
       ## Whether to take calls over WebTransport and WebSocket, for browsers.
-    httpPath*: string ## The path that both are at, if not `/trevrpc`.
+    httpPath*: string ## The path that browsers call at, if not `/trevrpc`.
     allowedOrigins*: seq[string]
       ## The origins whose pages may call, such as `https://example.com`, besides the server's own.
     allowAnyOrigin*: bool

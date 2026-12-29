@@ -168,7 +168,7 @@ trev.libs.mkRustPackage (final: {
 
   meta = {
     mainProgram = "protoc-gen-trevrpc-rust";
-    description = "Protobuf over QUIC, HTTP/3 & WebTransport";
+    description = "Protobuf over QUIC & WebTransport";
     license = lib.licenses.mit;
     platforms = lib.platforms.all;
     homepage = "https://trev.zip/llc/TrevRPC";

@@ -194,10 +194,6 @@ impl RequestPumpReader for FakeReader {
     async fn backpressure_event(&mut self) -> Option<RequestTransportEvent> {
         pending().await
     }
-
-    fn validate_transport_end(&mut self) -> impl std::future::Future<Output = Result<()>> + Send {
-        std::future::ready(Ok(()))
-    }
 }
 
 /// What the server's metrics and the finish function of its interceptor heard.

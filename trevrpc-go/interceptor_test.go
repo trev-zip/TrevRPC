@@ -153,7 +153,6 @@ func TestInterceptorsAndServeValuesReachEveryHandlerOverEveryTransport(t *testin
 	recorder := &finishRecorder{}
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(request AdmissionRequest) bool { return request.Origin == testOrigin }
 	server.SetOptions(options)

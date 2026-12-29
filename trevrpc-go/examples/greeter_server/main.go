@@ -86,7 +86,6 @@ func main() {
 	server := trevrpc.NewServer()
 	server.SetAuthorizer(trevrpc.BearerAuthorizer(authToken))
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = allowBrowserExampleSession
 	// The server presents the certificate and publishes its hashes, which
@@ -105,7 +104,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("greeter server listening on %s for native QUIC, HTTP/3, and WebTransport", listener.Addr())
+	log.Printf("greeter server listening on %s for native QUIC and WebTransport", listener.Addr())
 	log.Printf("HTTP/3 URL: https://%s/trevrpc", listener.Addr())
 	log.Printf("WebTransport URL: https://%s/trevrpc", listener.Addr())
 	log.Printf("bearer token: %s", authToken)

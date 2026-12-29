@@ -282,10 +282,9 @@ export class Server {
       return;
     }
     const options = this.#options;
-    const { http = false, webTransport = false, tls } = options;
+    const { webTransport = false, tls } = options;
     const origins = webTransport === true ? [] : (webTransport.allowedOrigins ?? []);
     const settings = {
-      http,
       webTransport: webTransport !== false,
       fetch: this.#fetch !== undefined,
       path: options.path,

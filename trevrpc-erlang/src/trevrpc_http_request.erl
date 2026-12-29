@@ -5,9 +5,9 @@ sockets that TrevRPC does not claim, such as one for the static content
 of a web application served from the same port.
 
 With `http_fallback => Handler`, the server serves HTTP/3 on its UDP
-socket, and HTTP/2 and HTTP/1.1 on its TCP listener, even with `http` and
-`webtransport` off. TrevRPC claims the HTTP path while either of them is
-on; every other request goes to `Handler`, a fun of one argument run in
+socket, and HTTP/2 and HTTP/1.1 on its TCP listener, even with
+`webtransport` off. TrevRPC claims the HTTP path while it is on; every
+other request goes to `Handler`, a fun of one argument run in
 a process of its own, which answers with the functions here:
 
 ```erlang

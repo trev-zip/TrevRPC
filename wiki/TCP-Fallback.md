@@ -2,7 +2,7 @@
 
 QUIC runs over UDP. Some networks block or throttle UDP, and some browsers have no WebTransport. TrevRPC therefore gives every client a TCP fallback. QUIC stays the primary transport, and the fallback costs nothing when QUIC works. Clients try it on their own, with one exception that asks for it: a Rust channel made with `connect_with_config`, rather than `Channel::builder`, has one only when its configuration has `with_tcp_fallback`.
 
-## The Three Fallbacks
+## The Two Fallbacks
 
 | Client                                           | Primary                   | Fallback                                  | Server side                                                    |
 | ------------------------------------------------ | ------------------------- | ----------------------------------------- | -------------------------------------------------------------- |
@@ -27,15 +27,15 @@ A server has one UDP socket for QUIC and, for the fallbacks, **one TCP listener*
 | ALPN                | Served as                                                                                                              | When                                |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
 | `qmux-02.trevrpc-1` | Native TrevRPC over QMux over TLS                                                                                      | Always                              |
-| `h2`                | The [HTTP mapping](HTTP3.md) (`POST` to the HTTP path, `application/trevrpc`) over HTTP/2                              | HTTP enabled, or an HTTP fallback   |
+| `h2`                | The [HTTP fallback](HTTP-Fallback.md) over HTTP/2                                                                      | An HTTP fallback                    |
 | `http/1.1` or none  | WebSocket upgrade on the HTTP path, carrying QMux. The upgrade must offer subprotocol `qmux-02.trevrpc-1` (else `400`) | WebTransport enabled, or a fallback |
 | `acme-tls/1`        | An ACME TLS-ALPN-01 challenge: closed after the handshake, which presented the resolver's challenge certificate        | Your TLS configuration lists it     |
 
-With an [HTTP fallback](HTTP3.md#serving-other-http-content), HTTP/2 and HTTP/1.1 also serve every request for another path. See [Certificates from ACME](Operations-Limits-and-Security.md#certificates-from-acme) for `acme-tls/1`.
+With an [HTTP fallback](HTTP-Fallback.md), HTTP/1.1 also serves every request for another path. See [Certificates from ACME](Operations-Limits-and-Security.md#certificates-from-acme) for `acme-tls/1`.
 
-- HTTP/2 responses carry `Alt-Svc: h3=":<udp port>"; ma=86400`, so HTTP clients can move to HTTP/3. When clients reach the UDP socket on another port, such as through a reverse proxy, load balancer or NAT, set the advertised port (Go: `ListenOptions.AltSvcPort`; Rust: `TcpFallback::with_alt_svc_port`).
+- HTTP fallback responses carry `Alt-Svc: h3=":<udp port>"; ma=86400`, so browsers can move to HTTP/3. When clients reach the UDP socket on another port, such as through a reverse proxy, load balancer or NAT, set the advertised port (Go: `ListenOptions.AltSvcPort`; Rust: `TcpFallback::with_alt_svc_port`).
 - Extended CONNECT (RFC 8441) is never advertised, so browsers open WebSocket sessions over HTTP/1.1.
-- HTTP/1.1 requests to the HTTP path that are not WebSocket upgrades get `505`.
+- Requests to the HTTP path that are not WebSocket upgrades are [refused](HTTP-Fallback.md).
 - **Go** binds TCP by default on the same host and the **same port number** as the UDP socket. With port `0` it retries until a port is free for both. Override with `ListenOptions.TCPAddr` or turn TCP off with `ListenOptions.DisableTCP`. `Listener.TCPAddr()` returns the TCP address (nil when disabled).
 - **Rust** TCP is opt-in: bind a `tokio::net::TcpListener` and pass it to `Server::serve_with_tcp`. Its port may differ from the UDP port. See the [Rust Guide](Rust-Guide.md#tcp-fallback).
 - **Erlang** binds TCP by default on the same port number as the UDP socket, or on any free port if that one is taken. Override with `tcp_port` or turn TCP off with `tcp => false`; `trevrpc_server:tcp_port/1` returns the port. It has no Alt-Svc port override yet. See the [Erlang Guide](Erlang-Guide.md#tcp-fallback).
@@ -63,7 +63,7 @@ A call never moves between transports: like any other generation change, it fail
 
 ## Which Transport Is in Use
 
-Clients and server handlers can both tell whether a call is on QUIC or a TCP fallback. Every runtime uses the same six names for a transport: `quic` (native QUIC), `qmux` (QMux over TLS), `http3` and `http2` (the HTTP mapping), `webtransport`, and `websocket` (QMux over WebSocket). The TCP fallbacks are `qmux`, `http2`, and `websocket`.
+Clients and server handlers can both tell whether a call is on QUIC or a TCP fallback. Every runtime uses the same four names for a transport: `quic` (native QUIC), `qmux` (QMux over TLS), `webtransport`, and `websocket` (QMux over WebSocket). The TCP fallbacks are `qmux` and `websocket`.
 
 | Runtime    | Client                                                      | Server: the call's transport                                                                 |
 | ---------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
@@ -97,8 +97,6 @@ QMux sessions use the same server options as QUIC, so the limits in [Operations,
 | Datagrams                  | None: messages of droppable and unreliable directions travel as MESSAGE frames, reliably and in order                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | TLS handshake on TCP       | 10 seconds (Go: `ListenOptions.TLSHandshakeTimeout`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
-For HTTP/2 the per-connection stream limit is `MaxConcurrentStreamsPerConnection` plus one spare stream at the protocol level, and extra RPCs get HTTP `503`. Its flow-control windows mirror the QUIC windows.
-
 The TCP listener shares the connection limit, the request limit, and graceful shutdown with the QUIC endpoint, so a server cannot be overcommitted by splitting clients across transports.
 
 ## Admission and Security
@@ -106,7 +104,6 @@ The TCP listener shares the connection limit, the request limit, and graceful sh
 - **WebSocket sessions pass the same admission as WebTransport sessions.** In Go that is `WebTransportAdmission` (a nil callback rejects everything; `SameOriginAdmission` suits a server that serves its own web app); in Rust it is the WebTransport allowed origins and authorities, or the WebTransport admission callback; in Erlang it is `webtransport_admission`. `AdmissionRequest.Method` is `GET` for a WebSocket upgrade. See [WebTransport](WebTransport.md#admission).
 - The `Origin` check is the defence against cross-site WebSocket hijacking. Always configure it before serving browsers.
 - **Certificates.** `serverCertificateHashes` applies to WebTransport only. The WebSocket fallback needs a certificate the browser already trusts. Native QMux over TLS verifies certificates like native QUIC (`DialOptions.TLSConfig`, a rustls `ClientConfig`, the Python channel's `ca`, `cadata` and `verify` options, Swift's `ChannelOptions.serverName` and `trustRoots`).
-- HTTP requests (HTTP/2) pass the same `HTTPAdmission` as HTTP/3; `AdmissionRequest.Proto` tells them apart (`HTTP/3.0`, `HTTP/2.0`, `HTTP/1.1`).
 - Go reports `tls_handshake_failed`, `proxy_header_failed`, and the `session_*` [diagnostic phases](Operations-Limits-and-Security.md#metrics-and-diagnostics) for TCP connections.
 
 ## Operations

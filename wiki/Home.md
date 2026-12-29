@@ -1,24 +1,25 @@
 # TrevRPC
 
-TrevRPC is an early-stage RPC framework for protobuf services over QUIC. You write a protobuf service, generate typed glue, and run it over native QUIC, ordinary HTTP/3, or WebTransport, with TCP fallbacks (QMux over TLS, HTTP/2, and QMux over WebSocket) for networks that block UDP.
+TrevRPC is an early-stage RPC framework for protobuf services over QUIC. You write a protobuf service, generate typed glue, and run it over native QUIC or WebTransport, with TCP fallbacks (QMux over TLS and QMux over WebSocket) for networks that block UDP.
 
 It is not a Connect or gRPC compatibility layer: it speaks its own small protobuf protocol (see [Protocol and Wire Format](Protocol-and-Wire-Format.md)). The TrevRPC runtimes share one version, and runtimes of the same version are compatible with each other, whatever their language; compatibility across different versions is a milestone for 2.0. The QMux packages and the integrations have versions of their own. Each runtime guide lists the packages it publishes, under Packages.
 
 ## Support Matrix
 
-| Runtime                                                             | Server                                                                                   | Client                                      | Notes                                                                     |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------- |
-| [Go](Go-Guide.md)                                                   | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | quic-go, webtransport-go, and an in-tree QMux                             |
-| [Rust](Rust-Guide.md)                                               | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | `trev-quinn` (a Quinn fork), `trev-h3` (an h3 fork), h2, and its own QMux |
-| [JavaScript](JavaScript-Guide.md), browsers                         | none                                                                                     | WebTransport; fallback: QMux over WebSocket | Chromium, Firefox, and Safari                                             |
-| [JavaScript](JavaScript-Guide.md#nodejs), Node.js                   | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | Node.js 24 or later; the Rust runtime as a Node-API addon                 |
-| [Kotlin](Kotlin-Guide.md)                                           | none                                                                                     | Native QUIC; fallback: QMux over TLS        | Android only, on the Rust client                                          |
-| [Python](Python-Guide.md)                                           | none                                                                                     | native QUIC; fallback: QMux over TLS        | asyncio, Python 3.14+; the Rust client, through PyO3                      |
-| [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) | none                                                                                     | native QUIC; fallback: QMux over TLS        | iOS 18 and macOS 15 or later, and Linux; early; runs on the Rust client   |
-| [Erlang, Gleam, and Elixir](Erlang-Guide.md)                        | native QUIC, HTTP/3, WebTransport; fallbacks: QMux over TLS, HTTP/2, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | The Rust runtime, as a NIF                                                |
+| Runtime                                                             | Server                                                                   | Client                                      | Notes                                                                     |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------- | ------------------------------------------------------------------------- |
+| [Go](Go-Guide.md)                                                   | native QUIC, WebTransport; fallbacks: QMux over TLS, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | quic-go, webtransport-go, and an in-tree QMux                             |
+| [Rust](Rust-Guide.md)                                               | native QUIC, WebTransport; fallbacks: QMux over TLS, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | `trev-quinn` (a Quinn fork), `trev-h3` (an h3 fork), h2, and its own QMux |
+| [JavaScript](JavaScript-Guide.md), browsers                         | none                                                                     | WebTransport; fallback: QMux over WebSocket | Chromium, Firefox, and Safari                                             |
+| [JavaScript](JavaScript-Guide.md#nodejs), Node.js                   | native QUIC, WebTransport; fallbacks: QMux over TLS, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | Node.js 24 or later; the Rust runtime as a Node-API addon                 |
+| [Kotlin](Kotlin-Guide.md)                                           | none                                                                     | Native QUIC; fallback: QMux over TLS        | Android only, on the Rust client                                          |
+| [Python](Python-Guide.md)                                           | none                                                                     | native QUIC; fallback: QMux over TLS        | asyncio, Python 3.14+; the Rust client, through PyO3                      |
+| [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) | none                                                                     | native QUIC; fallback: QMux over TLS        | iOS 18 and macOS 15 or later, and Linux; early; runs on the Rust client   |
+| [Erlang, Gleam, and Elixir](Erlang-Guide.md)                        | native QUIC, WebTransport; fallbacks: QMux over TLS, QMux over WebSocket | native QUIC; fallback: QMux over TLS        | The Rust runtime, as a NIF                                                |
 
-- Servers serve QUIC on **one UDP port** and dispatch on the negotiated ALPN: `trevrpc/1` for native QUIC, `h3` for HTTP/3 and WebTransport.
-- They also serve the TCP fallbacks on **one TCP port** (the same number as the UDP port in Go and Erlang), dispatching on the TLS ALPN: `qmux-02.trevrpc-1` for native QMux over TLS, `h2` for HTTP/2, and `http/1.1` for QMux over WebSocket. See [TCP Fallback](TCP-Fallback.md).
+- Servers serve QUIC on **one UDP port** and dispatch on the negotiated ALPN: `trevrpc/1` for native QUIC, `h3` for WebTransport.
+- They also serve the TCP fallbacks on **one TCP port** (the same number as the UDP port in Go and Erlang), dispatching on the TLS ALPN: `qmux-02.trevrpc-1` for native QMux over TLS and `http/1.1` for QMux over WebSocket. See [TCP Fallback](TCP-Fallback.md).
+- Both ports can also carry other HTTP content, such as a web application, over HTTP/3, HTTP/2 and HTTP/1.1. See [HTTP Fallback](HTTP-Fallback.md).
 - Each client prefers QUIC and can fall back to TCP when UDP is blocked or WebTransport is unavailable. All do on their own but one: a Rust channel made with `connect_with_config` needs `with_tcp_fallback`. See [TCP Fallback](TCP-Fallback.md), and [WebTransport](WebTransport.md) for browsers.
 - Every client is tested against every server over every transport it speaks by the [interop suite](Local-Development.md#interop-tests).
 - Servers can be written in Go, Rust, Erlang (and Gleam or Elixir on top of it), or JavaScript in Node.js; Kotlin, Python and Swift are client runtimes.
@@ -41,7 +42,7 @@ Runtimes:
 
 Transports and behavior:
 
-- [HTTP/3 and HTTP/2](HTTP3.md)
+- [HTTP Fallback](HTTP-Fallback.md)
 - [WebTransport](WebTransport.md)
 - [TCP Fallback](TCP-Fallback.md)
 - [Connection Lifecycle](Connection-Lifecycle.md)

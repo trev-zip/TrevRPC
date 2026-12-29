@@ -1683,15 +1683,11 @@ pub fn transport_names_test() {
   [
     transport.Quic,
     transport.Qmux,
-    transport.Http3,
-    transport.Http2,
     transport.WebTransport,
     transport.WebSocket,
   ]
   |> list.map(transport.name)
-  |> should.equal([
-    "quic", "qmux", "http3", "http2", "webtransport", "websocket",
-  ])
+  |> should.equal(["quic", "qmux", "webtransport", "websocket"])
 }
 
 /// A server's rate limit rejects the calls beyond a method's policy with

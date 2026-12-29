@@ -4,7 +4,7 @@ The JavaScript runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC frame
 
 - **a client for browsers**, over WebTransport, with a QMux over WebSocket fallback for where WebTransport is missing or UDP is blocked;
 - **the same client for Node.js**, over native QUIC, with a QMux over TLS fallback;
-- **a server for Node.js**, [`@trevrpc/server`](server/README.md), over native QUIC, HTTP/3, WebTransport and every TCP fallback.
+- **a server for Node.js**, [`@trevrpc/server`](server/README.md), over native QUIC, WebTransport and every TCP fallback.
 
 In Node.js the transports are [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust)'s, as the addon [`@trevrpc/native`](native/README.md). Clients talk to TrevRPC servers written in any language.
 

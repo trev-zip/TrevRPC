@@ -25,7 +25,7 @@ func (l *Listener) setupHTTP3() {
 		Handler: http.HandlerFunc(l.handleHTTP3),
 		ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 			peer := l.newQUICPeer(conn)
-			state := &httpConnState{streamLimit: newSemaphore(options.MaxConcurrentStreamsPerConnection), quic: peer, stats: peer.stats}
+			state := &httpConnState{streamLimit: newSemaphore(options.MaxConcurrentStreamsPerConnection), quic: peer}
 			ctx, cancel := context.WithCancelCause(context.WithValue(ctx, httpConnStateKey{}, state))
 			// Once the listener shuts down, the requests end, with the cause that
 			// says why, and then the connection.
@@ -64,9 +64,9 @@ func (l *Listener) setupHTTP3() {
 	context.AfterFunc(l.ctx, func() { _ = h3.Shutdown(context.Background()) })
 }
 
-// serveHTTP3Conn serves HTTP/3 requests, and WebTransport sessions when
-// enabled, on one connection until it closes, which it does once its requests
-// have ended when the listener shuts down.
+// serveHTTP3Conn serves WebTransport sessions, when enabled, and the requests of
+// the fallback on one connection until it closes, which it does once its
+// requests have ended when the listener shuts down.
 func (l *Listener) serveHTTP3Conn(conn *quic.Conn) {
 	var err error
 	if l.wt != nil {
@@ -172,9 +172,9 @@ func (l *Listener) handleHTTP3(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if r.Method == http.MethodConnect && l.wt != nil {
+	if r.Method == http.MethodConnect {
 		l.handleWebTransport(w, r)
 		return
 	}
-	l.handleHTTPRPC(w, r)
+	refuseWithoutSession(w, r)
 }

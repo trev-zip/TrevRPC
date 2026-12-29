@@ -9,8 +9,8 @@ use crate::RpcKind;
 
 /// How the messages of one streaming direction travel.
 ///
-/// Message streams and datagrams exist only on native QUIC and `WebTransport`; over every other
-/// transport (`QMux`, HTTP/2, HTTP/3 request streams), and with a peer that does not implement
+/// Message streams and datagrams exist only on native QUIC and `WebTransport`; over `QMux`,
+/// and with a peer that does not implement
 /// message streams, every message stays in order on the call's stream, whatever the delivery.
 ///
 /// The variants are ordered by how little they promise: `Reliable < Droppable < Unreliable`.

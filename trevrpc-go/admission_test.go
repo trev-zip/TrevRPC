@@ -83,7 +83,7 @@ func TestSameOriginAdmissionOverBrowserTransports(t *testing.T) {
 	}
 	for name, origin := range map[string]string{"own": "https://" + listener.TCPAddr().String(), "allowed": testOrigin} {
 		t.Run("websocket "+name, func(t *testing.T) {
-			session, err := dialWebSocketTestSession(t, pki, listener, origin)
+			session, err := dialWebSocketTestSession(t, pki, listener.TCPAddr().String(), origin)
 			if err != nil {
 				t.Fatalf("WebSocket session from %s was refused: %v", origin, err)
 			}
@@ -101,7 +101,7 @@ func TestSameOriginAdmissionOverBrowserTransports(t *testing.T) {
 		t.Fatalf("WebTransport session from another origin got %v, want 403", err)
 	}
 	_ = response.Body.Close()
-	if session, err := dialWebSocketTestSession(t, pki, listener, other); err == nil {
+	if session, err := dialWebSocketTestSession(t, pki, listener.TCPAddr().String(), other); err == nil {
 		_ = session.CloseWithError(0, "test done")
 		t.Fatal("WebSocket session from another origin was admitted")
 	}

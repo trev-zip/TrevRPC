@@ -1,7 +1,7 @@
 {
   "name": "@trevrpc/server",
   "version": "1.14.1",
-  "description": "Server for TrevRPC in Node.js, on protobuf-es: native QUIC, HTTP/3, WebTransport and their TCP fallbacks",
+  "description": "Server for TrevRPC in Node.js, on protobuf-es: native QUIC, WebTransport and their TCP fallbacks",
   "homepage": "https://trev.zip/llc/TrevRPC",
   "bugs": {
     "url": "https://trev.zip/llc/TrevRPC/issues"

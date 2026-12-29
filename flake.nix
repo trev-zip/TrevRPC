@@ -1,5 +1,5 @@
 {
-  description = "Protobuf over QUIC, HTTP/3 & WebTransport";
+  description = "Protobuf over QUIC & WebTransport";
 
   nixConfig = {
     extra-substituters = [

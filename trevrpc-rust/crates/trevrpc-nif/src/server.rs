@@ -8,8 +8,8 @@ use std::time::Duration;
 use rustler::{Atom, Encoder, Env, Error, LocalPid, Monitor, NifResult, ResourceArc, Term};
 use trevrpc::fallback::HttpFallback;
 use trevrpc::server::{
-    AddressValidation, AdmissionHeader, HttpAdmission, HttpAdmissionRequest, RouteOptions, Server,
-    ServerOptions, WebTransportAdmission, WebTransportAdmissionRequest,
+    AddressValidation, RouteOptions, Server, ServerOptions, WebTransportAdmission,
+    WebTransportAdmissionRequest,
 };
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{CompressMessages, CompressStream, Delivery, MethodDelivery, RpcKind};
@@ -18,7 +18,7 @@ use trevrpc_binding::{Listen, Stop, TcpPort, listen, route};
 
 use crate::call::{Dispatchers, dispatch};
 use crate::hooks::{ErlangAuthorizer, Finishes, Telemetry, admission};
-use crate::http::{Fallback, protocol};
+use crate::http::Fallback;
 use crate::runtime;
 use crate::term::{
     Failure, atoms, binary, compression, congestion_control, decode_priority, encode_addr, intern,
@@ -192,13 +192,8 @@ fn server_options(options: Term<'_>, owner: LocalPid) -> NifResult<ServerOptions
         let admission = WebTransportAdmission::new(move |request| admit_session(owner, request));
         server = server.with_webtransport_admission(Some(admission));
     }
-    if option(options, atoms::http_admission())?.unwrap_or(false) {
-        let admission = HttpAdmission::new(move |request| admit_http(owner, request));
-        server = server.with_http_admission(Some(admission));
-    }
     Ok(server
         .with_early_data(option(options, atoms::early_data())?.unwrap_or(false))
-        .with_http_enabled(option(options, atoms::http())?.unwrap_or(false))
         .with_webtransport_enabled(option(options, atoms::webtransport())?.unwrap_or(false)))
 }
 
@@ -213,52 +208,16 @@ fn admit_session(owner: LocalPid, request: &WebTransportAdmissionRequest<'_>) ->
     } else {
         ("CONNECT", "HTTP/3.0")
     };
-    admission::ask(owner, atoms::webtransport(), |env| {
-        encode_admission(
-            env,
-            version,
-            request.path,
-            request.authority,
-            request.origin,
-            request.secure,
-            request.headers,
-            request.remote_addr,
-        )
-    })
+    admission::ask(owner, |env| encode_admission(env, version, request))
 }
 
-fn admit_http(owner: LocalPid, request: &HttpAdmissionRequest<'_>) -> bool {
-    let origin = request.request.headers().get(http::header::ORIGIN);
-    let origin = origin.and_then(|origin| origin.to_str().ok());
-    admission::ask(owner, atoms::http(), |env| {
-        encode_admission(
-            env,
-            (
-                request.request.method().as_str(),
-                protocol(request.request.version()),
-            ),
-            request.path,
-            request.authority,
-            origin,
-            request.secure,
-            request.headers,
-            request.remote_addr,
-        )
-    })
-}
-
-#[expect(clippy::too_many_arguments, reason = "each is a field of the request")]
 fn encode_admission<'a>(
     env: Env<'a>,
     (method, protocol): (&str, &str),
-    path: &str,
-    authority: Option<&str>,
-    origin: Option<&str>,
-    secure: bool,
-    headers: &[AdmissionHeader<'_>],
-    remote_addr: SocketAddr,
+    request: &WebTransportAdmissionRequest<'_>,
 ) -> Term<'a> {
-    let headers = headers
+    let headers = request
+        .headers
         .iter()
         .map(|header| {
             (
@@ -274,12 +233,12 @@ fn encode_admission<'a>(
             binary(env, method.as_bytes()),
             binary(env, protocol.as_bytes()),
         ),
-        binary(env, path.as_bytes()),
-        string(authority),
-        string(origin),
-        secure,
+        binary(env, request.path.as_bytes()),
+        string(request.authority),
+        string(request.origin),
+        request.secure,
         headers,
-        encode_addr(env, remote_addr),
+        encode_addr(env, request.remote_addr),
     )
         .encode(env)
 }

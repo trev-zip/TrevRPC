@@ -437,7 +437,7 @@ send(Call, Request) ->
   when the call's priority changes, by `set_priority/2`: only the messages
   without one follow the call. Absent, the message takes the call's priority.
   It matters only to a message that goes on a message stream, over a transport
-  that schedules streams by priority (native QUIC, HTTP/3 and QMux).
+  that schedules streams by priority (native QUIC, WebTransport and QMux).
 
 `supersede/2` abandons the unfinished messages by the group and the layer. The
 options stay with the sender and are never sent, and matter only to a message

@@ -7,17 +7,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::greeter;
-use crate::support::{self, Serving, TestResult};
-use ::h3_quinn::trev_quinn as h3_quinn;
-use bytes::Bytes;
-use quinn::rustls::pki_types::ServerName;
+use crate::support::{self, Serving, TestResult, webtransport};
+use crate::tcp_integration::websocket_session_at;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use trevrpc::Status;
 use trevrpc::client::{Channel, ChannelConfig};
 use trevrpc::server::{
-    AddressValidation, AuthorizationRequest, Authorizer, HttpAdmission, HttpAdmissionRequest,
-    RequestContext, Server, ServerOptions,
+    AddressValidation, AuthorizationRequest, Authorizer, RequestContext, Server, ServerOptions,
+    WebTransportAdmission, WebTransportAdmissionRequest,
 };
 use trevrpc::tcp::IpPrefix;
 
@@ -93,8 +91,8 @@ impl RecordingAuthorizer {
     }
 }
 
-/// Admits only HTTP RPCs from [`CLIENT`].
-fn admit_client(request: &HttpAdmissionRequest<'_>) -> bool {
+/// Admits only browser sessions from [`CLIENT`].
+fn admit_client(request: &WebTransportAdmissionRequest<'_>) -> bool {
     request.remote_addr.ip() == IpAddr::from([203, 0, 113, 7])
 }
 
@@ -123,8 +121,8 @@ async fn spawn_server_validating(
     let mut server = Server::new();
     server.set_options(
         ServerOptions::new()
-            .with_http_enabled(true)
-            .with_http_admission(Some(HttpAdmission::new(admit_client)))
+            .with_webtransport_enabled(true)
+            .with_webtransport_admission(Some(WebTransportAdmission::new(admit_client)))
             .with_graceful_shutdown_timeout(Some(Duration::from_millis(500)))
             .with_address_validation(address_validation),
     );
@@ -244,43 +242,30 @@ async fn trusted_proxies_must_send_a_header() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
-/// Posts a unary `SayHello` over HTTP/2 to `addr` and returns the response status.
-async fn http2_status(server: &Serving, addr: SocketAddr) -> TestResult<http::StatusCode> {
-    let stream = TcpStream::connect(addr).await?;
-    let connector =
-        tokio_rustls::TlsConnector::from(Arc::new(support::client_tls(&server.cert, &[b"h2"])?));
-    let tls = connector
-        .connect(ServerName::try_from("localhost")?, stream)
-        .await?;
-    let (sender, connection) = h2::client::handshake(tls).await?;
-    tokio::spawn(connection);
-    let mut sender = sender.ready().await?;
-    let request = http::Request::post("https://localhost/trevrpc")
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let (response, mut body) = sender.send_request(request, false)?;
-    let mut frames = trevrpc::framing::encode_protobuf_frame(
-        trevrpc::framing::frame_type::REQUEST,
-        &trevrpc::RpcRequest::new(greeter::greeter_paths::SAY_HELLO),
-        trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-    )?;
-    frames.extend(trevrpc::framing::encode_message_frame(
-        &[],
-        trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-    )?);
-    body.send_data(Bytes::from(frames), true)?;
-    Ok(within!(TEST_TIMEOUT, response)??.status())
+/// Opens a `QMux` over WebSocket session to `addr` and returns the status that refuses it, if any.
+async fn websocket_refusal(
+    server: &Serving,
+    addr: SocketAddr,
+) -> TestResult<Option<http::StatusCode>> {
+    let origin = "https://app.example.test";
+    match websocket_session_at(addr, &server.cert, origin, "qmux-02.trevrpc-1").await? {
+        Ok(session) => {
+            session.close(0, "done");
+            Ok(None)
+        }
+        Err(status) => Ok(Some(status)),
+    }
 }
 
 #[tokio::test]
-async fn http_admission_sees_the_client_address() -> TestResult {
+async fn session_admission_sees_the_client_address() -> TestResult {
     let (server, _) = spawn_server(&["127.0.0.0/8"], &[]).await?;
     let proxy = spawn_proxy(server.tcp, proxy_v2_header()).await?;
-    ensure_eq!(http2_status(&server, proxy).await?, http::StatusCode::OK);
+    ensure_eq!(websocket_refusal(&server, proxy).await?, None);
     let local = spawn_proxy(server.tcp, b"PROXY UNKNOWN\r\n".to_vec()).await?;
     ensure_eq!(
-        http2_status(&server, local).await?,
-        http::StatusCode::FORBIDDEN
+        websocket_refusal(&server, local).await?,
+        Some(http::StatusCode::FORBIDDEN)
     );
     server.stop(TEST_TIMEOUT).await
 }
@@ -367,37 +352,21 @@ async fn native_remote_addr(server: &Serving, addr: SocketAddr) -> TestResult<St
     Ok(reply?.message)
 }
 
-/// Posts a unary `SayHello` over HTTP/3 to `addr` and returns the response status.
-async fn http3_status(server: &Serving, addr: SocketAddr) -> TestResult<http::StatusCode> {
-    let tls = support::client_tls(&server.cert, &[trevrpc::HTTP3_ALPN])?;
-    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
-    )));
-    let connection = endpoint.connect(addr, "localhost")?.await?;
-    let (mut driver, mut sender) = h3::client::builder()
-        .build::<_, _, Bytes>(h3_quinn::Connection::new(connection))
-        .await?;
-    tokio::spawn(async move {
-        let _ = driver.wait_idle().await;
-    });
-    let request = http::Request::post("https://localhost/trevrpc")
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let mut stream = sender.send_request(request).await?;
-    let mut frames = trevrpc::framing::encode_protobuf_frame(
-        trevrpc::framing::frame_type::REQUEST,
-        &trevrpc::RpcRequest::new(greeter::greeter_paths::SAY_HELLO),
-        trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-    )?;
-    frames.extend(trevrpc::framing::encode_message_frame(
-        &[],
-        trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-    )?);
-    stream.send_data(Bytes::from(frames)).await?;
-    stream.finish().await?;
-    let response = within!(TEST_TIMEOUT, stream.recv_response())??;
-    Ok(response.status())
+/// Opens a `WebTransport` session to `addr` and returns the status that refuses it, if any.
+async fn webtransport_refusal(
+    server: &Serving,
+    addr: SocketAddr,
+) -> TestResult<Option<http::StatusCode>> {
+    let client = webtransport::Client::new(&server.cert)?;
+    let request = webtransport::ConnectRequest::new(format!("https://{addr}/trevrpc").parse()?);
+    match within!(TEST_TIMEOUT, client.connect(request))? {
+        Ok(session) => {
+            session.close(0, "done").await?;
+            Ok(None)
+        }
+        Err(webtransport::ConnectError::Rejected(status)) => Ok(Some(status)),
+        Err(webtransport::ConnectError::Failed(error)) => Err(error),
+    }
 }
 
 #[tokio::test]
@@ -407,8 +376,8 @@ async fn trusted_udp_proxies_name_the_client() -> TestResult {
     let reported: SocketAddr = native_remote_addr(&server, proxy).await?.parse()?;
     ensure_eq!(reported.ip(), IpAddr::from([203, 0, 113, 7]));
     ensure_eq!(authorized.addresses(), [Some(reported)]);
-    // HTTP admission admits only that client.
-    ensure_eq!(http3_status(&server, proxy).await?, http::StatusCode::OK);
+    // Admission admits only that client.
+    ensure_eq!(webtransport_refusal(&server, proxy).await?, None);
 
     // Without the proxy, the trusted address's datagrams lack a header and are dropped.
     ensure!(native_remote_addr(&server, server.udp).await.is_err());
@@ -428,8 +397,8 @@ async fn udp_proxy_local_headers_leave_the_proxy_address() -> TestResult {
     let reported: SocketAddr = native_remote_addr(&server, proxy).await?.parse()?;
     ensure_eq!(reported.ip(), IpAddr::from([127, 0, 0, 1]));
     ensure_eq!(
-        http3_status(&server, proxy).await?,
-        http::StatusCode::FORBIDDEN
+        webtransport_refusal(&server, proxy).await?,
+        Some(http::StatusCode::FORBIDDEN)
     );
     server.stop(TEST_TIMEOUT).await
 }

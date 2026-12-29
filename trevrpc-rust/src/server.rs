@@ -12,6 +12,7 @@ use futures_core::Stream;
 use tokio::sync::watch;
 use tracing::Instrument as _;
 
+use crate::admission::{normalize_origin, parse_origin};
 use crate::call_completion::{CallCompletion, CompletedFrames};
 use crate::client::MessageTypes;
 use crate::compression::{
@@ -23,7 +24,6 @@ use crate::connection_stats::StatsSource;
 use crate::datagram::{Announced, MessageCount};
 use crate::fallback::HttpFallback;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
-use crate::http_admission::{normalize_origin, parse_origin};
 use crate::limits::{SharedTally, Tally};
 use crate::message_flow::{Failure, Supersede};
 use crate::message_options::{MessageOptions, SupersedeFilter};
@@ -692,8 +692,8 @@ impl RequestContext {
         &self.metadata
     }
 
-    /// Returns the client's address: the QUIC connection's remote address for native QUIC,
-    /// HTTP/3 and `WebTransport` calls, and for calls on the TCP listener the TCP peer's address,
+    /// Returns the client's address: the QUIC connection's remote address for native QUIC and
+    /// `WebTransport` calls, and for calls on the TCP listener the TCP peer's address,
     /// or the client address in the PROXY header of a trusted proxy (see
     /// [`crate::tcp::TcpFallback::trusted_proxies`]). An IPv4 client's address is always IPv4,
     /// even on a dual-stack socket.
@@ -712,8 +712,6 @@ impl RequestContext {
     /// | --- | --- |
     /// | [`TransportKind::Quic`] | native QUIC, ALPN [`crate::ALPN`] |
     /// | [`TransportKind::Qmux`] | the TCP listener, `QMux` over TLS |
-    /// | [`TransportKind::Http3`] | HTTP/3, `POST /trevrpc` |
-    /// | [`TransportKind::Http2`] | the TCP listener, `POST /trevrpc` over HTTP/2 |
     /// | [`TransportKind::WebTransport`] | `WebTransport` over HTTP/3 |
     /// | [`TransportKind::WebSocket`] | the TCP listener, `QMux` over `WebSocket` |
     ///
@@ -764,8 +762,7 @@ impl RequestContext {
     /// it may be made any number of times. The client may change it too while the call runs, and
     /// the latest change wins.
     ///
-    /// It has no effect on transports without stream priorities: HTTP/1.1, HTTP/2, and contexts
-    /// made with [`RequestContext::new`].
+    /// It has no effect on contexts made with [`RequestContext::new`].
     pub fn set_priority(&self, priority: Priority) {
         if let Some(response) = &self.response_priority {
             response.set(priority);
@@ -793,7 +790,7 @@ impl RequestContext {
     /// affected, and neither is any message the handler returns after this call, nor datagrams,
     /// which cannot be taken back; but see [`Self::supersede_responses_matching`] for what
     /// [`SupersedeFilter::before_group`] does to the messages. It does nothing for a call without
-    /// response message streams: reliable responses, a client or transport that has none (`QMux`, HTTP, a peer that predates
+    /// response message streams: reliable responses, a client or transport that has none (`QMux`, a peer that predates
     /// them), and contexts made with [`RequestContext::new`].
     pub fn supersede_responses(&self) {
         self.supersede_responses_matching(&[]);
@@ -882,7 +879,7 @@ impl RequestContext {
 
     /// Returns how many of the call's request messages have arrived as datagrams so far.
     ///
-    /// Zero for every call without a datagram flow, such as over `QMux` or HTTP.
+    /// Zero for every call without a datagram flow, such as over `QMux`.
     #[must_use]
     pub fn datagram_requests_received(&self) -> u64 {
         self.datagrams.get()
@@ -891,8 +888,8 @@ impl RequestContext {
     /// Returns how many of the call's request messages have arrived on message streams so far,
     /// that is, delivered to the call from streams the client opened for them.
     ///
-    /// Zero for every call without request message streams, such as over `QMux` or HTTP, or from
-    /// a client that sends its requests on the call's stream.
+    /// Zero for every call without request message streams, such as over `QMux`, or from a
+    /// client that sends its requests on the call's stream.
     #[must_use]
     pub fn message_stream_requests_received(&self) -> u64 {
         self.message_streams.get()
@@ -999,17 +996,6 @@ pub struct WebTransportAdmissionRequest<'a> {
     pub headers: &'a [AdmissionHeader<'a>],
 }
 
-#[derive(Clone, Copy)]
-pub struct HttpAdmissionRequest<'a> {
-    pub request: &'a http::Request<()>,
-    /// The client's address; see [`RequestContext::remote_addr`].
-    pub remote_addr: SocketAddr,
-    pub path: &'a str,
-    pub authority: Option<&'a str>,
-    pub secure: bool,
-    pub headers: &'a [AdmissionHeader<'a>],
-}
-
 /// Defines an admission callback type: a shared function of a request type that returns whether
 /// to accept the request.
 macro_rules! admission {
@@ -1042,13 +1028,6 @@ macro_rules! admission {
         }
     };
 }
-
-admission!(
-    /// Decides whether to accept an otherwise valid HTTP RPC request; see
-    /// [`ServerOptions::with_http_admission`].
-    HttpAdmission,
-    HttpAdmissionRequest
-);
 
 admission!(
     /// Decides whether to accept a browser session, over `WebTransport` or WebSocket; see
@@ -1138,9 +1117,7 @@ pub struct ServerOptions {
     stream_idle_timeout: Option<Duration>,
     connection_idle_timeout: Option<Duration>,
     tcp_user_timeout: TcpUserTimeout,
-    http_enabled: bool,
     http_path: String,
-    http_admission: Option<HttpAdmission>,
     webtransport_enabled: bool,
     webtransport_allowed_authorities: Vec<String>,
     webtransport_allowed_origins: Vec<String>,
@@ -1191,9 +1168,7 @@ impl Default for ServerOptions {
             stream_idle_timeout: None,
             connection_idle_timeout: Some(Duration::from_secs(30)),
             tcp_user_timeout: TcpUserTimeout::ConnectionIdleTimeout,
-            http_enabled: false,
             http_path: "/trevrpc".to_owned(),
-            http_admission: None,
             webtransport_enabled: false,
             webtransport_allowed_authorities: Vec::new(),
             webtransport_allowed_origins: Vec::new(),
@@ -1385,23 +1360,11 @@ impl ServerOptions {
         }
     }
 
-    /// Returns whether ordinary HTTP/3 POST requests are accepted. Off by default.
-    #[must_use]
-    pub const fn http_enabled(&self) -> bool {
-        self.http_enabled
-    }
-
-    /// Returns the path shared by HTTP/3 `POST` RPCs and `WebTransport` sessions, `/trevrpc` by
+    /// Returns the path of browser sessions, over `WebTransport` and WebSocket: `/trevrpc` by
     /// default.
     #[must_use]
     pub fn http_path(&self) -> &str {
         &self.http_path
-    }
-
-    /// Returns the HTTP/3 POST admission callback, if configured.
-    #[must_use]
-    pub const fn http_admission(&self) -> Option<&HttpAdmission> {
-        self.http_admission.as_ref()
     }
 
     /// Returns whether `WebTransport` sessions are accepted. Off by default: every `WebTransport`
@@ -1455,12 +1418,12 @@ impl ServerOptions {
     /// Returns whether the server speaks HTTP: HTTP/3 on the endpoint and HTTP/2 or HTTP/1.1 on
     /// the TCP listener.
     pub(crate) const fn serves_http(&self) -> bool {
-        self.http_enabled || self.webtransport_enabled || self.http_fallback.is_some()
+        self.webtransport_enabled || self.http_fallback.is_some()
     }
 
-    /// Returns whether the TCP listener serves HTTP/2: RPCs, or the HTTP fallback.
+    /// Returns whether the TCP listener serves HTTP/2, which only the HTTP fallback uses.
     pub(crate) const fn serves_http2(&self) -> bool {
-        self.http_enabled || self.http_fallback.is_some()
+        self.http_fallback.is_some()
     }
 
     /// Returns whether the TCP listener serves HTTP/1.1: WebSocket sessions, or the HTTP fallback.
@@ -1470,7 +1433,7 @@ impl ServerOptions {
 
     /// Returns whether `TrevRPC`, rather than the HTTP fallback, serves HTTP requests for `path`.
     pub(crate) fn claims_path(&self, path: &str) -> bool {
-        (self.http_enabled || self.webtransport_enabled) && path == self.http_path
+        self.webtransport_enabled && path == self.http_path
     }
 
     /// Answers a request with `method` for `path` when it is for the certificate hashes: the
@@ -1651,27 +1614,10 @@ impl ServerOptions {
         self
     }
 
-    /// Enables or disables ordinary HTTP/3 `POST` RPCs (disabled by default).
-    ///
-    /// The `h3` ALPN is advertised by [`Server::quic_config`] only when HTTP/3, `WebTransport` or
-    /// an HTTP fallback is enabled.
-    #[must_use]
-    pub const fn with_http_enabled(mut self, http_enabled: bool) -> Self {
-        self.http_enabled = http_enabled;
-        self
-    }
-
-    /// Sets the path shared by HTTP/3 `POST` RPCs and `WebTransport` sessions.
+    /// Sets the path of browser sessions, over `WebTransport` and WebSocket.
     #[must_use]
     pub fn with_http_path(mut self, http_path: impl Into<String>) -> Self {
         self.http_path = http_path.into();
-        self
-    }
-
-    /// Sets the HTTP/3 POST admission callback.
-    #[must_use]
-    pub fn with_http_admission(mut self, http_admission: Option<HttpAdmission>) -> Self {
-        self.http_admission = http_admission;
         self
     }
 
@@ -1681,6 +1627,9 @@ impl ServerOptions {
     /// allowlists, or the admission callback when one is set. With no allowlists, requests that
     /// carry an `Origin` header (every browser) are denied, so browsers need an allowed origin or
     /// an admission callback.
+    ///
+    /// The `h3` ALPN is advertised by [`Server::quic_config`] only when `WebTransport` or an HTTP
+    /// fallback is enabled.
     #[must_use]
     pub const fn with_webtransport_enabled(mut self, webtransport_enabled: bool) -> Self {
         self.webtransport_enabled = webtransport_enabled;
@@ -1737,9 +1686,10 @@ impl ServerOptions {
     /// Sets the service for every HTTP request `TrevRPC` does not claim, such as the static
     /// content of a web application served from the same port.
     ///
-    /// `TrevRPC` claims the HTTP path while HTTP RPCs or `WebTransport` are enabled; every other
-    /// path, over HTTP/3, HTTP/2 and HTTP/1.1, goes to the fallback. Setting one serves those
-    /// HTTP versions even when neither is enabled: [`Server::quic_config`] then advertises `h3`
+    /// `TrevRPC` claims the HTTP path while `WebTransport` is enabled, and refuses requests there
+    /// that open no session; every other path, over HTTP/3, HTTP/2 and HTTP/1.1, goes to the
+    /// fallback. Setting one serves those HTTP versions even when `WebTransport` is not enabled:
+    /// [`Server::quic_config`] then advertises `h3`
     /// and [`Server::tcp_tls_config`] advertises `h2` and `http/1.1`. HTTP/1.1 and HTTP/2
     /// responses advertise HTTP/3 through `Alt-Svc` unless the service sets the header itself.
     ///
@@ -1757,7 +1707,7 @@ impl ServerOptions {
     ///
     /// An HTTP request whose host is another name than the TLS server name (SNI) its client sent
     /// for the connection is answered with 421 Misdirected Request, over every HTTP version and
-    /// whatever its path, before admission, RPCs, browser sessions, the certificate hashes or the
+    /// whatever its path, before admission, browser sessions, the certificate hashes or the
     /// HTTP fallback see it. Browsers send such requests when the certificate covers both names
     /// (connection coalescing), and retry them on a new connection after a 421, which a proxy that
     /// routes by SNI then sends to the right server. The port, a trailing dot and case do not
@@ -4198,7 +4148,7 @@ mod tests {
                 .certificate_hashes_response(&http::Method::GET, path)
                 .map(|response| response.status())
         };
-        let http = ServerOptions::new().with_http_enabled(true);
+        let http = ServerOptions::new().with_webtransport_enabled(true);
         // Without a development certificate, the path stays `TrevRPC`'s and answers 404 with CORS.
         assert_eq!(
             hashes_path(&http, "/trevrpc/certificate-hashes"),
@@ -4219,7 +4169,7 @@ mod tests {
         ] {
             assert_eq!(hashes_path(&http, path), None, "{path}");
         }
-        // Even when HTTP RPCs and WebTransport are disabled, the hashes path is reserved.
+        // Even when WebTransport is disabled, the hashes path is reserved.
         assert_eq!(
             hashes_path(&ServerOptions::new(), "/trevrpc/certificate-hashes"),
             Some(http::StatusCode::NOT_FOUND)
@@ -4229,7 +4179,7 @@ mod tests {
             .with_http_path("/api/rpc/");
         assert!(hashes_path(&webtransport, "/api/rpc/certificate-hashes").is_some());
         let root = ServerOptions::new()
-            .with_http_enabled(true)
+            .with_webtransport_enabled(true)
             .with_http_path("/");
         assert!(hashes_path(&root, "/certificate-hashes").is_some());
     }
@@ -4239,7 +4189,7 @@ mod tests {
     fn development_certificate_answers_the_hashes_path() {
         let certificate = crate::dev_certificate::DevelopmentCertificate::new().unwrap();
         let options = ServerOptions::new()
-            .with_http_enabled(true)
+            .with_webtransport_enabled(true)
             .with_development_certificate(Some(certificate));
         let response = options
             .certificate_hashes_response(&http::Method::GET, "/trevrpc/certificate-hashes")
@@ -4280,10 +4230,8 @@ mod tests {
             Some(Duration::from_secs(30))
         );
         {
-            assert!(!options.http_enabled());
             assert!(!options.webtransport_enabled());
             assert_eq!(options.http_path(), "/trevrpc");
-            assert!(options.http_admission().is_none());
         }
     }
 

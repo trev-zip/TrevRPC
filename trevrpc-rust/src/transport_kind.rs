@@ -8,7 +8,7 @@ use std::fmt;
 /// [`RequestContext::transport`](crate::server::RequestContext::transport), which can be any of
 /// them.
 ///
-/// The enum is deliberately not `#[non_exhaustive]`: the six transports are the vocabulary the
+/// The enum is deliberately not `#[non_exhaustive]`: the four transports are the vocabulary the
 /// runtimes share (see [`TransportKind::as_str`]), so a new one is a change to the protocol and
 /// to every match on it, which the compiler should point out.
 ///
@@ -20,10 +20,6 @@ pub enum TransportKind {
     Quic,
     /// Native `TrevRPC` over `QMux` over TLS ([`crate::QMUX_ALPN`]), on the TCP listener.
     Qmux,
-    /// The HTTP mapping (`POST /trevrpc`) over HTTP/3.
-    Http3,
-    /// The HTTP mapping (`POST /trevrpc`) over HTTP/2, on the TCP listener.
-    Http2,
     /// `WebTransport` over HTTP/3.
     WebTransport,
     /// `QMux` over `WebSocket`, on the TCP listener.
@@ -31,27 +27,25 @@ pub enum TransportKind {
 }
 
 impl TransportKind {
-    /// Returns the name of the transport, the same in every runtime: `quic`, `qmux`, `http3`,
-    /// `http2`, `webtransport` or `websocket`.
+    /// Returns the name of the transport, the same in every runtime: `quic`, `qmux`,
+    /// `webtransport` or `websocket`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Quic => "quic",
             Self::Qmux => "qmux",
-            Self::Http3 => "http3",
-            Self::Http2 => "http2",
             Self::WebTransport => "webtransport",
             Self::WebSocket => "websocket",
         }
     }
 
     /// Returns whether the transport is a TCP fallback for networks that block UDP: `QMux` over
-    /// TLS, HTTP/2 and `QMux` over `WebSocket`. The others run over QUIC.
+    /// TLS and `QMux` over `WebSocket`. The others run over QUIC.
     #[must_use]
     pub const fn is_tcp_fallback(self) -> bool {
         match self {
-            Self::Qmux | Self::Http2 | Self::WebSocket => true,
-            Self::Quic | Self::Http3 | Self::WebTransport => false,
+            Self::Qmux | Self::WebSocket => true,
+            Self::Quic | Self::WebTransport => false,
         }
     }
 }
@@ -64,15 +58,13 @@ impl fmt::Display for TransportKind {
 
 #[cfg(test)]
 mod tests {
-    use super::TransportKind::{self, Http2, Http3, Qmux, Quic, WebSocket, WebTransport};
+    use super::TransportKind::{self, Qmux, Quic, WebSocket, WebTransport};
 
     #[test]
     fn names_and_fallbacks_follow_the_shared_vocabulary() {
-        let expected: [(TransportKind, &str, bool); 6] = [
+        let expected: [(TransportKind, &str, bool); 4] = [
             (Quic, "quic", false),
             (Qmux, "qmux", true),
-            (Http3, "http3", false),
-            (Http2, "http2", true),
             (WebTransport, "webtransport", false),
             (WebSocket, "websocket", true),
         ];

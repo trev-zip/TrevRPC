@@ -48,8 +48,7 @@ export function Priority() {
       </p>
       <p class="text-sm">
         The client schedules its requests and the server its responses, over QUIC and QMux. Priority
-        is advisory: some stacks can't schedule by it, such as the Go server's over HTTP/3 and
-        WebTransport.{" "}
+        is advisory: some stacks can't schedule by it, such as the Go server's over WebTransport.{" "}
         <a
           href={wikiPage("Current-Limitations", "call-priority")}
           class="text-link hover:underline"

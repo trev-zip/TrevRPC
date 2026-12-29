@@ -150,7 +150,7 @@ impl tower_service::Service<Request<FallbackBody>> for Fallback {
     }
 }
 
-pub const fn protocol(version: Version) -> &'static str {
+const fn protocol(version: Version) -> &'static str {
     match version {
         Version::HTTP_3 => "HTTP/3.0",
         Version::HTTP_2 => "HTTP/2.0",

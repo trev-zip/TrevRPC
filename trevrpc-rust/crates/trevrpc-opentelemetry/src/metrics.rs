@@ -44,7 +44,7 @@ const SIZE_BUCKETS: [f64; 11] = [
 /// `error.type`, the status code, when the code means the server failed (see [`Interceptor`]).
 /// When the call arrived over a transport, which [`RpcFinished::transport`] says, they also have
 /// `network.transport`, `quic` or `tcp`, and `trevrpc.transport`, the transport's name:
-/// `quic`, `qmux`, `http3`, `http2`, `webtransport` or `websocket`. Calls that did not arrive over
+/// `quic`, `qmux`, `webtransport` or `websocket`. Calls that did not arrive over
 /// one, such as those passed to [`Server::handle_request`](trevrpc::server::Server::handle_request),
 /// have neither.
 ///

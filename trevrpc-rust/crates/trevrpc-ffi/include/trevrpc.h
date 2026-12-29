@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 6
+#define TREVRPC_ABI_VERSION 7
 
 // A number that is not known, or a time that has none.
 #define TREVRPC_UNKNOWN UINT64_MAX
@@ -129,14 +129,10 @@ typedef enum TrevrpcTransport {
   TREVRPC_TRANSPORT_QUIC = 1,
   // `QMux` over TLS on TCP.
   TREVRPC_TRANSPORT_QMUX = 2,
-  // The HTTP mapping over HTTP/3, for Cronet.
-  TREVRPC_TRANSPORT_HTTP3 = 3,
-  // The HTTP mapping over HTTP/2 on TCP, for Cronet.
-  TREVRPC_TRANSPORT_HTTP2 = 4,
   // WebTransport, for browsers.
-  TREVRPC_TRANSPORT_WEB_TRANSPORT = 5,
+  TREVRPC_TRANSPORT_WEB_TRANSPORT = 3,
   // `QMux` over WebSocket on TCP, for browsers.
-  TREVRPC_TRANSPORT_WEB_SOCKET = 6,
+  TREVRPC_TRANSPORT_WEB_SOCKET = 4,
 } TrevrpcTransport;
 
 // A self-signed certificate for local development, which replaces itself before it expires. Browsers
@@ -418,11 +414,9 @@ typedef struct TrevrpcServerOptions {
   // share, or none for the queue that starts the server. A queue that is freed no longer does.
   const struct TrevrpcQueue *const *queues;
   size_t queues_len;
-  // Nonzero to take calls over HTTP/3 and HTTP/2, for Cronet.
-  uint32_t http;
   // Nonzero to take calls over WebTransport and WebSocket, for browsers.
   uint32_t web_transport;
-  // The path that both are at, or empty for `/trevrpc`.
+  // The path that browsers call at, or empty for `/trevrpc`.
   struct TrevrpcBytes http_path;
   // The origins whose pages may call, such as `https://example.com`, besides the server's own.
   const struct TrevrpcBytes *allowed_origins;

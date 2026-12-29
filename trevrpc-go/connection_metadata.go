@@ -131,8 +131,8 @@ type connectionMetadataStore struct {
 }
 
 // connectionMetadataStream is implemented by the server streams of
-// connections that keep connection metadata. Others, the ordinary HTTP
-// mapping's, use an offer for its own call only and know no references.
+// connections that keep connection metadata. Others use an offer for its own
+// call only and know no references.
 type connectionMetadataStream interface {
 	trevrpcConnectionMetadata() *connectionMetadataStore
 }

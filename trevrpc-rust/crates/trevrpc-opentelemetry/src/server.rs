@@ -21,7 +21,7 @@ use crate::transport::{NETWORK_TRANSPORT, TREVRPC_TRANSPORT, network_transport};
 /// (`trevrpc`), `rpc.method`, when the transport knows the client's address, `client.address` and
 /// `client.port`, and, when the call arrived over a transport (see
 /// [`RequestContext::transport`]), `network.transport`, `quic` or `tcp`, and `trevrpc.transport`,
-/// the transport's name: `quic`, `qmux`, `http3`, `http2`, `webtransport` or `websocket`. When the
+/// the transport's name: `quic`, `qmux`, `webtransport` or `websocket`. When the
 /// call ends it gets `rpc.response.status_code`, and an error status
 /// and `error.type` when the code means the server failed: `UNKNOWN`, `DEADLINE_EXCEEDED`,
 /// `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE` or `DATA_LOSS`; the status the call failed with, as

@@ -61,8 +61,8 @@ impl Server {
     /// Builds the Quinn server configuration for an endpoint served by [`Server::serve`].
     ///
     /// The configuration advertises [`crate::ALPN`] for native `TrevRPC`, and [`crate::HTTP3_ALPN`]
-    /// only when [`ServerOptions::http_enabled`], [`ServerOptions::webtransport_enabled`] or
-    /// [`ServerOptions::http_fallback`] is set, replacing any ALPN list already on `tls`. When the
+    /// only when [`ServerOptions::webtransport_enabled`] or [`ServerOptions::http_fallback`] is
+    /// set, replacing any ALPN list already on `tls`. When the
     /// development certificate option is set, it also replaces the certificate resolver on `tls`
     /// while keeping its other settings. It sizes the QUIC stream and connection
     /// windows from the server's [`ServerOptions`], so call it after the options are final.
@@ -111,8 +111,8 @@ impl Server {
     /// Fails at once when the configured [`Compression`](crate::Compression) is invalid.
     ///
     /// Connections are dispatched on their negotiated ALPN: [`crate::ALPN`] runs native `TrevRPC`,
-    /// and [`crate::HTTP3_ALPN`] runs the enabled HTTP/3 `POST` RPCs and `WebTransport` sessions,
-    /// and the HTTP fallback.
+    /// and [`crate::HTTP3_ALPN`] runs `WebTransport` sessions, when enabled, and the HTTP
+    /// fallback.
     pub async fn serve(self, endpoint: impl Into<QuicEndpoint>) -> Result<()> {
         self.serve_with_shutdown(endpoint, pending::<()>()).await
     }
@@ -137,9 +137,8 @@ impl Server {
     /// to the configured graceful shutdown timeout for their tasks.
     ///
     /// The TCP listener serves clients that cannot use UDP: `QMux` over TLS ([`crate::QMUX_ALPN`])
-    /// always, HTTP/2 `POST` RPCs when HTTP is enabled, and `QMux` over WebSocket browser
-    /// sessions when `WebTransport` is enabled. HTTP/2 and HTTP/1.1 also serve the HTTP fallback,
-    /// when one is set. Both share the connection and request limits.
+    /// always, and `QMux` over WebSocket browser sessions when `WebTransport` is enabled. HTTP/2
+    /// and HTTP/1.1 also serve the HTTP fallback, when one is set. Both share the connection and request limits.
     pub async fn serve_with_tcp<S>(
         self,
         endpoint: impl Into<QuicEndpoint>,
@@ -165,8 +164,8 @@ impl Server {
     {
         self.check_compression()?;
         let (endpoint, clients) = endpoint.into_parts();
-        // HTTP/2 RPC and HTTP fallback responses advertise HTTP/3 on the endpoint's port, unless
-        // the TCP fallback names another.
+        // HTTP fallback responses advertise HTTP/3 on the endpoint's port, unless the TCP fallback
+        // names another.
         let alt_svc = if self.options().serves_http2() {
             tcp.as_ref()
                 .and_then(|tcp| tcp.alt_svc_port)

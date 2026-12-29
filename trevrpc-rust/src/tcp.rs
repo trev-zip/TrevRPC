@@ -1,7 +1,7 @@
 //! The TCP listener that serves clients that cannot use UDP: `QMux` over TLS for native clients,
-//! HTTP/2 for HTTP clients, and `QMux` over WebSocket for browsers, dispatched on the TLS ALPN.
+//! `QMux` over WebSocket for browsers, dispatched on the TLS ALPN.
 //!
-//! HTTP/2 and HTTP/1.1 also carry the requests of the HTTP fallback.
+//! HTTP/2 and HTTP/1.1 carry the requests of the HTTP fallback.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -345,12 +345,11 @@ impl FromStr for IpPrefix {
 impl Server {
     /// Builds the TLS configuration for the TCP listener of [`Server::serve_with_tcp`].
     ///
-    /// It advertises [`crate::QMUX_ALPN`] for native clients, `h2` when
-    /// [`crate::server::ServerOptions::http_enabled`] is set, and `http/1.1` (WebSocket) when
+    /// It advertises [`crate::QMUX_ALPN`] for native clients, and `http/1.1` (WebSocket) when
     /// [`crate::server::ServerOptions::webtransport_enabled`] is set, replacing any ALPN list
-    /// already on `tls`. An [`crate::server::ServerOptions::http_fallback`] advertises both. When
-    /// the development certificate option is set, it replaces the certificate resolver on `tls`
-    /// while keeping its other settings.
+    /// already on `tls`. An [`crate::server::ServerOptions::http_fallback`] advertises `h2` and
+    /// `http/1.1`. When the development certificate option is set, it replaces the certificate
+    /// resolver on `tls` while keeping its other settings.
     ///
     /// It keeps `acme-tls/1` when `tls` lists it, so that the certificate resolver of an ACME
     /// client, such as `rustls-acme`'s, can answer TLS-ALPN-01 challenges (RFC 8737). The
@@ -464,11 +463,9 @@ pub(crate) async fn handle_connection(
                 server,
                 stream,
                 remote_addr,
-                stats,
                 host_check,
                 alt_svc,
                 HANDSHAKE_TIMEOUT,
-                request_limit,
                 shutdown,
             )
             .await;

@@ -1,6 +1,6 @@
 # trevrpc-erlang
 
-The BEAM runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2: one Hex package, `trevrpc`, for Erlang, Gleam and Elixir projects, with servers that serve native QUIC and QMux over TLS (and, when enabled, the HTTP mapping over HTTP/3 and HTTP/2 and browser sessions over WebTransport and QMux over WebSocket), and native QUIC clients that fall back to QMux over TLS when UDP is blocked. It is the [Rust runtime](../trevrpc-rust), which the VM loads as a [NIF](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#the-native-library), behind an Erlang API, whose handlers and callers are ordinary Erlang processes, and needs Erlang/OTP 29 or later. A typed Gleam binding is part of the package, and `protoc-gen-trevrpc-elixir` generates Elixir code over the runtime.
+The BEAM runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2: one Hex package, `trevrpc`, for Erlang, Gleam and Elixir projects, with servers that serve native QUIC and QMux over TLS (and, when enabled, browser sessions over WebTransport and QMux over WebSocket), and native QUIC clients that fall back to QMux over TLS when UDP is blocked. It is the [Rust runtime](../trevrpc-rust), which the VM loads as a [NIF](https://trev.zip/llc/TrevRPC/wiki/Erlang-Guide#the-native-library), behind an Erlang API, whose handlers and callers are ordinary Erlang processes, and needs Erlang/OTP 29 or later. A typed Gleam binding is part of the package, and `protoc-gen-trevrpc-elixir` generates Elixir code over the runtime.
 
 > **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version are
 > compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
@@ -52,7 +52,7 @@ And call it:
 {ok, #{message := Message}, _} = example_greeter_v1_greeter:say_hello(Channel, #{name => <<"you">>}).
 ```
 
-A handler, an authorizer and an interceptor can tell native QUIC from a TCP fallback, and a channel can tell what it connected over. The transport is one of `quic`, `qmux`, `http3`, `http2`, `webtransport` or `websocket` (`qmux`, `http2` and `websocket` are the TCP fallbacks):
+A handler, an authorizer and an interceptor can tell native QUIC from a TCP fallback, and a channel can tell what it connected over. The transport is one of `quic`, `qmux`, `webtransport` or `websocket` (`qmux` and `websocket` are the TCP fallbacks):
 
 ```erlang
 say_hello(_Request, Call) ->

@@ -101,10 +101,10 @@ type ListenOptions struct {
 
 // Listener serves a Server on one UDP socket and, unless disabled, one TCP
 // socket. The UDP socket always serves native QUIC (ALPN trevrpc/1) and, when
-// enabled in ServerOptions, HTTP/3 (ALPN h3) requests and WebTransport
-// sessions. The TCP socket always serves native QMux over TLS (ALPN
-// qmux-02.trevrpc-1) and, when enabled, HTTP/2 requests and QMux over
-// WebSocket sessions. Connections are dispatched on the negotiated ALPN.
+// enabled in ServerOptions, WebTransport sessions and the HTTP/3 requests of
+// HTTPFallback (ALPN h3). The TCP socket always serves native QMux over TLS
+// (ALPN qmux-02.trevrpc-1) and, when enabled, QMux over WebSocket sessions and
+// the HTTP/2 and HTTP/1.1 requests of HTTPFallback. Connections are dispatched on the negotiated ALPN.
 type Listener struct {
 	server  *Server
 	runtime *serverRuntime
@@ -117,7 +117,7 @@ type Listener struct {
 	udp  *net.UDPConn
 	tr   *quic.Transport
 	quic quicListener
-	h3   *http3.Server        // nil unless HTTP/3 or WebTransport is enabled
+	h3   *http3.Server        // nil unless WebTransport or HTTPFallback is enabled
 	wt   *webtransport.Server // nil unless WebTransport is enabled
 
 	tcp               net.Listener // nil when TCP is disabled
@@ -128,7 +128,7 @@ type Listener struct {
 	// there are none.
 	udpClients       *proxiedClients
 	handshakeTimeout time.Duration
-	httpTCP          *httpTCPServer // nil unless HTTP or WebTransport is enabled
+	httpTCP          *httpTCPServer // nil unless WebTransport or HTTPFallback is enabled
 	// datagramCountWait replaces, when positive, how long a call of a later
 	// connection waits for the datagrams a DATAGRAM_COUNT announced; tests
 	// lengthen it so a loaded machine cannot outlast it.

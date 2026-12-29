@@ -1,9 +1,7 @@
 -module(trevrpc_admission).
 -moduledoc """
-Admission of browser sessions and HTTP requests: which QMux over
-WebSocket upgrades (and WebTransport sessions) a server accepts, with
-`webtransport_admission`, and which HTTP/3 and HTTP/2 calls, with
-`http_admission`.
+Admission of browser sessions: which WebTransport sessions and QMux over
+WebSocket upgrades a server accepts, with `webtransport_admission`.
 
 An admission is a fun that gets the request and returns whether to
 accept it. The `Origin` check is the defence against cross-site
@@ -18,8 +16,7 @@ trevrpc_server:start_link(#{
 ```
 
 Without one, `no_origin/1` admits only sessions without an
-`Origin`, which browsers always send. HTTP calls are all admitted
-without one.
+`Origin`, which browsers always send.
 """.
 
 -export([no_origin/1, same_origin/1, admit/2, normalize_origin/1]).
@@ -28,12 +25,11 @@ without one.
 
 -define(DEFAULT_PORTS, #{<<"https">> => 443, <<"wss">> => 443, <<"http">> => 80, <<"ws">> => 80}).
 
-%% A request for a session or a call:
+%% A request for a session:
 %%
-%% - `method`: `<<"GET">>` for a WebSocket upgrade, `<<"POST">>` for an
-%%   HTTP call.
-%% - `protocol`: the HTTP version, such as `<<"HTTP/1.1">>`,
-%%   `<<"HTTP/2.0">>` or `<<"HTTP/3.0">>`.
+%% - `method`: `<<"CONNECT">>` for a WebTransport session, `<<"GET">>` for a
+%%   WebSocket upgrade.
+%% - `protocol`: the HTTP version, `<<"HTTP/3.0">>` or `<<"HTTP/1.1">>`.
 %% - `path`, `authority` (the `Host`, or `:authority`), and `origin`
 %%   when the request has one.
 %% - `secure`: whether the request came over TLS.

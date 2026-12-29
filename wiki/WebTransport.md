@@ -44,7 +44,7 @@ server.SetOptions(options)
 
 ## Rust Server
 
-WebTransport is **opt-in** with `ServerOptions::with_webtransport_enabled(true)`, independently of ordinary HTTP/3 POST (`with_http_enabled`). The endpoint offers `h3` only when one of them or `with_http_fallback` is enabled; with WebTransport disabled every CONNECT gets `404`. See the [Rust Guide](Rust-Guide.md#server) for the serve calls.
+WebTransport is **opt-in** with `ServerOptions::with_webtransport_enabled(true)`. The endpoint offers `h3` only with it or `with_http_fallback`; with WebTransport disabled every CONNECT gets `404`. See the [Rust Guide](Rust-Guide.md#server) for the serve calls.
 
 ### Admission
 
@@ -57,7 +57,7 @@ let options = trevrpc::server::ServerOptions::new()
     .with_webtransport_allowed_origins(["https://app.example.com"]);
 ```
 
-- The request path must equal `http_path` (default `/trevrpc`, shared with HTTP POST), else `404`.
+- The request path must equal `http_path` (default `/trevrpc`), else `404`.
 - WebSocket upgrades on the TCP listener pass the same allowed origins and authorities, or the same admission callback, as WebTransport CONNECT requests.
 - `with_webtransport_admission(Some(admission))` installs a `WebTransportAdmission`. When set, it alone decides and the allow lists are not consulted. `WebTransportAdmission::new(f)` wraps any `Fn(&WebTransportAdmissionRequest) -> bool + Send + Sync` (the request has `remote_addr`, `path`, `authority`, `origin`, `secure`, `headers`), which may capture configuration. `WebTransportAdmission::same_origin(allowed_origins)?` admits like Go's `SameOriginAdmission`: requests without an `Origin`, the server's own origin, and the listed origins.
 - Otherwise, when authorities are configured the authority (or its host) must match, and a present `Origin` must be in the allowed origins (else `403`). Origins compare case-insensitively, with a default port equal to none, and `null` never matches.
@@ -80,7 +80,7 @@ The server's own origin is derived from the request's authority, which the brows
 }).
 ```
 
-`webtransport => true` serves WebTransport over HTTP/3, and QMux over WebSocket on the TCP listener, both at `http_path` (default `/trevrpc`); other paths go to the [HTTP fallback](HTTP3.md#serving-other-http-content), or get `404` without one. `webtransport_admission` decides both, as in Go: the default, `trevrpc_admission:no_origin/1`, refuses every request with an `Origin`, and `trevrpc_admission:same_origin/1` admits like Go's `SameOriginAdmission`. In Gleam, `webtransport` and `webtransport_origins` in `server.Config` do the same.
+`webtransport => true` serves WebTransport over HTTP/3, and QMux over WebSocket on the TCP listener, both at `http_path` (default `/trevrpc`); other paths go to the [HTTP fallback](HTTP-Fallback.md), or get `404` without one. `webtransport_admission` decides both, as in Go: the default, `trevrpc_admission:no_origin/1`, refuses every request with an `Origin`, and `trevrpc_admission:same_origin/1` admits like Go's `SameOriginAdmission`. In Gleam, `webtransport` and `webtransport_origins` in `server.Config` do the same.
 
 - Each HTTP/3 connection carries at most one WebTransport session; a second CONNECT gets `503`.
 - The server accepts Chrome's and Firefox's draft, Safari's, and the latest drafts.
@@ -110,7 +110,7 @@ The Go, Rust and Erlang servers ship a development certificate that does this: a
 ]
 ```
 
-The path is answered over HTTP/3, HTTP/2 and HTTP/1.1, with `Access-Control-Allow-Origin: *` because the page that fetches it is usually served from another origin than the TrevRPC server (a development web server such as Vite on port 3000). Like the endpoint path, TrevRPC claims it while HTTP RPCs or WebTransport are enabled: a server without a development certificate answers it with 404, instead of passing it to the HTTP fallback, whose catch-all handler would answer a web app's `index.html`. A web app mounts nothing, and its service worker's navigation fallback needs no entry beyond the denylist entry for the endpoint path (`/^\/trevrpc/`) that the app has already.
+The path is answered over HTTP/3, HTTP/2 and HTTP/1.1, with `Access-Control-Allow-Origin: *` because the page that fetches it is usually served from another origin than the TrevRPC server (a development web server such as Vite on port 3000). Like the endpoint path, TrevRPC claims it whenever the server speaks HTTP: a server without a development certificate answers it with 404, instead of passing it to the HTTP fallback, whose catch-all handler would answer a web app's `index.html`. A web app mounts nothing, and its service worker's navigation fallback needs no entry beyond the denylist entry for the endpoint path (`/^\/trevrpc/`) that the app has already.
 
 Go:
 

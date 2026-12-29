@@ -360,16 +360,13 @@ func TestTrustedUDPProxyHeadersNameTheClient(t *testing.T) {
 		t.Cleanup(func() { _ = channel.Close() })
 		return channel
 	}
-	webTransport := func() Transport {
-		return newStreamClient(dialWebTransportTestOpener(t, pki, listener, webTransportTestDial{origin: testOrigin, addr: proxy}), DefaultMaxFrameSize)
-	}
+	webTransport := func() Transport { return newWebTransportTestClientAt(t, pki, proxy) }
 	for _, transport := range []struct {
 		name      string
 		transport func() Transport
 		admitted  bool
 	}{
 		{"native", native, false},
-		{"http3", func() Transport { return newHTTP3TestClientAt(t, pki, proxy) }, true},
 		{"webtransport", webTransport, true},
 	} {
 		t.Run(transport.name, func(t *testing.T) {
@@ -406,7 +403,7 @@ func TestTrustedUDPProxyLocalHeaderLeavesTheProxyAddress(t *testing.T) {
 	proxy := startUDPProxyForwarder(t, listener.Addr().String(), func(netip.AddrPort) []byte {
 		return proxyV2Header(0x20, 0x00, nil)
 	}, nil)
-	if got := callRemoteAddr(t, newHTTP3TestClientAt(t, pki, proxy)); got.Addr() != netip.MustParseAddr("127.0.0.1") {
+	if got := callRemoteAddr(t, newWebTransportTestClientAt(t, pki, proxy)); got.Addr() != netip.MustParseAddr("127.0.0.1") {
 		t.Errorf("handler saw %v after LOCAL headers, want the proxy's address", got)
 	}
 }
@@ -420,8 +417,8 @@ func TestUntrustedUDPPeersAreNotReadForAHeader(t *testing.T) {
 	if got := callRemoteAddr(t, dialNative(t, pki, listener)); got.Addr() != netip.MustParseAddr("127.0.0.1") {
 		t.Errorf("handler saw %v, want the UDP source address", got)
 	}
-	if got := callRemoteAddr(t, newHTTP2TestClient(t, pki, listener)); got.Addr() != netip.MustParseAddr("127.0.0.1") {
-		t.Errorf("HTTP/2 handler saw %v, want the TCP peer", got)
+	if got := callRemoteAddr(t, newQMuxTestClient(t, pki, listener)); got.Addr() != netip.MustParseAddr("127.0.0.1") {
+		t.Errorf("QMux handler saw %v, want the TCP peer", got)
 	}
 	// An untrusted peer's header is not stripped, so QUIC cannot read its
 	// datagrams. As in TestTrustedUDPProxyHeadersNameTheClient, the dial is
@@ -540,7 +537,8 @@ func TestAddressValidationSendsRetry(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server := NewServer()
 			options := server.Options()
-			options.EnableHTTP = true
+			options.EnableWebTransport = true
+			options.WebTransportAdmission = func(AdmissionRequest) bool { return true }
 			test.options(&options)
 			server.SetOptions(options)
 			registerTestService(server)
@@ -561,7 +559,7 @@ func TestAddressValidationSendsRetry(t *testing.T) {
 				callEcho(t, channel)
 				_ = channel.Close()
 			}
-			callEcho(t, newHTTP3TestClientAt(t, pki, relay))
+			callEcho(t, newWebTransportTestClientAt(t, pki, relay))
 			if got := retries.Load() > 0; got != test.retries {
 				t.Errorf("%d Retry packets, want some: %v", retries.Load(), test.retries)
 			}

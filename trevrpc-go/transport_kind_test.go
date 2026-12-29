@@ -32,7 +32,6 @@ func TestHandlersAndAuthorizersSeeTheTransport(t *testing.T) {
 	recorder := &transportKindRecorder{}
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(AdmissionRequest) bool { return true }
 	server.SetOptions(options)
@@ -93,10 +92,8 @@ func TestChannelReportsTheTransportTheServerSees(t *testing.T) {
 func TestTransportKindTCPFallback(t *testing.T) {
 	for kind, want := range map[TransportKind]bool{
 		TransportQUIC:         false,
-		TransportHTTP3:        false,
 		TransportWebTransport: false,
 		TransportQMux:         true,
-		TransportHTTP2:        true,
 		TransportWebSocket:    true,
 		"":                    false,
 	} {
@@ -111,7 +108,6 @@ func TestMetricsEventsCarryTheTransport(t *testing.T) {
 	metrics := &recordingMetrics{}
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(AdmissionRequest) bool { return true }
 	server.SetOptions(options)
@@ -161,7 +157,7 @@ func TestMetricsEventsOfACallWithoutARequestCarryTheTransport(t *testing.T) {
 	server.SetOptions(options)
 	server.SetMetrics(metrics)
 	// A MESSAGE frame where the REQUEST must come first.
-	stream := peerRequestStream{newRequestThenBlockingRPCStream(appendFrameHeader(nil, frameTypeMessage, 0)), TransportHTTP2}
+	stream := peerRequestStream{newRequestThenBlockingRPCStream(appendFrameHeader(nil, frameTypeMessage, 0)), TransportWebSocket}
 	handleRPCStream(context.Background(), nil, server, stream, nil, nil)
 
 	started, finished := metrics.snapshot()
@@ -171,7 +167,7 @@ func TestMetricsEventsOfACallWithoutARequestCarryTheTransport(t *testing.T) {
 	if finished[0].Code == CodeOK {
 		t.Fatal("the call without a request succeeded")
 	}
-	if started[0].Transport != TransportHTTP2 || finished[0].Transport != TransportHTTP2 {
-		t.Errorf("transports = %q, %q, want %q", started[0].Transport, finished[0].Transport, TransportHTTP2)
+	if started[0].Transport != TransportWebSocket || finished[0].Transport != TransportWebSocket {
+		t.Errorf("transports = %q, %q, want %q", started[0].Transport, finished[0].Transport, TransportWebSocket)
 	}
 }

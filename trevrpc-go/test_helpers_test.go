@@ -30,9 +30,9 @@ func closeOnCleanup(t testing.TB, c io.Closer) {
 type testTransport struct {
 	name string
 	// native is set for the clients the library ships, which dial a
-	// *Channel. The others are the test-only clients over HTTP (HTTP/3,
-	// HTTP/2, WebTransport and QMux over WebSocket), which return a
-	// *streamClient and pass the server's HTTP admission.
+	// *Channel. The others are the test-only clients of browser sessions
+	// (WebTransport and QMux over WebSocket), which return a *streamClient and
+	// pass the server's WebTransportAdmission.
 	native bool
 	// kind is the transport the server sees the client's calls arrive over.
 	kind TransportKind
@@ -51,8 +51,6 @@ var testTransports = []testTransport{
 	{name: "qmux", native: true, kind: TransportQMux, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
 		return newQMuxTestClient(t, pki, listener)
 	}},
-	{name: "h3", kind: TransportHTTP3, dial: newHTTP3TestClient},
-	{name: "h2", kind: TransportHTTP2, dial: newHTTP2TestClient},
 	{name: "webtransport", kind: TransportWebTransport, dial: func(t testing.TB, pki testPKI, listener *Listener) Transport {
 		return newWebTransportTestClient(t, pki, listener, testOrigin, nil)
 	}},

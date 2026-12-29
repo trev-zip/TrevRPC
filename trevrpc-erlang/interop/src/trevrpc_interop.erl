@@ -25,10 +25,9 @@ trevrpc-interop-erlang bench  --addr <host:port> --ca <pem> [--server-name local
 The `bench` subcommand is the load client of bench/README.md (see
 `m:trevrpc_interop_bench`).
 
-The runtime serves native QUIC, QMux over TLS, WebTransport, QMux over
-WebSocket and the HTTP mapping over HTTP/3 and HTTP/2, with the files of
-`--web-root` through its HTTP fallback (see `m:trevrpc_interop_web`),
-and calls native QUIC and QMux over TLS. The server reports the
+The runtime serves native QUIC, QMux over TLS, WebTransport and QMux over
+WebSocket, with the files of `--web-root` through its HTTP fallback (see
+`m:trevrpc_interop_web`), and calls native QUIC and QMux over TLS. The server reports the
 scenarios it supports; the client reports the scenarios it does not
 implement as skipped.
 """.
@@ -180,7 +179,6 @@ start_server(#{"cert" := Cert, "key" := Key} = Flags) ->
         keyfile => Key,
         routes => routes(),
         compression => compression(Flags),
-        http => true,
         webtransport => true,
         webtransport_admission => fun(_Request) -> true end,
         validator => validator(),

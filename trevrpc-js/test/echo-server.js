@@ -71,9 +71,8 @@ const connectionMetadataSets = new WeakMap();
 /**
  * Merges the connection metadata a REQUEST offers or refers to into its metadata, the call's own
  * entries winning, as real servers do before running the call. An offer is stored for the session
- * and confirmed in the call's ANSWER (see `negotiationAnswer`); without a session, as over the
- * ordinary HTTP mapping, nothing is stored or confirmed and a reference is unknown. Throws
- * InvalidArgument for an invalid set and for a reference to an unknown one.
+ * and confirmed in the call's ANSWER (see `negotiationAnswer`); without a session, nothing is
+ * stored or confirmed and a reference is unknown. Throws InvalidArgument for an invalid set and for a reference to an unknown one.
  */
 function resolveConnectionMetadata(request, session) {
   const info = request.connectionMetadata;

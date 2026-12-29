@@ -57,9 +57,7 @@ func startRemoteAddrListener(t *testing.T, pki testPKI, recorder *remoteAddrReco
 	t.Helper()
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
-	options.HTTPAdmission = recorder.admit
 	options.WebTransportAdmission = recorder.admit
 	server.SetOptions(options)
 	server.SetAuthorizer(recorder)
@@ -102,7 +100,7 @@ func TestHandlersAuthorizersAndAdmissionSeeTheClientAddress(t *testing.T) {
 			if authorized := recorder.lastAuthorized(); authorized != got {
 				t.Errorf("authorizer saw %v, handler %v", authorized, got)
 			}
-			// Only the transports over HTTP pass HTTP admission.
+			// Only browser sessions pass admission.
 			if admitted := recorder.lastAdmitted(); !transport.native && admitted != got {
 				t.Errorf("admission saw %v, handler %v", admitted, got)
 			}
@@ -173,7 +171,7 @@ func TestTrustedProxyHeaderNamesTheClient(t *testing.T) {
 		want      netip.AddrPort
 	}{
 		{"qmux v1", qmuxV1, netip.MustParseAddrPort("203.0.113.7:4242")},
-		{"http2 v2", newHTTP2TestClientAt(t, pki, v2, nil), netip.MustParseAddrPort("[2001:db8::7]:4343")},
+		{"websocket v2", newWebSocketTestClientAt(t, pki, v2, testOrigin), netip.MustParseAddrPort("[2001:db8::7]:4343")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := callRemoteAddr(t, test.transport); got != test.want {
@@ -185,11 +183,11 @@ func TestTrustedProxyHeaderNamesTheClient(t *testing.T) {
 		})
 	}
 	if admitted := recorder.lastAdmitted(); admitted != netip.MustParseAddrPort("[2001:db8::7]:4343") {
-		t.Errorf("HTTP admission saw %v, want the client the header names", admitted)
+		t.Errorf("admission saw %v, want the client the header names", admitted)
 	}
 
 	// A LOCAL header, as health checks send, leaves the proxy's own address.
-	got := callRemoteAddr(t, newHTTP2TestClientAt(t, pki, local, nil))
+	got := callRemoteAddr(t, newWebSocketTestClientAt(t, pki, local, testOrigin))
 	if got.Addr() != netip.MustParseAddr("127.0.0.1") {
 		t.Errorf("handler saw %v after a LOCAL header, want the proxy's address", got)
 	}

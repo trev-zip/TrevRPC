@@ -109,16 +109,16 @@ type Server struct {
 // ServerOptions configures server limits, timeouts, and the HTTP and browser
 // session transports.
 //
-// EnableHTTP serves the HTTP mapping (POST to HTTPPath) over HTTP/3 and, on
-// the TCP listener, HTTP/2. EnableWebTransport serves browser sessions at
-// HTTPPath: WebTransport over HTTP/3 and, on the TCP listener, QMux over
-// WebSocket. Native QUIC and QMux over TLS are always served.
+// EnableWebTransport serves browser sessions at HTTPPath: WebTransport over
+// HTTP/3 and, on the TCP listener, QMux over WebSocket. Native QUIC and QMux
+// over TLS are always served.
 //
 // HTTPFallback serves every other HTTP request on the same sockets, over
 // HTTP/3, HTTP/2 and HTTP/1.1, such as the static content of a web
-// application. TrevRPC claims HTTPPath while EnableHTTP or EnableWebTransport
-// is set; every other path goes to HTTPFallback. Setting HTTPFallback serves
-// these HTTP versions even when neither is set. A fallback request takes a
+// application. TrevRPC claims HTTPPath while EnableWebTransport is set, and
+// refuses requests there that open no session; every other path goes to
+// HTTPFallback. Setting HTTPFallback serves these HTTP versions even when
+// EnableWebTransport is not set. A fallback request takes a
 // stream slot of its connection like an RPC, so a connection at
 // MaxConcurrentStreamsPerConnection answers it with 503, but admission does
 // not apply to it. Its context is cancelled when the listener shuts down.
@@ -172,8 +172,8 @@ type Server struct {
 //
 // An HTTP request whose host is another name than the TLS server name (SNI)
 // its client sent for the connection is answered 421 Misdirected Request,
-// over every HTTP version and whatever its path, before admission, RPCs,
-// browser sessions, the certificate hashes or HTTPFallback see it. Browsers
+// over every HTTP version and whatever its path, before admission, browser
+// sessions, the certificate hashes or HTTPFallback see it. Browsers
 // send such requests when the certificate covers both names (connection
 // coalescing), and retry them on a new connection after a 421, which a proxy
 // that routes by SNI then sends to the right server. The port, a trailing dot
@@ -199,9 +199,7 @@ type ServerOptions struct {
 	StreamIdleTimeout                 time.Duration
 	ConnectionIdleTimeout             time.Duration
 	DisableConnectionIdleTimeout      bool
-	EnableHTTP                        bool
 	HTTPPath                          string
-	HTTPAdmission                     Admission
 	EnableWebTransport                bool
 	WebTransportAdmission             Admission
 	HTTPFallback                      http.Handler
@@ -217,12 +215,12 @@ type ServerOptions struct {
 // servesHTTP reports whether the listener serves HTTP: HTTP/3 on the UDP
 // socket and HTTP/2 or HTTP/1.1 on the TCP socket.
 func (o ServerOptions) servesHTTP() bool {
-	return o.EnableHTTP || o.EnableWebTransport || o.HTTPFallback != nil
+	return o.EnableWebTransport || o.HTTPFallback != nil
 }
 
-// servesHTTP2 reports whether the TCP listener serves HTTP/2: RPCs, or
-// HTTPFallback.
-func (o ServerOptions) servesHTTP2() bool { return o.EnableHTTP || o.HTTPFallback != nil }
+// servesHTTP2 reports whether the TCP listener serves HTTP/2, which only
+// HTTPFallback uses.
+func (o ServerOptions) servesHTTP2() bool { return o.HTTPFallback != nil }
 
 // servesHTTP1 reports whether the TCP listener serves HTTP/1.1: WebSocket
 // sessions, or HTTPFallback.
@@ -231,11 +229,11 @@ func (o ServerOptions) servesHTTP1() bool { return o.EnableWebTransport || o.HTT
 // claimsPath reports whether TrevRPC, rather than HTTPFallback, serves HTTP
 // requests for path.
 func (o ServerOptions) claimsPath(path string) bool {
-	return (o.EnableHTTP || o.EnableWebTransport) && path == o.HTTPPath
+	return o.EnableWebTransport && path == o.HTTPPath
 }
 
 // unclaimedHandler returns the handler of an HTTP request for path that TrevRPC
-// does not serve as an RPC or a browser session: the certificate hashes, or a
+// does not serve as a browser session: the certificate hashes, or a
 // 404 for them when there is no DevelopmentCertificate, or HTTPFallback, which
 // is nil when there is none.
 func (o ServerOptions) unclaimedHandler(path string) http.Handler {
@@ -248,16 +246,18 @@ func (o ServerOptions) unclaimedHandler(path string) http.Handler {
 	return o.HTTPFallback
 }
 
-// AdmissionRequest describes an HTTP RPC request or a browser session request
-// before the server accepts it.
+// AdmissionRequest describes a browser session request before the server accepts
+// it.
 type AdmissionRequest struct {
 	// Header is a private copy of the request headers.
 	Header http.Header
 	Path   string
-	// Method is the HTTP method: POST for HTTP RPCs, CONNECT for WebTransport
-	// sessions and GET for WebSocket sessions.
+	// Method is the HTTP method: CONNECT for WebTransport sessions and GET for
+	// WebSocket sessions.
 	Method string
-	// Proto is the HTTP version of the request, such as "HTTP/3.0".
+	// Proto is the protocol of the request: "HTTP/1.1" for WebSocket sessions,
+	// and for WebTransport sessions the :protocol of the CONNECT request, such
+	// as "webtransport".
 	Proto     string
 	Authority string
 	// Origin is the value of the Origin header, if any.
@@ -268,10 +268,9 @@ type AdmissionRequest struct {
 	RemoteAddr netip.AddrPort
 }
 
-// Admission decides whether to accept an otherwise valid HTTP RPC request or
-// browser session. A nil HTTPAdmission accepts valid requests; a nil
-// WebTransportAdmission rejects every browser session, over WebTransport and
-// WebSocket alike.
+// Admission decides whether to accept an otherwise valid browser session. A nil
+// WebTransportAdmission rejects every one, over WebTransport and WebSocket
+// alike.
 type Admission func(AdmissionRequest) bool
 
 // ServerDiagnosticPhase identifies a local server-runtime failure boundary.

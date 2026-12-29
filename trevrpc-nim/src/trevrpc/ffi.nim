@@ -135,7 +135,7 @@ type
     routes_len*: csize_t
     queues*: ptr ptr FfiQueue
     queues_len*: csize_t
-    http*, web_transport*: uint32
+    web_transport*: uint32
     http_path*: FfiBytes
     allowed_origins*: ptr FfiBytes
     allowed_origins_len*: csize_t

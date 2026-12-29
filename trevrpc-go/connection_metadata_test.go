@@ -158,24 +158,12 @@ func TestConnectionMetadataSatisfiesTheAuthorizer(t *testing.T) {
 	}
 }
 
-func TestHTTPAndWebTransportConnectionMetadata(t *testing.T) {
+func TestWebTransportConnectionMetadata(t *testing.T) {
 	pki := newTestPKI(t)
 	listener := startTestListener(t, pki, nil)
 	source, err := newConnectionMetadataSource(Metadata{"suffix": []byte("!")})
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	// The ordinary HTTP mapping uses each offer for its call alone.
-	httpClient := newHTTP3TestClient(t, pki, listener).(*streamClient)
-	httpClient.connectionMetadata = newClientConnectionMetadata(source)
-	for range 2 {
-		if got := echoSuffix(t, httpClient); got != "v!" {
-			t.Fatalf("HTTP call = %q, want v!", got)
-		}
-	}
-	if got := httpClient.connectionMetadata.confirmed.Load(); got != 0 {
-		t.Fatalf("an HTTP server confirmed set %d", got)
 	}
 
 	// A WebTransport session keeps it like a connection.
@@ -233,7 +221,7 @@ func TestConnectionMetadataStore(t *testing.T) {
 		t.Fatalf("offer with a reserved key: %v, want InvalidArgument", err)
 	}
 
-	// Without a store, the HTTP mapping's, an offer serves its call only.
+	// Without a store, an offer serves its call only.
 	var none *connectionMetadataStore
 	request = offer(1, "x")
 	if err := none.resolve(request); err != nil || string(request.Metadata["k"]) != "x" || request.connectionMetadataConfirmed != 0 {

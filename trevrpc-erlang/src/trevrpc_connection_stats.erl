@@ -7,8 +7,8 @@ call runs on, and `trevrpc_channel:connection_stats/1` for a channel's
 current connection. Every runtime reports the same fields (see the
 wiki's Connection Stats section).
 
-Native QUIC, HTTP/3 and WebTransport connections have every field. The TCP
-fallbacks (QMux over TLS, HTTP/2 and QMux over WebSocket) read the kernel's `TCP_INFO` on Linux, which has every
+Native QUIC and WebTransport connections have every field. The TCP
+fallbacks (QMux over TLS and QMux over WebSocket) read the kernel's `TCP_INFO` on Linux, which has every
 field but the latest RTT, and `TCP_CONNECTION_INFO` on macOS, which has every
 field but the minimum RTT, in whole milliseconds; elsewhere, and once their
 socket has closed, they report only the transport.

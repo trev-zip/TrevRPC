@@ -24,7 +24,7 @@ server.SetInterceptors(oteltrevrpc.NewInterceptor())
 reply, err := client.SayHello(ctx, request, oteltrevrpc.Propagate(ctx))
 ```
 
-- `NewMetrics` records `rpc.server.call.duration` and the body size histograms `rpc.server.request.size` and `rpc.server.response.size` for every call the server handles, including those it rejects before a handler runs. `rpc.method` is `_OTHER` for methods the server does not register, so clients cannot add series. `network.transport` (`quic` or `tcp`) and `trevrpc.transport` (such as `http2`) say which transport each call arrived over.
+- `NewMetrics` records `rpc.server.call.duration` and the body size histograms `rpc.server.request.size` and `rpc.server.response.size` for every call the server handles, including those it rejects before a handler runs. `rpc.method` is `_OTHER` for methods the server does not register, so clients cannot add series. `network.transport` (`quic` or `tcp`) and `trevrpc.transport` (such as `qmux`) say which transport each call arrived over.
 - `NewInterceptor` traces each call a handler serves in a server span, which the handler's context carries, with the same transport attributes. It continues a client's trace only with `WithTrustRemote()`; otherwise the span starts a new trace that links to the client's span.
 - `Propagate` sends the trace context and baggage of `ctx` as request metadata.
 

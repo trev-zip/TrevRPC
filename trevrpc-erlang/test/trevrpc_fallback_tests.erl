@@ -68,7 +68,7 @@ setup() ->
         (#{}) -> true
     end,
     Server = start_server(Credentials, #{
-        http => true, webtransport => true, webtransport_admission => Admission
+        webtransport => true, webtransport_admission => Admission
     }),
     #{credentials => Credentials, server => Server}.
 
@@ -255,14 +255,23 @@ serves_test(#{server := Server}) ->
 
 claimed_test(#{server := Server}) ->
     Client = connect(Server),
-    ?assertMatch({505, _, _}, request(Client, <<"GET">>, <<"/trevrpc">>)),
+    ?assertMatch({426, _, _}, request(Client, <<"GET">>, <<"/trevrpc">>)),
+    %% As the HTTP mapping that servers used to have carried calls.
+    {405, Headers, _} = request(
+        Client,
+        <<"POST">>,
+        <<"/trevrpc">>,
+        [{<<"content-type">>, <<"application/trevrpc">>}],
+        <<"call">>
+    ),
+    ?assertEqual(<<"GET">>, header(<<"allow">>, Headers)),
     close(Client).
 
 alone_test(#{credentials := Credentials}) ->
     Server = start_server(Credentials, #{}),
     try
         Client = connect(Server),
-        %% With neither HTTP nor WebTransport, nothing is claimed.
+        %% Without WebTransport, nothing is claimed.
         ?assertMatch(
             {200, _, <<"HTTP/1.1 GET localhost /trevrpc ? - ">>},
             request(Client, <<"GET">>, <<"/trevrpc">>)
@@ -549,7 +558,6 @@ invalid_test(#{credentials := Credentials}) ->
      || {Option, Value} <- [
             {misdirected_request_check, yes},
             {http_fallback, fun(_, _) -> ok end},
-            {http_admission, yes},
             {webtransport_admission, yes}
         ]
     ].

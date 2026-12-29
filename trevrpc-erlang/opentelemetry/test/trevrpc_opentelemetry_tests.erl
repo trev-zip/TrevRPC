@@ -364,10 +364,8 @@ spans_have_the_transport_test() ->
 transports() ->
     [
         {quic, <<"quic">>, <<"quic">>},
-        {http3, <<"http3">>, <<"quic">>},
         {webtransport, <<"webtransport">>, <<"quic">>},
         {qmux, <<"qmux">>, <<"tcp">>},
-        {http2, <<"http2">>, <<"tcp">>},
         {websocket, <<"websocket">>, <<"tcp">>}
     ].
 

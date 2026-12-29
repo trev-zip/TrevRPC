@@ -16,8 +16,8 @@ const requestProbeInterval = 250 * time.Millisecond
 // which leaves the stream's context, the send side's, as it is.
 type requestProbeStream interface {
 	// trevrpcRequestProbe returns the transport's receive stream and the
-	// watcher of its connection, which is nil if a reset of the request side
-	// ends the stream's context anyway. A Read of no bytes returns at once:
+	// watcher of its connection, which is nil if nothing needs to watch the
+	// stream. A Read of no bytes returns at once:
 	// with the error the request side ended with, if it did, and otherwise
 	// with none, whatever is unread.
 	trevrpcRequestProbe() (io.Reader, *requestWatcher)

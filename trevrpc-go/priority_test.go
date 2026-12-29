@@ -278,11 +278,8 @@ func TestPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 	pki := newTestPKI(t)
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
-	admit := func(AdmissionRequest) bool { return true }
-	options.HTTPAdmission = admit
-	options.WebTransportAdmission = admit
+	options.WebTransportAdmission = func(AdmissionRequest) bool { return true }
 	server.SetOptions(options)
 	RegisterUnary(server, method, newTestMessage, func(ctx context.Context, request *testMessage) (*testMessage, error) {
 		state := ctx.Value(handlerContextKey{}).(*callState)
@@ -310,7 +307,6 @@ func TestPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 	qmuxSeen := seen{callPriority{Urgency: 6, Incremental: true}, true, "*qmux.Stream", "6 true", "7 false"}
 	want := map[string]seen{
 		"quic":      {callPriority{Urgency: 6, Incremental: true}, true, "*quic.Stream", "", ""},
-		"h3":        {callPriority{Urgency: 6, Incremental: true}, true, "*http3.Stream", "", ""},
 		"qmux":      qmuxSeen,
 		"websocket": qmuxSeen,
 	}

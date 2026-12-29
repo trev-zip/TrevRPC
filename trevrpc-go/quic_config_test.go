@@ -117,7 +117,7 @@ func TestTLSConfigsSelectALPN(t *testing.T) {
 		t.Fatalf("native-only ALPN = %v", config.NextProtos)
 	}
 	options := DefaultServerOptions()
-	options.EnableHTTP = true
+	options.EnableWebTransport = true
 	config, err = serverTLSConfig(base, options)
 	if err != nil {
 		t.Fatal(err)

@@ -204,8 +204,6 @@ pub type Config {
     /// else is never read for a header. None by default. See
     /// `trevrpc_server` for the details.
     trusted_udp_proxies: List(String),
-    /// Whether to serve the HTTP mapping, over HTTP/3 and HTTP/2.
-    http: Bool,
     /// Whether to serve browsers: WebTransport over HTTP/3, and QMux over
     /// WebSocket on the TCP listener.
     webtransport: Bool,
@@ -215,8 +213,8 @@ pub type Config {
     webtransport_origins: List(String),
     /// The handler of every HTTP request TrevRPC does not claim, over
     /// HTTP/3 on the UDP port, and HTTP/2 and HTTP/1.1 on the TCP listener,
-    /// even with `http` and `webtransport` off: see `trevrpc/http_request`.
-    /// TrevRPC claims the HTTP path while either of them is on.
+    /// even with `webtransport` off: see `trevrpc/http_request`. TrevRPC
+    /// claims the HTTP path while it is on.
     http_fallback: Option(fn(Request) -> Nil),
     /// Whether an HTTP request whose host is another name than the TLS
     /// server name (SNI) its client sent for the connection is answered
@@ -297,7 +295,6 @@ pub fn config(
     tcp_port: None,
     trusted_tcp_proxies: [],
     trusted_udp_proxies: [],
-    http: False,
     webtransport: False,
     webtransport_origins: [],
     http_fallback: None,

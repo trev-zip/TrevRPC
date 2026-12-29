@@ -1,6 +1,6 @@
 # @trevrpc/server
 
-The server of [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2, for Node.js and the service descriptors that [protobuf-es](https://github.com/bufbuild/protobuf-es) generates. It serves native QUIC, HTTP/3, WebTransport and their TCP fallbacks (QMux over TLS, HTTP/2 and QMux over WebSocket) on one UDP and one TCP port, on [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust) through the addon [`@trevrpc/native`](https://www.npmjs.com/package/@trevrpc/native). Clients in any TrevRPC language can call it. Browsers can't import it.
+The server of [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2, for Node.js and the service descriptors that [protobuf-es](https://github.com/bufbuild/protobuf-es) generates. It serves native QUIC, WebTransport and their TCP fallbacks (QMux over TLS and QMux over WebSocket) on one UDP and one TCP port, on [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust) through the addon [`@trevrpc/native`](https://www.npmjs.com/package/@trevrpc/native). Clients in any TrevRPC language can call it. Browsers can't import it.
 
 > **Compatibility:** this package shares its version with [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client),
 > whose Node.js runtime it runs on and which it depends on at exactly its own version.

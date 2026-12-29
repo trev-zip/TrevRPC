@@ -7,38 +7,24 @@ use std::time::Duration;
 
 use crate::greeter;
 use crate::support::{self, TestResult, WireRecv, WireSend};
-use ::h3_quinn::trev_quinn as h3_quinn;
-use bytes::{Buf, Bytes};
+use crate::tcp_integration::{EchoFallback, fallback_options};
+use bytes::Bytes;
 use futures_util::StreamExt;
 use prost::Message;
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::rustls::pki_types::CertificateDer;
 use quinn::rustls::server::WebPkiClientVerifier;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use trevrpc::client::{CallOptions, ChannelConfig, RpcTransport, StreamingRpcTransport};
 use trevrpc::server::{
-    CancellationSource, HttpAdmission, MetadataValueAuthorizer, Metrics, RequestContext,
-    RpcFinished, RpcStarted, Server, ServerOptions, WebTransportAdmission,
+    CancellationSource, MetadataValueAuthorizer, Metrics, RequestContext, RpcFinished, RpcStarted,
+    Server, ServerOptions, WebTransportAdmission,
 };
 use trevrpc::{Code, RpcKind, RpcRequest, Status};
 
 const AUTH_TOKEN: &str = "integration-token";
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-fn reject_http3_admission(request: &trevrpc::server::HttpAdmissionRequest<'_>) -> bool {
-    assert!(request.headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("content-type")
-            && header.value.eq_ignore_ascii_case(b"application/trevrpc")
-    }));
-    false
-}
-
-const fn reject_webtransport_admission(
-    _request: &trevrpc::server::WebTransportAdmissionRequest<'_>,
-) -> bool {
-    false
-}
 
 fn require_webtransport_admission_header(
     request: &trevrpc::server::WebTransportAdmissionRequest<'_>,
@@ -220,178 +206,6 @@ impl Drop for RunningServer {
             task.abort();
         }
     }
-}
-
-type H3SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-type H3RecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
-type H3ClientSendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-
-#[derive(Clone)]
-struct Http3Transport {
-    sender: Arc<AsyncMutex<H3SendRequest>>,
-    authority: String,
-}
-
-impl Http3Transport {
-    async fn open(
-        &self,
-        method: http::Method,
-        path: &str,
-        content_type: Option<&str>,
-    ) -> trevrpc::Result<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>> {
-        let content_types = content_type.map_or_else(Vec::new, |value| vec![value]);
-        self.open_with_content_types(method, path, &content_types)
-            .await
-    }
-
-    async fn open_with_content_types(
-        &self,
-        method: http::Method,
-        path: &str,
-        content_types: &[&str],
-    ) -> trevrpc::Result<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>> {
-        let uri = format!("https://{}{path}", self.authority);
-        let mut request = http::Request::builder().method(method).uri(uri);
-        for content_type in content_types {
-            request = request.header(http::header::CONTENT_TYPE, *content_type);
-        }
-        let request = request.body(()).map_err(trevrpc::Error::transport)?;
-        self.sender
-            .lock()
-            .await
-            .send_request(request)
-            .await
-            .map_err(trevrpc::Error::transport)
-    }
-}
-
-#[trevrpc::async_trait]
-impl RpcTransport for Http3Transport {
-    async fn call(
-        &self,
-        request: RpcRequest,
-        body: Vec<u8>,
-    ) -> trevrpc::Result<trevrpc::ResponseEnvelope<Bytes>> {
-        let mut stream = self
-            .open(http::Method::POST, "/trevrpc", Some("application/trevrpc"))
-            .await?;
-        let mut frames = trevrpc::framing::encode_protobuf_frame(
-            trevrpc::framing::frame_type::REQUEST,
-            &request,
-            trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-        )?;
-        frames.extend(trevrpc::framing::encode_message_frame(
-            &body,
-            trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-        )?);
-        stream
-            .send_data(Bytes::from(frames))
-            .await
-            .map_err(trevrpc::Error::transport)?;
-        stream.finish().await.map_err(trevrpc::Error::transport)?;
-        let response = stream
-            .recv_response()
-            .await
-            .map_err(trevrpc::Error::transport)?;
-        validate_http3_response(&response)?;
-        let (_send, recv) = stream.split();
-        trevrpc::client::collect_unary_response(http3_response_stream(recv, None)).await
-    }
-}
-
-#[trevrpc::async_trait]
-impl StreamingRpcTransport for Http3Transport {
-    async fn streaming_call(
-        &self,
-        request: RpcRequest,
-        mut request_body: trevrpc::BoxStream<Vec<u8>>,
-    ) -> trevrpc::Result<trevrpc::BoxStream<trevrpc::ResponseFrame>> {
-        let stream = self
-            .open(http::Method::POST, "/trevrpc", Some("application/trevrpc"))
-            .await?;
-        let (mut send, mut recv) = stream.split();
-        let write_task = tokio::spawn(async move {
-            let frame = trevrpc::framing::encode_protobuf_frame(
-                trevrpc::framing::frame_type::REQUEST,
-                &request,
-                trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-            )?;
-            send.send_data(Bytes::from(frame))
-                .await
-                .map_err(trevrpc::Error::transport)?;
-            while let Some(body) = request_body.next().await.transpose()? {
-                let frame = trevrpc::framing::encode_message_frame(
-                    &body,
-                    trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-                )?;
-                send.send_data(Bytes::from(frame))
-                    .await
-                    .map_err(trevrpc::Error::transport)?;
-            }
-            send.finish().await.map_err(trevrpc::Error::transport)
-        });
-        let response = recv
-            .recv_response()
-            .await
-            .map_err(trevrpc::Error::transport)?;
-        validate_http3_response(&response)?;
-        Ok(http3_response_stream(recv, Some(write_task)))
-    }
-}
-
-/// An HTTP/3 response body read as a byte stream.
-struct H3Body {
-    recv: H3RecvStream,
-    chunk: Bytes,
-}
-
-impl support::RawRecv for H3Body {
-    async fn read_some(&mut self, buf: &mut [u8]) -> trevrpc::Result<Option<usize>> {
-        while self.chunk.is_empty() {
-            let Some(mut next) = self
-                .recv
-                .recv_data()
-                .await
-                .map_err(trevrpc::Error::transport)?
-            else {
-                return Ok(None);
-            };
-            self.chunk = next.copy_to_bytes(next.remaining());
-        }
-        let len = buf.len().min(self.chunk.len());
-        self.chunk
-            .copy_to_slice(buf.get_mut(..len).unwrap_or_default());
-        Ok(Some(len))
-    }
-}
-
-fn http3_response_stream(
-    recv: H3RecvStream,
-    write_task: Option<JoinHandle<trevrpc::Result<()>>>,
-) -> trevrpc::BoxStream<trevrpc::ResponseFrame> {
-    Box::pin(futures_util::stream::unfold(
-        (
-            H3Body {
-                recv,
-                chunk: Bytes::new(),
-            },
-            write_task,
-        ),
-        |(mut body, mut write_task)| async move {
-            let frame = match support::read_response_frame(&mut body).await {
-                Ok(Some(frame)) => frame,
-                Ok(None) => return None,
-                Err(error) => return Some((Err(error), (body, write_task))),
-            };
-            if frame.is_status()
-                && let Some(task) = write_task.take()
-                && !task.is_finished()
-            {
-                task.abort();
-            }
-            Some((Ok(frame), (body, write_task)))
-        },
-    ))
 }
 
 async fn wait_for_server_ready(ready: &watch::Receiver<bool>) -> TestResult {
@@ -824,53 +638,6 @@ async fn backpressured_upload_does_not_violate_quinn_recv_stream_contract(
     Ok(())
 }
 
-#[tokio::test]
-async fn http3_backpressured_upload_does_not_violate_quinn_recv_stream_contract() -> TestResult {
-    task_panics::install();
-    let server = spawn_greeter_server(|server| {
-        server.set_options(fast_server_options().with_http_enabled(true));
-        register_backpressured_upload_route(server);
-    })?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-    backpressured_upload(&transport).await?;
-
-    settle_detached_server_tasks().await;
-    close_client(endpoint, connection).await?;
-    server.shutdown().await?;
-    assert_no_task_panics();
-    Ok(())
-}
-
-/// The HTTP/3 request pump notices a reset of a request body the handler is not reading, through
-/// h3's `received_reset`, whether or not unread data is buffered ahead of the reset.
-#[tokio::test]
-async fn http3_request_reset_cancels_handler_that_is_not_reading_the_body() -> TestResult {
-    task_panics::install();
-    let (source_tx, mut source_rx) = mpsc::unbounded_channel();
-    let server = spawn_greeter_server(|server| {
-        server.set_options(fast_server_options().with_http_enabled(true));
-        register_ignored_upload_route(server, &source_tx);
-    })?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-
-    for messages in IGNORED_UPLOAD_MESSAGES {
-        let stream = transport
-            .open(http::Method::POST, "/trevrpc", Some("application/trevrpc"))
-            .await?;
-        let (mut send, _recv) = stream.split();
-        send.send_data(ignored_upload_frames(messages)?).await?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-        expect_peer_reset(&mut source_rx).await?;
-    }
-
-    settle_detached_server_tasks().await;
-    close_client(endpoint, connection).await?;
-    server.shutdown().await?;
-    assert_no_task_panics();
-    Ok(())
-}
-
 /// The handler answers at once and the client then finishes its request, so the post-response
 /// drain reads the request side to EOF.
 #[tokio::test]
@@ -1067,92 +834,14 @@ async fn webtransport_sessions_keep_connection_metadata() -> TestResult {
 }
 
 #[tokio::test]
-async fn http3_round_trips_unary_and_all_streaming_modes() -> TestResult {
-    let server = spawn_http3_greeter_server(|server| {
-        server.set_options(server.options().clone().with_http_enabled(true));
-        server.set_authorizer(MetadataValueAuthorizer::bearer(AUTH_TOKEN));
-    })?;
-    let (endpoint, connection, client) = connect_http3_client(&server).await?;
-
-    let reply = client
-        .say_hello(&greeter::HelloRequest {
-            name: "unary".to_owned(),
-        })
-        .options(|_| authenticated_options())
-        .await?;
-    ensure_eq!(reply.message, "hello, unary");
-
-    let mut replies = client
-        .lots_of_replies(&greeter::HelloRequest {
-            name: "server stream".to_owned(),
-        })
-        .options(|_| authenticated_options())
-        .await?;
-    let mut messages = Vec::new();
-    while let Some(reply) = replies.next().await {
-        messages.push(reply?.message);
-    }
-    ensure_eq!(messages, ["hello, server stream", "goodbye, server stream"]);
-
-    let summary = run_client_greetings(&client, &["one", "two"], authenticated_options()).await?;
-    ensure_eq!(summary.message, "one,two");
-    let messages = run_bidi_greetings(&client, &["left", "right"], authenticated_options()).await?;
-    ensure_eq!(messages, ["echo, left", "echo, right"]);
-
-    close_client(endpoint, connection).await?;
-    server.shutdown().await
-}
-
-#[tokio::test]
-async fn direct_http3_rejects_webtransport_connect_without_disabling_post() -> TestResult {
-    let server = spawn_http3_greeter_server(|_| {})?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::POST,
-            "/trevrpc",
-            Some("application/trevrpc"),
-        )
-        .await?,
-        http::StatusCode::OK
-    );
-    close_client(endpoint, connection).await?;
-
-    let client = make_webtransport_client(&server)?;
-    let request =
-        support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
-    assert_webtransport_connect_rejected(
-        expect_webtransport_connect_error(&client, request).await?,
-        http::StatusCode::FORBIDDEN,
-    )?;
-
-    server.shutdown().await
-}
-
-#[tokio::test]
-async fn webtransport_is_opt_in_while_http3_post_works() -> TestResult {
+async fn webtransport_is_opt_in_while_http3_serves_a_fallback() -> TestResult {
     let server = spawn_greeter_server(|server| {
-        server.set_options(
-            fast_server_options()
-                .with_webtransport_enabled(false)
-                .with_http_enabled(true),
-        );
+        server.set_options(fallback_options(
+            fast_server_options().with_webtransport_enabled(false),
+            &EchoFallback::default(),
+        ));
     })?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::POST,
-            "/trevrpc",
-            Some("application/trevrpc"),
-        )
-        .await?,
-        http::StatusCode::OK
-    );
-    close_client(endpoint, connection).await?;
-
+    wait_for_server_ready(&server.ready).await?;
     let client = make_webtransport_client(&server)?;
     let request =
         support::webtransport::ConnectRequest::new(webtransport_url(&server, "/trevrpc")?);
@@ -1163,35 +852,7 @@ async fn webtransport_is_opt_in_while_http3_post_works() -> TestResult {
 }
 
 #[tokio::test]
-async fn http3_post_is_opt_in_while_webtransport_works() -> TestResult {
-    let server = spawn_greeter_server(|server| {
-        server.set_options(
-            fast_server_options()
-                .with_webtransport_enabled(true)
-                .with_http_enabled(false),
-        );
-    })?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::POST,
-            "/trevrpc",
-            Some("application/trevrpc"),
-        )
-        .await?,
-        http::StatusCode::NOT_FOUND
-    );
-    close_client(endpoint, connection).await?;
-
-    let (client, session, greeter_client) = connect_webtransport_client(&server).await?;
-    assert_greeter_ready(&greeter_client).await?;
-    close_webtransport_client(client, session).await?;
-    server.shutdown().await
-}
-
-#[tokio::test]
-async fn h3_alpn_is_not_negotiated_unless_http3_or_webtransport_is_enabled() -> TestResult {
+async fn h3_alpn_is_not_negotiated_unless_webtransport_or_a_fallback_is_enabled() -> TestResult {
     let server = spawn_greeter_server(|server| {
         server.set_options(fast_server_options().with_webtransport_enabled(false));
     })?;
@@ -1210,9 +871,8 @@ async fn h3_alpn_is_not_negotiated_unless_http3_or_webtransport_is_enabled() -> 
 }
 
 #[tokio::test]
-async fn one_port_endpoint_accepts_quinn_http3_and_webtransport_clients() -> TestResult {
+async fn one_port_endpoint_accepts_quinn_and_webtransport_clients() -> TestResult {
     let server = spawn_greeter_server(|server| {
-        server.set_options(server.options().clone().with_http_enabled(true));
         server.set_authorizer(MetadataValueAuthorizer::bearer(AUTH_TOKEN));
     })?;
 
@@ -1239,15 +899,6 @@ async fn one_port_endpoint_accepts_quinn_http3_and_webtransport_clients() -> Tes
         .await?;
     ensure_eq!(webtransport_reply.message, "hello, webtransport");
 
-    let (http3_endpoint, http3_connection, http3_client) = connect_http3_client(&server).await?;
-    let http3_reply = http3_client
-        .say_hello(&greeter::HelloRequest {
-            name: "http3".to_owned(),
-        })
-        .options(|_| authenticated_options())
-        .await?;
-    ensure_eq!(http3_reply.message, "hello, http3");
-
     let webtransport_reply = greeter_client
         .say_hello(&greeter::HelloRequest {
             name: "webtransport interleaved".to_owned(),
@@ -1258,40 +909,23 @@ async fn one_port_endpoint_accepts_quinn_http3_and_webtransport_clients() -> Tes
         webtransport_reply.message,
         "hello, webtransport interleaved"
     );
-    let http3_reply = http3_client
-        .say_hello(&greeter::HelloRequest {
-            name: "http3 interleaved".to_owned(),
-        })
-        .options(|_| authenticated_options())
-        .await?;
-    ensure_eq!(http3_reply.message, "hello, http3 interleaved");
 
-    close_client(http3_endpoint, http3_connection).await?;
     close_webtransport_client(webtransport_client, session).await?;
     server.shutdown().await
 }
 
 #[tokio::test]
-async fn h3_shutdown_is_bounded_with_active_http3_and_webtransport_rpcs() -> TestResult {
+async fn webtransport_shutdown_is_bounded_with_active_rpcs() -> TestResult {
     let server = spawn_greeter_server(|server| {
         server.set_options(
-            fast_server_options()
-                .with_http_enabled(true)
-                .with_graceful_shutdown_timeout(Some(Duration::from_millis(50))),
+            fast_server_options().with_graceful_shutdown_timeout(Some(Duration::from_millis(50))),
         );
         server.set_authorizer(MetadataValueAuthorizer::bearer(AUTH_TOKEN));
     })?;
     let (webtransport_client, session, webtransport_rpc) =
         connect_webtransport_client(&server).await?;
-    let (http3_endpoint, http3_connection, http3_rpc) = connect_http3_client(&server).await?;
 
     let mut webtransport_replies = webtransport_rpc
-        .lots_of_replies(&greeter::HelloRequest {
-            name: "cancel".to_owned(),
-        })
-        .options(|_| authenticated_options())
-        .await?;
-    let mut http3_replies = http3_rpc
         .lots_of_replies(&greeter::HelloRequest {
             name: "cancel".to_owned(),
         })
@@ -1305,213 +939,15 @@ async fn h3_shutdown_is_bounded_with_active_http3_and_webtransport_rpcs() -> Tes
             .message,
         "first"
     );
-    ensure_eq!(
-        http3_replies
-            .next()
-            .await
-            .expect("HTTP/3 stream should yield first response")?
-            .message,
-        "first"
-    );
 
     within!(TEST_TIMEOUT, server.shutdown()).expect("h3 shutdown should be bounded")?;
     // How it closed does not matter, only that it did.
     let _ = within!(TEST_TIMEOUT, session.closed())
         .expect("WebTransport session should close during shutdown");
-    within!(TEST_TIMEOUT, http3_connection.closed())
-        .expect("HTTP/3 connection should close during shutdown");
 
     drop(webtransport_replies);
-    drop(http3_replies);
     close_webtransport_client(webtransport_client, session).await?;
-    http3_endpoint.close(0_u32.into(), b"test complete");
-    within!(TEST_TIMEOUT, http3_endpoint.wait_idle()).expect("HTTP/3 endpoint should become idle");
     Ok(())
-}
-
-#[tokio::test]
-async fn http3_rejects_invalid_path_method_and_media_type() -> TestResult {
-    let server = spawn_greeter_server(|server| {
-        server.set_options(server.options().clone().with_http_enabled(true));
-        server.set_options(
-            server
-                .options()
-                .clone()
-                .with_http_admission(Some(HttpAdmission::new(reject_http3_admission))),
-        );
-    })?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::POST,
-            "/wrong",
-            Some("application/trevrpc")
-        )
-        .await?,
-        http::StatusCode::NOT_FOUND
-    );
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::GET,
-            "/trevrpc",
-            Some("application/trevrpc")
-        )
-        .await?,
-        http::StatusCode::METHOD_NOT_ALLOWED
-    );
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::POST,
-            "/trevrpc",
-            Some("application/json")
-        )
-        .await?,
-        http::StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::POST,
-            "/trevrpc",
-            Some("Application/TrevRPC")
-        )
-        .await?,
-        http::StatusCode::FORBIDDEN
-    );
-    ensure_eq!(
-        http3_status(
-            &transport,
-            http::Method::POST,
-            "/trevrpc",
-            Some("application/trevrpc; charset=utf-8")
-        )
-        .await?,
-        http::StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-    ensure_eq!(
-        http3_status_with_content_types(
-            &transport,
-            http::Method::POST,
-            "/trevrpc",
-            &["application/trevrpc", "application/trevrpc"],
-        )
-        .await?,
-        http::StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
-
-    close_client(endpoint, connection).await?;
-    server.shutdown().await
-}
-
-#[tokio::test]
-async fn http3_enforces_stream_limits_and_survives_request_reset() -> TestResult {
-    let (source_tx, _source_rx) = mpsc::unbounded_channel();
-    let server = spawn_greeter_server(move |server| {
-        server.set_options(
-            fast_server_options()
-                .with_http_enabled(true)
-                .with_max_stream_messages(Some(1)),
-        );
-        server.set_authorizer(MetadataValueAuthorizer::bearer(AUTH_TOKEN));
-        register_cancellation_probe_route(server, source_tx);
-    })?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-    let client = greeter::GreeterClient::new(transport.clone());
-
-    let call = client
-        .lots_of_greetings()
-        .options(|_| authenticated_options())
-        .await?;
-    call.send(greeter::HelloRequest {
-        name: "one".to_owned(),
-    })
-    .await?;
-    call.send(greeter::HelloRequest {
-        name: "two".to_owned(),
-    })
-    .await?;
-    let error = call
-        .close_and_recv()
-        .await
-        .expect_err("HTTP/3 request stream should exceed message limit");
-    ensure_eq!(error.into_status().code(), Code::ResourceExhausted);
-
-    let (mut send, body) = start_http3_probe(&transport).await?;
-    let recv = body.recv;
-    // The server must contain the reset to this RPC and keep the connection usable without an
-    // unbounded detached observer.
-    send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-
-    let reply = client
-        .say_hello(&greeter::HelloRequest {
-            name: "after cancellation".to_owned(),
-        })
-        .options(|_| authenticated_options())
-        .await?;
-    ensure_eq!(reply.message, "hello, after cancellation");
-    drop(recv);
-    close_client(endpoint, connection).await?;
-    server.shutdown().await
-}
-
-/// Starts the cancellation probe over a raw HTTP/3 request and reads its first message.
-async fn start_http3_probe(transport: &Http3Transport) -> TestResult<(H3ClientSendStream, H3Body)> {
-    let mut request = RpcRequest::new("/lifecycle.Probe/Watch")
-        .with_kind(RpcKind::ServerStreaming)
-        .with_timeout_nanos(TEST_TIMEOUT.as_nanos().try_into()?);
-    request.metadata.insert(
-        "authorization".to_owned(),
-        format!("Bearer {AUTH_TOKEN}").into_bytes(),
-    );
-    let raw = transport
-        .open(http::Method::POST, "/trevrpc", Some("application/trevrpc"))
-        .await?;
-    let (mut send, mut recv) = raw.split();
-    let mut frames = trevrpc::framing::encode_protobuf_frame(
-        trevrpc::framing::frame_type::REQUEST,
-        &request,
-        trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-    )?;
-    frames.extend(trevrpc::framing::encode_message_frame(
-        &[],
-        trevrpc::framing::DEFAULT_MAX_FRAME_SIZE,
-    )?);
-    send.send_data(Bytes::from(frames)).await?;
-    validate_http3_response(&recv.recv_response().await?)?;
-    let mut body = H3Body {
-        recv,
-        chunk: Bytes::new(),
-    };
-    expect_probe_ready(&mut body).await?;
-    Ok((send, body))
-}
-
-#[tokio::test]
-async fn http3_stop_sending_reports_peer_reset_to_request_context() -> TestResult {
-    let (source_tx, mut source_rx) = mpsc::unbounded_channel();
-    let server = spawn_greeter_server(move |server| {
-        server.set_options(fast_server_options().with_http_enabled(true));
-        server.set_authorizer(MetadataValueAuthorizer::bearer(AUTH_TOKEN));
-        register_cancellation_probe_route(server, source_tx);
-    })?;
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-    let (send, mut body) = start_http3_probe(&transport).await?;
-
-    // The handler is waiting to produce its next response, so no write is pending: only a
-    // STOP_SENDING notification can tell the server the client stopped reading.
-    body.recv
-        .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-
-    let source = within!(TEST_TIMEOUT, source_rx.recv())?
-        .expect("HTTP/3 probe should report a cancellation source");
-    ensure_eq!(source, CancellationSource::PeerReset);
-    drop((send, body));
-    close_client(endpoint, connection).await?;
-    server.shutdown().await
 }
 
 #[tokio::test]
@@ -1526,13 +962,12 @@ async fn webtransport_rejects_unexpected_path() -> TestResult {
     server.shutdown().await
 }
 
-/// The priority a client gives a call reaches the handler over `WebTransport` and HTTP/3, whose
-/// response streams the handler can then reprioritize.
+/// The priority a client gives a call reaches the handler over `WebTransport`, whose response
+/// streams the handler can then reprioritize.
 #[tokio::test]
-async fn webtransport_and_http3_calls_carry_their_priority() -> TestResult {
+async fn webtransport_calls_carry_their_priority() -> TestResult {
     const PATH: &str = "/priority.Probe/Call";
     let server = spawn_greeter_server(|server| {
-        server.set_options(fast_server_options().with_http_enabled(true));
         server.route_with_context(PATH, |context: RequestContext, _body: Bytes| async move {
             context.set_priority(trevrpc::Priority::new(7, false));
             Ok(greeter::HelloReply {
@@ -1560,19 +995,6 @@ async fn webtransport_and_http3_calls_carry_their_priority() -> TestResult {
     .await?;
     ensure_eq!(reply.message, format!("{:?}", Some(priority)));
     close_webtransport_client(client, session).await?;
-
-    let (endpoint, connection, transport) = connect_http3_transport(&server).await?;
-    let reply: greeter::HelloReply = trevrpc::client::unary(
-        &transport,
-        PATH,
-        &greeter::HelloRequest::default(),
-        CallOptions::new().with_timeout(TEST_TIMEOUT),
-        trevrpc::codec::Prost,
-    )
-    .priority(priority)
-    .await?;
-    ensure_eq!(reply.message, format!("{:?}", Some(priority)));
-    close_client(endpoint, connection).await?;
     server.shutdown().await
 }
 
@@ -2867,9 +2289,7 @@ const PROMPT_SHUTDOWN: Duration = Duration::from_secs(2);
 /// Options under which only the waits before an RPC, never the drain timeout, can end a shutdown
 /// promptly.
 fn unbounded_drain_options() -> ServerOptions {
-    fast_server_options()
-        .with_http_enabled(true)
-        .with_graceful_shutdown_timeout(None)
+    fast_server_options().with_graceful_shutdown_timeout(None)
 }
 
 /// A stream that was answered at shutdown, or that the connection's close cut short. The answer
@@ -2925,32 +2345,6 @@ async fn webtransport_shutdown_closes_active_sessions() -> TestResult {
     ensure_eq!(error.into_status().code(), Code::Unavailable);
 
     close_webtransport_client(client, session).await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn http3_shutdown_closes_active_connections() -> TestResult {
-    let server = spawn_http3_greeter_server(|_| {})?;
-    let (endpoint, connection, client) = connect_http3_client(&server).await?;
-    assert_greeter_ready(&client).await?;
-
-    server.shutdown().await?;
-    within!(TEST_TIMEOUT, connection.closed())
-        .expect("client should observe HTTP/3 server shutdown");
-
-    let error = client
-        .say_hello(&greeter::HelloRequest {
-            name: "after shutdown".to_owned(),
-        })
-        .options(|_| CallOptions::new().with_timeout(Duration::from_millis(100)))
-        .await
-        .expect_err("RPC on drained HTTP/3 connection should fail");
-    ensure!(matches!(
-        error.into_status().code(),
-        Code::Cancelled | Code::Unavailable
-    ));
-
-    close_client(endpoint, connection).await?;
     Ok(())
 }
 
@@ -3566,19 +2960,6 @@ fn spawn_configured_greeter_server(
     })
 }
 
-fn spawn_http3_greeter_server(configure: impl FnOnce(&mut Server)) -> TestResult<RunningServer> {
-    spawn_greeter_server(|server| {
-        server.set_options(
-            fast_server_options()
-                .with_http_enabled(true)
-                .with_webtransport_admission(Some(WebTransportAdmission::new(
-                    reject_webtransport_admission,
-                ))),
-        );
-        configure(server);
-    })
-}
-
 fn fast_server_options() -> ServerOptions {
     ServerOptions::new()
         .with_webtransport_enabled(true)
@@ -3659,74 +3040,6 @@ async fn connect_webtransport_client(
     let greeter_client = greeter::GreeterClient::new(transport);
 
     Ok((webtransport_client, session, greeter_client))
-}
-
-async fn connect_http3_client(
-    server: &RunningServer,
-) -> TestResult<(
-    quinn::Endpoint,
-    quinn::Connection,
-    greeter::GreeterClient<Http3Transport>,
-)> {
-    let (endpoint, connection, transport) = connect_http3_transport(server).await?;
-    Ok((endpoint, connection, greeter::GreeterClient::new(transport)))
-}
-
-async fn connect_http3_transport(
-    server: &RunningServer,
-) -> TestResult<(quinn::Endpoint, quinn::Connection, Http3Transport)> {
-    wait_for_server_ready(&server.ready).await?;
-    let endpoint = make_http3_client_endpoint(&server.cert_der)?;
-    let connection = endpoint.connect(server.addr, "localhost")?.await?;
-    let (mut driver, sender) =
-        h3::client::new(h3_quinn::Connection::new(connection.clone())).await?;
-    tokio::spawn(async move {
-        let _ = driver.wait_idle().await;
-    });
-    let transport = Http3Transport {
-        sender: Arc::new(AsyncMutex::new(sender)),
-        authority: format!("localhost:{}", server.addr.port()),
-    };
-    Ok((endpoint, connection, transport))
-}
-
-async fn http3_status(
-    transport: &Http3Transport,
-    method: http::Method,
-    path: &str,
-    content_type: Option<&str>,
-) -> TestResult<http::StatusCode> {
-    let mut stream = transport.open(method, path, content_type).await?;
-    stream.finish().await?;
-    Ok(stream.recv_response().await?.status())
-}
-
-async fn http3_status_with_content_types(
-    transport: &Http3Transport,
-    method: http::Method,
-    path: &str,
-    content_types: &[&str],
-) -> TestResult<http::StatusCode> {
-    let mut stream = transport
-        .open_with_content_types(method, path, content_types)
-        .await?;
-    stream.finish().await?;
-    Ok(stream.recv_response().await?.status())
-}
-
-fn validate_http3_response(response: &http::Response<()>) -> trevrpc::Result<()> {
-    if response.status() != http::StatusCode::OK
-        || response
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            != Some("application/trevrpc")
-    {
-        return Err(trevrpc::Error::transport(std::io::Error::other(format!(
-            "unexpected HTTP/3 response: {response:?}"
-        ))));
-    }
-    Ok(())
 }
 
 fn make_webtransport_client(server: &RunningServer) -> TestResult<support::webtransport::Client> {
@@ -4071,19 +3384,6 @@ async fn response_headers_reach_every_rpc_shape(wire: Wire) -> TestResult {
     exercise_headers(&client).await?;
 
     connection.close().await?;
-    server.shutdown().await
-}
-
-#[tokio::test]
-async fn http3_response_headers_reach_every_rpc_shape() -> TestResult {
-    let server = spawn_http3_greeter_server(|server| {
-        server.set_authorizer(MetadataValueAuthorizer::bearer(AUTH_TOKEN));
-    })?;
-    let (endpoint, connection, client) = connect_http3_client(&server).await?;
-
-    exercise_headers(&client).await?;
-
-    close_client(endpoint, connection).await?;
     server.shutdown().await
 }
 

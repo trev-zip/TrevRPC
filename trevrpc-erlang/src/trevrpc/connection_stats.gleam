@@ -10,8 +10,8 @@ import trevrpc/transport.{type Transport}
 /// A snapshot of the stats of a connection, as this end sees them. RTTs are
 /// in microseconds, and a field the transport does not know is `None`.
 ///
-/// Native QUIC, HTTP/3 and WebTransport connections have every field. The TCP
-/// fallbacks (QMux over TLS, HTTP/2 and QMux over WebSocket) read the kernel's `TCP_INFO` on Linux,
+/// Native QUIC and WebTransport connections have every field. The TCP
+/// fallbacks (QMux over TLS and QMux over WebSocket) read the kernel's `TCP_INFO` on Linux,
 /// which has every field but the latest RTT, and `TCP_CONNECTION_INFO` on
 /// macOS, which has every field but the minimum RTT, in whole milliseconds.
 /// Both count the bytes and segments retransmitted as lost; elsewhere they

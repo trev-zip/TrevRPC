@@ -77,7 +77,7 @@ func getFallbackTest(t *testing.T, client *http.Client, url string) fallbackTest
 	}
 }
 
-func TestHTTPFallbackServesUnclaimedPathsAlongsideRPCs(t *testing.T) {
+func TestHTTPFallbackServesUnclaimedPathsAlongsideSessions(t *testing.T) {
 	pki := newTestPKI(t)
 	listener := startTestListener(t, pki, func(options *ServerOptions) { options.HTTPFallback = fallbackTestHandler })
 	wantAltSvc := `h3=":` + strings.TrimPrefix(listener.Addr().String(), "127.0.0.1:") + `"; ma=86400`
@@ -106,7 +106,7 @@ func TestHTTPFallbackServesUnclaimedPathsAlongsideRPCs(t *testing.T) {
 			}
 			want := http.StatusMethodNotAllowed
 			if proto == "HTTP/1.1" {
-				want = http.StatusHTTPVersionNotSupported
+				want = http.StatusUpgradeRequired
 			}
 			if response.status != want {
 				t.Fatalf("GET %s status = %d, want %d", DefaultHTTPPath, response.status, want)
@@ -115,11 +115,11 @@ func TestHTTPFallbackServesUnclaimedPathsAlongsideRPCs(t *testing.T) {
 	}
 
 	for name, transport := range map[string]Transport{
-		"HTTP/3": newHTTP3TestClient(t, pki, listener),
-		"HTTP/2": newHTTP2TestClient(t, pki, listener),
+		"WebTransport": newWebTransportTestClient(t, pki, listener, testOrigin, nil),
+		"WebSocket":    newWebSocketTestClient(t, pki, listener, testOrigin),
 	} {
 		if _, err := Unary(t.Context(), transport, "/example.Greeter/Echo", &testMessage{Value: "x"}, newTestMessage); err != nil {
-			t.Fatalf("%s RPC alongside the fallback: %v", name, err)
+			t.Fatalf("%s call alongside the fallback: %v", name, err)
 		}
 	}
 }
@@ -127,7 +127,6 @@ func TestHTTPFallbackServesUnclaimedPathsAlongsideRPCs(t *testing.T) {
 func TestHTTPFallbackAloneServesEveryHTTPVersion(t *testing.T) {
 	pki := newTestPKI(t)
 	listener := startTestListener(t, pki, func(options *ServerOptions) {
-		options.EnableHTTP = false
 		options.EnableWebTransport = false
 		options.HTTPFallback = fallbackTestHandler
 	})
@@ -146,18 +145,18 @@ func TestHTTPFallbackAloneServesEveryHTTPVersion(t *testing.T) {
 }
 
 func TestHTTPWithoutFallbackAnswersUnclaimedPathsWith404(t *testing.T) {
-	listener, _ := newHandlerTestListener(nil)
+	listener := newHandlerTestListener(nil)
 	recorder := httptest.NewRecorder()
-	listener.handleHTTP3(recorder, newHTTP3TestRequest(t, http.MethodGet, "/index.html", nil))
+	listener.handleHTTP3(recorder, newHTTPTestRequest(t, http.MethodGet, "/index.html"))
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusNotFound)
 	}
 }
 
 func TestHTTPFallbackHoldsAStreamSlot(t *testing.T) {
-	listener, _ := newHandlerTestListener(func(options *ServerOptions) { options.HTTPFallback = fallbackTestHandler })
+	listener := newHandlerTestListener(func(options *ServerOptions) { options.HTTPFallback = fallbackTestHandler })
 	state := &httpConnState{streamLimit: newSemaphore(1)}
-	request := newHTTP3TestRequest(t, http.MethodGet, "/index.html", nil)
+	request := newHTTPTestRequest(t, http.MethodGet, "/index.html")
 	request = request.WithContext(context.WithValue(request.Context(), httpConnStateKey{}, state))
 
 	slot, ok := acquireHTTPStreamSlot(request)

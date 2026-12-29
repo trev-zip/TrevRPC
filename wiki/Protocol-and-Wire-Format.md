@@ -1,12 +1,12 @@
 # Protocol and Wire Format
 
-TrevRPC uses a custom protobuf protocol over native QUIC, ordinary HTTP/3 and HTTP/2, WebTransport, and the QMux TCP fallbacks. It borrows HTTP/3's frame layout: every frame is a QUIC variable-length integer type, a QUIC variable-length integer length, and a payload. A call is one REQUEST frame, raw protobuf MESSAGE frames and any PRIORITY_UPDATE frames from the client, and an optional ANSWER to the request's negotiation, optional response HEADERS, MESSAGE frames and a terminal STATUS from the server. A method may let its streamed messages travel in QUIC or WebTransport datagrams, or each on a unidirectional stream of its own that the sender can abandon (see [Delivery](#delivery)). Any message may travel compressed with zstd and a dictionary both peers hold (see [Compressed Messages](#compressed-messages)). Unknown frame types are skipped, so the protocol can grow without a version bump. The wire format is identical on every transport and in every runtime.
+TrevRPC uses a custom protobuf protocol over native QUIC, WebTransport, and the QMux TCP fallbacks. It borrows HTTP/3's frame layout: every frame is a QUIC variable-length integer type, a QUIC variable-length integer length, and a payload. A call is one REQUEST frame, raw protobuf MESSAGE frames and any PRIORITY_UPDATE frames from the client, and an optional ANSWER to the request's negotiation, optional response HEADERS, MESSAGE frames and a terminal STATUS from the server. A method may let its streamed messages travel in QUIC or WebTransport datagrams, or each on a unidirectional stream of its own that the sender can abandon (see [Delivery](#delivery)). Any message may travel compressed with zstd and a dictionary both peers hold (see [Compressed Messages](#compressed-messages)). Unknown frame types are skipped, so the protocol can grow without a version bump. The wire format is identical on every transport and in every runtime.
 
 ## Compatibility
 
 TrevRPC is not wire-compatible with Connect, gRPC, or gRPC-Web.
 
-ConnectRPC can speak Connect, gRPC, and gRPC-Web protocols. TrevRPC speaks its own protocol even when carried by ordinary HTTP. The similarity is at the developer workflow level: protobuf schema, generated clients, generated server bindings, and typed handlers.
+ConnectRPC can speak Connect, gRPC, and gRPC-Web protocols. TrevRPC speaks its own protocol only. The similarity is at the developer workflow level: protobuf schema, generated clients, generated server bindings, and typed handlers.
 
 ## Native QUIC ALPN
 
@@ -18,7 +18,7 @@ trevrpc/1
 
 Rust exports it as `trevrpc::ALPN`, a byte string, and Go as `trevrpc.ALPN`, a string. Go's `Dial`/`Listen` and Rust's `ChannelConfig::quic_config`/`Server::quic_config` set it for you.
 
-Ordinary HTTP/3 and WebTransport negotiate ALPN `h3` instead (`trevrpc::HTTP3_ALPN` in Rust). A server serving all QUIC transports advertises both and dispatches on the negotiated protocol.
+WebTransport negotiates ALPN `h3` instead (`trevrpc::HTTP3_ALPN` in Rust). A server serving all QUIC transports advertises both and dispatches on the negotiated protocol.
 
 ## QMux ALPN and Subprotocol
 
@@ -35,12 +35,6 @@ The TrevRPC frames, one RPC per bidirectional stream, FIN and reset semantics, a
 ## WebTransport Mapping
 
 WebTransport uses HTTP/3 WebTransport negotiation, not ALPN `trevrpc/1`, and negotiates the TrevRPC version as the WebTransport protocol `trevrpc-1` (see [Wire Version](#wire-version)). Once a session is established, each RPC uses one bidirectional WebTransport stream carrying the frames described below. See [WebTransport](WebTransport.md).
-
-## Ordinary HTTP Mapping
-
-Ordinary HTTP uses ALPN `h3` (HTTP/3) or `h2` (HTTP/2, on the TCP listener) and one full-duplex `POST /trevrpc` request per RPC. Both request and response use `Content-Type: application/trevrpc`, which names wire version 1. DATA payloads contain exactly the TrevRPC frames described below; DATA boundaries are independent of TrevRPC frame boundaries.
-
-Servers send HTTP `200` after HTTP-level admission. RPC failures continue to use the TrevRPC STATUS frame, and TrevRPC HEADERS are carried in the body, not as HTTP headers. HTTP trailers are not part of the mapping. See [HTTP/3 and HTTP/2](HTTP3.md) for configuration and pre-RPC HTTP status handling.
 
 ## Frame Encoding
 
@@ -99,15 +93,14 @@ A control message that does not decode, for this or any other reason, is a proto
 
 The current wire version is `1`. Frames carry no version: each transport fixes it for the whole connection or request while negotiating, so a mismatch fails before any RPC runs.
 
-| Transport           | Version 1 identifier                | On mismatch                                    |
-| ------------------- | ----------------------------------- | ---------------------------------------------- |
-| Native QUIC         | ALPN `trevrpc/1`                    | TLS handshake failure                          |
-| QMux over TLS       | ALPN `qmux-02.trevrpc-1`            | TLS handshake failure                          |
-| QMux over WebSocket | Subprotocol `qmux-02.trevrpc-1`     | `400`                                          |
-| HTTP/3 and HTTP/2   | `Content-Type: application/trevrpc` | `415`                                          |
-| WebTransport        | WebTransport protocol `trevrpc-1`   | `400`, or the client fails the session (below) |
+| Transport           | Version 1 identifier              | On mismatch                                    |
+| ------------------- | --------------------------------- | ---------------------------------------------- |
+| Native QUIC         | ALPN `trevrpc/1`                  | TLS handshake failure                          |
+| QMux over TLS       | ALPN `qmux-02.trevrpc-1`          | TLS handshake failure                          |
+| QMux over WebSocket | Subprotocol `qmux-02.trevrpc-1`   | `400`                                          |
+| WebTransport        | WebTransport protocol `trevrpc-1` | `400`, or the client fails the session (below) |
 
-A later version gets new identifiers (`trevrpc/2`, `qmux-02.trevrpc-2`, a new media type, `trevrpc-2`), and a server can serve several at once.
+A later version gets new identifiers (`trevrpc/2`, `qmux-02.trevrpc-2`, `trevrpc-2`), and a server can serve several at once.
 
 WebTransport uses the protocol negotiation of [draft-ietf-webtrans-http3](https://datatracker.ietf.org/doc/draft-ietf-webtrans-http3/) (`WT-Available-Protocols` on the CONNECT request, `WT-Protocol` on the response):
 
@@ -210,7 +203,7 @@ Each `Detail` carries one protobuf message, encoded, with its full name, so a re
 
 ## Call Flow
 
-Every RPC uses one full-duplex transport stream: a bidirectional QUIC stream (native), a bidirectional QMux stream (over TLS or WebSocket), a bidirectional WebTransport stream, or an HTTP/3 or HTTP/2 request stream. Transport-level unidirectional streams carry only the [message streams](#message-streams) of droppable methods, although HTTP/3 also needs its control and QPACK streams.
+Every RPC uses one full-duplex transport stream: a bidirectional QUIC stream (native), a bidirectional QMux stream (over TLS or WebSocket), or a bidirectional WebTransport stream. Transport-level unidirectional streams carry only the [message streams](#message-streams) of droppable methods, although HTTP/3 also needs its control and QPACK streams.
 
 All four RPC kinds share one grammar (unknown frames may appear anywhere and are skipped). Here MESSAGE stands for a MESSAGE, ZSTD_MESSAGE or ZSTD_STREAM_MESSAGE frame; each carries one message:
 
@@ -255,7 +248,7 @@ A unary call is therefore `REQUEST MESSAGE FIN` from the client and `[ANSWER] [H
 
 ### Backpressure
 
-Streams are pull-based at the runtime API, and QUIC (or QMux, HTTP/2, or WebTransport) flow control applies underneath. Server receive windows are derived from the frame size, stream concurrency, and cumulative body limits (see [Operations, Limits, and Security](Operations-Limits-and-Security.md#receive-memory)). Avoid buffering unbounded numbers of messages before returning a stream. Datagram messages are not flow-controlled; see below.
+Streams are pull-based at the runtime API, and QUIC (or QMux, or WebTransport) flow control applies underneath. Server receive windows are derived from the frame size, stream concurrency, and cumulative body limits (see [Operations, Limits, and Security](Operations-Limits-and-Security.md#receive-memory)). Avoid buffering unbounded numbers of messages before returning a stream. Datagram messages are not flow-controlled; see below.
 
 ## Delivery
 
@@ -280,7 +273,7 @@ service Telemetry {
 - `request_delivery` other than `DELIVERY_UNSPECIFIED` requires a client-streaming or bidirectional method, and `response_delivery` a server-streaming or bidirectional one; generators reject anything else. Generators treat unknown values as `DELIVERY_UNSPECIFIED`.
 - Messages of a droppable or unreliable direction are never duplicated or corrupted, but can be dropped and can arrive in another order, relative to each other and to the messages on the call's stream. Applications that need ordering add their own sequence numbers.
 - Everything else (REQUEST, ANSWER, HEADERS, STATUS, and the single message of a non-streaming direction) always travels on the call's stream.
-- Datagrams and message streams exist only on native QUIC and WebTransport. QMux, HTTP/3 and HTTP/2 request streams, and peers that do not implement message streams keep every message they cannot send another way on the call's stream, reliable and in order, at no extra cost.
+- Datagrams and message streams exist only on native QUIC and WebTransport. QMux, and peers that do not implement message streams, keep every message they cannot send another way on the call's stream, reliable and in order, at no extra cost.
 
 ## Datagram Messages
 
@@ -294,7 +287,7 @@ A flow ties a call's datagrams and [message streams](#message-streams) to the ca
 
 - A client gives a call a flow by setting `RpcRequest.datagram_flow` to a non-zero ID. It does so only when its schema marks at least one direction of the method unreliable or droppable, on native QUIC or WebTransport. The flow means the client accepts the server's datagram messages for this call and may send its own.
 - Clients allocate flow IDs per connection (per WebTransport session), increasing from `1` and never reused on that connection.
-- A server receiving a REQUEST whose `datagram_flow` is already in use on the connection fails the call with `InvalidArgument`. Servers ignore `datagram_flow` on transports with neither datagrams nor unidirectional streams (QMux, HTTP/3 and HTTP/2 request streams). A flow on a native QUIC connection whose peer did not advertise datagrams carries only message streams.
+- A server receiving a REQUEST whose `datagram_flow` is already in use on the connection fails the call with `InvalidArgument`. Servers ignore `datagram_flow` on transports with neither datagrams nor unidirectional streams (QMux). A flow on a native QUIC connection whose peer did not advertise datagrams carries only message streams.
 - Each side sends the messages of a direction as datagrams only if its own schema marks that direction unreliable. Every receiver accepts datagram messages on any call with a flow.
 
 ### Datagram Payload
@@ -676,8 +669,6 @@ Servers keep connection metadata per native QUIC connection, per QMux session (o
 3. A reference to a set the connection does not hold fails the call with `InvalidArgument`.
 4. The server confirms a stored offer with `RpcAnswer.connection_metadata` set to its ID, in the call's ANSWER. A call that fails before any response message may end with a lone STATUS, so its offer goes unconfirmed.
 
-On the [ordinary HTTP mapping](#ordinary-http-mapping), servers keep nothing. A proxy may carry many clients' requests on one HTTP connection, so a set stored for it would not belong to one client. An offer there serves its own call and is never confirmed, and every reference is unknown.
-
 Clients:
 
 - A client offers the set on every call until an ANSWER on the same connection confirms it, then refers to it. Calls on different streams reach the server in any order, even over QMux, so a later call's reference could otherwise arrive before the first call's offer. Until the confirmation, each call costs what per-call metadata costs.
@@ -741,10 +732,8 @@ Every call has its own stream, and a sender schedules the data of its streams by
 
 Mapping onto transports:
 
-- **Native QUIC, HTTP/3 and WebTransport:** the sender sets its QUIC stream's priority, where its QUIC stack has one. A stack whose stream priority is a single integer sent highest first, such as quinn or a browser's WebTransport `sendOrder`, takes `(3 - urgency) × 2^24` for an incremental call. A non-incremental call adds a value from `1` to `2^24 - 1` that decreases with each non-incremental call the sender prioritises on the connection, wrapping after `2^24 - 1` of them. A stream left at the stack's default of `0` therefore ranks as urgency `3`, incremental.
+- **Native QUIC and WebTransport:** the sender sets its QUIC stream's priority, where its QUIC stack has one. A stack whose stream priority is a single integer sent highest first, such as quinn or a browser's WebTransport `sendOrder`, takes `(3 - urgency) × 2^24` for an incremental call. A non-incremental call adds a value from `1` to `2^24 - 1` that decreases with each non-incremental call the sender prioritises on the connection, wrapping after `2^24 - 1` of them. A stream left at the stack's default of `0` therefore ranks as urgency `3`, incremental.
 - **QMux:** the QMux sender chooses which stream's STREAM frames go next by the same rules. Over TCP this is the only scheduling there is.
-- **HTTP/3 clients without access to their stream** also send RFC 9218's `Priority` request header, which the server's HTTP/3 stack may apply before it reads the REQUEST.
-- **The ordinary HTTP mapping over HTTP/1.1 and HTTP/2** ignores priority.
 
 ### Priority Updates
 
@@ -754,7 +743,6 @@ A client changes the priority of a call while it runs with a PRIORITY_UPDATE fra
 - A server applies it to the response stream and the call's response message streams as it reads the frame, to the data not yet sent. It reads the frame in order with the request messages, so on a call whose requests stream, an update can wait behind request messages the handler has not read yet. Like a skipped frame, a PRIORITY_UPDATE counts toward the cumulative request stream byte limit, header and payload, so updates cannot keep a request stream busy for free.
 - The latest change wins. A PRIORITY_UPDATE replaces the priority that the REQUEST carried, or the route's default, and the priority a handler set, and a handler's later change replaces the client's. A handler that reads the client's priority gets the latest one the server read.
 - A server-streaming call has nothing left to send after its MESSAGE but updates. A client that may reprioritize one holds back the request FIN and sends it when the response ends; the server dispatches the call at its MESSAGE and stops the request side after its STATUS (see [Request Stream](#request-stream) and [Termination](#termination)). A unary client sends FIN with the MESSAGE and no updates, since its response is a single message. On a client-streaming or bidirectional call, updates end with the request side.
-- Clients send updates only where the server schedules the response stream itself: native QUIC, WebTransport and QMux. On the ordinary HTTP mapping a client sends FIN with the MESSAGE of a server-streaming call, as the server's HTTP stack schedules the stream there.
 - Updates are advisory: a server may ignore them, and one that cannot reach its stream's priority does. A PRIORITY_UPDATE whose payload does not decode is a protocol error, `InvalidArgument`, as is one after a DATAGRAM_COUNT or STREAM_COUNT. On a response stream PRIORITY_UPDATE is not allowed.
 
 ## Extensions

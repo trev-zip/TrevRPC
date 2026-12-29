@@ -70,11 +70,9 @@ pub struct TrevrpcServerOptions {
     /// share, or none for the queue that starts the server. A queue that is freed no longer does.
     pub queues: *const *const TrevrpcQueue,
     pub queues_len: usize,
-    /// Nonzero to take calls over HTTP/3 and HTTP/2, for Cronet.
-    pub http: u32,
     /// Nonzero to take calls over WebTransport and WebSocket, for browsers.
     pub web_transport: u32,
-    /// The path that both are at, or empty for `/trevrpc`.
+    /// The path that browsers call at, or empty for `/trevrpc`.
     pub http_path: TrevrpcBytes,
     /// The origins whose pages may call, such as `https://example.com`, besides the server's own.
     pub allowed_origins: *const TrevrpcBytes,
@@ -236,7 +234,6 @@ fn server_options(options: &TrevrpcServerOptions) -> Result<ServerOptions, Trevr
         .with_congestion_control(congestion_control(options.congestion_control)?)
         .with_field_compression(options.no_field_compression == 0)
         .with_early_data(options.early_data != 0)
-        .with_http_enabled(options.http != 0)
         .with_webtransport_enabled(options.web_transport != 0)
         .with_misdirected_request_check(options.no_misdirected_request_check == 0);
     if options.max_message_size != 0 {

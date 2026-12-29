@@ -42,7 +42,6 @@ func TestHandlersReadTheConnectionStats(t *testing.T) {
 	recorder := &connectionStatsRecorder{}
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(AdmissionRequest) bool { return true }
 	server.SetOptions(options)
@@ -293,9 +292,9 @@ func TestTCPStatsSourceUnwrapsConnections(t *testing.T) {
 }
 
 func TestConnectionStatsOfATestHandlerContext(t *testing.T) {
-	info, _ := HandlerContextFromContext(NewHandlerContext(context.Background(), HandlerContext{FullMethod: connectionStatsMethod, Transport: TransportHTTP2}))
+	info, _ := HandlerContextFromContext(NewHandlerContext(context.Background(), HandlerContext{FullMethod: connectionStatsMethod, Transport: TransportWebSocket}))
 	stats := info.ConnectionStats()
-	if stats.Transport() != TransportHTTP2 || stats.known != 0 {
+	if stats.Transport() != TransportWebSocket || stats.known != 0 {
 		t.Fatalf("ConnectionStats() = %+v, want only the transport", stats)
 	}
 }

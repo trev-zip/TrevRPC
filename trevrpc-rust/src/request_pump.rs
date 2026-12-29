@@ -213,8 +213,6 @@ pub trait RequestPumpReader: FrameRead + Send + Sized + 'static {
             end
         }
     }
-
-    fn validate_transport_end(&mut self) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Applies a client's `PRIORITY_UPDATE` to `updates`, the call's priorities, if it takes them.
@@ -329,12 +327,8 @@ impl<R: RequestPumpReader> UnaryRequestEnd<R> {
             let read = reader
                 .read_request_end(self.max_frame_size, &mut self.budget, UNARY_TRAILING_FRAME)
                 .await;
-            let result = match read {
-                Ok(()) => reader.validate_transport_end().await,
-                Err(error) => Err(error),
-            };
             self.finished = true;
-            match result {
+            match read {
                 Ok(()) => self.reader.settled = true,
                 Err(error) => {
                     let failure = classify_error(error);
@@ -547,10 +541,6 @@ where
     drop(read);
     match result {
         Ok(()) => {
-            if let Err(error) = reader.reader().validate_transport_end().await {
-                return fail_and_wait(reader, classify_error(error), state_tx, settle_rx, None)
-                    .await;
-            }
             reader.settled = true;
             RequestPumpOutcome::CleanFin
         }
@@ -646,10 +636,6 @@ where
                 permit.send(Ok(body), size);
             }
             Ok(None) => {
-                if let Err(error) = reader.reader().validate_transport_end().await {
-                    return fail_and_wait(reader, classify_error(error), state_tx, settle_rx, None)
-                        .await;
-                }
                 reader.settled = true;
                 return RequestPumpOutcome::CleanFin;
             }
@@ -814,7 +800,6 @@ mod tests {
         stops: Arc<AtomicUsize>,
         reads: Arc<AtomicUsize>,
         read_started: Arc<AtomicBool>,
-        end_error: Option<Status>,
     }
 
     impl FrameRead for TestReader {
@@ -833,14 +818,6 @@ mod tests {
 
         async fn backpressure_event(&mut self) -> Option<RequestTransportEvent> {
             self.events.recv().await
-        }
-
-        fn validate_transport_end(&mut self) -> impl Future<Output = Result<()>> + Send {
-            std::future::ready(
-                self.end_error
-                    .take()
-                    .map_or(Ok(()), |status| Err(Error::from(status))),
-            )
         }
     }
 
@@ -861,10 +838,6 @@ mod tests {
 
         async fn backpressure_event(&mut self) -> Option<RequestTransportEvent> {
             std::future::pending().await
-        }
-
-        fn validate_transport_end(&mut self) -> impl Future<Output = Result<()>> + Send {
-            std::future::ready(Ok(()))
         }
     }
 
@@ -931,10 +904,6 @@ mod tests {
         async fn backpressure_event(&mut self) -> Option<RequestTransportEvent> {
             std::future::pending().await
         }
-
-        fn validate_transport_end(&mut self) -> impl Future<Output = Result<()>> + Send {
-            std::future::ready(Ok(()))
-        }
     }
 
     struct TestPumpIo {
@@ -946,11 +915,11 @@ mod tests {
         read_started: Arc<AtomicBool>,
     }
 
-    fn test_io(end_error: Option<Status>) -> TestPumpIo {
-        test_io_with_capacity(end_error, 4096)
+    fn test_io() -> TestPumpIo {
+        test_io_with_capacity(4096)
     }
 
-    fn test_io_with_capacity(end_error: Option<Status>, capacity: usize) -> TestPumpIo {
+    fn test_io_with_capacity(capacity: usize) -> TestPumpIo {
         let (writer, stream) = tokio::io::duplex(capacity);
         let (events, event_rx) = mpsc::unbounded_channel();
         let stops = Arc::new(AtomicUsize::new(0));
@@ -964,7 +933,6 @@ mod tests {
                 stops: Arc::clone(&stops),
                 reads: Arc::clone(&reads),
                 read_started: Arc::clone(&read_started),
-                end_error,
             },
             events,
             stops,
@@ -1047,7 +1015,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_pump_reads_only_while_the_queue_has_room() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         let queued = queue_filling_frames();
         let extra = message(b"extra");
         io.writer
@@ -1071,7 +1039,7 @@ mod tests {
     async fn request_pump_queues_at_most_the_byte_limit_and_one_body() {
         let body_len = queue::MESSAGES.bytes * 2 / 3;
         let large = message(&vec![7; body_len]);
-        let mut io = test_io_with_capacity(None, 4 * large.len());
+        let mut io = test_io_with_capacity(4 * large.len());
         io.writer
             .write_all(&[large.clone(), large.clone(), large.clone()].concat())
             .await
@@ -1094,7 +1062,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_reset_during_reserve_cancels_without_body_poll() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         let queued = queue_filling_frames();
         io.writer.write_all(&queued).await.unwrap();
         let (mut body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
@@ -1118,7 +1086,7 @@ mod tests {
 
     #[tokio::test]
     async fn connection_loss_during_reserve_is_observable() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         let queued = queue_filling_frames();
         io.writer.write_all(&queued).await.unwrap();
         let (_body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
@@ -1154,7 +1122,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn observed_limit_error_wakes_control_before_body_poll() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer.write_all(&message(b"over limit")).await.unwrap();
         let (_body, mut pump) = start_pump(
             io.reader,
@@ -1173,7 +1141,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_frame_wakes_control_before_body_poll() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         // A ZSTD_MESSAGE frame whose payload is not a zstd frame.
         io.writer.write_all(&[0x04, 0x01, 0xff]).await.unwrap();
         let (_body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
@@ -1185,7 +1153,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_status_on_the_request_stream_is_invalid_argument() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer
             .write_all(&status_frame(Status::ok()))
             .await
@@ -1204,7 +1172,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn response_commit_discards_open_request_then_stops_at_time_bound() {
-        let io = test_io(None);
+        let io = test_io();
         let (_body, pump) = start_request_pump(io.reader, streaming(), 1024);
         let outcome = pump.settle(RequestPumpSettle::ResponseCommitted).await;
 
@@ -1219,7 +1187,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn response_commit_lets_open_request_finish_without_stop() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         let (_body, pump) = start_request_pump(io.reader, streaming(), 1024);
         let _ = pump.settle(RequestPumpSettle::ResponseCommitted).await;
 
@@ -1232,7 +1200,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_commit_discard_stops_at_byte_bound() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         let (_body, pump) = start_request_pump(io.reader, streaming(), 1024);
         let _ = pump.settle(RequestPumpSettle::ResponseCommitted).await;
 
@@ -1248,7 +1216,7 @@ mod tests {
 
     #[tokio::test]
     async fn pump_drop_stops_request_with_code_one() {
-        let io = test_io(None);
+        let io = test_io();
         let (_body, pump) = start_request_pump(io.reader, streaming(), 1024);
         tokio::time::timeout(Duration::from_secs(1), async {
             while !io.read_started.load(Ordering::SeqCst) {
@@ -1294,7 +1262,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_fin_never_sends_stop_sending() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer.shutdown().await.unwrap();
         let (_body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -1314,23 +1282,6 @@ mod tests {
 
         assert_eq!(outcome, super::RequestPumpOutcome::CleanFin);
         assert_eq!(io.stops.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn http3_request_trailers_are_rejected() {
-        let mut io = test_io(Some(Status::invalid_argument(
-            "HTTP/3 request trailers are not supported",
-        )));
-        io.writer.shutdown().await.unwrap();
-        let (_body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
-
-        let failure = pump.failure().await;
-        assert_eq!(failure.status().code(), Code::InvalidArgument);
-        assert_eq!(
-            failure.status().message(),
-            "HTTP/3 request trailers are not supported"
-        );
-        let _ = pump.settle(RequestPumpSettle::ResponseCommitted).await;
     }
 
     /// Waits until the pump has read the request stream to a clean end.
@@ -1360,7 +1311,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_frames_are_skipped_between_request_messages() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         let wire = [
             grease(5),
             message(b"a"),
@@ -1385,7 +1336,7 @@ mod tests {
 
     #[tokio::test]
     async fn grease_is_charged_to_the_stream_body_limit() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         // Four 32-byte frames against a 100-byte limit; no message is ever sent.
         io.writer
             .write_all(&[grease(30), grease(30), grease(30), grease(30)].concat())
@@ -1406,7 +1357,7 @@ mod tests {
 
     #[tokio::test]
     async fn grease_and_messages_share_the_stream_body_limit() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         // 20 message bytes plus 2 x 42 grease bytes pass 100; the grease alone does not.
         io.writer
             .write_all(&[message(&[1; 20]), grease(40), grease(40)].concat())
@@ -1427,7 +1378,7 @@ mod tests {
 
     #[tokio::test]
     async fn grease_cannot_hold_a_unary_request_stream_open() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer
             .write_all(&[grease(30), grease(30), grease(30), grease(30)].concat())
             .await
@@ -1446,7 +1397,7 @@ mod tests {
 
     #[tokio::test]
     async fn unary_pump_accepts_unknown_frames_until_fin() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer.write_all(&grease(3)).await.unwrap();
         io.writer.shutdown().await.unwrap();
         let (_body, mut pump) = start_request_pump(io.reader, RequestInputKind::Unary, 1024);
@@ -1458,7 +1409,7 @@ mod tests {
 
     #[tokio::test]
     async fn unary_pump_rejects_a_second_message_without_reading_it() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         // The header declares 1000 payload bytes that never arrive.
         io.writer.write_all(&[0x00, 0x43, 0xe8]).await.unwrap();
         let (_body, mut pump) = start_request_pump(io.reader, RequestInputKind::Unary, 1024);
@@ -1476,7 +1427,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_inline_unary_end_reports_nothing_after_a_clean_fin() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer.write_all(&grease(3)).await.unwrap();
         io.writer.shutdown().await.unwrap();
         let (mut end, _writer, stops) = unary_end(io);
@@ -1497,7 +1448,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_inline_unary_end_rejects_a_second_message_and_stops_it_when_unanswered() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer.write_all(&message(b"again")).await.unwrap();
         let (mut end, _writer, stops) = unary_end(io);
 
@@ -1511,9 +1462,13 @@ mod tests {
     #[tokio::test]
     async fn an_inline_unary_end_classifies_a_failed_end_like_the_pump() {
         let failed_end = || {
-            let io = test_io(Some(Status::cancelled("reset by peer")));
+            let io = test_io();
             let mut writer = io.writer;
-            (io.reader, async move { writer.shutdown().await.unwrap() })
+            (io.reader, async move {
+                // The stream ends inside a frame.
+                writer.write_all(&grease(3)[..2]).await.unwrap();
+                writer.shutdown().await.unwrap();
+            })
         };
         let (reader, finish) = failed_end();
         finish.await;
@@ -1537,7 +1492,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn committing_discards_an_arrived_request_end_at_once() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer.write_all(&grease(3)).await.unwrap();
         io.writer.shutdown().await.unwrap();
         let (end, _writer, stops) = unary_end(io);
@@ -1550,7 +1505,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn committing_hands_a_request_still_open_to_the_bounded_drain() {
-        let (end, _writer, stops) = unary_end(test_io(None));
+        let (end, _writer, stops) = unary_end(test_io());
 
         end.settle(RequestPumpSettle::ResponseCommitted);
         tokio::time::sleep(super::DISCARD_TIMEOUT / 2).await;
@@ -1577,7 +1532,7 @@ mod tests {
         )
         .unwrap();
         for wire in [headers, request] {
-            let mut io = test_io(None);
+            let mut io = test_io();
             io.writer.write_all(&wire).await.unwrap();
             let (_body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
 
@@ -1589,7 +1544,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_unknown_frame_is_rejected_before_its_payload() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         // Grease declaring 2000 payload bytes against a 1024-byte limit; none follow.
         io.writer.write_all(&[0x21, 0x47, 0xd0]).await.unwrap();
         let (_body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
@@ -1601,7 +1556,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_ending_inside_a_frame_header_is_a_protocol_error() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer.write_all(&[0x00]).await.unwrap();
         io.writer.shutdown().await.unwrap();
         let (_body, mut pump) = start_request_pump(io.reader, streaming(), 1024);
@@ -1626,7 +1581,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_pump_records_the_datagram_count_its_stream_ends_with() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer
             .write_all(&[message(b"m"), count_frame(2)].concat())
             .await
@@ -1649,7 +1604,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_pump_fails_a_stream_with_a_message_after_its_datagram_count() {
-        let mut io = test_io(None);
+        let mut io = test_io();
         io.writer
             .write_all(&[count_frame(2), message(b"late")].concat())
             .await

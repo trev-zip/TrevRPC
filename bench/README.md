@@ -647,8 +647,7 @@ tethered traffic apart from the phone's own, so note the plan.
 1. Serve from a public host close to the client, so that the path beyond the
    access network adds little, with a certificate for the host's name that
    the phone trusts without root, such as one from ACME. The Go server serves
-   QUIC and QMux, HTTP/3 and HTTP/2 on the same port number, over UDP and TCP,
-   so open both. It runs until its stdin reaches EOF, so under `nohup`,
+   QUIC and QMux on the same port number, over UDP and TCP, so open both. It runs until its stdin reaches EOF, so under `nohup`,
    systemd or `ssh -f`, where stdin is closed or `/dev/null`, it would stop
    at once; feed it a stdin that stays open:
 

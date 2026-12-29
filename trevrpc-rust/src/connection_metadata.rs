@@ -195,35 +195,27 @@ impl ConnectionMetadataStore {
 /// entries winning, and stores an offered set in `store`. Returns the ID of the stored set, which
 /// the call's ANSWER confirms, or zero.
 ///
-/// `store` is `None` on a connection that keeps no connection metadata, the ordinary HTTP
-/// mapping's: an offer serves its own call only, and references are unknown.
-///
 /// # Errors
 ///
 /// `InvalidArgument` for an offer whose metadata is invalid, or a reference to a set the
 /// connection does not hold.
 pub fn resolve(
-    store: Option<&ConnectionMetadataStore>,
+    store: &ConnectionMetadataStore,
     request: &mut RpcRequest,
 ) -> std::result::Result<u32, Status> {
     let Some(ConnectionMetadata { id, metadata }) = request.connection_metadata.take() else {
         return Ok(0);
     };
     let (set, confirmed) = if metadata.is_empty() {
-        let set = store.and_then(|store| store.lookup(id)).ok_or_else(|| {
+        let set = store.lookup(id).ok_or_else(|| {
             Status::invalid_argument(format!("unknown connection metadata set {id}"))
         })?;
         (set, 0)
     } else {
         validate_metadata(&metadata)?;
         let set = Arc::new(metadata);
-        match store {
-            Some(store) => {
-                store.store(id, Arc::clone(&set));
-                (set, id)
-            }
-            None => (set, 0),
-        }
+        store.store(id, Arc::clone(&set));
+        (set, id)
     };
     for (key, value) in set.iter() {
         request
@@ -270,15 +262,15 @@ mod tests {
         for id in 1..=5_u32 {
             let value = id.to_string();
             let mut request = offer(id, &value);
-            assert_eq!(resolve(Some(&store), &mut request), Ok(id));
+            assert_eq!(resolve(&store, &mut request), Ok(id));
             assert_eq!(request.metadata["k"], value.as_bytes());
         }
         assert_eq!(
-            resolve(Some(&store), &mut reference(1)).map_err(|status| status.code()),
+            resolve(&store, &mut reference(1)).map_err(|status| status.code()),
             Err(crate::Code::InvalidArgument)
         );
         let mut request = reference(2);
-        assert_eq!(resolve(Some(&store), &mut request), Ok(0));
+        assert_eq!(resolve(&store, &mut request), Ok(0));
         assert_eq!(request.metadata["k"], b"2");
         assert_eq!(request.metadata["shared"], b"call");
     }
@@ -291,12 +283,7 @@ mod tests {
             id: 9,
             metadata: Metadata::from([("trevrpc-x".to_owned(), b"1".to_vec())]),
         });
-        assert!(resolve(Some(&store), &mut bad).is_err());
-
-        let mut request = offer(1, "x");
-        assert_eq!(resolve(None, &mut request), Ok(0));
-        assert_eq!(request.metadata["k"], b"x");
-        assert!(resolve(None, &mut reference(1)).is_err());
+        assert!(resolve(&store, &mut bad).is_err());
     }
 
     #[test]

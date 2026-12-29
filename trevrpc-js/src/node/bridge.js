@@ -15,15 +15,7 @@ const Abi = 2;
 export const Sent = Object.freeze({ Done: 0, Wait: 1, Closed: 2 });
 
 /** The names of transports by the numbers that events give them. */
-const TransportNames = Object.freeze([
-  undefined,
-  "quic",
-  "qmux",
-  "http3",
-  "http2",
-  "webtransport",
-  "websocket",
-]);
+const TransportNames = Object.freeze([undefined, "quic", "qmux", "webtransport", "websocket"]);
 
 /** Why the server's call `cancelled` events are about ended, by their numbers. */
 export const CancelReason = Object.freeze({

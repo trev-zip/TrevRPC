@@ -1,6 +1,6 @@
 # Congestion Control
 
-A QUIC connection's congestion controller decides how fast its end sends: how much it may have in flight, and, for some controllers, at what rate it paces packets. Each end runs its own for what it sends, so a client and its server can use different ones. The TCP fallbacks (QMux over TLS, HTTP/2 and QMux over WebSocket) use the kernel's TCP congestion control, which the operating system configures (on Linux, `net.ipv4.tcp_congestion_control`).
+A QUIC connection's congestion controller decides how fast its end sends: how much it may have in flight, and, for some controllers, at what rate it paces packets. Each end runs its own for what it sends, so a client and its server can use different ones. The TCP fallbacks (QMux over TLS and QMux over WebSocket) use the kernel's TCP congestion control, which the operating system configures (on Linux, `net.ipv4.tcp_congestion_control`).
 
 ## Choosing one
 

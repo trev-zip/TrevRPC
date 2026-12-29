@@ -1,4 +1,4 @@
-//// What a call travelled over: the same six transports, with the same
+//// What a call travelled over: the same four transports, with the same
 //// names, in every TrevRPC runtime. See `handler.transport` for the
 //// transport of a server call, `server.CallInfo` for the one hooks see, and
 //// `channel.transport` for the one a channel connected over.
@@ -12,10 +12,6 @@ pub type Transport {
   Quic
   /// Native TrevRPC over QMux over TLS, a TCP fallback.
   Qmux
-  /// The HTTP mapping (`POST /trevrpc`) over HTTP/3.
-  Http3
-  /// The HTTP mapping over HTTP/2, a TCP fallback.
-  Http2
   /// WebTransport over HTTP/3.
   WebTransport
   /// QMux over WebSocket, a TCP fallback.
@@ -23,13 +19,11 @@ pub type Transport {
 }
 
 /// The transport's name, as every TrevRPC runtime spells it: `quic`, `qmux`,
-/// `http3`, `http2`, `webtransport` or `websocket`.
+/// `webtransport` or `websocket`.
 pub fn name(transport: Transport) -> String {
   case transport {
     Quic -> "quic"
     Qmux -> "qmux"
-    Http3 -> "http3"
-    Http2 -> "http2"
     WebTransport -> "webtransport"
     WebSocket -> "websocket"
   }

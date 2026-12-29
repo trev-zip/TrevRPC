@@ -26,24 +26,21 @@ func handlerPriority(ctx context.Context) string {
 
 // TestSetPriorityReachesTheServerOnEveryTransport changes the priority of a
 // call of every streaming kind while it runs, on every transport: the handler
-// sees the change where the client sends it, and the call is unaffected on
-// the ordinary HTTP mapping, where it does not.
+// sees the change.
 func TestSetPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 	pki := newTestPKI(t)
 	initial, updated := newCallPriority(5, true), newCallPriority(1, false)
 	listener := startTestListenerWith(t, pki, nil, func(server *Server) {
-		RegisterServerStreaming(server, testPath("Watch"), newTestMessage, func(ctx context.Context, request *testMessage) (MessageStream[*testMessage], error) {
+		RegisterServerStreaming(server, testPath("Watch"), newTestMessage, func(ctx context.Context, _ *testMessage) (MessageStream[*testMessage], error) {
 			pipe := newMessagePipe[*testMessage](ctx)
 			go func() {
 				// The first message tells the client the call runs.
 				if err := pipe.Send(&testMessage{Value: "first"}); err != nil {
 					return
 				}
-				if request.Value == "wait" {
-					// A timeout leaves the priority as it was, which the
-					// test's goroutine reports.
-					waitForClientPriority(ctx, updated)
-				}
+				// A timeout leaves the priority as it was, which the test's
+				// goroutine reports.
+				waitForClientPriority(ctx, updated)
 				_ = pipe.Send(&testMessage{Value: handlerPriority(ctx)})
 				_ = pipe.Close()
 			}()
@@ -77,22 +74,12 @@ func TestSetPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 		})
 	})
 	for _, transport := range testTransports {
-		// The clients of the ordinary HTTP mapping send no updates.
-		sends := transport.kind != TransportHTTP3 && transport.kind != TransportHTTP2
-		want := initial
-		if sends {
-			want = updated
-		}
 		t.Run(transport.name, func(t *testing.T) {
 			client := transport.dial(t, pki, listener)
 			t.Run("server streaming", func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), rpcTestTimeout)
 				defer cancel()
-				value := "nowait"
-				if sends {
-					value = "wait"
-				}
-				call, err := ServerStreaming(ctx, client, testPath("Watch"), &testMessage{Value: value}, newTestMessage,
+				call, err := ServerStreaming(ctx, client, testPath("Watch"), &testMessage{}, newTestMessage,
 					WithPriority(initial.Urgency, initial.Incremental), WithPriorityUpdates())
 				if err != nil {
 					t.Fatal(err)
@@ -109,7 +96,7 @@ func TestSetPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 					}
 					got = append(got, response.Value)
 				}
-				if sends && !slices.Equal(got, []string{priorityText(updated)}) {
+				if !slices.Equal(got, []string{priorityText(updated)}) {
 					t.Fatalf("handler saw %q, want the update", got)
 				}
 				// After the end the call has nothing to change.
@@ -139,11 +126,8 @@ func TestSetPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 				// The second change goes out before b, but may go out before
 				// a as well, since a may still be waiting to be written.
 				seen := strings.Split(response.Value, ",")
-				if len(seen) != 2 || seen[1] != "b="+priorityText(want) {
-					t.Fatalf("handler saw %q, want b at %s", seen, priorityText(want))
-				}
-				if !sends && seen[0] != "a="+priorityText(initial) {
-					t.Fatalf("handler saw %q, want a at %s", seen, priorityText(initial))
+				if len(seen) != 2 || seen[1] != "b="+priorityText(updated) {
+					t.Fatalf("handler saw %q, want b at %s", seen, priorityText(updated))
 				}
 			})
 			t.Run("bidirectional", func(t *testing.T) {
@@ -169,8 +153,8 @@ func TestSetPriorityReachesTheServerOnEveryTransport(t *testing.T) {
 					t.Fatalf("handler saw %q, want a at the initial priority", got)
 				}
 				call.SetPriority(updated.Urgency, updated.Incremental)
-				if got := exchange("b"); got != "b="+priorityText(want) {
-					t.Fatalf("handler saw %q, want b at %s", got, priorityText(want))
+				if got := exchange("b"); got != "b="+priorityText(updated) {
+					t.Fatalf("handler saw %q, want b at %s", got, priorityText(updated))
 				}
 				if err := call.CloseSend(); err != nil {
 					t.Fatal(err)
@@ -313,11 +297,11 @@ func TestClosedServerStreamingCallResetsItsHeldRequestSide(t *testing.T) {
 	}
 }
 
-// TestUnaryAndHTTPCallsFinishTheirRequestRightAway checks the calls that
-// send no updates: a unary call, a server-streaming call without
-// WithPriorityUpdates, whose SetPriority does nothing, and one of a client of
-// the ordinary HTTP mapping send their FIN with the message.
-func TestUnaryAndHTTPCallsFinishTheirRequestRightAway(t *testing.T) {
+// TestCallsWithoutPriorityUpdatesFinishTheirRequestRightAway checks the calls
+// that send no updates: a unary call, and a server-streaming call without
+// WithPriorityUpdates, whose SetPriority does nothing, send their FIN with the
+// message.
+func TestCallsWithoutPriorityUpdatesFinishTheirRequestRightAway(t *testing.T) {
 	for name, start := range map[string]func(*streamClient) error{
 		"unary": func(client *streamClient) error {
 			_, err := Unary(t.Context(), client, "/service/method", &testMessage{}, newTestMessage)
@@ -327,14 +311,6 @@ func TestUnaryAndHTTPCallsFinishTheirRequestRightAway(t *testing.T) {
 			call, err := ServerStreaming(t.Context(), client, "/service/method", &testMessage{}, newTestMessage)
 			if err == nil {
 				call.SetPriority(1, false)
-				_ = call.Close()
-			}
-			return err
-		},
-		"http server streaming": func(client *streamClient) error {
-			client.priorityUpdates = false
-			call, err := ServerStreaming(t.Context(), client, "/service/method", &testMessage{}, newTestMessage, WithPriorityUpdates())
-			if err == nil {
 				_ = call.Close()
 			}
 			return err

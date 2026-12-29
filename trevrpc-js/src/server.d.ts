@@ -28,13 +28,7 @@ export { Code, TrevRpcError, codeName } from "./index.js";
 export type { CongestionController } from "./index.js";
 
 /** The transports a server's calls arrive over. */
-export type ServerTransportKind =
-  | "quic"
-  | "qmux"
-  | "http3"
-  | "http2"
-  | "webtransport"
-  | "websocket";
+export type ServerTransportKind = "quic" | "qmux" | "webtransport" | "websocket";
 
 /** What a handler or interceptor knows about its call, and does to it besides answering. */
 export interface ServerContext {
@@ -226,18 +220,16 @@ export interface ServerOptions extends ServiceOptions {
    * `fetchServerCertificateHashes: true`.
    */
   developmentCertificate?: true | readonly string[];
-  /** Serves the HTTP mapping, `POST` to `path` over HTTP/3 and HTTP/2. */
-  http?: boolean;
   /**
    * Serves browsers, over WebTransport and QMux over WebSocket. `true` admits pages of the
    * server's own origin, `allowedOrigins` pages of others too, such as
    * `["http://localhost:5173"]`, and `"*"` every page.
    */
   webTransport?: boolean | { allowedOrigins?: readonly string[] | "*" };
-  /** The path of the HTTP mapping and of browser sessions, `/trevrpc` by default. */
+  /** The path of browser sessions, `/trevrpc` by default. */
   path?: string;
   /**
-   * Answers the HTTP requests that are for no call, over HTTP/3, HTTP/2 and HTTP/1.1, such as those
+   * Answers the HTTP requests that open no browser session, over HTTP/3, HTTP/2 and HTTP/1.1, such as those
    * for a web app's files. `info.protocol` is the version, such as `"HTTP/3"`.
    */
   fetch?: (request: Request, info: { protocol: string }) => Awaitable<Response>;

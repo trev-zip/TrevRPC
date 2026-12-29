@@ -18,7 +18,7 @@ What it shares with the runtimes of the other languages is in [`trevrpc-binding`
 
 ## Servers
 
-`trevrpc_server_start` takes the certificate, the methods and the limits of a server, and says with `SERVER_LISTENING` that it takes calls, or with `SERVER_STOPPED` why it does not. It takes calls over native QUIC and QMux over TLS, and, when asked to, over HTTP/3 and HTTP/2 for Cronet and over WebTransport and WebSocket for browsers.
+`trevrpc_server_start` takes the certificate, the methods and the limits of a server, and says with `SERVER_LISTENING` that it takes calls, or with `SERVER_STOPPED` why it does not. It takes calls over native QUIC and QMux over TLS, and, when asked to, over WebTransport and WebSocket for browsers.
 
 - **A call arrives as an event,** `CALL_RECEIVED`, with its request message if the method has only one. Otherwise `READABLE` and `trevrpc_call_receive` give the requests, as they do a client's responses, until `REQUESTS_ENDED`.
 - **`trevrpc_call_send` sends responses** of a method that streams them, with the same backpressure and options as requests.

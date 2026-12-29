@@ -40,7 +40,6 @@ func TestTCPCanBeDisabled(t *testing.T) {
 func TestTCPOffersOnlyEnabledProtocols(t *testing.T) {
 	pki := newTestPKI(t)
 	listener := startTestListener(t, pki, func(options *ServerOptions) {
-		options.EnableHTTP = false
 		options.EnableWebTransport = false
 	})
 	for _, protocol := range []string{http2ALPN, http1ALPN} {
@@ -62,7 +61,7 @@ func TestTCPOffersOnlyEnabledProtocols(t *testing.T) {
 // served, so HTTP/2 must not offer extended CONNECT (RFC 8441).
 func TestHTTP2DoesNotAdvertiseExtendedConnect(t *testing.T) {
 	pki := newTestPKI(t)
-	listener := startTestListener(t, pki, nil)
+	listener := startTestListener(t, pki, func(options *ServerOptions) { options.HTTPFallback = fallbackTestHandler })
 	config := pki.client.Clone()
 	config.NextProtos = []string{http2ALPN}
 	conn, err := (&tls.Dialer{Config: config}).DialContext(t.Context(), "tcp", listener.TCPAddr().String())
@@ -96,7 +95,7 @@ func TestHTTP2DoesNotAdvertiseExtendedConnect(t *testing.T) {
 
 func TestHTTP2ResponsesAdvertiseHTTP3(t *testing.T) {
 	pki := newTestPKI(t)
-	listener := startTestListener(t, pki, nil)
+	listener := startTestListener(t, pki, func(options *ServerOptions) { options.HTTPFallback = fallbackTestHandler })
 	want := `h3=":` + strings.TrimPrefix(listener.Addr().String(), "127.0.0.1:") + `"; ma=86400`
 	if got := http2TestAltSvc(t, pki, listener); got != want {
 		t.Fatalf("Alt-Svc = %q, want %q", got, want)
@@ -109,7 +108,7 @@ func TestHTTP2ResponsesAdvertiseAltSvcPort(t *testing.T) {
 	pki := newTestPKI(t)
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
+	options.HTTPFallback = fallbackTestHandler
 	server.SetOptions(options)
 	registerTestService(server)
 	listener := serveTestListener(t, server, ListenOptions{TLSConfig: pki.server, AltSvcPort: 443})
@@ -128,109 +127,79 @@ func TestListenRejectsInvalidAltSvcPort(t *testing.T) {
 	}
 }
 
-// http2TestAltSvc sends a unary RPC to listener over HTTP/2 and returns the
-// Alt-Svc header of its response.
+// http2TestAltSvc returns the Alt-Svc header of a fallback response of listener
+// over HTTP/2.
 func http2TestAltSvc(t *testing.T, pki testPKI, listener *Listener) string {
 	t.Helper()
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: pki.client.Clone(), ForceAttemptHTTP2: true}}
-	defer client.CloseIdleConnections()
-	body := encodeHTTP3TestRequest(t, newWireRequest(testPath("Echo")), "")
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+listener.TCPAddr().String()+DefaultHTTPPath, strings.NewReader(string(body)))
-	if err != nil {
-		t.Fatal(err)
+	client := fallbackTestClients(t, pki, listener)["HTTP/2.0"]
+	response := getFallbackTest(t, client.client, client.origin+"/")
+	if response.proto != "HTTP/2.0" || response.status != http.StatusOK {
+		t.Fatalf("response %s %d, want HTTP/2 200", response.proto, response.status)
 	}
-	request.Header.Set("Content-Type", httpContentType)
-	response, err := client.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if response.ProtoMajor != 2 || response.StatusCode != http.StatusOK {
-		t.Fatalf("response %s %d, want HTTP/2 200", response.Proto, response.StatusCode)
-	}
-	return response.Header.Get("Alt-Svc")
-}
-
-func TestHTTP1RequestsAreRefused(t *testing.T) {
-	pki := newTestPKI(t)
-	listener := startTestListener(t, pki, nil)
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: pki.client.Clone(), Protocols: protocols}}
-	defer client.CloseIdleConnections()
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+listener.TCPAddr().String()+DefaultHTTPPath, strings.NewReader(""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Content-Type", httpContentType)
-	response, err := client.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusHTTPVersionNotSupported {
-		t.Fatalf("HTTP/1.1 status = %d, want 505", response.StatusCode)
-	}
+	return response.altSvc
 }
 
 func TestHTTP2EnforcesTheStreamLimitPerConnection(t *testing.T) {
 	pki := newTestPKI(t)
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseHold := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseHold)
-	listener := startTestListenerWith(t, pki, func(options *ServerOptions) {
+	releaseHold := sync.OnceFunc(func() { close(release) })
+	listener := startTestListener(t, pki, func(options *ServerOptions) {
 		options.MaxConcurrentStreamsPerConnection = 1
-	}, func(server *Server) {
-		registerTestService(server)
-		// Hold occupies the connection's only RPC slot until released.
-		RegisterUnary(server, "/example.Greeter/Hold", newTestMessage, func(ctx context.Context, _ *testMessage) (*testMessage, error) {
-			entered <- struct{}{}
-			select {
-			case <-release:
-				return &testMessage{Value: "held"}, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
+		options.HTTPFallback = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			// /hold occupies the connection's only stream slot until released.
+			if r.URL.Path == "/hold" {
+				entered <- struct{}{}
+				<-release
 			}
 		})
 	})
+	t.Cleanup(releaseHold)
 	// By default net/http opens another connection when one is at the
 	// server's stream limit, which would bypass the per-connection limit.
-	transport := newHTTP2TestClientAt(t, pki, listener.TCPAddr().String(), func(roundTripper *http.Transport) {
-		roundTripper.HTTP2 = &http.HTTP2Config{StrictMaxConcurrentRequests: true}
-	})
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: pki.client.Clone(),
+		Protocols:       protocols,
+		HTTP2:           &http.HTTP2Config{StrictMaxConcurrentRequests: true},
+	}}
+	t.Cleanup(client.CloseIdleConnections)
+	origin := "https://" + listener.TCPAddr().String()
 
 	held := make(chan error, 1)
 	go func() {
-		_, err := Unary(t.Context(), transport, "/example.Greeter/Hold", &testMessage{}, newTestMessage)
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/hold", nil)
+		if err == nil {
+			var response *http.Response
+			if response, err = client.Do(request); err == nil {
+				err = response.Body.Close()
+			}
+		}
 		held <- err
 	}()
 	select {
 	case <-entered:
 	case <-time.After(rpcTestTimeout):
-		t.Fatal("held RPC did not reach its handler")
+		t.Fatal("the held request did not reach the fallback")
 	}
-
-	_, err := Unary(t.Context(), transport, "/example.Greeter/Echo", &testMessage{Value: "x"}, newTestMessage)
-	if err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("RPC on a saturated connection = %v, want HTTP 503", err)
+	if got := getFallbackTest(t, client, origin+"/"); got.status != http.StatusServiceUnavailable {
+		t.Fatalf("request on a saturated connection = %d, want 503", got.status)
 	}
 
 	releaseHold()
 	select {
 	case err := <-held:
 		if err != nil {
-			t.Fatalf("held RPC = %v", err)
+			t.Fatalf("held request = %v", err)
 		}
 	case <-time.After(rpcTestTimeout):
-		t.Fatal("held RPC did not finish after release")
+		t.Fatal("held request did not finish after release")
 	}
-	// The server frees the slot before it sends the held RPC's status, so the
-	// next RPC is admitted.
-	if _, err := Unary(t.Context(), transport, "/example.Greeter/Echo", &testMessage{Value: "x"}, newTestMessage); err != nil {
-		t.Fatalf("RPC after the slot was freed = %v", err)
-	}
+	// The response can arrive before the server frees the slot.
+	eventually(t, "a request to get the freed slot", func() bool {
+		return getFallbackTest(t, client, origin+"/").status == http.StatusOK
+	})
 }
 
 func TestWebSocketAdmissionPathAndSubprotocol(t *testing.T) {
@@ -285,9 +254,9 @@ func serveForShutdownTest(t *testing.T, pki testPKI, configure func(*Server)) (l
 	t.Helper()
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(request AdmissionRequest) bool { return request.Origin == testOrigin }
+	options.HTTPFallback = fallbackTestHandler
 	options.GracefulShutdownTimeout = time.Hour
 	server.SetOptions(options)
 	registerTestService(server)

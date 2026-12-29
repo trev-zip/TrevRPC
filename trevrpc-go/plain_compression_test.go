@@ -244,7 +244,7 @@ func TestPlainCompressionEndToEnd(t *testing.T) {
 		})
 	}
 	listener := startTestListenerWith(t, pki, nil, register)
-	client := newHTTP3TestClient(t, pki, listener).(*streamClient)
+	client := newWebTransportTestClient(t, pki, listener, testOrigin, nil).(*streamClient)
 	var mu sync.Mutex
 	var log []*recordedStream
 	client.opener = recordingOpener{inner: client.opener, mu: &mu, log: &log}

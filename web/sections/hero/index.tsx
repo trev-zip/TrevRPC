@@ -23,8 +23,8 @@ export function Hero() {
             Kotlin on Android, and JavaScript in the browser
           </li>
           <li>
-            <span class="font-semibold text-foreground">Transports:</span> QUIC, HTTP/3 and
-            WebTransport, with TCP fallbacks where UDP is blocked
+            <span class="font-semibold text-foreground">Transports:</span> QUIC and WebTransport,
+            with TCP fallbacks where UDP is blocked
           </li>
         </ul>
       }

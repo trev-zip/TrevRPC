@@ -258,7 +258,11 @@ call_case(Transport, #{certificate := Certificate}) ->
 
 published_case(#{certificate := Certificate}) ->
     with_client(
-        #{development_certificate => Certificate, http => true, http_path => <<"/api/rpc/">>},
+        #{
+            development_certificate => Certificate,
+            webtransport => true,
+            http_path => <<"/api/rpc/">>
+        },
         fun(Client) ->
             Path = <<"/api/rpc/certificate-hashes">>,
             [Current, Next] = trevrpc_dev_certificate:hashes(Certificate),

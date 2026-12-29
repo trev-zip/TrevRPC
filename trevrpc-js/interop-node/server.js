@@ -45,7 +45,6 @@ export async function runServer(args) {
   const root = values["web-root"];
   const server = createServer({
     tls: { cert: await readFile(values.cert), key: await readFile(values.key) },
-    http: true,
     // Browsers connect from arbitrary origins.
     webTransport: { allowedOrigins: "*" },
     earlyData: true,

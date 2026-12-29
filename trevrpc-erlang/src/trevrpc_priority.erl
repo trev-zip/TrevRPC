@@ -13,7 +13,7 @@ with the other calls of that rank.
 The client schedules its request stream by a call's priority, and the
 server its response stream. Priority is advisory: it orders the data a
 sender has queued, and never holds data back while the connection has
-room. Native QUIC, HTTP/3 and WebTransport connections order their streams
+room. Native QUIC and WebTransport connections order their streams
 by urgency, and QMux connections honour both parameters.
 
 A message of a droppable or unreliable direction can have an urgency of

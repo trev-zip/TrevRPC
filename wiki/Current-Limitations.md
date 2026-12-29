@@ -6,7 +6,7 @@ TrevRPC is early-stage and has no external users yet. This page lists the curren
 
 - **Servers:** Go, Rust, Erlang, with Gleam and Elixir on top of it, and JavaScript in [Node.js](JavaScript-Guide.md#server), on top of Rust. The Node.js server has no authorizer, metrics, rate limiting or ACME yet.
 - **Clients:** Go, Rust, Erlang, Python, Kotlin for Android, and [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) for iOS (native QUIC, with QMux over TLS as the TCP fallback), JavaScript in browsers (WebTransport, with QMux over WebSocket as the fallback) and in Node.js (native QUIC, with QMux over TLS). Each client speaks one primary transport and its own fallback; none speaks all of them.
-- **Not provided:** servers in other languages, and client transports beyond those listed (for example, the native QUIC clients have no HTTP/3, HTTP/2, or WebTransport transport).
+- **Not provided:** servers in other languages, and client transports beyond those listed (for example, the native QUIC clients have no WebTransport transport).
 - **Generators:** Go, Rust, Erlang, Gleam, and Elixir have plugins that generate both servers and clients (the Erlang, Gleam, and Elixir ones generate messages through gpb as well); the Kotlin, Python, and Swift plugins generate clients only, Python's for the messages protobuf-py generates and Swift's for swift-protobuf's. JavaScript's client and server take the service descriptors protobuf-es generates; its TrevRPC plugin generates them, by running protobuf-es's generator, with message codecs that make messages encode and decode faster. The codecs cover proto3, proto2 and editions messages; messages with wrapper or `Struct` fields are left to protobuf-es.
 
 ## Protocol Compatibility
@@ -32,12 +32,12 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 
 See [TCP Fallback](TCP-Fallback.md) for the design.
 
-- **Head-of-line blocking:** QMux and HTTP/2 run over one TCP connection, so packet loss stalls every RPC on it. QUIC streams are independent.
+- **Head-of-line blocking:** QMux runs over one TCP connection, so packet loss stalls every RPC on it. QUIC streams are independent.
 - **No upgrade on a live connection:** a channel that fell back returns to QUIC only when it reconnects after the reprobe interval (5 minutes by default).
 - **Drafts may change:** QMux follows draft-ietf-quic-qmux-02 and draft-lcurley-qmux-websocket-00. The identifier `qmux-02.trevrpc-1` encodes the version, so a new draft is a new identifier.
 - **Some of it is opt-in:** a Rust server serves TCP only with `serve_with_tcp`, where Go and Erlang bind it by default; and a Rust channel from `connect_with_config` falls back only with `with_tcp_fallback`, where `Channel::builder` does by default. The Rust `QmuxTransport` is a single connection without reconnection.
 - **JavaScript backpressure** polls `WebSocket.bufferedAmount` against a 1 MiB limit.
-- **No datagrams or unidirectional streams** on QMux. Unreliable methods are delivered reliably over QMux and HTTP/2.
+- **No datagrams or unidirectional streams** on QMux. Unreliable methods are delivered reliably over QMux.
 
 ## Python
 
@@ -56,7 +56,6 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 [Datagram messages](Protocol-and-Wire-Format.md#datagram-messages) for unreliable directions are used only on native QUIC and WebTransport. Everywhere else the same calls work, reliably, over the stream:
 
-- **HTTP/3 request streams:** RFC 9297 HTTP datagrams are not used, because no TrevRPC client speaks HTTP/3.
 - **Extension number:** `trevrpc.method` uses extension field `58247` from the in-house range and is not yet in protobuf's global extension registry.
 - **[Arrival timing](Connection-Lifecycle.md#message-arrival-timing):** JavaScript's Effect clients, Kotlin's response flows (and so its generated clients), and the batch receives (`recvAvailable()` and `batches()` in JavaScript) return messages without their timing; only the timed receives of call objects and streams have it.
 - Runtimes expose how many request messages arrived as datagrams per call. Handlers and channels can also read the [stats of their connection](Connection-Lifecycle.md#connection-stats), but browsers have no congestion window, and no runtime counts the datagrams it dropped.
@@ -67,7 +66,6 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 - **Go WebTransport** ignores it: webtransport-go has no stream priorities and hides the QUIC stream.
 - **JavaScript** gives a call's WebTransport stream its priority as the stream's `sendOrder`, which a browser may not honour. QMux over WebSocket does.
-- **HTTP/1.1 and HTTP/2** ignore it.
 - **A message's own urgency** (message options, for message streams) follows the same rules: it reorders message streams on native QUIC, and on WebTransport from Rust and from browsers that honour `sendOrder`, and does nothing from the Go server over WebTransport. Datagrams have no priority anywhere.
 - **Priority only reorders what a sender still holds.** A call that sends as fast as it can fills the link's own queue, which no sender can reorder, so it still delays the calls beside it at any urgency, and small messages already get the next turn without one: over a 20 ms round trip at 50 Mbit/s, a bulk server stream raises 64-byte paced echoes from 20 ms at p99 to 33 ms on Go's QUIC, at urgency 7 or not. Priority shows for larger messages, which a bulk call of the same priority shares the link with ([Benchmarks](Benchmarks.md#call-priority)).
 - **QMux over TLS** queues what TCP has accepted ahead of every call. Each runtime caps the unsent part at 16 KiB, but the data in flight still counts, so a bulk call adds about 30 ms at 50 Mbit/s whatever the priorities, against 9 ms on QUIC.

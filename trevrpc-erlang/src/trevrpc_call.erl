@@ -129,8 +129,8 @@ peer(#call{resource = Resource}) -> element(2, trevrpc_nif:call_info(Resource)).
 
 -doc """
 What the call travelled over: `quic` or `qmux` for native TrevRPC,
-`http3` or `http2` for the HTTP mapping, `webtransport` for browsers
-with WebTransport and `websocket` for QMux over WebSocket (see `t:trevrpc:transport/0`). `qmux`, `http2` and `websocket` are TCP
+`webtransport` for browsers with WebTransport and `websocket` for QMux
+over WebSocket (see `t:trevrpc:transport/0`). `qmux` and `websocket` are TCP
 fallbacks, so a handler can tell a client that fell back from UDP.
 """.
 -spec transport(call()) -> trevrpc:transport().
@@ -176,8 +176,7 @@ Changes the priority of the call's response stream (see `m:trevrpc_priority`), f
 streaming responses; it may be called any number of times. The response
 starts with the request's priority, or else the route's default. The latest
 change wins: a priority update the client sends afterwards replaces it, as it
-replaces the client's earlier ones. HTTP/2 ignores it. Raises `badarg` for a
-priority that is not a `t:trevrpc_priority:spec/0`.
+replaces the client's earlier ones. Raises `badarg` for a priority that is not a `t:trevrpc_priority:spec/0`.
 """.
 -spec set_priority(call(), trevrpc_priority:spec()) -> ok.
 set_priority(#call{resource = Resource}, Spec) ->
@@ -333,7 +332,7 @@ send(Call, Response) ->
   updates: only the messages without one follow the call. Absent, the message
   takes the call's priority. It matters only to a message that goes on a
   message stream, over a transport that schedules streams by priority
-  (native QUIC, HTTP/3 and QMux).
+  (native QUIC, WebTransport and QMux).
 
 `supersede/2` abandons the unfinished messages by the group and the layer.
 The options stay with the sender and are never sent, and matter only to a

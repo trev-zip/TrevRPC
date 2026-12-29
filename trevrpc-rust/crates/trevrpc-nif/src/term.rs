@@ -28,11 +28,11 @@ pub mod atoms {
         call, cancel, shutdown, authorize, finish, started, finished, admit, certificate, log,
         headers, opened, room, stopped, connected, failed, state, ready, connecting, request, body,
         // Transports.
-        quic, qmux, http3, http2, webtransport, websocket, unknown,
+        quic, qmux, webtransport, websocket, unknown,
         // What a server presents.
         fixed, development, resolver,
         // Options.
-        ip, port, tcp, tcp_port, http, http_admission, webtransport_admission, http_path,
+        ip, port, tcp, tcp_port, webtransport_admission, http_path,
         http_fallback, early_data, max_frame_size, max_connections, max_streams_per_connection,
         max_concurrent_requests, max_stream_messages, max_stream_body_size,
         initial_request_timeout, stream_idle_timeout, connection_idle_timeout,
@@ -182,8 +182,6 @@ pub fn encode_transport(transport: Option<TransportKind>) -> Atom {
     match transport {
         Some(TransportKind::Quic) => atoms::quic(),
         Some(TransportKind::Qmux) => atoms::qmux(),
-        Some(TransportKind::Http3) => atoms::http3(),
-        Some(TransportKind::Http2) => atoms::http2(),
         Some(TransportKind::WebTransport) => atoms::webtransport(),
         Some(TransportKind::WebSocket) => atoms::websocket(),
         _ => atoms::unknown(),

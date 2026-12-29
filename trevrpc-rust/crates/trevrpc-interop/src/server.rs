@@ -1,4 +1,4 @@
-//! The `server` subcommand: `Echo` over native QUIC, HTTP/3 and `WebTransport` on one endpoint.
+//! The `server` subcommand: `Echo` over native QUIC and `WebTransport` on one endpoint.
 
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
@@ -56,7 +56,7 @@ pub(crate) fn answer_header(context: &RequestContext) -> Result<(), Status> {
 ///
 /// When the request carries the key, with any value, the `OK` status carries trailing metadata
 /// `{interop-transport: <name>}`, the name of the transport the call arrived over: `quic`,
-/// `qmux`, `http3`, `http2`, `webtransport` or `websocket`.
+/// `qmux`, `webtransport` or `websocket`.
 fn answer_transport(context: &RequestContext) -> Result<(), Status> {
     if context.metadata().get(TRANSPORT_METADATA_KEY).is_none() {
         return Ok(());
@@ -764,7 +764,6 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
         ServerOptions::new()
             .with_congestion_control(connect::congestion_control(flags)?)
             .with_compression(connect::compression(flags)?)
-            .with_http_enabled(true)
             .with_webtransport_enabled(true)
             .with_webtransport_admission(Some(WebTransportAdmission::new(admit_webtransport)))
             .with_early_data(true)

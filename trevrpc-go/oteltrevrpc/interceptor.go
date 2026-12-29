@@ -17,9 +17,9 @@ import (
 //
 // The span is named after the method, "package.Service/Method", and has the
 // attributes rpc.system.name ("trevrpc"), rpc.method, the transport the call
-// arrived over as network.transport ("quic" over QUIC, HTTP/3 and
+// arrived over as network.transport ("quic" over QUIC and
 // WebTransport, "tcp" over the TCP fallbacks) and trevrpc.transport (the
-// trevrpc.TransportKind, such as "http2"), and, when the transport knows the
+// trevrpc.TransportKind, such as "qmux"), and, when the transport knows the
 // client's address, client.address and client.port. When the call
 // ends it gets rpc.response.status_code, and an error status and error.type
 // when the code means the server failed: UNKNOWN, DEADLINE_EXCEEDED,

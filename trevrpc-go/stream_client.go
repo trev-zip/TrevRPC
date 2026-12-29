@@ -48,11 +48,6 @@ type streamClient struct {
 	// their requests optimistically: from a refusal until a call's HEADERS
 	// answer stream compression again.
 	pessimistic atomic.Bool
-	// priorityUpdates says calls send PRIORITY_UPDATE frames, as they do
-	// where the server schedules the response stream itself; server-streaming
-	// calls then hold their request FIN back until the response ends. Clients
-	// of the ordinary HTTP mapping clear it.
-	priorityUpdates bool
 }
 
 // prioritizedStream is a clientStream whose transport schedules streams by
@@ -96,7 +91,7 @@ func newStreamClient(opener streamOpener, maxFrameSize int) *streamClient {
 	if maxFrameSize <= 0 {
 		maxFrameSize = DefaultMaxFrameSize
 	}
-	return &streamClient{opener: opener, maxFrameSize: maxFrameSize, priorityUpdates: true}
+	return &streamClient{opener: opener, maxFrameSize: maxFrameSize}
 }
 
 // call sends the request and its single message in one write, finishes the
@@ -177,7 +172,7 @@ func (c *streamClient) call(
 		response.finish(true)
 		return nil, callStatus(ctx, err)
 	}
-	if c.priorityUpdates && request.priorityUpdates {
+	if request.priorityUpdates {
 		response.updates = newPriorityUpdates(writeFrame(stream), func(priority callPriority) {
 			prioritizeClientStream(stream, priority)
 			flow.setPriority(priority)
@@ -286,21 +281,18 @@ func (c *streamClient) streamingCall(
 		sink = upload
 		stopCancel = func(ctx context.Context, _ clientStream) func() { return watchContextCancellation(ctx, upload.cancel) }
 	}
-	var updates *priorityUpdates
-	if c.priorityUpdates {
-		write, apply := writeFrame(stream), func(priority callPriority) {
-			prioritizeClientStream(stream, priority)
+	write, apply := writeFrame(stream), func(priority callPriority) {
+		prioritizeClientStream(stream, priority)
+		flow.setPriority(priority)
+	}
+	if upload != nil {
+		write, apply = upload.writePriorityUpdate, func(priority callPriority) {
+			upload.setPriority(priority)
 			flow.setPriority(priority)
 		}
-		if upload != nil {
-			write, apply = upload.writePriorityUpdate, func(priority callPriority) {
-				upload.setPriority(priority)
-				flow.setPriority(priority)
-			}
-		}
-		updates = newPriorityUpdates(write, apply)
-		sink = &updatingSink{sink: sink, updates: updates}
 	}
+	updates := newPriorityUpdates(write, apply)
+	sink = &updatingSink{sink: sink, updates: updates}
 
 	// The upload has a context of its own, so it can be stopped when the
 	// response ends while the response stream stays readable.

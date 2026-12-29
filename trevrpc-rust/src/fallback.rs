@@ -15,7 +15,6 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt as _, Empty};
 
 use crate::http3::H3RecvStream;
-use crate::rpc_body::BodySink;
 use crate::{Error, Result};
 
 /// The client's address, which every request that a fallback service gets has in its extensions; see
@@ -166,6 +165,24 @@ pub(crate) fn multiplexed_head(parts: http::response::Parts) -> Response<()> {
     head
 }
 
+/// The head of a response rejecting an HTTP/2 or HTTP/3 request with `status`.
+pub(crate) fn rejection_head(status: StatusCode) -> Response<()> {
+    let mut response = Response::new(());
+    *response.status_mut() = status;
+    response
+}
+
+/// The answer to a request at the `TrevRPC` path that opens no browser session, which is the only
+/// thing the path serves. `allow` names the method that opens one over the request's HTTP
+/// version, if there is any.
+pub(crate) fn method_not_allowed(allow: &'static str) -> Response<ResponseBody> {
+    let mut response = empty_response(StatusCode::METHOD_NOT_ALLOWED);
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    response
+}
+
 /// A response with no body.
 pub(crate) fn empty_response(status: StatusCode) -> Response<ResponseBody> {
     let mut response = Response::new(Empty::new().map_err(|never| match never {}).boxed_unsync());
@@ -286,14 +303,24 @@ impl fmt::Debug for FallbackBody {
     }
 }
 
-/// The send half of an HTTP/2 or HTTP/3 request stream that a fallback response body is written
-/// to. HTTP/1.1 responses are written by hyper.
-pub(crate) trait ResponseSink: BodySink {
+/// The send half of an HTTP/2 or HTTP/3 request stream that a response body is written to.
+/// HTTP/1.1 responses are written by hyper.
+pub(crate) trait ResponseSink: Send + 'static {
+    fn write(&mut self, chunk: Bytes) -> impl Future<Output = Result<()>> + Send;
+
+    fn finish(&mut self) -> impl Future<Output = Result<()>> + Send;
+
     /// Sends trailers, which end the response.
     fn send_trailers(&mut self, trailers: HeaderMap) -> impl Future<Output = Result<()>> + Send;
+
+    fn reset(&mut self);
+
+    /// Resolves `Ok` when the peer stops reading the response, and with an error when the
+    /// connection is lost first.
+    fn stopped(&mut self) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// Writes a fallback response body to `sink` and ends the stream. The stream is reset when the
+/// Writes a response body to `sink` and ends the stream. The stream is reset when the
 /// body fails, and the body is dropped as soon as the peer stops reading or the connection is lost.
 pub(crate) async fn write_body<K: ResponseSink>(body: ResponseBody, mut sink: K) {
     if write_frames(body, &mut sink).await.is_err() {

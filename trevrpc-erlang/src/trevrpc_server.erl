@@ -16,15 +16,9 @@ Routes = #{
 {ok, Port} = trevrpc_server:port(Server).
 ```
 
-With `http => true`, the server also serves the HTTP mapping, for
-ordinary HTTP clients: a `POST` to the HTTP path (`http_path`,
-`/trevrpc` by default) over HTTP/3 on the UDP socket and over HTTP/2 on
-the TCP listener, for the requests that `http_admission` accepts (all of
-them by default).
-
 With `webtransport => true`, the server also serves browsers, at the
-HTTP path, for the sessions that `webtransport_admission` accepts (see
-`m:trevrpc_admission`): WebTransport over HTTP/3 on the UDP socket,
+HTTP path (`http_path`, `/trevrpc` by default), for the sessions that
+`webtransport_admission` accepts (see `m:trevrpc_admission`): WebTransport over HTTP/3 on the UDP socket,
 and QMux over WebSocket on the TCP listener. Each HTTP/3 connection
 carries at most one WebTransport session, whose calls count against
 `max_streams_per_connection` as a connection's would.
@@ -32,9 +26,9 @@ carries at most one WebTransport session, whose calls count against
 With `http_fallback => Handler`, every other HTTP request on the same
 sockets goes to `Handler`, over HTTP/3, HTTP/2 and HTTP/1.1, such as the
 static content of a web application: see `m:trevrpc_http_request`.
-TrevRPC claims the HTTP path while `http` or `webtransport` is on, and
-setting a fallback serves those HTTP versions even with both off. HTTP/2
-and HTTP/1.1 responses advertise HTTP/3 through `Alt-Svc`.
+TrevRPC claims the HTTP path while `webtransport` is on, and refuses
+requests there that open no session; setting a fallback serves those HTTP
+versions even with it off. HTTP/2 and HTTP/1.1 responses advertise HTTP/3 through `Alt-Svc`.
 
 With `development_certificate => Certificate` (see `m:trevrpc_dev_certificate`), the server presents that rotating self-signed
 certificate over QUIC and TCP, in place of `cert` or `certfile`, which it
@@ -125,7 +119,7 @@ address. There are none by default.
 
 An HTTP request whose host is another name than the TLS server name (SNI)
 its client sent for the connection is answered `421 Misdirected Request`,
-over every HTTP version and whatever its path, before admission, RPCs,
+over every HTTP version and whatever its path, before admission,
 browser sessions or the fallback see it. Browsers send such requests
 when the certificate covers both names (connection coalescing), and
 retry them on a new connection after a `421`, which a proxy that routes
@@ -423,8 +417,6 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     %% default) or `bbr3', which is experimental. Each client picks its own
     %% for what it sends, and TCP connections use the kernel's.
     congestion_control => congestion_control(),
-    http => boolean(),
-    http_admission => trevrpc_admission:admission(),
     webtransport => boolean(),
     webtransport_admission => trevrpc_admission:admission(),
     http_path => binary(),
@@ -445,7 +437,7 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     telemetry :: [pid()],
     %% What the runtime asks this process for.
     resolver :: certificate_resolver() | undefined,
-    admissions :: #{http | webtransport => trevrpc_admission:admission()},
+    admission :: trevrpc_admission:admission(),
     grace :: non_neg_integer(),
     %% The processes that stop the server, and whether it stopped.
     stopping = [] :: [gen_server:from()],
@@ -484,7 +476,6 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     field_compression,
     early_data,
     congestion_control,
-    http,
     webtransport,
     http_path,
     misdirected_request_check
@@ -585,10 +576,6 @@ validators(Opts) ->
 
 check_browsers(Opts) ->
     case Opts of
-        #{http := Enabled} when not is_boolean(Enabled) ->
-            {error, {invalid_option, http}};
-        #{http_admission := Admission} when not is_function(Admission, 1) ->
-            {error, {invalid_option, http_admission}};
         #{webtransport := Enabled} when not is_boolean(Enabled) ->
             {error, {invalid_option, webtransport}};
         #{webtransport_admission := Admission} when not is_function(Admission, 1) ->
@@ -789,12 +776,6 @@ listen(Opts, Credentials, Encoded, Validators) ->
             lists:foreach(
                 fun(_) -> spawn(fun() -> wait(Key, Server) end) end, lists:seq(1, ?WAITING)
             ),
-            Admissions = #{
-                http => maps:get(http_admission, Opts, undefined),
-                webtransport => maps:get(
-                    webtransport_admission, Opts, fun trevrpc_admission:no_origin/1
-                )
-            },
             {ok, #state{
                 server = Server,
                 key = Key,
@@ -806,7 +787,9 @@ listen(Opts, Credentials, Encoded, Validators) ->
                         {resolver, Resolver} -> Resolver;
                         _ -> undefined
                     end,
-                admissions = maps:filter(fun(_, A) -> A =/= undefined end, Admissions),
+                admission = maps:get(
+                    webtransport_admission, Opts, fun trevrpc_admission:no_origin/1
+                ),
                 grace = Grace
             }};
         {error, Reason} ->
@@ -837,7 +820,6 @@ options(Opts) ->
     maps:merge(Passed, #{
         ip => list_to_binary(inet:ntoa(maps:get(ip, Opts, {0, 0, 0, 0}))),
         webtransport_admission => maps:get(webtransport, Opts, false),
-        http_admission => is_map_key(http_admission, Opts),
         http_fallback => is_map_key(http_fallback, Opts),
         authorizer => is_map_key(authorizer, Opts),
         interceptors => maps:get(interceptors, Opts, []) =/= []
@@ -980,8 +962,7 @@ handle_cast(_Message, State) ->
 handle_info({trevrpc_nif, certificate, Resolution, Hello}, #state{resolver = Resolver} = State) ->
     _ = spawn(fun() -> resolve(Resolver, Resolution, Hello) end),
     {noreply, State};
-handle_info({trevrpc_nif, admit, Kind, Admission, Request}, State) ->
-    #state{admissions = #{Kind := Admit}} = State,
+handle_info({trevrpc_nif, admit, Admission, Request}, #state{admission = Admit} = State) ->
     _ = spawn(fun() -> admit(Admit, Admission, Request) end),
     {noreply, State};
 handle_info({trevrpc_nif, stopped, ok}, State) ->

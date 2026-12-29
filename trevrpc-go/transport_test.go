@@ -197,7 +197,6 @@ func startTestListenerWith(t testing.TB, pki testPKI, configure func(*ServerOpti
 	t.Helper()
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(request AdmissionRequest) bool { return request.Origin == testOrigin }
 	if configure != nil {
@@ -616,7 +615,6 @@ func TestListenerShutdownClosesEveryTransportPromptly(t *testing.T) {
 	pki := newTestPKI(t)
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(AdmissionRequest) bool { return true }
 	server.SetOptions(options)
@@ -769,7 +767,6 @@ func waitForChannelEvent(t *testing.T, events <-chan ChannelEvent, want ChannelE
 func TestHTTP3AndWebTransportAreRefusedWhenDisabled(t *testing.T) {
 	pki := newTestPKI(t)
 	listener := startTestListener(t, pki, func(options *ServerOptions) {
-		options.EnableHTTP = false
 		options.EnableWebTransport = false
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
@@ -778,63 +775,6 @@ func TestHTTP3AndWebTransportAreRefusedWhenDisabled(t *testing.T) {
 	_, err := quic.DialAddr(ctx, listener.Addr().String(), &tls.Config{RootCAs: pki.client.RootCAs, ServerName: "localhost", NextProtos: []string{http3.NextProtoH3}}, &quic.Config{})
 	if err == nil {
 		t.Fatal("h3 connection to a native-only listener succeeded")
-	}
-}
-
-func TestHTTP3RequestsOverTheWire(t *testing.T) {
-	pki := newTestPKI(t)
-	var admissions atomic.Int64
-	listener := startTestListener(t, pki, func(options *ServerOptions) {
-		options.HTTPAdmission = func(request AdmissionRequest) bool {
-			admissions.Add(1)
-			return request.Header.Get("X-Allow") != "no"
-		}
-	})
-	url := "https://" + listener.Addr().String() + DefaultHTTPPath
-	roundTripper := &http3.Transport{TLSClientConfig: pki.client}
-	t.Cleanup(func() { _ = roundTripper.Close() })
-
-	type result struct {
-		StatusCode int
-		Header     http.Header
-	}
-	do := func(method, target, contentType, allow string) result {
-		t.Helper()
-		request, err := http.NewRequestWithContext(t.Context(), method, target, strings.NewReader(""))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if contentType != "" {
-			request.Header.Set("Content-Type", contentType)
-		}
-		if allow != "" {
-			request.Header.Set("X-Allow", allow)
-		}
-		response, err := roundTripper.RoundTrip(request)
-		if err != nil {
-			t.Fatalf("%s %s: %v", method, target, err)
-		}
-		_ = response.Body.Close()
-		return result{StatusCode: response.StatusCode, Header: response.Header}
-	}
-
-	if got := do(http.MethodPost, url+"x", httpContentType, "").StatusCode; got != http.StatusNotFound {
-		t.Errorf("unknown path status = %d", got)
-	}
-	if response := do(http.MethodGet, url, httpContentType, ""); response.StatusCode != http.StatusMethodNotAllowed || response.Header.Get("Allow") != "POST" {
-		t.Errorf("GET status = %d, Allow = %q", response.StatusCode, response.Header.Get("Allow"))
-	}
-	if got := do(http.MethodPost, url, "text/plain", "").StatusCode; got != http.StatusUnsupportedMediaType {
-		t.Errorf("wrong media type status = %d", got)
-	}
-	if got := do(http.MethodPost, url, httpContentType, "no").StatusCode; got != http.StatusForbidden {
-		t.Errorf("denied admission status = %d", got)
-	}
-	if response := do(http.MethodPost, url, httpContentType, "yes"); response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != httpContentType {
-		t.Errorf("admitted status = %d, content type = %q", response.StatusCode, response.Header.Get("Content-Type"))
-	}
-	if admissions.Load() != 2 {
-		t.Errorf("admission callbacks = %d, want 2 (only valid requests reach admission)", admissions.Load())
 	}
 }
 

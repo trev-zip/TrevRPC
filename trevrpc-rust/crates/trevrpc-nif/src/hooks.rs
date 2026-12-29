@@ -337,19 +337,14 @@ pub mod admission {
     #[rustler::resource_impl]
     impl rustler::Resource for Admission {}
 
-    /// Sends `{trevrpc_nif, admit, Kind, Admission, Request}` and waits.
-    pub fn ask(
-        owner: LocalPid,
-        kind: Atom,
-        request: impl for<'a> FnOnce(Env<'a>) -> Term<'a>,
-    ) -> bool {
+    /// Sends `{trevrpc_nif, admit, Admission, Request}` and waits.
+    pub fn ask(owner: LocalPid, request: impl for<'a> FnOnce(Env<'a>) -> Term<'a>) -> bool {
         let (answer, answered) = mpsc::sync_channel(1);
         send(owner, |env| {
             let admission = ResourceArc::new(Admission(answer));
             (
                 atoms::trevrpc_nif(),
                 atoms::admit(),
-                kind,
                 admission,
                 request(env),
             )

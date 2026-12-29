@@ -118,11 +118,9 @@ pub fn clock(time: Instant) -> f64 {
 }
 
 /// The names of transports by the numbers that events give them.
-pub const TRANSPORTS: [TransportKind; 6] = [
+pub const TRANSPORTS: [TransportKind; 4] = [
     TransportKind::Quic,
     TransportKind::Qmux,
-    TransportKind::Http3,
-    TransportKind::Http2,
     TransportKind::WebTransport,
     TransportKind::WebSocket,
 ];

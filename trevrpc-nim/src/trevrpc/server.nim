@@ -294,7 +294,6 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     development_certificate: options.developmentCertificate.raw,
     routes: routes.first,
     routes_len: csize_t(routes.len),
-    http: uint32(options.http),
     web_transport: uint32(options.webTransport),
     http_path: options.httpPath.view,
     allowed_origins: origins.first,

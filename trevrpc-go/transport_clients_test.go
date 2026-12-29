@@ -2,18 +2,13 @@ package trevrpc
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/coder/websocket"
 	"github.com/quic-go/quic-go"
-	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/qlogwriter"
 	"github.com/quic-go/webtransport-go"
 
@@ -21,90 +16,9 @@ import (
 )
 
 // The library ships native QUIC and QMux clients only. These test-only
-// clients speak HTTP/3, HTTP/2, WebTransport and QMux over WebSocket so the
-// server's handling of each stays covered. They reuse the production
+// clients speak WebTransport and QMux over WebSocket so the server's handling of
+// browser sessions stays covered. They reuse the production
 // streamClient by adapting their streams to clientStream.
-
-// newHTTP3TestClient returns a Transport that sends every RPC as one
-// POST /trevrpc request over HTTP/3.
-func newHTTP3TestClient(t testing.TB, pki testPKI, listener *Listener) Transport {
-	t.Helper()
-	return newHTTP3TestClientAt(t, pki, listener.Addr().String())
-}
-
-// newHTTP3TestClientAt returns a Transport that sends every RPC as one
-// HTTP/3 request to addr.
-func newHTTP3TestClientAt(t testing.TB, pki testPKI, addr string) Transport {
-	t.Helper()
-	roundTripper := &http3.Transport{TLSClientConfig: pki.client.Clone()}
-	t.Cleanup(func() { _ = roundTripper.Close() })
-	opener := httpTestOpener{
-		roundTripper: roundTripper,
-		url:          "https://" + addr + DefaultHTTPPath,
-	}
-	return newHTTPTestStreamClient(opener)
-}
-
-// newHTTP2TestClient returns a Transport that sends every RPC as one
-// POST /trevrpc request over HTTP/2 on the TCP listener.
-func newHTTP2TestClient(t testing.TB, pki testPKI, listener *Listener) Transport {
-	t.Helper()
-	return newHTTP2TestClientAt(t, pki, listener.TCPAddr().String(), nil)
-}
-
-// newHTTP2TestClientAt returns a Transport that sends every RPC as one
-// HTTP/2 request to addr, with configure applied to the HTTP transport, when
-// not nil.
-func newHTTP2TestClientAt(t testing.TB, pki testPKI, addr string, configure func(*http.Transport)) Transport {
-	t.Helper()
-	protocols := new(http.Protocols)
-	protocols.SetHTTP2(true)
-	conns := &dialedConns{}
-	roundTripper := &http.Transport{TLSClientConfig: pki.client.Clone(), Protocols: protocols, DialContext: conns.dial}
-	if configure != nil {
-		configure(roundTripper)
-	}
-	// A connection whose last call left a stream open is not idle, and
-	// CloseIdleConnections would leave it to the server's shutdown, which
-	// waits a second for the client after its GOAWAY (#502). The test is
-	// over, so its connections close outright, as a client that exits does.
-	t.Cleanup(func() {
-		roundTripper.CloseIdleConnections()
-		conns.closeAll()
-	})
-	opener := httpTestOpener{
-		roundTripper: roundTripper,
-		url:          "https://" + addr + DefaultHTTPPath,
-	}
-	return newHTTPTestStreamClient(opener)
-}
-
-// dialedConns dials TCP connections and keeps them, so that a test client's
-// cleanup can close them whatever state they are in.
-type dialedConns struct {
-	mu    sync.Mutex
-	conns []net.Conn
-}
-
-func (d *dialedConns) dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	conn, err := new(net.Dialer).DialContext(ctx, network, addr)
-	if err != nil {
-		return nil, err
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.conns = append(d.conns, conn)
-	return conn, nil
-}
-
-func (d *dialedConns) closeAll() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, conn := range d.conns {
-		_ = conn.Close()
-	}
-	d.conns = nil
-}
 
 // newQMuxTestClient returns a Channel over QMux over TLS on the TCP listener.
 func newQMuxTestClient(t testing.TB, pki testPKI, listener *Listener) *Channel {
@@ -138,7 +52,13 @@ func newQMuxTestClientAt(t testing.TB, pki testPKI, addr string) (*Channel, erro
 // one QMux over WebSocket session to /trevrpc, as the browser fallback does.
 func newWebSocketTestClient(t testing.TB, pki testPKI, listener *Listener, origin string) Transport {
 	t.Helper()
-	session, err := dialWebSocketTestSession(t, pki, listener, origin)
+	return newWebSocketTestClientAt(t, pki, listener.TCPAddr().String(), origin)
+}
+
+// newWebSocketTestClientAt is newWebSocketTestClient dialing addr.
+func newWebSocketTestClientAt(t testing.TB, pki testPKI, addr, origin string) Transport {
+	t.Helper()
+	session, err := dialWebSocketTestSession(t, pki, addr, origin)
 	if err != nil {
 		t.Fatalf("WebSocket dial: %v", err)
 	}
@@ -146,7 +66,7 @@ func newWebSocketTestClient(t testing.TB, pki testPKI, listener *Listener, origi
 	return newStreamClient(qmuxOpener{session}, DefaultMaxFrameSize)
 }
 
-func dialWebSocketTestSession(t testing.TB, pki testPKI, listener *Listener, origin string) (*qmux.Session, error) {
+func dialWebSocketTestSession(t testing.TB, pki testPKI, addr, origin string) (*qmux.Session, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
 	defer cancel()
@@ -155,7 +75,7 @@ func dialWebSocketTestSession(t testing.TB, pki testPKI, listener *Listener, ori
 		header.Set("Origin", origin)
 	}
 	httpClient := &http.Client{Transport: &http.Transport{TLSClientConfig: pki.client.Clone()}}
-	conn, response, err := websocket.Dial(ctx, "wss://"+listener.TCPAddr().String()+DefaultHTTPPath, &websocket.DialOptions{
+	conn, response, err := websocket.Dial(ctx, "wss://"+addr+DefaultHTTPPath, &websocket.DialOptions{
 		HTTPClient:   httpClient,
 		HTTPHeader:   header,
 		Subprotocols: []string{QMuxALPN},
@@ -173,104 +93,18 @@ func dialWebSocketTestSession(t testing.TB, pki testPKI, listener *Listener, ori
 	return qmux.Open(ctx, qmux.NewMessageConn(newWebSocketMessages(conn), qmuxMaxRecordSize), qmux.RoleClient, clientQMuxConfig(DefaultMaxFrameSize))
 }
 
-// newHTTPTestStreamClient returns a client of the ordinary HTTP mapping, which
-// sends no priority updates.
-func newHTTPTestStreamClient(opener httpTestOpener) *streamClient {
-	client := newStreamClient(opener, DefaultMaxFrameSize)
-	client.priorityUpdates = false
-	return client
-}
-
-type httpTestOpener struct {
-	roundTripper http.RoundTripper
-	url          string
-}
-
-func (o httpTestOpener) openStream(ctx context.Context) (clientStream, error) {
-	body, writer := io.Pipe()
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, o.url, body)
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("Content-Type", httpContentType)
-	stream := &http3TestStream{writer: writer, ready: make(chan struct{})}
-	go func() {
-		defer close(stream.ready)
-		response, err := o.roundTripper.RoundTrip(request)
-		if err == nil && response.StatusCode != http.StatusOK {
-			status := response.Status
-			_ = response.Body.Close()
-			response, err = nil, fmt.Errorf("unexpected HTTP status %s", status)
-		}
-		stream.response, stream.err = response, err
-	}()
-	return stream, nil
-}
-
-// http3TestStream writes the request body and reads the response body of one request.
-type http3TestStream struct {
-	writer   *io.PipeWriter
-	ready    chan struct{}
-	response *http.Response
-	err      error
-}
-
-func (s *http3TestStream) Read(p []byte) (int, error) {
-	<-s.ready
-	if s.err != nil {
-		return 0, s.err
-	}
-	return s.response.Body.Read(p)
-}
-
-// Write writes request body bytes. A server that rejects the request with an
-// HTTP status can do so before the body is written, which closes the body;
-// the write then reports that status rather than the closed pipe.
-func (s *http3TestStream) Write(p []byte) (int, error) {
-	n, err := s.writer.Write(p)
-	if err != nil {
-		<-s.ready
-		if s.err != nil {
-			return n, s.err
-		}
-	}
-	return n, err
-}
-func (s *http3TestStream) Close() error { return s.writer.Close() }
-
-func (s *http3TestStream) SetReadDeadline(time.Time) error { return nil }
-
-func (s *http3TestStream) cancelRead() {
-	select {
-	case <-s.ready:
-		if s.response != nil {
-			_ = s.response.Body.Close()
-		}
-	default:
-	}
-}
-
-// cancelWrite aborts the request body. HTTP/2 cannot abort one direction of a
-// stream: failing the body resets the whole stream and discards the response.
-// Once the response is flowing the server has settled the call, so the body is
-// only ended, which leaves the response readable.
-func (s *http3TestStream) cancelWrite() {
-	select {
-	case <-s.ready:
-		if s.response != nil {
-			_ = s.writer.Close()
-			return
-		}
-	default:
-	}
-	_ = s.writer.CloseWithError(errors.New("request cancelled"))
-}
-
 // newWebTransportTestClient returns a Transport that runs RPCs on the streams
 // of one WebTransport session to /trevrpc.
 func newWebTransportTestClient(t testing.TB, pki testPKI, listener *Listener, origin string, config *webtransport.Config) Transport {
 	t.Helper()
 	return newStreamClient(newWebTransportTestOpener(t, pki, listener, origin, config), DefaultMaxFrameSize)
+}
+
+// newWebTransportTestClientAt is newWebTransportTestClient dialing addr, from
+// testOrigin.
+func newWebTransportTestClientAt(t testing.TB, pki testPKI, addr string) Transport {
+	t.Helper()
+	return newStreamClient(dialWebTransportTestOpener(t, pki, nil, webTransportTestDial{origin: testOrigin, addr: addr}), DefaultMaxFrameSize)
 }
 
 // newWebTransportTestOpener opens one WebTransport session and returns an

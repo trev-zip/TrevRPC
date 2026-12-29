@@ -9,7 +9,7 @@
 //!
 //! Spans and measurements of a call that arrived over a transport also carry `network.transport`,
 //! `quic` or `tcp`, and `trevrpc.transport`, the name of the [`TransportKind`](trevrpc::TransportKind):
-//! `quic`, `qmux`, `http3`, `http2`, `webtransport` or `websocket`.
+//! `quic`, `qmux`, `webtransport` or `websocket`.
 //!
 //! It is a separate crate so that `TrevRPC` itself does not depend on `OpenTelemetry`.
 

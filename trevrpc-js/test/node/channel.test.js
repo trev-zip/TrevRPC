@@ -377,7 +377,6 @@ test("a server answers other HTTP requests with fetch", async (t) => {
     t,
     {},
     {
-      http: true,
       onError: (error) => errors.push(error),
       async fetch(request, { protocol }) {
         const url = new URL(request.url);
@@ -434,7 +433,6 @@ test("a response that comes after the client left is cancelled", async (t) => {
     t,
     {},
     {
-      http: true,
       async fetch({ signal }) {
         signal.addEventListener("abort", left.resolve);
         started.resolve();

@@ -8,8 +8,8 @@
 //! `TrevRPC`: protobuf RPC over QUIC.
 //!
 //! Clients speak native QUIC through [`client::Channel`]. A [`server::Server`] serves native QUIC
-//! (ALPN [`ALPN`]), ordinary HTTP/3 (`POST /trevrpc`), and `WebTransport` (`/trevrpc`) from one
-//! Quinn endpoint, dispatching on the negotiated ALPN.
+//! (ALPN [`ALPN`]) and `WebTransport` (`/trevrpc`) from one Quinn endpoint, dispatching on the
+//! negotiated ALPN.
 //!
 //! Streaming methods can set the [`Delivery`] of their messages: [`Delivery::Unreliable`] messages
 //! travel in QUIC datagrams where the connection has them. See "Delivery" in the protocol
@@ -17,6 +17,7 @@
 
 extern crate self as trevrpc;
 
+mod admission;
 mod bearer;
 mod call_completion;
 pub mod client;
@@ -39,7 +40,6 @@ pub mod framing;
 mod http1;
 mod http2;
 mod http3;
-mod http_admission;
 mod latest;
 mod limits;
 mod message_flow;
@@ -61,7 +61,6 @@ mod request_pump;
 pub mod response;
 mod response_state;
 mod retry_info;
-mod rpc_body;
 mod serve;
 pub mod server;
 #[cfg(test)]
@@ -81,11 +80,12 @@ pub mod udp;
 pub mod varint;
 mod wake_gate;
 mod websocket;
+mod webtransport;
 pub mod wire;
 
 /// ALPN protocol identifier for native `TrevRPC` over QUIC.
 pub const ALPN: &[u8] = b"trevrpc/1";
-/// ALPN protocol identifier for HTTP/3 and `WebTransport`.
+/// ALPN protocol identifier for HTTP/3, which carries `WebTransport` and the HTTP fallback.
 pub const HTTP3_ALPN: &[u8] = b"h3";
 /// Identifier of `TrevRPC` over `QMux` (draft-ietf-quic-qmux-02): the TLS ALPN protocol of `QMux`
 /// over TLS and the WebSocket subprotocol of `QMux` over WebSocket.

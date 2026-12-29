@@ -13,9 +13,9 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+use crate::admission::{admission_headers, validate_webtransport_admission};
 use crate::connection_stats::StatsSource;
 use crate::fallback::{ResponseBody, empty_response};
-use crate::http_admission::{admission_headers, validate_webtransport_admission};
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
 use crate::serve::unless_shutting_down;
 use crate::server::Server;
@@ -38,6 +38,15 @@ fn header_has_token(headers: &HeaderMap, name: &header::HeaderName, token: &str)
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
         .any(|value| value.trim().eq_ignore_ascii_case(token))
+}
+
+/// The answer to a GET of the session path that is no WebSocket upgrade.
+pub fn upgrade_required() -> Response<ResponseBody> {
+    let mut response = empty_response(StatusCode::UPGRADE_REQUIRED);
+    let headers = response.headers_mut();
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    response
 }
 
 /// Answers a WebSocket upgrade request. An admitted upgrade is answered with 101 and handed to

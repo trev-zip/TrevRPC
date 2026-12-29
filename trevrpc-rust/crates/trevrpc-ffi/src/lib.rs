@@ -45,7 +45,7 @@ use runtime::{Runtime, Trust};
 
 /// The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 /// function does.
-pub const TREVRPC_ABI_VERSION: u32 = 6;
+pub const TREVRPC_ABI_VERSION: u32 = 7;
 
 /// A number that is not known, or a time that has none.
 pub const TREVRPC_UNKNOWN: u64 = u64::MAX;
@@ -143,14 +143,10 @@ pub enum TrevrpcTransport {
     Quic = 1,
     /// `QMux` over TLS on TCP.
     Qmux = 2,
-    /// The HTTP mapping over HTTP/3, for Cronet.
-    Http3 = 3,
-    /// The HTTP mapping over HTTP/2 on TCP, for Cronet.
-    Http2 = 4,
     /// WebTransport, for browsers.
-    WebTransport = 5,
+    WebTransport = 3,
     /// `QMux` over WebSocket on TCP, for browsers.
-    WebSocket = 6,
+    WebSocket = 4,
 }
 
 /// How the messages of a direction travel.
@@ -561,10 +557,8 @@ const fn transport_number(transport: Option<TransportKind>) -> u32 {
         None => 0,
         Some(TransportKind::Quic) => 1,
         Some(TransportKind::Qmux) => 2,
-        Some(TransportKind::Http3) => 3,
-        Some(TransportKind::Http2) => 4,
-        Some(TransportKind::WebTransport) => 5,
-        Some(TransportKind::WebSocket) => 6,
+        Some(TransportKind::WebTransport) => 3,
+        Some(TransportKind::WebSocket) => 4,
     }
 }
 

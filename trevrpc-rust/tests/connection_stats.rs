@@ -1,5 +1,5 @@
 //! The stats of the connection a call runs on, which handlers read from the call's context on
-//! every serving path: native QUIC, `QMux` over TLS, HTTP/3, HTTP/2, `WebTransport` and `QMux`
+//! every serving path: native QUIC, `QMux` over TLS, `WebTransport` and `QMux`
 //! over `WebSocket`; and those of a channel's current connection, over QUIC and `QMux`.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,11 +7,7 @@ use std::time::Duration;
 
 use crate::greeter;
 use crate::support::{self, Serving, TestResult};
-use crate::tcp_integration::{
-    channel, http2_request, http2_sender, http3_exchange, http3_sender, unary_frame,
-    websocket_session,
-};
-use bytes::Bytes;
+use crate::tcp_integration::{channel, unary_frame, websocket_session};
 use trevrpc::client::{ChannelConfig, StreamingRpcTransport, TransportPolicy};
 use trevrpc::server::{
     ConnectionStats, RequestContext, Server, ServerOptions, WebTransportAdmission,
@@ -88,7 +84,6 @@ async fn spawn_server() -> TestResult<(Serving, Recorder)> {
     let mut server = Server::new();
     server.set_options(
         ServerOptions::new()
-            .with_http_enabled(true)
             .with_webtransport_enabled(true)
             .with_webtransport_admission(Some(WebTransportAdmission::new(|_| true)))
             .with_graceful_shutdown_timeout(Some(Duration::from_millis(500))),
@@ -219,40 +214,6 @@ async fn webtransport_calls_read_the_stats_of_their_connection() -> TestResult {
 }
 
 #[tokio::test]
-async fn http3_calls_read_the_stats_of_their_connection() -> TestResult {
-    let (server, recorder) = spawn_server().await?;
-    let (_endpoint, mut sender) = http3_sender(&server, false).await?;
-    for name in [BIG, "small"] {
-        let request =
-            http::Request::post(format!("https://localhost:{}/trevrpc", server.udp.port()))
-                .header(http::header::CONTENT_TYPE, "application/trevrpc")
-                .body(())?;
-        let (response, _) =
-            http3_exchange(&mut sender, request, Bytes::from(unary_frame(name)?)).await?;
-        ensure_eq!(response.status(), http::StatusCode::OK);
-    }
-    ensure_stats(&recorder.take(), TransportKind::Http3)?;
-    server.stop(TEST_TIMEOUT).await
-}
-
-#[tokio::test]
-async fn http2_calls_read_the_stats_of_their_connection() -> TestResult {
-    let (server, recorder) = spawn_server().await?;
-    let sender = http2_sender(&server).await?;
-    for name in [BIG, "small"] {
-        let request =
-            http::Request::post(format!("https://localhost:{}/trevrpc", server.tcp.port()))
-                .header(http::header::CONTENT_TYPE, "application/trevrpc")
-                .body(())?;
-        let (status, _, _) =
-            http2_request(&sender, request, Bytes::from(unary_frame(name)?)).await?;
-        ensure_eq!(status, http::StatusCode::OK);
-    }
-    ensure_stats(&recorder.take(), TransportKind::Http2)?;
-    server.stop(TEST_TIMEOUT).await
-}
-
-#[tokio::test]
 async fn qmux_over_websocket_calls_read_the_stats_of_their_connection() -> TestResult {
     let (server, recorder) = spawn_server().await?;
     let session = websocket_session(&server, "https://app.example.test", "qmux-02.trevrpc-1")
@@ -317,9 +278,9 @@ fn a_context_from_new_reports_only_its_transport() {
     let context = RequestContext::new(&request, None);
     assert_eq!(context.connection_stats(), ConnectionStats::default());
     let stats = context
-        .with_transport(TransportKind::Http2)
+        .with_transport(TransportKind::WebSocket)
         .connection_stats();
-    assert_eq!(stats.transport, Some(TransportKind::Http2));
+    assert_eq!(stats.transport, Some(TransportKind::WebSocket));
     assert_eq!(stats.smoothed_rtt, None);
     assert_eq!(stats.bytes_sent, None);
 }

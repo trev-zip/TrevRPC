@@ -11,7 +11,7 @@ use std::sync::Arc;
 use http::Request;
 use http::header::HOST;
 
-use crate::http_admission::authority_host;
+use crate::admission::authority_host;
 use crate::server::ServerOptions;
 
 /// The server name a connection's HTTP requests must name, or none when they are not checked.

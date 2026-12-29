@@ -1,5 +1,5 @@
 {application, trevrpc, [
-    {description, "Protobuf over QUIC, HTTP/3 & WebTransport"},
+    {description, "Protobuf over QUIC & WebTransport"},
     {vsn, "1.14.1"},
     {registered, []},
     {applications, [

@@ -424,16 +424,14 @@ server_error(_) -> false.
 
 -doc """
 The `network.transport` value of a transport (see `t:trevrpc:transport/0`): `<<"quic">>` for those that travel over QUIC,
-`quic`, `http3` and `webtransport`, and `<<"tcp">>` for the TCP
-fallbacks, `qmux`, `http2` and `websocket`. Spans and measurements have
+`quic` and `webtransport`, and `<<"tcp">>` for the TCP fallbacks,
+`qmux` and `websocket`. Spans and measurements have
 the TrevRPC transport's own name too, as `trevrpc.transport`.
 """.
 -spec network_transport(trevrpc:transport()) -> binary().
 network_transport(quic) -> <<"quic">>;
-network_transport(http3) -> <<"quic">>;
 network_transport(webtransport) -> <<"quic">>;
 network_transport(qmux) -> <<"tcp">>;
-network_transport(http2) -> <<"tcp">>;
 network_transport(websocket) -> <<"tcp">>.
 
 %%% Options

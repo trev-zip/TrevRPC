@@ -15,10 +15,9 @@ import (
 // connection. Every runtime reports the same fields (see the wiki's
 // Connection Stats section).
 //
-// Each field reports whether the transport knows it. Native QUIC, HTTP/3 and
+// Each field reports whether the transport knows it. Native QUIC and
 // WebTransport connections report every field, read from their QUIC
-// connection. The TCP fallbacks (QMux over TLS, HTTP/2 and QMux over
-// WebSocket) report the kernel's TCP_INFO on Linux, which has no latest RTT
+// connection. The TCP fallbacks (QMux over TLS and QMux over WebSocket) report the kernel's TCP_INFO on Linux, which has no latest RTT
 // sample, and nothing but the transport elsewhere. On a server behind a
 // trusted proxy (see ListenOptions.TrustedTCPProxies and TrustedUDPProxies)
 // they describe the connection from the proxy, not from the client.
@@ -129,8 +128,8 @@ func readConnectionStats(transport TransportKind, source connectionStatsSource) 
 	return stats
 }
 
-// quicConnStats reads the stats of a QUIC connection, which native QUIC,
-// HTTP/3 and WebTransport calls share.
+// quicConnStats reads the stats of a QUIC connection, which native QUIC
+// and WebTransport calls share.
 type quicConnStats struct {
 	conn *quic.Conn
 }

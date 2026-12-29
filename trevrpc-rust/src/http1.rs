@@ -6,7 +6,7 @@ use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use http::{HeaderValue, Request, Response, StatusCode};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -17,7 +17,9 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::connection_stats::StatsSource;
-use crate::fallback::{FallbackBody, ResponseBody, advertise_http3, empty_response};
+use crate::fallback::{
+    FallbackBody, ResponseBody, advertise_http3, empty_response, method_not_allowed,
+};
 use crate::misdirected::HostCheck;
 use crate::server::Server;
 use crate::websocket;
@@ -121,9 +123,12 @@ async fn handle_request(
             None => empty_response(StatusCode::NOT_FOUND),
         };
     }
-    if options.webtransport_enabled() && websocket::is_upgrade(&request) {
+    if websocket::is_upgrade(&request) {
         return websocket::accept(server, request, remote_addr, upgrades);
     }
-    // `TrevRPC` over HTTP needs HTTP/2 or HTTP/3.
-    empty_response(StatusCode::HTTP_VERSION_NOT_SUPPORTED)
+    // The path serves sessions only, which are WebSocket upgrades of a GET.
+    if request.method() == Method::GET {
+        return websocket::upgrade_required();
+    }
+    method_not_allowed("GET")
 }

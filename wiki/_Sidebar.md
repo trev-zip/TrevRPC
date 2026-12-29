@@ -8,7 +8,7 @@
 - [Kotlin Guide](Kotlin-Guide.md)
 - [Erlang, Gleam, and Elixir Guide](Erlang-Guide.md)
 - [Python Guide](Python-Guide.md)
-- [HTTP/3 and HTTP/2](HTTP3.md)
+- [HTTP Fallback](HTTP-Fallback.md)
 - [WebTransport](WebTransport.md)
 - [TCP Fallback](TCP-Fallback.md)
 - [Connection Lifecycle](Connection-Lifecycle.md)

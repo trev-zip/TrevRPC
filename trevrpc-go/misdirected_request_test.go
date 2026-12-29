@@ -87,7 +87,7 @@ func TestMisdirectedRequestsGet421OverEveryHTTPVersion(t *testing.T) {
 				configure    func(*http.Request)
 			}{
 				"fallback":           {http.MethodGet, "/app/index.html", nil},
-				"RPC":                {http.MethodPost, DefaultHTTPPath, nil},
+				"refused method":     {http.MethodPost, DefaultHTTPPath, nil},
 				"certificate hashes": {http.MethodGet, DefaultHTTPPath + certificateHashesSuffix, nil},
 			}
 			if proto == "HTTP/1.1" {
@@ -132,11 +132,10 @@ func TestMisdirectedRequestsGet421OverEveryHTTPVersion(t *testing.T) {
 }
 
 func TestMisdirectedWebTransportConnectGets421(t *testing.T) {
-	listener, _ := newHandlerTestListener(func(options *ServerOptions) {
-		options.EnableWebTransport = true
+	listener := newHandlerTestListener(func(options *ServerOptions) {
 		options.WebTransportAdmission = func(AdmissionRequest) bool { return true }
 	})
-	request := newHTTP3TestRequest(t, http.MethodConnect, DefaultHTTPPath, nil)
+	request := newHTTPTestRequest(t, http.MethodConnect, DefaultHTTPPath)
 	request.Proto = "webtransport"
 	request.TLS = &tls.ConnectionState{ServerName: "a.example"}
 	request.Host = "b.example"
@@ -148,11 +147,11 @@ func TestMisdirectedWebTransportConnectGets421(t *testing.T) {
 }
 
 func TestDisableMisdirectedRequestCheckServesEveryHost(t *testing.T) {
-	listener, _ := newHandlerTestListener(func(options *ServerOptions) {
+	listener := newHandlerTestListener(func(options *ServerOptions) {
 		options.HTTPFallback = fallbackTestHandler
 		options.DisableMisdirectedRequestCheck = true
 	})
-	request := newHTTP3TestRequest(t, http.MethodGet, "/index.html", nil)
+	request := newHTTPTestRequest(t, http.MethodGet, "/index.html")
 	request.TLS = &tls.ConnectionState{ServerName: "a.example"}
 	request.Host = "b.example"
 	recorder := httptest.NewRecorder()

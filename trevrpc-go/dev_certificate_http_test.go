@@ -32,8 +32,8 @@ func startDevelopmentCertificateListener(t *testing.T, configure func(*ServerOpt
 	pki := testPKI{client: &tls.Config{RootCAs: roots, ServerName: "localhost"}}
 	server := NewServer()
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
+	options.WebTransportAdmission = func(request AdmissionRequest) bool { return request.Origin == testOrigin }
 	options.DevelopmentCertificate = certificate
 	if configure != nil {
 		configure(&options)
@@ -88,8 +88,8 @@ func TestServerServesDevelopmentCertificateHashesOnEveryHTTPTransport(t *testing
 	if _, err := Unary(t.Context(), dialNative(t, pki, listener), "/example.Greeter/Echo", &testMessage{Value: "x"}, newTestMessage); err != nil {
 		t.Fatalf("native call: %v", err)
 	}
-	if _, err := Unary(t.Context(), newHTTP3TestClient(t, pki, listener), "/example.Greeter/Echo", &testMessage{Value: "x"}, newTestMessage); err != nil {
-		t.Fatalf("HTTP/3 call: %v", err)
+	if _, err := Unary(t.Context(), newWebTransportTestClient(t, pki, listener, testOrigin, nil), "/example.Greeter/Echo", &testMessage{Value: "x"}, newTestMessage); err != nil {
+		t.Fatalf("WebTransport call: %v", err)
 	}
 }
 
@@ -122,13 +122,13 @@ func TestDevelopmentCertificateHashesFollowHTTPPath(t *testing.T) {
 		path       string
 		wantHashes bool
 	}{
-		{"default path", ServerOptions{EnableHTTP: true, HTTPPath: "/trevrpc"}, "/trevrpc/certificate-hashes", true},
-		{"root path", ServerOptions{EnableHTTP: true, HTTPPath: "/"}, "/certificate-hashes", true},
+		{"default path", ServerOptions{EnableWebTransport: true, HTTPPath: "/trevrpc"}, "/trevrpc/certificate-hashes", true},
+		{"root path", ServerOptions{EnableWebTransport: true, HTTPPath: "/"}, "/certificate-hashes", true},
 		{"nested path", ServerOptions{EnableWebTransport: true, HTTPPath: "/api/rpc"}, "/api/rpc/certificate-hashes", true},
-		{"another prefix", ServerOptions{EnableHTTP: true, HTTPPath: "/trevrpc"}, "/other/certificate-hashes", false},
-		{"app path", ServerOptions{EnableHTTP: true, HTTPPath: "/trevrpc"}, "/certificate-hashes", false},
-		{"suffix of another name", ServerOptions{EnableHTTP: true, HTTPPath: "/trevrpc"}, "/trevrpc/x-certificate-hashes", false},
-		{"no RPC transport still claims hashes path", ServerOptions{HTTPPath: "/trevrpc"}, "/trevrpc/certificate-hashes", true},
+		{"another prefix", ServerOptions{EnableWebTransport: true, HTTPPath: "/trevrpc"}, "/other/certificate-hashes", false},
+		{"app path", ServerOptions{EnableWebTransport: true, HTTPPath: "/trevrpc"}, "/certificate-hashes", false},
+		{"suffix of another name", ServerOptions{EnableWebTransport: true, HTTPPath: "/trevrpc"}, "/trevrpc/x-certificate-hashes", false},
+		{"no browser sessions still claims hashes path", ServerOptions{HTTPPath: "/trevrpc"}, "/trevrpc/certificate-hashes", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			options := test.options

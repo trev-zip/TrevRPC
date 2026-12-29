@@ -1,9 +1,10 @@
-//! The TCP listener: `QMux` over TLS, HTTP/2 and `QMux` over WebSocket, and the HTTP fallback it
-//! shares with the HTTP/3 endpoint.
+//! The TCP listener: `QMux` over TLS and over WebSocket, and the HTTP fallback it shares with the
+//! HTTP/3 endpoint.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::greeter;
@@ -22,8 +23,8 @@ use trevrpc::client::{
 };
 use trevrpc::fallback::{FallbackBody, HttpFallback};
 use trevrpc::server::{
-    CancellationSource, RequestContext, Server, ServerOptions, WebTransportAdmission,
-    WebTransportAdmissionRequest,
+    CancellationSource, Metrics, RequestContext, RpcStarted, Server, ServerOptions,
+    WebTransportAdmission, WebTransportAdmissionRequest,
 };
 use trevrpc::tcp::TcpFallback;
 use trevrpc::{Code, RpcKind, Status};
@@ -134,7 +135,6 @@ async fn spawn_server_with_tls(
 
 fn test_options() -> ServerOptions {
     ServerOptions::new()
-        .with_http_enabled(true)
         .with_webtransport_enabled(true)
         .with_webtransport_admission(Some(WebTransportAdmission::new(admit_test_origin)))
         .with_graceful_shutdown_timeout(Some(Duration::from_millis(500)))
@@ -316,7 +316,9 @@ async fn shutdown_ends_connections_that_have_not_started() -> TestResult {
     use tokio::io::AsyncReadExt as _;
 
     // Only the waits before an RPC, never the drain timeout, can end this shutdown promptly.
-    let server = spawn_server(test_options().with_graceful_shutdown_timeout(None)).await?;
+    // The fallback has the listener offer HTTP/2.
+    let options = test_options().with_graceful_shutdown_timeout(None);
+    let server = spawn_server(fallback_options(options, &EchoFallback::default())).await?;
     // Accepted in order, so the TLS connections below are not accepted before this one.
     let mut no_client_hello = TcpStream::connect(server.tcp).await?;
     let mut no_preface = connect_tls(&server, b"h2").await?;
@@ -342,81 +344,6 @@ async fn read_to_close(stream: &mut tokio_rustls::client::TlsStream<TcpStream>) 
     while matches!(stream.read(&mut buffer).await, Ok(read) if read > 0) {}
 }
 
-#[tokio::test]
-async fn http2_serves_post_rpcs_and_advertises_http3() -> TestResult {
-    let server = spawn_server(test_options()).await?;
-    let tls = connect_tls(&server, b"h2").await?;
-    let (sender, connection) = h2::client::handshake(tls).await?;
-    tokio::spawn(connection);
-    let mut sender = sender.ready().await?;
-    let request = http::Request::post(format!("https://localhost:{}/trevrpc", server.tcp.port()))
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let (response, mut body) = sender.send_request(request, false)?;
-    body.send_data(Bytes::from(unary_frame("h2")?), true)?;
-    let response = within!(TEST_TIMEOUT, response)??;
-    ensure_eq!(response.status(), http::StatusCode::OK);
-    ensure_eq!(
-        response.headers().get(http::header::ALT_SVC),
-        Some(&http::HeaderValue::try_from(format!(
-            "h3=\":{}\"; ma=86400",
-            server.udp.port()
-        ))?)
-    );
-    let mut body = response.into_body();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk?;
-        let _ = body.flow_control().release_capacity(chunk.len());
-        bytes.extend_from_slice(&chunk);
-    }
-    ensure_eq!(decode_hello(&bytes)?, "hello, h2");
-    server.stop(TEST_TIMEOUT).await
-}
-
-#[tokio::test]
-async fn http2_rejects_requests_that_are_not_trevrpc() -> TestResult {
-    let server = spawn_server(test_options()).await?;
-    let tls = connect_tls(&server, b"h2").await?;
-    let (sender, connection) = h2::client::handshake(tls).await?;
-    tokio::spawn(connection);
-    for (method, path, content_type, expected) in [
-        (
-            "POST",
-            "/elsewhere",
-            "application/trevrpc",
-            http::StatusCode::NOT_FOUND,
-        ),
-        (
-            "GET",
-            "/trevrpc",
-            "application/trevrpc",
-            http::StatusCode::METHOD_NOT_ALLOWED,
-        ),
-        (
-            "POST",
-            "/trevrpc",
-            "text/plain",
-            http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
-        ),
-    ] {
-        let mut sender = sender.clone().ready().await?;
-        let request = http::Request::builder()
-            .method(method)
-            .uri(format!("https://localhost:{}{path}", server.tcp.port()))
-            .header(http::header::CONTENT_TYPE, content_type)
-            .body(())?;
-        let (response, _) = sender.send_request(request, true)?;
-        let response = within!(TEST_TIMEOUT, response)??;
-        ensure_eq!(
-            response.status(),
-            expected,
-            "{method} {path} {content_type}"
-        );
-    }
-    server.stop(TEST_TIMEOUT).await
-}
-
 /// The `QMux` configuration of the tests' raw clients, with windows that fit any test response.
 fn qmux_client_config() -> trevrpc::qmux::Config {
     trevrpc::qmux::Config {
@@ -438,7 +365,7 @@ pub(crate) async fn websocket_session(
     websocket_session_at(server.tcp, &server.cert, origin, subprotocol).await
 }
 
-async fn websocket_session_at(
+pub(crate) async fn websocket_session_at(
     addr: SocketAddr,
     cert: &CertificateDer<'static>,
     origin: &str,
@@ -1242,7 +1169,7 @@ async fn qmux_over_websocket_handlers_are_cancelled_when_the_client_connection_d
 /// Answers with the request's HTTP version, method and path, then the request body. A request to
 /// `/hold` first signals `held` and waits for `release`.
 #[derive(Clone, Default)]
-struct EchoFallback {
+pub(crate) struct EchoFallback {
     held: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
@@ -1295,7 +1222,7 @@ impl tower_service::Service<http::Request<FallbackBody>> for EchoFallback {
     }
 }
 
-fn fallback_options(options: ServerOptions, fallback: &EchoFallback) -> ServerOptions {
+pub(crate) fn fallback_options(options: ServerOptions, fallback: &EchoFallback) -> ServerOptions {
     options.with_http_fallback(Some(HttpFallback::new(fallback.clone())))
 }
 
@@ -1511,7 +1438,7 @@ async fn http3_request(
 }
 
 #[tokio::test]
-async fn http_fallback_serves_every_http_version_alongside_rpcs() -> TestResult {
+async fn http_fallback_serves_every_http_version_alongside_sessions() -> TestResult {
     let fallback = EchoFallback::default();
     let server = spawn_server(fallback_options(test_options(), &fallback)).await?;
     let advertised = Some(format!("h3=\":{}\"; ma=86400", server.udp.port()));
@@ -1545,7 +1472,7 @@ async fn http_fallback_serves_every_http_version_alongside_rpcs() -> TestResult 
     // The `TrevRPC` path stays `TrevRPC`'s, on every HTTP version.
     ensure_eq!(
         http1_request(&server, "GET", "/trevrpc", "").await?.0,
-        http::StatusCode::HTTP_VERSION_NOT_SUPPORTED
+        http::StatusCode::UPGRADE_REQUIRED
     );
     ensure_eq!(
         http2_fallback_request(&server, &sender, "GET", "/trevrpc", "")
@@ -1558,13 +1485,93 @@ async fn http_fallback_serves_every_http_version_alongside_rpcs() -> TestResult 
         http::StatusCode::METHOD_NOT_ALLOWED
     );
 
-    let rpc = http::Request::post(format!("https://localhost:{}/trevrpc", server.tcp.port()))
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let (status, _, reply) = http2_request(&sender, rpc, Bytes::from(unary_frame("h2")?)).await?;
-    ensure_eq!(status, http::StatusCode::OK);
-    ensure_eq!(decode_hello(&reply)?, "hello, h2");
+    let session = websocket_session(&server, ORIGIN, "qmux-02.trevrpc-1")
+        .await?
+        .map_err(|status| format!("WebSocket upgrade refused with {status}"))?;
+    session.close(0, "done");
     server.stop(TEST_TIMEOUT).await
+}
+
+/// The request that posts a call to the server on `port`, as the HTTP mapping that servers used to
+/// have carried it.
+fn call_request(port: u16) -> http::Result<http::Request<()>> {
+    http::Request::post(format!("https://localhost:{port}/trevrpc"))
+        .header(http::header::CONTENT_TYPE, "application/trevrpc")
+        .body(())
+}
+
+/// Counts the calls that start.
+#[derive(Clone, Default)]
+struct StartedCalls(Arc<AtomicUsize>);
+
+impl Metrics for StartedCalls {
+    fn rpc_started(&self, _event: &RpcStarted) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A call posted as a plain HTTP request never runs: a server with browser sessions refuses it at
+/// their path, and the path is the fallback's otherwise.
+#[tokio::test]
+async fn calls_over_plain_http_are_refused() -> TestResult {
+    const REFUSED: http::StatusCode = http::StatusCode::METHOD_NOT_ALLOWED;
+    let call = unary_frame("plain")?;
+    for (webtransport, with_fallback) in [(true, false), (true, true), (false, true)] {
+        let case = format!("WebTransport {webtransport}, fallback {with_fallback}");
+        let mut options = test_options().with_webtransport_enabled(webtransport);
+        if with_fallback {
+            options = fallback_options(options, &EchoFallback::default());
+        }
+        let started = StartedCalls::default();
+        let server = spawn_server_with(options, |server| {
+            server.set_metrics(started.clone());
+        })
+        .await?;
+
+        let (_endpoint, mut sender) = http3_sender(&server, false).await?;
+        let request = call_request(server.udp.port())?;
+        let (response, body) =
+            http3_exchange(&mut sender, request, Bytes::from(call.clone())).await?;
+        if webtransport {
+            ensure_eq!(response.status(), REFUSED, "HTTP/3, {case}");
+            ensure_eq!(response.headers()[http::header::ALLOW], "CONNECT", "{case}");
+        } else {
+            ensure_eq!(response.status(), http::StatusCode::OK, "HTTP/3, {case}");
+            ensure!(
+                body.starts_with(b"fallback HTTP/3.0 POST /trevrpc"),
+                "{case}"
+            );
+        }
+
+        if with_fallback {
+            let sender = http2_sender(&server).await?;
+            let mut sender = sender.ready().await?;
+            let request = call_request(server.tcp.port())?;
+            let (response, mut send) = sender.send_request(request, false)?;
+            send.send_data(Bytes::from(call.clone()), true)?;
+            let response = within!(TEST_TIMEOUT, response)??;
+            if webtransport {
+                ensure_eq!(response.status(), REFUSED, "HTTP/2, {case}");
+                // No method opens a session over HTTP/2.
+                ensure_eq!(response.headers()[http::header::ALLOW], "", "{case}");
+            } else {
+                ensure_eq!(response.status(), http::StatusCode::OK, "HTTP/2, {case}");
+            }
+        } else {
+            ensure!(connect_tls(&server, b"h2").await.is_err(), "HTTP/2, {case}");
+        }
+
+        let (status, _, body) = http1_request(&server, "POST", "/trevrpc", "call").await?;
+        if webtransport {
+            ensure_eq!(status, REFUSED, "HTTP/1.1, {case}");
+        } else {
+            ensure_eq!(body, "fallback HTTP/1.1 POST /trevrpc\ncall", "{case}");
+        }
+
+        ensure_eq!(started.0.load(Ordering::Relaxed), 0, "{case}");
+        server.stop(TEST_TIMEOUT).await?;
+    }
+    Ok(())
 }
 
 /// Behind a proxy that exposes the endpoint on another port, `Alt-Svc` advertises that port.
@@ -1581,14 +1588,6 @@ async fn http2_responses_advertise_alt_svc_port() -> TestResult {
     let advertised = Some("h3=\":443\"; ma=86400".to_owned());
     let sender = http2_sender(&server).await?;
 
-    let rpc = http::Request::post(format!("https://localhost:{}/trevrpc", server.tcp.port()))
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let (status, alt_svc, _) = http2_request(&sender, rpc, Bytes::from(unary_frame("h2")?)).await?;
-    ensure_eq!(
-        (status, alt_svc),
-        (http::StatusCode::OK, advertised.clone())
-    );
     ensure_eq!(
         http2_fallback_request(&server, &sender, "GET", "/app", "")
             .await?
@@ -1680,7 +1679,8 @@ async fn http3_serves_requests_alongside_a_webtransport_session() -> TestResult 
     let response = within!(TEST_TIMEOUT, session.recv_response())??;
     ensure_eq!(response.status(), http::StatusCode::OK);
 
-    // While the session runs, the connection still serves the fallback and HTTP RPCs.
+    // While the session runs, the connection still serves the fallback, and refuses the requests
+    // at the `TrevRPC` path that open no session.
     let get = http::Request::get(format!("https://localhost:{port}/app/index.html")).body(())?;
     let (response, body) = http3_exchange(&mut sender, get, Bytes::new()).await?;
     ensure_eq!(response.status(), http::StatusCode::OK);
@@ -1688,13 +1688,13 @@ async fn http3_serves_requests_alongside_a_webtransport_session() -> TestResult 
         String::from_utf8(body)?,
         "fallback HTTP/3.0 GET /app/index.html\n"
     );
-    let rpc = http::Request::post(format!("https://localhost:{port}/trevrpc"))
-        .header(http::header::CONTENT_TYPE, "application/trevrpc")
-        .body(())?;
-    let (response, reply) =
-        http3_exchange(&mut sender, rpc, Bytes::from(unary_frame("h3")?)).await?;
-    ensure_eq!(response.status(), http::StatusCode::OK);
-    ensure_eq!(decode_hello(&reply)?, "hello, h3");
+    let (response, _) = http3_exchange(
+        &mut sender,
+        call_request(port)?,
+        Bytes::from(unary_frame("h3")?),
+    )
+    .await?;
+    ensure_eq!(response.status(), http::StatusCode::METHOD_NOT_ALLOWED);
 
     // A connection carries one session, so another CONNECT is reset.
     let mut second = sender.send_request(connect()?).await?;
@@ -1980,7 +1980,7 @@ fn decode_connection_metadata_reply(response: &[u8]) -> TestResult<(u32, String,
 }
 
 #[tokio::test]
-async fn servers_confirm_connection_metadata_on_connections_only() -> TestResult {
+async fn servers_confirm_connection_metadata() -> TestResult {
     let server = spawn_server_with(test_options(), register_suffix_route).await?;
 
     // A native QUIC connection stores and confirms an offer, then resolves references to it.
@@ -2013,35 +2013,5 @@ async fn servers_confirm_connection_metadata_on_connections_only() -> TestResult
     let (_, _, status) = quic_call(connection_metadata_call(8, None)?).await?;
     ensure_eq!(status.code(), Code::InvalidArgument);
     connection.close(0_u32.into(), b"done");
-
-    // The ordinary HTTP mapping uses an offer for its own call and never confirms it.
-    let sender = http2_sender(&server).await?;
-    let post = || {
-        http::Request::post(format!("https://localhost:{}/trevrpc", server.tcp.port()))
-            .header(http::header::CONTENT_TYPE, "application/trevrpc")
-            .body(())
-    };
-    let (_, _, body) = http2_request(
-        &sender,
-        post()?,
-        Bytes::from(connection_metadata_call(7, Some("!"))?),
-    )
-    .await?;
-    let (confirmed, message, status) = decode_connection_metadata_reply(&body)?;
-    ensure_eq!(
-        (confirmed, message.as_str(), status.code()),
-        (0, "!", Code::Ok)
-    );
-    let (_, _, body) = http2_request(
-        &sender,
-        post()?,
-        Bytes::from(connection_metadata_call(7, None)?),
-    )
-    .await?;
-    ensure_eq!(
-        decode_connection_metadata_reply(&body)?.2.code(),
-        Code::InvalidArgument
-    );
-
     server.stop(TEST_TIMEOUT).await
 }

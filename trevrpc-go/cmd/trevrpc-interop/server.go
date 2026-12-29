@@ -81,7 +81,6 @@ func newServer(addr string, tlsConfig *tls.Config, webRoot string, compression *
 	server := trevrpc.NewServer()
 	server.SetDiagnostics(trevrpc.LogDiagnostics(logger))
 	options := server.Options()
-	options.EnableHTTP = true
 	options.EnableWebTransport = true
 	options.WebTransportAdmission = func(trevrpc.AdmissionRequest) bool { return true }
 	options.Compression = compression

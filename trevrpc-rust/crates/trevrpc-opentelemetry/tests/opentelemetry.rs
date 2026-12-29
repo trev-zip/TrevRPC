@@ -397,12 +397,10 @@ async fn a_propagating_client_continues_its_trace_on_a_trusting_server() -> Test
 }
 
 /// The transports, with the `network.transport` each runs over.
-const TRANSPORTS: [(TransportKind, &str); 6] = [
+const TRANSPORTS: [(TransportKind, &str); 4] = [
     (TransportKind::Quic, "quic"),
-    (TransportKind::Http3, "quic"),
     (TransportKind::WebTransport, "quic"),
     (TransportKind::Qmux, "tcp"),
-    (TransportKind::Http2, "tcp"),
     (TransportKind::WebSocket, "tcp"),
 ];
 

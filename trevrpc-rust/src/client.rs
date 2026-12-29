@@ -288,7 +288,7 @@ impl CallOptions {
     /// [`MessageTiming`]. Recording reads the clock once per read of the call's stream that
     /// returns bytes, which a call that does not use the times need not pay for. It has no effect
     /// on unary and client-streaming calls, whose responses have one message, or on calls over
-    /// HTTP transports, which record nothing: their timed receive returns no timing.
+    /// transports of your own, which record nothing: their timed receive returns no timing.
     #[must_use]
     pub const fn with_message_timing(mut self) -> Self {
         self.message_timing = true;
@@ -389,7 +389,7 @@ impl CallOptions {
     /// streams (until then, and where the server does not, they travel in order on the call's
     /// stream). Droppable and unreliable directions are never stream-compressed. The server
     /// decides on its own how to send its responses; the call receives datagrams and message
-    /// streams either way. Over transports without them (`QMux`, HTTP), and for a direction that
+    /// streams either way. Over transports without them (`QMux`), and for a direction that
     /// does not stream, the setting changes nothing. See
     /// [`RequestSender::supersede_requests`] to abandon request messages that have gone stale.
     #[must_use]

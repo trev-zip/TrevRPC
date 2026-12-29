@@ -45,8 +45,8 @@ PR. Keep the implementation labels for the code that is affected.
 <!--
 For a bug: what you did, what you expected, and what happened instead.
 Include the TrevRPC version or commit, the client and server languages, and
-the transport (native QUIC, HTTP/3, WebTransport, QMux over TLS, QMux over
-WebSocket or HTTP/2). Paste logs, errors or a failing test.
+the transport (native QUIC, WebTransport, QMux over TLS or QMux over
+WebSocket). Paste logs, errors or a failing test.
 
 For a feature: what's missing and the use case it blocks.
 -->

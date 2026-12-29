@@ -24,8 +24,7 @@ the Rust ones do. Its client runs the scenarios that the browsers do
 (`trevrpc-js/interop-browser/scenarios.js`). The `safari`, `ios` and `android` workflows leave its
 server out.
 
-The Erlang runtime serves native QUIC, QMux over TLS, WebTransport, QMux over WebSocket and the
-HTTP mapping over HTTP/3 and HTTP/2, and calls native QUIC and QMux over TLS, as the Go and Rust
+The Erlang runtime serves native QUIC, QMux over TLS, WebTransport and QMux over WebSocket, and calls native QUIC and QMux over TLS, as the Go and Rust
 runtimes do. Browsers reach it over every lane, the app lanes' page coming from its HTTP fallback.
 Its server and client run every scenario but
 `editions`, `validation` included, with `trevrpc_protovalidate`: gpb cannot represent editions
@@ -296,7 +295,7 @@ sends no headers and no trailing metadata.
 metadata key `interop-transport` is present, with any value, its `OK` status
 carries trailing metadata `interop-transport` with the transport's name, as the
 server's handler context reports it: `quic` (native QUIC), `qmux` (QMux over
-TLS), `http3`, `http2`, `webtransport`, or `websocket` (QMux over WebSocket).
+TLS), `webtransport`, or `websocket` (QMux over WebSocket).
 
 `Echo.Unary` also reads back the call's [priority](../wiki/Protocol-and-Wire-Format.md#priority):
 when request metadata key `interop-priority` is present, with any value, its `OK` status carries
@@ -434,15 +433,16 @@ have their own entry points but follow the same output contract.
                 [--web-root <dir>] [--dictionary <file>]
 ```
 
-- Serves `Echo` over native QUIC (ALPN `trevrpc/1`), ordinary HTTP/3
-  (`POST /trevrpc`), and WebTransport (`/trevrpc`) on a UDP port, and over QMux
-  over TLS (ALPN `qmux-02.trevrpc-1`), HTTP/2 (`POST /trevrpc`), and QMux over
-  WebSocket (`/trevrpc`, subprotocol `qmux-02.trevrpc-1`) on a TCP port.
+- Serves `Echo` over native QUIC (ALPN `trevrpc/1`) and WebTransport
+  (`/trevrpc`) on a UDP port, and over QMux over TLS (ALPN `qmux-02.trevrpc-1`)
+  and QMux over WebSocket (`/trevrpc`, subprotocol `qmux-02.trevrpc-1`) on a TCP
+  port.
 - Accepts 0-RTT early data on native QUIC, which only `EarlyDataEcho` runs from.
 - Once every listener is accepting, prints exactly one JSON line to stdout
   and flushes it:
   `{"native":<P>,"http3":<P>,"webtransport":<P>,"qmux":<T>,"http2":<T>,"websocket":<T>}`.
-  `P` is the UDP port and `T` the TCP port. The ports within each group are
+  `P` is the UDP port and `T` the TCP port; `http3` and `http2` are where
+  `--web-root` is served over those versions. The ports within each group are
   equal when one socket serves several protocols. The Go server uses the same
   number for `P` and `T`; the Rust server may use different ones.
 - A server that does not serve a transport yet leaves its port out, and one

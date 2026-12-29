@@ -55,7 +55,7 @@ pub fn set_trailers(call: Call(request, response), trailers: Metadata) -> Nil
 /// not sent yet, so it matters to streaming responses; it may be called any
 /// number of times. The response starts with the request's priority, or else
 /// the method's default. The latest change wins, between this and the
-/// client's priority updates. HTTP/2 ignores it. See `schema.Priority`.
+/// client's priority updates. See `schema.Priority`.
 @external(erlang, "trevrpc_gleam_ffi", "set_priority")
 pub fn set_priority(call: Call(request, response), priority: Priority) -> Nil
 

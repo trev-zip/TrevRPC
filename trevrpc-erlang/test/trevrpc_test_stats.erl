@@ -43,7 +43,7 @@ known(Transport) ->
         bytes_lost,
         packets_lost
     ],
-    case {lists:member(Transport, [quic, http3, webtransport]), os:type()} of
+    case {lists:member(Transport, [quic, webtransport]), os:type()} of
         {true, _} -> [min_rtt, latest_rtt, rtt_variation | Counters];
         {false, {unix, linux}} -> [min_rtt, rtt_variation | Counters];
         {false, {unix, darwin}} -> [latest_rtt, rtt_variation | Counters];

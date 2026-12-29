@@ -36,7 +36,7 @@ func openRawTestStreams(t *testing.T, pki testPKI, listener *Listener) map[strin
 		_ = wtSession.CloseWithError(0, "")
 		_ = wtResponse.Body.Close()
 	})
-	wsSession, err := dialWebSocketTestSession(t, pki, listener, testOrigin)
+	wsSession, err := dialWebSocketTestSession(t, pki, listener.TCPAddr().String(), testOrigin)
 	if err != nil {
 		t.Fatalf("WebSocket dial: %v", err)
 	}

@@ -99,10 +99,8 @@ func TestMetricsRecordTheTransport(t *testing.T) {
 func TestEveryTransportHasItsAttributes(t *testing.T) {
 	for kind, network := range map[trevrpc.TransportKind]string{
 		trevrpc.TransportQUIC:         "quic",
-		trevrpc.TransportHTTP3:        "quic",
 		trevrpc.TransportWebTransport: "quic",
 		trevrpc.TransportQMux:         "tcp",
-		trevrpc.TransportHTTP2:        "tcp",
 		trevrpc.TransportWebSocket:    "tcp",
 	} {
 		expectAttributes(t, transportAttributes[kind], map[attribute.Key]attribute.Value{
@@ -122,7 +120,7 @@ func TestInterceptorStartsAServerSpanEndedWithTheStatus(t *testing.T) {
 	ctx, finish, err := interceptor.Intercept(context.Background(), trevrpc.HandlerContext{
 		FullMethod: echoMethod,
 		RemoteAddr: netip.MustParseAddrPort("192.0.2.1:4433"),
-		Transport:  trevrpc.TransportHTTP2,
+		Transport:  trevrpc.TransportWebSocket,
 		Metadata:   trevrpc.Metadata{},
 	})
 	if err != nil {
@@ -146,7 +144,7 @@ func TestInterceptorStartsAServerSpanEndedWithTheStatus(t *testing.T) {
 		"client.address":           attribute.StringValue("192.0.2.1"),
 		"client.port":              attribute.IntValue(4433),
 		"network.transport":        attribute.StringValue("tcp"),
-		"trevrpc.transport":        attribute.StringValue("http2"),
+		"trevrpc.transport":        attribute.StringValue("websocket"),
 		"rpc.response.status_code": attribute.StringValue("INTERNAL"),
 		"error.type":               attribute.StringValue("INTERNAL"),
 	})

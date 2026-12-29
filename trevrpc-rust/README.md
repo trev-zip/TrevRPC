@@ -1,6 +1,6 @@
 # trevrpc-rust
 
-The Rust runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2: servers that serve native QUIC, HTTP/3 and WebTransport from one Quinn endpoint and every TCP fallback on one TCP port, and native QUIC clients that reconnect automatically and fall back to QMux over TLS when UDP is blocked. It is built on [`trev-quinn`](https://crates.io/crates/trev-quinn), a fork of [Quinn](https://github.com/quinn-rs/quinn), with its own QMux implementation, `h2`, `tokio-rustls` and `tokio-tungstenite` for the TCP fallbacks. Rust has no HTTP/3 or WebTransport client.
+The Rust runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC framework like gRPC built on QUIC instead of HTTP/2: servers that serve native QUIC and WebTransport from one Quinn endpoint and every TCP fallback on one TCP port, and native QUIC clients that reconnect automatically and fall back to QMux over TLS when UDP is blocked. It is built on [`trev-quinn`](https://crates.io/crates/trev-quinn), a fork of [Quinn](https://github.com/quinn-rs/quinn), with its own QMux implementation, `tokio-rustls` and `tokio-tungstenite` for the TCP fallbacks. Rust has no HTTP/3 or WebTransport client.
 
 > **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version are
 > compatible with each other: `trevrpc-rust` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-js` 1.14.1,
@@ -84,7 +84,7 @@ let reply = client.say_hello(&greeter::HelloRequest { name: "TrevRPC".into() }).
 channel.close();
 ```
 
-Code can tell native QUIC from a TCP fallback. A client's `channel.transport()` is `Some(TransportKind::Quic)` or, over the fallback, `Some(TransportKind::Qmux)`. On the server, handlers and interceptors read `RequestContext::transport()`, and authorizers `AuthorizationRequest::transport`, which is `Some` of one of `TransportKind::{Quic, Qmux, Http3, Http2, WebTransport, WebSocket}` for every call that arrives over a connection:
+Code can tell native QUIC from a TCP fallback. A client's `channel.transport()` is `Some(TransportKind::Quic)` or, over the fallback, `Some(TransportKind::Qmux)`. On the server, handlers and interceptors read `RequestContext::transport()`, and authorizers `AuthorizationRequest::transport`, which is `Some` of one of `TransportKind::{Quic, Qmux, WebTransport, WebSocket}` for every call that arrives over a connection:
 
 ```rust
 let ctx_transport = ctx.transport();
@@ -92,7 +92,7 @@ let on_fallback = ctx_transport.is_some_and(trevrpc::TransportKind::is_tcp_fallb
 tracing::info!(transport = ?ctx_transport.map(trevrpc::TransportKind::as_str), on_fallback);
 ```
 
-`TransportKind::as_str` (and `Display`) give the names every TrevRPC runtime uses: `quic`, `qmux`, `http3`, `http2`, `webtransport` and `websocket`. The TCP fallbacks are `qmux`, `http2` and `websocket`.
+`TransportKind::as_str` (and `Display`) give the names every TrevRPC runtime uses: `quic`, `qmux`, `webtransport` and `websocket`. The TCP fallbacks are `qmux` and `websocket`.
 
 Runnable servers and clients are in [`examples`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/examples).
 

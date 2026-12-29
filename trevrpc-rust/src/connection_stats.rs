@@ -24,10 +24,10 @@ use crate::sync::MutexExt;
 ///
 /// Each field is `None` when the transport does not know it:
 ///
-/// - Native QUIC, HTTP/3 and `WebTransport` connections read their QUIC connection's stats from
+/// - Native QUIC and `WebTransport` connections read their QUIC connection's stats from
 ///   quinn, which has every field. Before the first round-trip time sample, the round-trip times are
 ///   the initial guess of RFC 9002.
-/// - The TCP fallbacks (`QMux` over TLS, HTTP/2 and `QMux` over `WebSocket`) read the kernel's
+/// - The TCP fallbacks (`QMux` over TLS and `QMux` over `WebSocket`) read the kernel's
 ///   `TCP_INFO` on Linux, which has no latest RTT sample, and `TCP_CONNECTION_INFO` on Apple's
 ///   platforms, which has no minimum RTT, and the others in whole milliseconds. Elsewhere, and once
 ///   their socket has closed, they report only the transport.
@@ -84,7 +84,7 @@ impl ConnectionStats {
 /// Where the stats of a connection come from.
 #[derive(Clone, Debug)]
 pub(crate) enum StatsSource {
-    /// The QUIC connection that native QUIC, HTTP/3 and `WebTransport` calls share.
+    /// The QUIC connection that native QUIC and `WebTransport` calls share.
     Quic(quinn::Connection),
     /// The TCP socket under a TCP fallback's TLS, on either end.
     Tcp(TcpStats),

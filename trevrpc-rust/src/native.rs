@@ -117,10 +117,6 @@ impl<C: MuxConnection> RequestPumpReader for NativePumpReader<C> {
             }
         }
     }
-
-    fn validate_transport_end(&mut self) -> impl Future<Output = Result<()>> + Send {
-        std::future::ready(Ok(()))
-    }
 }
 
 /// Serves one native connection until it closes or the server shuts down. `handshake` is the
@@ -273,7 +269,7 @@ async fn read_request<C: MuxConnection>(
         incoming.transport = Some(transport);
         incoming.stats = stats;
         incoming.early_data = early_data;
-        resolve_connection_metadata(Some(connection_metadata), &mut incoming)?;
+        resolve_connection_metadata(connection_metadata, &mut incoming)?;
         open_flow(server, demux, &mut incoming)?;
         Ok(incoming)
     });
