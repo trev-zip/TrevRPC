@@ -2,7 +2,7 @@
 // connects a new channel over QUIC and makes one unary call on it.
 import { EarlyDataEcho } from "../build/interop/gen/early_data_pb.js";
 import { Echo } from "../build/interop/gen/interop_pb.js";
-import { echoRequest, expectEcho } from "../interop-browser/bench.js";
+import { echoRequest, expectEcho } from "../interop-browser/echo-operations.js";
 import { createClient } from "../src/node/index.js";
 
 /** The scenarios that resume the TLS session of the worker's previous connection. */
@@ -26,7 +26,7 @@ export function ownTrust(ca, name) {
 }
 
 /**
- * The operations of a first-call scenario, as measure() in interop-browser/bench.js runs them, made
+ * The operations of a first-call scenario, as measure() in interop-browser/measure.js runs them, made
  * for a worker from its payload: operation(payload, worker). connect(options) connects a channel
  * with the `tls.ca` and `earlyData` of options, and options go to every call.
  *

@@ -5,16 +5,11 @@ import { createConnectTransport, createGrpcWebTransport } from "@connectrpc/conn
 
 import { Echo } from "../build/interop/gen/interop_pb.js";
 import { BenchLanes } from "./bench-lanes.js";
-import {
-  ConnectTimeoutMs,
-  callMetadata,
-  channelCompression,
-  channelTarget,
-  connecting,
-  fetchOperations,
-} from "./bench.js";
+import { callMetadata, channelCompression, channelTarget } from "./bench.js";
+import { fetchOperations } from "./echo-operations.js";
 import { createJsonClient } from "./json-client.js";
 import { connectLane } from "./lane.js";
+import { connecting, ConnectTimeoutMs } from "./measure.js";
 
 /**
  * Connects over the lane that input.transport names, for runBench(). Besides what runBench() reads,

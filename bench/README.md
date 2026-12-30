@@ -2,7 +2,7 @@
 
 `bench/` measures end-to-end throughput and latency of every native client
 (Go, Rust, Erlang, Python, Swift, Node.js and Nim) against every server over QUIC and QMux over TLS, plus each
-of those languages', but Node.js's and Nim's, stock gRPC and Connect libraries over HTTP/2, and plain JSON over their usual HTTP/2 and HTTP/1.1 stacks (REST), as [baselines](baseline/README.md), and the browser client in Chromium next to connect-web,
+of those languages', but Nim's, stock gRPC and Connect libraries over HTTP/2, and plain JSON over their usual HTTP/2 and HTTP/1.1 stacks (REST, which Node.js's has not), as [baselines](baseline/README.md), and the browser client in Chromium next to connect-web,
 gRPC-Web and plain JSON over `fetch` ([Browsers](#browsers)). Per-function microbenchmarks live in each runtime (`go test -bench` in
 `trevrpc-go`, `cargo bench` in `trevrpc-rust`), which `bench/micro.py`
 (`nix run .#trevrpc-bench-micro`) runs and compares across commits with
@@ -37,7 +37,7 @@ bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-tri
 ```
 
 The packaged `trevrpc-bench` runs the packaged Go, Rust, Node.js and Nim servers and clients,
-the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the Go, Rust, Python and Swift [baselines](baseline/README.md), and on Linux Chromium's lanes, unless the command line names any
+the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the Go, Rust, Python, Swift and Node.js [baselines](baseline/README.md), and on Linux Chromium's lanes, unless the command line names any
 `--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. Every baseline's gRPC client
 runs against every baseline's gRPC server, its Connect client against every Connect server and its REST clients against every REST server, as the TrevRPC clients run against every TrevRPC server: so grpc-swift runs against tonic and grpcbox as well as grpc-go, and connect-rust's client against connect-go. A client skips the compression modes the server's library does not have, as grpcbox has no zstd. With `--baseline-pairs home`, which the flake check runs, each baseline's clients run against its own server only, and the Python and Swift baselines, which have
 no server, against the Go baseline's, which `--baseline go=CMD` must then name; otherwise a baseline without a server needs any baseline with one. Baseline clients and servers are named
@@ -62,7 +62,8 @@ a single call, and over a lossy link one burst can hold a TCP handshake past a c
 timeout; every bench client says `could not connect` when connecting fails. A cell that
 fails either way on every attempt still fails. The runner says on stderr which client, transport and
 server it runs next. Each retry prints why the run before it failed. Each run's client stderr is kept in `DIR/CELL.log`, and each
-retry's in `DIR/CELL-retryN.log`; the baseline client logs the first failed call of each worker,
+retry's in `DIR/CELL-retryN.log`; the baseline clients log the first failed call of each worker, and
+Node.js's, like TrevRPC's Node.js client, the first of the run,
 the Rust, Erlang and Nim clients how many operations failed with each of the five most frequent
 reasons, and the Erlang client every time a channel loses its connection or gets a new one, with
 its time from the start of the measured window.
@@ -122,7 +123,7 @@ every cell once per compression mode, on the transports that have it:
 | ------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `none`              | all               | nothing                                                                                                                                                                                                                                                            |
 | `gzip`              | the baselines'    | each message on its own, with the library's gzip, or over REST each request and response body as `Content-Encoding`                                                                                                                                                |
-| `zstd`              | `grpc`, `connect` | each message on its own, with the library's zstd, or for Go a third-party codec (see [`baseline/go`](baseline/go/README.md))                                                                                                                                       |
+| `zstd`              | `grpc`, `connect` | each message on its own, with the library's zstd, or for Go a third-party codec (see [`baseline/go`](baseline/go/README.md)), and for connect-node Node.js's                                                                                                       |
 | `dictionary`        | TrevRPC           | each message on its own, with TrevRPC's [dictionary compression](../wiki/Compression.md) and a trained dictionary                                                                                                                                                  |
 | `stream`            | TrevRPC           | each streamed direction of a call with one zstd context ([stream compression](../wiki/Compression.md#stream-compression)), and every other message of 256 bytes or more on its own [without a dictionary](../wiki/Compression.md#compression-without-a-dictionary) |
 | `stream-zstd`       | `quic`, `tcp`     | as `stream`, with [field compression](../wiki/Compression.md#field-compression) off, which `stream` adds where both peers implement it; only the Go, Rust, Python, Erlang, Node.js and Nim clients run it                                                          |
@@ -334,7 +335,11 @@ connection has nothing to resume, so it falls in the warmup.
   and `rest-h1`. Each operation is a new gRPC channel or HTTP client. Their session store is their TLS library's
   (`tls.ClientSessionCache` and rustls' `ClientSessionStore`). tonic builds its rustls config
   itself, with no way to give it a session store, so in these scenarios the Rust baseline's gRPC
-  client runs over the same tokio-rustls connector as its Connect client. The TLS libraries of the gRPC,
+  client runs over the same tokio-rustls connector as its Connect client. The Node.js baseline runs
+  `first-call` over `grpc` and `connect`, and `first-call-resumed` over `connect` only, since
+  grpc-js cannot resume a session. Its servers give a connection that resumed a session no new
+  ticket, which the other languages' clients wait for, so `run.py` runs only connect-node's client
+  against them in `first-call-resumed`. The TLS libraries of the gRPC,
   Connect and REST clients send no early data, so `first-call-early` has no baseline. The other baselines,
   and the Swift, Android and browser clients, run none of these scenarios.
 - They run with `--compression none`, either payload, and one channel per worker (`--connections
@@ -357,7 +362,7 @@ connection has nothing to resume, so it falls in the warmup.
   connection for every call, which shows little over loopback.
 
 The `first-call` table runs the three with one worker at 64 bytes, each TrevRPC client that sends
-early data against its own server (Python's against Go's) and the Go and Rust baselines, over a
+early data against its own server (Python's against Go's) and the Go, Rust and Node.js baselines, over a
 20 ms and a 100 ms round trip; see the wiki's Benchmarks page for what they show.
 
 ## CPU and memory
@@ -812,12 +817,12 @@ result line. Its lanes, as the `transport` column names them:
 Servers are the interop executables' `server` subcommand (see
 [`interop/README.md`](../interop/README.md)) serving `trevrpc.interop.v1.Echo`, `trevrpc.interop.v1.UnreliableEcho`, `trevrpc.interop.v1.CompressedEcho`, `trevrpc.interop.v1.ValidationBench` (but Nim's, see [Validation](#validation)) and `trevrpc.interop.v1.LiveBench`,
 started with `--dictionary` and the [trained dictionary](#compression).
-The [baselines](baseline/README.md) with a server, Go's, Rust's and Erlang's, follow the same
+The [baselines](baseline/README.md) with a server, Go's, Rust's, Erlang's and Node.js's, follow the same
 contract: each serves the same `Echo` service over gRPC and, except Erlang's, over the Connect
-protocol (both HTTP/2 over TLS, on separate ports), and a [JSON API](baseline/README.md#rest) over HTTP/2 or HTTP/1.1 with TLS on one more,
+protocol (both HTTP/2 over TLS, on separate ports), and, except Node.js's, a [JSON API](baseline/README.md#rest) over HTTP/2 or HTTP/1.1 with TLS on one more,
 prints its ports as `{"grpc":<port>,"connect":<port>,"rest":<port>}`
 once it is accepting, and exits when its stdin reaches EOF. It accepts its library's compressions and
-compresses its responses with the encoding of the request. Go's also serves Connect over HTTP/3 on the
+compresses its responses with the encoding of the request, except that grpc-js cannot compress one. Go's also serves Connect over HTTP/3 on the
 UDP port of the same number, which it reports as `connect_h3`, for browsers.
 
 Servers must not log per RPC while benchmarking, and must not cap the message

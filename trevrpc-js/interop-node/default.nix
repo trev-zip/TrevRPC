@@ -47,7 +47,7 @@ buildNpmPackage {
     root="$out/lib/trevrpc-interop-js"
     mkdir -p "$root/node_modules" "$root/interop-browser" "$root/build/interop"
     cp -R package.json src interop-node protovalidate "$root/"
-    cp interop-browser/{arguments,bench,bench-arguments,bench-lanes,compression,lane,live,names,records,scenario-list,scenarios}.js "$root/interop-browser/"
+    cp interop-browser/{arguments,bench,bench-arguments,bench-lanes,compression,echo-operations,lane,live,measure,names,records,scenario-list,scenarios}.js "$root/interop-browser/"
     cp -R build/interop/gen "$root/build/interop/"
     cp -R node_modules/@trevrpc "$root/node_modules/"
     cp -R node_modules/@bufbuild "$root/node_modules/"

@@ -746,6 +746,7 @@
             trevrpc-bench = pkgs.callPackage ./bench {
               inherit (final)
                 trevrpc-bench-baseline-go
+                trevrpc-bench-baseline-node
                 trevrpc-bench-baseline-python
                 trevrpc-bench-baseline-rust
                 trevrpc-bench-baseline-swift
@@ -780,6 +781,9 @@
               inherit interopProto;
             };
             trevrpc-bench-baseline-swift = pkgs.callPackage ./bench/baseline/swift {
+              inherit interopProto;
+            };
+            trevrpc-bench-baseline-node = pkgs.callPackage ./bench/baseline/node {
               inherit interopProto;
             };
 
@@ -874,6 +878,7 @@
             trevrpc-bench-baseline-erlang = callChecks ./bench/baseline/erlang;
             trevrpc-bench-baseline-python = callChecks ./bench/baseline/python;
             trevrpc-bench-baseline-swift = callChecks ./bench/baseline/swift;
+            trevrpc-bench-baseline-node = callChecks ./bench/baseline/node;
             trevrpc-cli = callChecks ./cli;
             trevrpc-web = callChecks ./web;
 

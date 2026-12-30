@@ -1,6 +1,6 @@
 // The paced scenarios of the load benchmark (bench/README.md): messages sent at a fixed rate, of
 // which it counts how many come back in time, and how late.
-import { delay, ErrorBackoffMs, newTimeline } from "../interop-browser/bench.js";
+import { delay, ErrorBackoffMs, newTimeline } from "../interop-browser/measure.js";
 
 /** How long after its send a message's echo may arrive and still count as delivered. */
 const DeadlineMs = 500;
@@ -27,7 +27,7 @@ export function pacedSequence(message) {
  * meanwhile are lost.
  *
  * Each of workers is { open, payload }: open() resolves with a stream, and payload.next() is the
- * text of a message. The other options are measure()'s in interop-browser/bench.js, and so are the
+ * text of a message. The other options are measure()'s in interop-browser/measure.js, and so are the
  * fields of the result. The meter hears of an echo in time as a message that moved.
  */
 export async function measurePaced({

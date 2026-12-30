@@ -25,8 +25,8 @@ BASELINE_TRANSPORTS = ("grpc", "connect", *REST_TRANSPORTS)
 # The scenarios the REST transports run: a REST service streams no requests.
 REST_SCENARIOS = ("unary", "server-stream", "first-call", "first-call-resumed")
 # Every baseline client, with the compression modes it has besides none. Erlang has no Connect
-# library, and connect-swift does not build on Linux, so neither has a Connect client. REST
-# compresses with gzip only.
+# library, and connect-swift does not build on Linux, so neither has a Connect client. The Node.js
+# baseline has no REST. REST compresses with gzip only.
 BASELINE_CLIENTS: dict[str, tuple[str, ...]] = {
     "grpc-go": ("gzip", "zstd"),
     "connect-go": ("gzip", "zstd"),
@@ -46,9 +46,12 @@ BASELINE_CLIENTS: dict[str, tuple[str, ...]] = {
     "grpc-swift": ("gzip",),
     "rest-swift": ("gzip",),
     "rest-h1-swift": ("gzip",),
+    "grpc-node": ("gzip",),
+    "connect-node": ("gzip", "zstd"),
 }
 # Every baseline server, named after the transport its clients call it over, with the compression
-# modes its library has besides none: grpcbox has no zstd, and REST compresses with gzip only.
+# modes its library has besides none: grpcbox has no zstd, grpc-js's server compresses no response,
+# and REST compresses with gzip only.
 BASELINE_SERVERS: dict[str, tuple[str, ...]] = {
     "grpc-go": ("gzip", "zstd"),
     "connect-go": ("gzip", "zstd"),
@@ -61,6 +64,8 @@ BASELINE_SERVERS: dict[str, tuple[str, ...]] = {
     "grpc-erlang": ("gzip",),
     "rest-erlang": ("gzip",),
     "rest-h1-erlang": ("gzip",),
+    "grpc-node": (),
+    "connect-node": ("gzip", "zstd"),
 }
 
 
@@ -145,9 +150,9 @@ STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang", "node", "nim")
 
 # The scenarios that open a new connection for every call (see README.md's First calls), and the
-# clients that run them: the TrevRPC clients that send 0-RTT early data, and the Go and Rust
-# baselines over all their transports, whose TLS libraries send none, so that they do not run
-# first-call-early (see run.runs).
+# clients that run them: the TrevRPC clients that send 0-RTT early data, and the Go, Rust and
+# Node.js baselines over all their transports, whose TLS libraries send none, so that they do not
+# run first-call-early (see run.runs).
 FIRST_CALL_SCENARIOS = ("first-call", "first-call-resumed", "first-call-early")
 FIRST_CALL_CLIENTS = (
     "go",
@@ -164,7 +169,15 @@ FIRST_CALL_CLIENTS = (
     "connect-rust",
     "rest-rust",
     "rest-h1-rust",
+    "grpc-node",
+    "connect-node",
 )
+# The first-call clients whose library cannot resume a TLS session: grpc-js takes none.
+WITHOUT_RESUMPTION = ("grpc-node",)
+# The baseline servers that give a connection that resumed a session no new one, as Node.js's TLS
+# doesn't. The clients of the other languages wait for one after every call, so only Node.js's
+# client, which resumes a session more than once, runs first-call-resumed against them.
+SINGLE_TICKET_SERVERS = ("grpc-node", "connect-node")
 # The most workers the Node.js client resumes sessions with, each its own: its runtime keeps the
 # sessions of 16 trusts (see README.md's First calls).
 NODE_RESUMED_WORKERS = 16
@@ -182,9 +195,10 @@ def refused(cell: Cell) -> bool:
     BASELINE_CLIENTS and the baseline servers those of BASELINE_SERVERS, each compressing only
     with its modes, only the clients of FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of
     FIRST_CALL_CLIENTS run the first-call scenarios, and the Node.js client the resumed ones with at
-    most NODE_RESUMED_WORKERS, the structured payload runs only in STRUCTURED_SCENARIOS, and the
-    Android client runs only ANDROID_SCENARIOS, over one connection, with the repeat or structured
-    payload and without compression (see README.md)."""
+    most NODE_RESUMED_WORKERS, those of WITHOUT_RESUMPTION run no resumed ones, nor other clients
+    than connect-node against SINGLE_TICKET_SERVERS, the structured payload runs only in
+    STRUCTURED_SCENARIOS, and the Android client runs only ANDROID_SCENARIOS, over one connection,
+    with the repeat or structured payload and without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
         return True
     if cell.scenario in VALIDATION_SCENARIOS and (
@@ -209,6 +223,11 @@ def refused(cell: Cell) -> bool:
         cell.client == "node"
         and cell.scenario in FIRST_CALL_SCENARIOS[1:]
         and cell.concurrency > NODE_RESUMED_WORKERS
+    ):
+        return True
+    if cell.scenario == "first-call-resumed" and (
+        cell.client in WITHOUT_RESUMPTION
+        or (cell.server in SINGLE_TICKET_SERVERS and cell.client != "connect-node")
     ):
         return True
     if cell.payload == "structured" and cell.scenario not in STRUCTURED_SCENARIOS:
@@ -388,8 +407,9 @@ def own_server_go_or_trevrpc(cell: Cell) -> bool:
 
 
 def first_call(cell: Cell) -> bool:
-    """Each runtime's client against its own server, over QUIC, next to the Go and Rust baselines;
-    the clients that run the first-call scenarios are tables.FIRST_CALL_CLIENTS (see `refused`)."""
+    """Each runtime's client against its own server, over QUIC, next to the Go, Rust and Node.js
+    baselines; the clients that run the first-call scenarios are tables.FIRST_CALL_CLIENTS (see
+    `refused`)."""
     return own_server(cell)
 
 

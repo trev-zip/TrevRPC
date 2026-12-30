@@ -25,14 +25,11 @@ import {
   callMetadata,
   channelCompression,
   channelTarget,
-  connecting,
-  ConnectTimeoutMs,
-  delay,
-  ErrorBackoffMs,
-  expectLength,
   padMetadata,
   runBench,
 } from "../interop-browser/bench.js";
+import { expectLength } from "../interop-browser/echo-operations.js";
+import { connecting, ConnectTimeoutMs, delay, ErrorBackoffMs } from "../interop-browser/measure.js";
 import { newPayload } from "../interop-browser/records.js";
 import { connect, createClient, TrevRpcError } from "../src/node/index.js";
 import {
@@ -224,7 +221,7 @@ function bytesOf(channel) {
 
 /**
  * The operations of the unreliable scenarios, whose messages may travel as datagrams and get lost,
- * for measure() in interop-browser/bench.js.
+ * for measure() in interop-browser/measure.js.
  */
 function unreliableOperation(input, channels) {
   const metadata = callMetadata(input);

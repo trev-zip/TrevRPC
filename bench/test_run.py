@@ -767,6 +767,21 @@ class MatrixTest(unittest.TestCase):
                  for workers in (1, 4)],
                 scenarios(client, client, transport),
             )  # fmt: skip
+        # grpc-js cannot resume a session, and Node.js's servers give one that is resumed no new
+        # ticket, which the other clients wait for.
+        for client, server, ran in (
+            ("grpc-node", "grpc-node", ("first-call",)),
+            ("grpc-node", "grpc-go", ("first-call",)),
+            ("grpc-go", "grpc-node", ("first-call",)),
+            ("connect-rust", "connect-node", ("first-call",)),
+            ("connect-node", "connect-node", ("first-call", "first-call-resumed")),
+            ("connect-node", "connect-go", ("first-call", "first-call-resumed")),
+        ):
+            with self.subTest(client=client, server=server):
+                self.assertEqual(
+                    [(scenario, workers, 1) for scenario in ran for workers in (1, 4)],
+                    scenarios(client, server, client.partition("-")[0]),
+                )
         # Nor do the clients without early data run them.
         for client, server, transport in (
             ("swift", "go", "quic"), ("grpc-python", "grpc-go", "grpc"),
@@ -1101,12 +1116,12 @@ class TableTest(unittest.TestCase):
 
     def test_tables_run_each_languages_baselines_where_they_compare_runtimes(self) -> None:
         # Each language's baselines, against their own server, or Python's and Swift's against
-        # Go's; Erlang and Swift have no Connect client.
+        # Go's; Erlang and Swift have no Connect client, and Node.js no REST one.
         peers = [
             (tables.baseline_client(transport, language),
              tables.baseline_client(transport, tables.HOME_SERVERS.get(language, language)),
              transport)
-            for language in ("rust", "erlang", "python", "swift")
+            for language in ("rust", "erlang", "python", "swift", "node")
             for transport in run.BASELINE_TRANSPORTS
         ]  # fmt: skip
 
@@ -1129,7 +1144,7 @@ class TableTest(unittest.TestCase):
             {
                 **dict.fromkeys(
                     ["grpc-rust", "connect-rust", "grpc-erlang", "grpc-python", "connect-python",
-                     "grpc-swift"],
+                     "grpc-swift", "grpc-node", "connect-node"],
                     grpc_go,
                 ),
                 **dict.fromkeys(
@@ -1143,10 +1158,17 @@ class TableTest(unittest.TestCase):
         self.assertEqual(self.cells("lossy")[("grpc-go", "grpc")], cells("lossy")["grpc-python"])
         self.assertEqual(self.cells("lossy")[("rest-go", "rest")], cells("lossy")["rest-h1-erlang"])
         # The link table runs Rust's next to Go's, with the compression modes they have, and the
-        # first-call table runs Rust's, whose TLS library, like Go's, resumes sessions.
+        # first-call table runs Rust's and Node.js's, of which grpc-js resumes no sessions.
         self.assertEqual({"grpc-rust": 9, "connect-rust": 3}, cells("link"))
         self.assertEqual(
-            {"grpc-rust": 4, "connect-rust": 4, "rest-rust": 4, "rest-h1-rust": 4},
+            {
+                "grpc-rust": 4,
+                "connect-rust": 4,
+                "rest-rust": 4,
+                "rest-h1-rust": 4,
+                "grpc-node": 2,
+                "connect-node": 4,
+            },
             cells("first-call"),
         )
         # The other tables run Go's only.
@@ -1155,7 +1177,7 @@ class TableTest(unittest.TestCase):
                 self.assertEqual({}, cells(table))
 
     BASELINES: ClassVar[list[NamedCommand]] = [
-        NamedCommand(name, [name]) for name in ("go", "rust", "erlang", "python", "swift")
+        NamedCommand(name, [name]) for name in ("go", "rust", "erlang", "python", "swift", "node")
     ]
 
     def baseline_runs(
@@ -1181,6 +1203,10 @@ class TableTest(unittest.TestCase):
             [("grpc-rust", "grpc-rust", "grpc"), ("connect-rust", "connect-rust", "connect")],
             self.baseline_runs("rust", {"grpc": 1, "connect": 2}, "home"),
         )
+        self.assertEqual(
+            [("grpc-node", "grpc-node", "grpc"), ("connect-node", "connect-node", "connect")],
+            self.baseline_runs("node", {"grpc": 1, "connect": 2}, "home"),
+        )
         # A server runs only the protocols it reports.
         self.assertEqual(
             [("grpc-erlang", "grpc-erlang", "grpc")],
@@ -1196,13 +1222,13 @@ class TableTest(unittest.TestCase):
         # Every language's clients, over each protocol the server reports, by default.
         self.assertEqual(
             [(f"{transport}-{client}", f"{transport}-rust", transport)
-             for client in ("go", "rust", "erlang", "python", "swift")
+             for client in ("go", "rust", "erlang", "python", "swift", "node")
              for transport in ("grpc", "connect")],
             self.baseline_runs("rust", {"grpc": 1, "connect": 2}),
         )  # fmt: skip
         self.assertEqual(
             [(f"{transport}-{client}", f"{transport}-erlang", transport)
-             for client in ("go", "rust", "erlang", "python", "swift")
+             for client in ("go", "rust", "erlang", "python", "swift", "node")
              for transport in ("grpc", "rest", "rest-h1")],
             self.baseline_runs("erlang", {"grpc": 1, "rest": 2}),
         )  # fmt: skip
@@ -1215,6 +1241,7 @@ class TableTest(unittest.TestCase):
         self.assertEqual(len(own), len(swift))
         self.assertGreater(len(swift), 0)
         self.assertEqual([], matrix.cells("connect-erlang", "connect-go", "connect", None))
+        self.assertEqual([], matrix.cells("rest-node", "rest-go", "rest", None))
 
     def test_a_cross_language_cell_skips_what_the_server_does_not_compress_with(self) -> None:
         # grpcbox has no zstd, so neither the Go nor the Rust gRPC client runs zstd against the
@@ -1239,12 +1266,18 @@ class TableTest(unittest.TestCase):
             ["none", "gzip", "zstd"], modes("connect-python", "connect-rust", "connect")
         )
         self.assertEqual(["none", "gzip"], modes("rest-swift", "rest-erlang", "rest"))
+        # grpc-js compresses requests only, so its server runs no mode, and its client does.
+        self.assertEqual(["none"], modes("grpc-node", "grpc-node", "grpc"))
+        self.assertEqual(["none", "gzip"], modes("grpc-node", "grpc-go", "grpc"))
+        self.assertEqual(["none"], modes("grpc-go", "grpc-node", "grpc"))
+        self.assertEqual(["none", "gzip", "zstd"], modes("connect-node", "connect-node", "connect"))
         # Every baseline server is in tables.BASELINE_SERVERS, with modes its transport has.
         self.assertEqual(
             {tables.baseline_client(transport, language)
-             for language in ("go", "rust", "erlang")
+             for language in ("go", "rust", "erlang", "node")
              for transport in run.BASELINE_TRANSPORTS
-             if (language, transport) not in (("erlang", "connect"),)},
+             if (language, transport)
+             not in (("erlang", "connect"), ("node", "rest"), ("node", "rest-h1"))},
             set(tables.BASELINE_SERVERS),
         )  # fmt: skip
         for server, compressions in tables.BASELINE_SERVERS.items():

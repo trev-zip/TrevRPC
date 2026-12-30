@@ -56,6 +56,9 @@ let
   runs = {
     # Every scenario over every lane, with several workers.
     plain = "--duration 0.2 --warmup 0 --concurrency 4 --messages 10 --pause 0.05";
+    # The same for the baselines, with a warmup, which connect-node's first calls need on a busy
+    # builder: without one, no call of its client and server ended in the window twice in a row.
+    baselines = "--duration 0.2 --warmup 0.2 --concurrency 4 --messages 10";
     # The first-call scenarios, which the default matrix leaves out. The early-data relay holds
     # back the server's answer to each first-call-early connection, so that its calls go early on
     # a busy builder too, which loses the race to the handshake over loopback. Each worker's first
@@ -69,14 +72,15 @@ let
     congestion-control =
       "--duration 1 --warmup 0 --concurrency 2"
       + " --scenarios unary,first-call --congestion-control bbr3";
-    # Every compression mode, on a unary and a streaming scenario.
+    # Every compression mode, on a unary and a streaming scenario, with the baselines' warmup.
     compression =
-      "--duration 0.2 --warmup 0 --concurrency 1 --messages 10"
+      "--duration 0.2 --warmup 0.2 --concurrency 1 --messages 10"
       + " --scenarios unary,bidi --payload records"
       + " --compressions none,gzip,zstd,dictionary,stream,stream-dictionary";
-    # The structured payload, on the four calls that carry it, uncompressed and stream-compressed.
+    # The structured payload, on the four calls that carry it, uncompressed and stream-compressed,
+    # with the baselines' warmup.
     structured =
-      "--duration 0.2 --warmup 0 --concurrency 1 --messages 10"
+      "--duration 0.2 --warmup 0.2 --concurrency 1 --messages 10"
       + " --scenarios unary,server-stream,client-stream,bidi --payload structured --compressions none,stream";
     # The rule sets; the plain run already has the validation scenarios without rules.
     validation =
@@ -132,7 +136,7 @@ lib.mapAttrs check {
   baselines = {
     bench = baselines;
     names = [
-      "plain"
+      "baselines"
       "first-call"
       "compression"
       "structured"

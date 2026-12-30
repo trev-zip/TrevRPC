@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/refs/heads/main/npm/oxlint/configuration_schema.json",
+  "extends": ["../../../.oxlintrc.json"],
+  "rules": {
+    "typescript/no-floating-promises": [
+      "warn",
+      { "allowForKnownSafeCalls": [{ "from": "package", "name": "test", "package": "node:test" }] }
+    ]
+  },
+  "ignorePatterns": ["gen/**", "node_modules/**"]
+}

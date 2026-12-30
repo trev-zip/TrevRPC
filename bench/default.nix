@@ -7,6 +7,7 @@
   util-linux,
   zstd,
   trevrpc-bench-baseline-go,
+  trevrpc-bench-baseline-node,
   trevrpc-bench-baseline-python,
   trevrpc-bench-baseline-rust,
   trevrpc-bench-baseline-swift,
@@ -41,8 +42,8 @@ callPackage ../interop/runner.nix {
   # The traces that profiles name with `trace NAME`; see traces.nix.
   env.TREVRPC_BENCH_TRACES = "${callPackage ./traces.nix { }}";
   # Every server and client (Python and Swift have a client only), plus the gRPC and Connect
-  # baselines of those languages but Node.js and Nim (see baseline/README.md), and on Linux Chromium, from the browsers
-  # playwright-driver ships. The Erlang runtime and its baseline are named on the command line.
+  # baselines of those languages but Nim (see baseline/README.md), and on Linux Chromium, from the
+  # browsers playwright-driver ships. The Erlang runtime and its baseline are named on the command line.
   defaults = {
     server = lib.optionals trevrpc [
       "go=${lib.getExe' trevrpc-go-interop "trevrpc-interop-go"}"
@@ -63,6 +64,7 @@ callPackage ../interop/runner.nix {
       "rust=${lib.getExe trevrpc-bench-baseline-rust}"
       "python=${lib.getExe trevrpc-bench-baseline-python}"
       "swift=${lib.getExe trevrpc-bench-baseline-swift}"
+      "node=${lib.getExe trevrpc-bench-baseline-node}"
     ];
     browser = lib.optionals stdenv.hostPlatform.isLinux [ "chromium" ];
   };

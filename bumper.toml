@@ -16,6 +16,7 @@ breaking-changes = false
 ignore-directories = [
   "trevrpc-rust/crates/ring-rind",
   "bench/baseline/erlang",
+  "bench/baseline/node",
   "bench/baseline/python",
   "bench/baseline/rust",
   "bench/baseline/swift",

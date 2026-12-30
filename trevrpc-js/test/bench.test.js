@@ -17,18 +17,15 @@ import { parseBenchArguments } from "../interop-browser/bench-cli.js";
 import {
   benchRequest,
   channelTarget,
-  echoOperations,
-  fetchOperations,
-  measure,
   measureLive,
   payloadBytes,
-  percentile,
   runBench,
   summarize,
   validationClient,
   validationOperations,
 } from "../interop-browser/bench.js";
 import { openLane } from "../interop-browser/browser-targets.js";
+import { echoOperations, fetchOperations } from "../interop-browser/echo-operations.js";
 import { createJsonClient, jsonLines } from "../interop-browser/json-client.js";
 import {
   decodable,
@@ -40,6 +37,7 @@ import {
   stalenessSamples,
   videoGop,
 } from "../interop-browser/live.js";
+import { measure, percentile } from "../interop-browser/measure.js";
 import { Records, newPayload } from "../interop-browser/records.js";
 import { createClient } from "../src/client.js";
 import { Code, TrevRpcError } from "../src/status.js";
