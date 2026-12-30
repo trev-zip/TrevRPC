@@ -1,6 +1,8 @@
 package zip.trev.trevrpc
 
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
@@ -183,10 +185,7 @@ class RpcChannel(
     private val maxFrameSize = options.maxFrameSize
     internal val multipath = options.multipath
 
-    /** Whether [close] was called, which closes what the channel owns before its connections. */
-    internal val isClosed: Boolean
-        get() = closing.get()
-    private val closing = AtomicBoolean()
+    private val isClosed = AtomicBoolean()
     private val resources = ConcurrentLinkedQueue<AutoCloseable>()
 
     override val messageValidator: MessageValidator? = options.validator?.let(::MessageValidator)
@@ -268,21 +267,26 @@ class RpcChannel(
     }
 
     /**
-     * Closes the channel, and returns once the server was told so. Its calls end with
-     * [Code.CANCELLED], and so do later ones.
+     * Closes the channel, and returns once the server was told so, which takes a quarter of a second at
+     * the most, and is not cut short by cancellation. Its calls end with [Code.CANCELLED], and so do
+     * later ones.
      */
     suspend fun close() {
-        if (!closing.compareAndSet(false, true)) return
-        while (true) (resources.poll() ?: break).close()
-        suspendCancellableCoroutine { continuation ->
-            Native.closeChannel(channel) { continuation.resume(Unit) }
+        if (!isClosed.compareAndSet(false, true)) return
+        // Also in a coroutine that was cancelled, which may be why it closes the channel.
+        withContext(NonCancellable) {
+            suspendCancellableCoroutine { continuation ->
+                Native.closeChannel(channel) { continuation.resume(Unit) }
+            }
+            // Only now, as one of them may keep the network up over which the server is told.
+            while (true) (resources.poll() ?: break).close()
         }
     }
 
-    /** Closes [resource] with the channel, or now if that is closed. */
+    /** Closes [resource] once the channel is closed, or now if it is. */
     internal fun own(resource: AutoCloseable) {
         resources.add(resource)
-        if (isClosed && resources.remove(resource)) resource.close()
+        if (isClosed.get() && resources.remove(resource)) resource.close()
     }
 
     override suspend fun unary(

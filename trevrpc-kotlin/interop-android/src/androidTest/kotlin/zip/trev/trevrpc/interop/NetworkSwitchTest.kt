@@ -42,6 +42,10 @@ import java.util.Collections
  * a phone. With `cut` as `silent`, which needs root, Wi-Fi stays up and loses every packet, so that
  * Android notices only much later. As `relay`, for a phone without root, the test asks a relay in front
  * of the server to do that, with datagrams of `cut` and `restore` over Wi-Fi to the UDP port `control`.
+ *
+ * With `close` as `lost`, it instead closes the channel while Wi-Fi is lost, under a running stream, and
+ * reports when, in milliseconds since 1970. The server's log says when it learned of that: at once, or
+ * only from its idle timeout.
  */
 class NetworkSwitchTest {
     @Test
@@ -100,6 +104,15 @@ class NetworkSwitchTest {
         val arrivals = Collections.synchronizedList(mutableListOf<Long>())
         val failures = Collections.synchronizedList(mutableListOf<String>())
         val marks = mutableListOf<Pair<String, Long>>()
+        if (arguments.getString("close") == "lost") {
+            try {
+                report("$transport; ${closeWhileLost(channel, lose, arrivals, failures)}; default networks $networks")
+            } finally {
+                runCatching(restore)
+                connectivity.unregisterNetworkCallback(callback)
+            }
+            return
+        }
         try {
             runBlocking(Dispatchers.Default) {
                 val calls = launch { keepCalling(EchoClient(channel), arrivals, failures) }
@@ -125,10 +138,35 @@ class NetworkSwitchTest {
                 val seen = listOf(from) + times.filter { it in from..to } + to
                 "$name: longest gap ${seen.zipWithNext { a, b -> b - a }.max()} ms"
             }
-        val report =
-            (listOf(transport) + gaps + "${times.size} echoes" + "failures $failures" + "default networks $networks").joinToString("; ")
-        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("trevrpc-bench", report) })
+        report(
+            (listOf(transport) + gaps + "${times.size} echoes" + "failures $failures" + "default networks $networks").joinToString("; "),
+        )
     }
+
+    private fun report(result: String) =
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("trevrpc-bench", result) })
+
+    private fun closeWhileLost(
+        channel: RpcChannel,
+        lose: () -> Unit,
+        arrivals: MutableList<Long>,
+        failures: MutableList<String>,
+    ): String =
+        runBlocking(Dispatchers.Default) {
+            val calls = launch { keepCalling(EchoClient(channel), arrivals, failures) }
+            delay(3_000)
+            lose()
+            delay(3_000)
+            val silence = SystemClock.elapsedRealtime() - (arrivals.lastOrNull() ?: 0)
+            val closed = System.currentTimeMillis()
+            val began = SystemClock.elapsedRealtime()
+            channel.close()
+            val took = SystemClock.elapsedRealtime() - began
+            calls.cancel()
+            // Until the connection has stopped sending, so that Wi-Fi tells the server nothing.
+            delay(5_000)
+            "last echo $silence ms before; closed at $closed; close took $took ms"
+        }
 
     private suspend fun keepCalling(
         echo: EchoClient,

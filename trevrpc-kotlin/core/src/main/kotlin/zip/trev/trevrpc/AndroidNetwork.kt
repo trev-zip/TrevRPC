@@ -92,9 +92,8 @@ private class NetworkFollower(
         connectivity.unregisterNetworkCallback(this)
         if (mobileData != null) {
             connectivity.unregisterNetworkCallback(mobileData)
-            // Android no longer tells when it is lost. A channel that is closing may need its path to tell
-            // the server so, and ends it by itself.
-            if (!channel.isClosed) channel.setBackupNetworks()
+            // Android no longer tells when it is lost.
+            channel.setBackupNetworks()
         }
     }
 }

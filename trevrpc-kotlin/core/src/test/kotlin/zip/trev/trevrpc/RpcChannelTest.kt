@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
@@ -502,6 +503,44 @@ class RpcChannelTest {
             assertNull(channel.transport)
             channel.close()
             call.close()
+        }
+
+    /** Such as the mobile data that [followNetwork] keeps up, which the close may have to go over. */
+    @Test
+    fun `what a channel owns is closed after its connections`() =
+        runBlocking {
+            val channel = server.channel()
+            channel.connect()
+            val transports = mutableListOf<Transport?>()
+            channel.own { transports += channel.transport }
+            assertEquals(Transport.QUIC, channel.transport)
+            channel.close()
+            assertEquals(listOf<Transport?>(null), transports)
+            channel.own { transports += channel.transport }
+            assertEquals(2, transports.size)
+        }
+
+    /** As in a `finally` of a coroutine that was cancelled. */
+    @Test
+    fun `a cancelled coroutine closes a channel all the same`() =
+        runBlocking {
+            var waited = 0
+            repeat(10) {
+                val channel = server.channel()
+                channel.connect()
+                var closed = false
+                channel.own { closed = true }
+                val closing =
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        cancel()
+                        channel.close()
+                    }
+                // What resumes it runs on this thread. The server may be told before it could wait at all.
+                if (!closed) waited++
+                closing.join()
+                assertTrue(closed)
+            }
+            assertTrue(waited > 0, "it did not wait for the server to be told")
         }
 
     @Test
