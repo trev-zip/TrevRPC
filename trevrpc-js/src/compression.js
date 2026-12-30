@@ -1,6 +1,6 @@
 // Compressed messages: ZSTD_MESSAGE frames, whose payload is a magicless zstd frame compressed with
 // a dictionary both peers hold or, on methods that allow it, without one, and the chunks of
-// ZSTD_STREAM_MESSAGE frames (see the "Compressed Messages" section of the wire format). The codec itself lives in the `@trevrpc/client/zstd`
+// ZSTD_STREAM_MESSAGE frames (see the "Compressed Messages" section of the wire format). The codec itself lives in the `trevrpc/zstd`
 // subpath, so the runtime never loads it unless compression is configured; this module negotiates
 // dictionaries per session, validates payloads, and enforces limits before handing a payload to
 // the codec. Stream compression's per-call state is in stream-compression.js.

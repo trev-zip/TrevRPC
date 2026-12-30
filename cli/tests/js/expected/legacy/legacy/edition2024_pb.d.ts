@@ -8,7 +8,7 @@ import type { GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
 import type { Envelope } from "./edition2023_pb";
 import type { Timestamp } from "@bufbuild/protobuf/wkt";
-import type { MessageCodec } from "@trevrpc/client/codec";
+import type { MessageCodec } from "trevrpc/codec";
 
 /**
  * Describes the file legacy/edition2024.proto.

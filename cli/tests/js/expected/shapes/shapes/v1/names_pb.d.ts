@@ -5,7 +5,7 @@
 import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import type { Message as Message$1 } from "@bufbuild/protobuf";
 import type { Foo as Foo$1, FooSchema as FooSchema$1 } from "../../other/v1/other_pb";
-import type { MessageCodec as MessageCodec$1 } from "@trevrpc/client/codec";
+import type { MessageCodec as MessageCodec$1 } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/names.proto.

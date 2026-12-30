@@ -1,6 +1,6 @@
 import type { DescMessage, DescService, MessageInitShape, MessageShape } from "@bufbuild/protobuf";
-import type { CallOptions, ClientOptions, Transport, TrevRpcError } from "@trevrpc/client";
 import type { Effect, Stream } from "effect";
+import type { CallOptions, ClientOptions, Transport, TrevRpcError } from "trevrpc/client";
 
 /**
  * The Effect form of a method of a protobuf-es service descriptor:
@@ -49,7 +49,7 @@ export type EffectClient<S extends DescService> = {
 /**
  * Creates a client for `service`, a service descriptor of protobuf-es (such as
  * `Greeter` from `greeter_pb.js`), whose calls are Effect values. `transport` and `options` are
- * those of `createClient` in `@trevrpc/client`.
+ * those of `createClient` in `trevrpc/client`.
  *
  * Interrupting an effect or stream cancels its call, which the server sees as `Code.Cancelled`.
  * A `signal` in the call options cancels it too. Client-streaming and bidirectional calls pull

@@ -12,7 +12,7 @@ import type { ImportedSchema, TreeSchema } from "./messages_pb";
 import { file_shapes_v1_messages, ImportedCodec, TreeCodec } from "./messages_pb";
 import type { ScalarsSchema } from "./scalars_pb";
 import { file_shapes_v1_scalars, ScalarsCodec } from "./scalars_pb";
-import { withCodecs } from "@trevrpc/client/codec";
+import { withCodecs } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/service.proto.

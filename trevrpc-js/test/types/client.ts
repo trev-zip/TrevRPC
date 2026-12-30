@@ -24,8 +24,8 @@ import {
   type SupersedeFilter,
   type TimedMessage,
   type Transport,
-} from "@trevrpc/client";
-import { createCompression } from "@trevrpc/client/zstd";
+} from "trevrpc/client";
+import { createCompression } from "trevrpc/zstd";
 
 import { Echo, EchoRequestSchema, type EchoResponse } from "../../build/interop/gen/interop_pb.js";
 

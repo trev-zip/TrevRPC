@@ -6,7 +6,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 
 const { fileDesc, messageDesc } = require("@bufbuild/protobuf/codegenv2");
-const { defineCodec, depthError, foreignError, RecursionLimit } = require("@trevrpc/client/codec");
+const { defineCodec, depthError, foreignError, RecursionLimit } = require("trevrpc/codec");
 
 /**
  * Describes the file lib/v1/lib.proto.

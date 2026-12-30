@@ -49,7 +49,7 @@ function loadAddon() {
   }
   if (addon.ABI !== Abi) {
     throw failedPrecondition(
-      "@trevrpc/native and @trevrpc/client are of versions that do not work together; install the same version of both",
+      "@trevrpc/native and trevrpc are of versions that do not work together; install the same version of both",
     );
   }
   return addon;

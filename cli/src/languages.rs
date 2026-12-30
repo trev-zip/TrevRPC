@@ -639,7 +639,7 @@ pub const LANGUAGES: [Language; 9] = [
         opt_help: "JavaScript option, such as target=ts, which goes to protoc-gen-trevrpc-js, \
                    which takes protoc-gen-es's options; codecs=false runs protoc-gen-es instead, \
                    without TrevRPC's message codecs",
-        runtime: Runtime::Npm("@trevrpc/client"),
+        runtime: Runtime::Npm("trevrpc"),
         generators: &[ES, TREVRPC_JS],
         enabling: &[("es", &["codecs=false"])],
         file_options: &[],

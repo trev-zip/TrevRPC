@@ -41,10 +41,10 @@
     "@bufbuild/protoplugin": "^2.17.0"
   },
   "peerDependencies": {
-    "@trevrpc/client": "^1.14.1"
+    "trevrpc": "^1.14.1"
   },
   "peerDependenciesMeta": {
-    "@trevrpc/client": {
+    "trevrpc": {
       "optional": true
     }
   },

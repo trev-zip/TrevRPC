@@ -41,7 +41,7 @@ export const result = {
   // One module, however a proto is reached: the service refers to the imported schema itself.
   sameEvent: Greeter.method.watch.output === EventSchema,
   // The codecs that the service carries for its clients and servers.
-  codecs: Greeter[Symbol.for("@trevrpc/client.codecs")].map((codec) => codec.schema.typeName),
+  codecs: Greeter[Symbol.for("trevrpc.codecs")].map((codec) => codec.schema.typeName),
 };
 `;
 

@@ -1,6 +1,6 @@
 # WebTransport
 
-WebTransport is the transport for browsers: `@trevrpc/client` carries the same TrevRPC frames over the browser WebTransport API. Go, Rust and Erlang servers accept it on the same UDP port as native QUIC. Generated services, call options, metadata, deadlines, statuses, and server limits behave the same at the TrevRPC layer.
+WebTransport is the transport for browsers: `trevrpc/client`, of the npm package `trevrpc`, carries the same TrevRPC frames over the browser WebTransport API. Go, Rust and Erlang servers accept it on the same UDP port as native QUIC. Generated services, call options, metadata, deadlines, statuses, and server limits behave the same at the TrevRPC layer.
 
 Where WebTransport is missing or UDP is blocked, the same client falls back to QMux over WebSocket on the server's TCP listener; see [TCP Fallback](TCP-Fallback.md). Both browser transports share the server's admission policy.
 
@@ -90,7 +90,7 @@ The server's own origin is derived from the request's authority, which the brows
 ## Browser Client
 
 ```js
-import { connect } from "@trevrpc/client";
+import { connect } from "trevrpc/client";
 
 const channel = await connect("https://rpc.example.com/trevrpc");
 ```

@@ -5,7 +5,7 @@
 import type { GenEnum, GenExtension, GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, extDesc, fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
-import { defineCodec, depthError, emptyMessage, foreignError, hasOwn, messagePrototype, Reader, RecursionLimit, requiredError, setMapEntry, Writer } from "@trevrpc/client/codec";
+import { defineCodec, depthError, emptyMessage, foreignError, hasOwn, messagePrototype, Reader, RecursionLimit, requiredError, setMapEntry, Writer } from "trevrpc/codec";
 
 /**
  * Describes the file legacy/proto2.proto.

@@ -11,7 +11,7 @@ import { file_other_v1_other, FooCodec, FooSchema } from "../../other/v1/other_p
 import type { Scalars } from "./scalars_pb";
 import { file_shapes_v1_scalars, ScalarsCodec } from "./scalars_pb";
 import type { JsonObject, Message } from "@bufbuild/protobuf";
-import { defineCodec, depthError, emptyMessage, foreignError, intKey, Reader, readMessage, RecursionLimit, setMapEntry, writeMessage, Writer } from "@trevrpc/client/codec";
+import { defineCodec, depthError, emptyMessage, foreignError, intKey, Reader, readMessage, RecursionLimit, setMapEntry, writeMessage, Writer } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/messages.proto.

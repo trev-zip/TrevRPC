@@ -1,7 +1,7 @@
 import type { JsonObject } from "@bufbuild/protobuf";
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { createClient } from "@trevrpc/client";
+import { createClient } from "trevrpc/client";
 
 import {
   Sample_Kind,

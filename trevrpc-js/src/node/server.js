@@ -1,7 +1,5 @@
-// The TrevRPC server for Node.js, which the @trevrpc/server package exports: trevrpc-rust serves,
-// and the handlers run here. It lives in @trevrpc/client, as `@trevrpc/client/internal/server`,
-// because it runs on the same addon and call internals as the client of Node.js, which one copy of
-// them has to serve both.
+// The TrevRPC server for Node.js, `trevrpc/server`: trevrpc-rust serves, and the handlers run here,
+// on the same addon and call internals as the client of Node.js.
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { setImmediate as nextTurn } from "node:timers/promises";

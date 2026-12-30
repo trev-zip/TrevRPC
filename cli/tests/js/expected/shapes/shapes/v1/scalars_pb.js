@@ -7,7 +7,7 @@
 // The package of the scalars.
 
 import { enumDesc, fileDesc, messageDesc, tsEnum } from "@bufbuild/protobuf/codegenv2";
-import { boolKey, defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, int64Key, Int64Zero, intKey, RecursionLimit, setMapEntry, uint64Key } from "@trevrpc/client/codec";
+import { boolKey, defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, int64Key, Int64Zero, intKey, RecursionLimit, setMapEntry, uint64Key } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/scalars.proto.

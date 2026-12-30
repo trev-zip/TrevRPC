@@ -8,7 +8,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const { fileDesc, messageDesc, serviceDesc } = require("@bufbuild/protobuf/codegenv2");
 const { file_google_protobuf_timestamp, TimestampSchema } = require("@bufbuild/protobuf/wkt");
 const { file_lib_v1_lib, ItemCodec, ItemSchema } = require("../../lib/v1/lib_pb");
-const { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage } = require("@trevrpc/client/codec");
+const { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage } = require("trevrpc/codec");
 
 /**
  * Describes the file app/v1/app.proto.

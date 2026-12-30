@@ -10,7 +10,7 @@
 import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
-import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, Reader, RecursionLimit, requiredError, withCodecs, Writer } from "@trevrpc/client/codec";
+import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, Reader, RecursionLimit, requiredError, withCodecs, Writer } from "trevrpc/codec";
 
 /**
  * Describes the file legacy/edition2023.proto.

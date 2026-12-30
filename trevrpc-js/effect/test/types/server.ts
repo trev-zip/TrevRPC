@@ -1,6 +1,6 @@
-import { TrevRpcError } from "@trevrpc/client";
-import type { ServerContext } from "@trevrpc/server";
 import { Context, Effect, Layer, Stream } from "effect";
+import { TrevRpcError } from "trevrpc/client";
+import type { ServerContext } from "trevrpc/server";
 
 import { Echo, EchoRequestSchema, type EchoRequest } from "../../build/test/gen/echo_pb.js";
 import {

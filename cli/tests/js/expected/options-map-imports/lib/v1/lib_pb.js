@@ -4,7 +4,7 @@
 
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
 import { file_lib_v1_lib as file_lib_v1_lib$1, ItemSchema as ItemSchema$1 } from "@acme/lib/lib/v1/lib_pb.js";
-import { defineCodec, depthError, foreignError, RecursionLimit } from "@trevrpc/client/codec";
+import { defineCodec, depthError, foreignError, RecursionLimit } from "trevrpc/codec";
 
 /**
  * Describes the file lib/v1/lib.proto.

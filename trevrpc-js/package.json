@@ -1,7 +1,7 @@
 {
-  "name": "@trevrpc/client",
+  "name": "trevrpc",
   "version": "1.14.1",
-  "description": "Client for TrevRPC, on protobuf-es: WebTransport in browsers, native QUIC in Node.js",
+  "description": "Client and Node.js server for TrevRPC, on protobuf-es: WebTransport in browsers, native QUIC in Node.js",
   "homepage": "https://trev.zip/llc/TrevRPC",
   "bugs": {
     "url": "https://trev.zip/llc/TrevRPC/issues"
@@ -23,15 +23,14 @@
   ],
   "type": "module",
   "sideEffects": false,
-  "types": "./src/index.d.ts",
   "exports": {
-    ".": {
+    "./client": {
       "types": "./src/index.d.ts",
       "browser": "./src/index.js",
       "node": "./src/node/index.js",
       "default": "./src/index.js"
     },
-    "./internal/server": {
+    "./server": {
       "types": "./src/server.d.ts",
       "browser": null,
       "node": "./src/node/server.js"

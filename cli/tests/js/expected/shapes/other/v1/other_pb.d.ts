@@ -4,7 +4,7 @@
 
 import type { GenEnum, GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
-import type { MessageCodec } from "@trevrpc/client/codec";
+import type { MessageCodec } from "trevrpc/codec";
 
 /**
  * Describes the file other/v1/other.proto.

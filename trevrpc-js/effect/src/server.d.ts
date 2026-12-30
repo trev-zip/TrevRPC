@@ -1,5 +1,6 @@
 import type { DescMessage, DescService, MessageInitShape, MessageShape } from "@bufbuild/protobuf";
-import type { TrevRpcError } from "@trevrpc/client";
+import type { Cause, Context, Effect, Layer, Scope, Stream } from "effect";
+import type { TrevRpcError } from "trevrpc/client";
 import type {
   ListenOptions,
   Server,
@@ -7,8 +8,7 @@ import type {
   ServerContext,
   ServerOptions,
   ServiceOptions,
-} from "@trevrpc/server";
-import type { Cause, Context, Effect, Layer, Scope, Stream } from "effect";
+} from "trevrpc/server";
 
 /**
  * The Effect handler of a method of a protobuf-es service descriptor:
@@ -20,7 +20,7 @@ import type { Cause, Context, Effect, Layer, Scope, Stream } from "effect";
  *
  * where a request is a message, `requests` is a `Stream<Request, TrevRpcError>`, a response is a
  * message or the init object `create()` takes, and `context` is what the handlers of
- * `@trevrpc/server` get.
+ * `trevrpc/server` get.
  */
 export type EffectHandler<Method, R = never> = Method extends {
   methodKind: infer Kind;

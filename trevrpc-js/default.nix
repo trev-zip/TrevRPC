@@ -66,9 +66,9 @@ let
   # live outside this directory, as does the root oxlint config that ours extends. The Effect adapter
   # in effect/, the protovalidate adapter in protovalidate/ and @trevrpc/proto-import in
   # proto-import/ are packages of their own, which adapter.nix builds, and so are @trevrpc/native in
-  # native/, @trevrpc/qmux in qmux/, @trevrpc/server in server/ and @trevrpc/zstd in zstd/; of the
-  # protovalidate adapter only src/ is kept, which the bench page bundles. The source of
-  # protoc-gen-trevrpc-js/ is kept: the build runs it to generate the codecs it tests.
+  # native/, @trevrpc/qmux in qmux/ and @trevrpc/zstd in zstd/; of the protovalidate adapter only
+  # src/ is kept, which the bench page bundles. The source of protoc-gen-trevrpc-js/ is kept: the
+  # build runs it to generate the codecs it tests.
   sourceTree = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -86,7 +86,6 @@ let
           ./proto-import
           ./protovalidate
           ./qmux
-          ./server
           ./zstd
           ./protoc-gen-trevrpc-js/default.nix
           ./interop-browser/default.nix
@@ -97,8 +96,7 @@ let
       ))
       # The load benchmark's page bundles the source of @trevrpc/protovalidate, for
       # --client-validation, and resolves what it imports from here: without the package's own
-      # package.json, @trevrpc/client is this package, and @bufbuild/protovalidate is a dev
-      # dependency.
+      # package.json, trevrpc is this package, and @bufbuild/protovalidate is a dev dependency.
       ./protovalidate/src
     ];
   };
@@ -169,7 +167,7 @@ buildNpmPackage (final: {
   '';
 
   postInstall = ''
-    library="$out/lib/node_modules/@trevrpc/client"
+    library="$out/lib/node_modules/trevrpc"
     cp -R "$TMPDIR/peer-node_modules/@bufbuild" "$library/node_modules/"
     ${linkWorkspaces "$library/node_modules"}
     cp "$TMPDIR/package.json.orig" "$library/package.json"
@@ -189,7 +187,7 @@ buildNpmPackage (final: {
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
-    library="$out/lib/node_modules/@trevrpc/client"
+    library="$out/lib/node_modules/trevrpc"
 
     test -x "$out/bin/protoc-gen-trevrpc-js"
     mkdir -p "$TMPDIR/generated"
@@ -205,23 +203,23 @@ buildNpmPackage (final: {
       cd "$out/lib"
       ${nodejs_26}/bin/node --input-type=module -e '
         import assert from "node:assert/strict";
-        const runtime = await import("@trevrpc/client");
+        const runtime = await import("trevrpc/client");
         assert.deepEqual(Object.keys(runtime).sort(), [
           "Channel", "Code", "TrevRpcError", "bearerMetadata", "codeName", "connect", "createChannel",
           "createClient", "fetchServerCertificateHashes",
         ]);
-        const server = await import("@trevrpc/client/internal/server");
+        const server = await import("trevrpc/server");
         assert.deepEqual(Object.keys(server).sort(), [
           "Code", "Server", "TrevRpcError", "codeName", "createServer",
         ]);
-        const codec = await import("@trevrpc/client/codec");
+        const codec = await import("trevrpc/codec");
         assert.deepEqual(Object.keys(codec).sort(), [
           "EmptyBytes", "Int64Zero", "Reader", "RecursionLimit", "Writer", "boolKey", "defineCodec",
           "depthError", "emptyMessage", "foreignError", "hasOwn", "int64Key", "intKey",
           "messagePrototype", "readMessage", "requiredError", "setMapEntry", "uint64Key",
           "withCodecs", "writeMessage",
         ]);
-        const zstd = await import("@trevrpc/client/zstd");
+        const zstd = await import("trevrpc/zstd");
         assert.deepEqual(Object.keys(zstd), ["createCompression"]);
         // Without dictionaries, a channel still queries compression without one (ID 0).
         assert.deepEqual((await zstd.createCompression()).query, [{}]);
@@ -235,7 +233,7 @@ buildNpmPackage (final: {
 
   meta = {
     mainProgram = "protoc-gen-trevrpc-js";
-    description = "Client, Node.js server runtime and code generator for TrevRPC, on protobuf-es";
+    description = "Client, Node.js server and code generator for TrevRPC, on protobuf-es";
     license = lib.licenses.mit;
     platforms = [
       "x86_64-linux"

@@ -46,7 +46,7 @@
   // and rebase churn.
   "prHourlyLimit": 0,
   "addLabels": ["dep"],
-  "ignoreDeps": ["@trevrpc/client", "@trevrpc/native", "@trevrpc/protoc-gen-trevrpc-js"],
+  "ignoreDeps": ["@trevrpc/native", "@trevrpc/protoc-gen-trevrpc-js"],
   "nix": {
     "enabled": true
   },
@@ -135,6 +135,14 @@
     {
       "matchManagers": ["npm"],
       "matchDepTypes": ["peerDependencies"],
+      "enabled": false
+    },
+
+    // the npm trevrpc comes from this repository, like the ignoreDeps above, which would also match the
+    // packages of other registries that have its name
+    {
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["trevrpc"],
       "enabled": false
     },
 

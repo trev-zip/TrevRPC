@@ -4,7 +4,7 @@ The JavaScript runtime for [TrevRPC](https://trev.zip/llc/TrevRPC), an RPC frame
 
 - **a client for browsers**, over WebTransport, with a QMux over WebSocket fallback for where WebTransport is missing or UDP is blocked;
 - **the same client for Node.js**, over native QUIC, with a QMux over TLS fallback;
-- **a server for Node.js**, [`@trevrpc/server`](server/README.md), over native QUIC, WebTransport and every TCP fallback.
+- **a server for Node.js**, over native QUIC, WebTransport and every TCP fallback.
 
 In Node.js the transports are [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust)'s, as the addon [`@trevrpc/native`](native/README.md). Clients talk to TrevRPC servers written in any language.
 
@@ -16,16 +16,15 @@ In Node.js the transports are [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/
 
 ## Packages
 
-| Package                                                                                          | Install                                                          | Purpose                                                                                           |
-| ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client)                               | `npm install @trevrpc/client @bufbuild/protobuf`                 | Client for browsers and Node.js                                                                   |
-| [`@trevrpc/server`](https://www.npmjs.com/package/@trevrpc/server)                               | `npm install @trevrpc/server @trevrpc/client @bufbuild/protobuf` | Server for Node.js                                                                                |
-| [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`          | `protoc` plugin: protobuf-es's messages and services, with message codecs that the services carry |
-| [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`                   | Imports `.proto` files in TypeScript and Vite without generated files                             |
-| [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                             | [Effect](https://effect.website) clients and servers, whose calls are effects and streams         |
-| [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate`     | Checks requests against protovalidate rules before sending                                        |
+| Package                                                                                          | Install                                                      | Purpose                                                                                           |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| [`trevrpc`](https://www.npmjs.com/package/trevrpc)                                               | `npm install trevrpc @bufbuild/protobuf`                     | Client for browsers and Node.js, `trevrpc/client`, and server for Node.js, `trevrpc/server`       |
+| [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`      | `protoc` plugin: protobuf-es's messages and services, with message codecs that the services carry |
+| [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`               | Imports `.proto` files in TypeScript and Vite without generated files                             |
+| [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](https://effect.website) clients and servers, whose calls are effects and streams         |
+| [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against protovalidate rules before sending                                        |
 
-The `@trevrpc/client/zstd` entry point provides `createCompression()` for [compressed messages](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#compressed-messages); it loads libzstd as WebAssembly (about 130 KB gzipped) from [`@trevrpc/zstd`](zstd/README.md), so applications without compression never load it. Methods that allow stream compression also get field compression, which encodes each message field by field against the call's earlier ones; it is written in plain JavaScript, so it needs no zstd and is on without compression settings. Pass `fieldCompression: false` to `connect()` or `createChannel()` to turn it off.
+The `trevrpc/zstd` entry point provides `createCompression()` for [compressed messages](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#compressed-messages); it loads libzstd as WebAssembly (about 130 KB gzipped) from [`@trevrpc/zstd`](zstd/README.md), so applications without compression never load it. Methods that allow stream compression also get field compression, which encodes each message field by field against the call's earlier ones; it is written in plain JavaScript, so it needs no zstd and is on without compression settings. Pass `fieldCompression: false` to `connect()` or `createChannel()` to turn it off.
 
 The `trevrpc-js` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-js`.
 
@@ -34,7 +33,7 @@ The `trevrpc-js` Nix package provides the plugin: `nix shell git+https://trev.zi
 Generate the messages and the service descriptor for a service with `protoc-gen-trevrpc-js`, which writes the code of protobuf-es's `protoc-gen-es` with a codec for each message, and services that carry the codecs of their messages. Clients and servers encode and decode with them, faster than protobuf-es; services that `protoc-gen-es` generates alone work too.
 
 ```sh
-npm install @trevrpc/client @bufbuild/protobuf
+npm install trevrpc @bufbuild/protobuf
 npm install --save-dev @trevrpc/protoc-gen-trevrpc-js
 protoc \
   --plugin=protoc-gen-trevrpc-js=node_modules/.bin/protoc-gen-trevrpc-js \
@@ -47,7 +46,7 @@ With Vite and TypeScript 7.1 or later, [`@trevrpc/proto-import`](proto-import/RE
 Connect and call it:
 
 ```js
-import { connect, createClient } from "@trevrpc/client";
+import { connect, createClient } from "trevrpc/client";
 
 import { Greeter } from "./gen/greeter_pb.js";
 
@@ -63,7 +62,7 @@ channel.close();
 The same code runs in Node.js, over native QUIC. A server there takes the same service descriptor:
 
 ```js
-import { createServer } from "@trevrpc/server"; // a browser cannot import this
+import { createServer } from "trevrpc/server"; // a browser cannot import this
 
 const server = createServer({ tls: { cert, key }, webTransport: true });
 server.addService(Greeter, {
@@ -94,9 +93,9 @@ npm run interop:node -- server --cert cert.pem --key key.pem
 
 Tests (`node --test`) cover the wire format against `testdata/wire-golden-vectors.txt` (frame bytes, and the frame reader against the shared byte streams), framing, the WebSocket fallback against a QMux server session, the `trevrpc.method` option, and the client — deadlines, cancellation, stream termination and reconnection — against in-memory fake servers, including a fake Echo server that runs all interop scenarios.
 
-The Effect and protovalidate adapters, the plugin, [`@trevrpc/proto-import`](proto-import/README.md) and [`@trevrpc/server`](server/README.md) are packages of their own in `effect/`, `protovalidate/`, `protoc-gen-trevrpc-js/`, `proto-import/` and `server/`, and so are the QMux implementation, [`@trevrpc/qmux`](qmux/README.md) in `qmux/`, and libzstd as WebAssembly, [`@trevrpc/zstd`](zstd/README.md) in `zstd/`, which the client depends on through npm workspaces.
+The Effect and protovalidate adapters, the plugin and [`@trevrpc/proto-import`](proto-import/README.md) are packages of their own in `effect/`, `protovalidate/`, `protoc-gen-trevrpc-js/` and `proto-import/`, and so are the QMux implementation, [`@trevrpc/qmux`](qmux/README.md) in `qmux/`, and libzstd as WebAssembly, [`@trevrpc/zstd`](zstd/README.md) in `zstd/`, which the client depends on through npm workspaces.
 
-`src/` is the browser's client, and `src/node/` what Node.js has instead: `channel.js` gives the channel the transports of the addon, `session.js` runs calls on them, `server.js` is the server, which the package exports as `@trevrpc/client/internal/server` for `@trevrpc/server` to export, so that the clients and servers of a process share one copy of the addon and of the call internals, and `bridge.js` is the way to the addon and back, whose other half is the crate [`trevrpc-napi`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-napi). `exports` in `package.json` picks between the two by the `browser` and `node` conditions. `test/node/` holds the tests of the latter, which the `trevrpc-js-interop-node` Nix package runs, so that `trevrpc-js` does not wait for the addon.
+`src/` is the browser's client, and `src/node/` what Node.js has instead: `channel.js` gives the channel the transports of the addon, `session.js` runs calls on them, `server.js` is the server, `trevrpc/server`, which shares the addon and the call internals with the client, and `bridge.js` is the way to the addon and back, whose other half is the crate [`trevrpc-napi`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-napi). `exports` in `package.json` picks between the two clients by the `browser` and `node` conditions. `test/node/` holds the tests of the latter, which the `trevrpc-js-interop-node` Nix package runs, so that `trevrpc-js` does not wait for the addon.
 
 ### Interop client
 

@@ -7,7 +7,7 @@
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
 import { file_google_protobuf_timestamp, file_google_protobuf_wrappers, TimestampSchema } from "@bufbuild/protobuf/wkt";
 import { EnvelopeCodec, file_legacy_edition2023 } from "./edition2023_pb";
-import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, readMessage, RecursionLimit, writeMessage } from "@trevrpc/client/codec";
+import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, readMessage, RecursionLimit, writeMessage } from "trevrpc/codec";
 
 /**
  * Describes the file legacy/edition2024.proto.

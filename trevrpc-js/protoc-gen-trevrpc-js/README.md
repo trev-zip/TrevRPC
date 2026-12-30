@@ -1,16 +1,16 @@
 # @trevrpc/protoc-gen-trevrpc-js
 
-A `protoc` plugin that generates the messages and services of [`protoc-gen-es`](https://github.com/bufbuild/protobuf-es) for [TrevRPC](https://trev.zip/llc/TrevRPC), with a codec for each message, which the services carry: clients of [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client) and servers of [`@trevrpc/server`](https://www.npmjs.com/package/@trevrpc/server) encode and decode their messages with them, without any setup. A codec encodes and decodes the same protobuf-es messages as `toBinary` and `fromBinary`, to the same bytes, with code written for its message type instead of protobuf-es's generic per-field dispatch.
+A `protoc` plugin that generates the messages and services of [`protoc-gen-es`](https://github.com/bufbuild/protobuf-es) for [TrevRPC](https://trev.zip/llc/TrevRPC), with a codec for each message, which the services carry: the clients and servers of [`trevrpc`](https://www.npmjs.com/package/trevrpc) encode and decode their messages with them, without any setup. A codec encodes and decodes the same protobuf-es messages as `toBinary` and `fromBinary`, to the same bytes, with code written for its message type instead of protobuf-es's generic per-field dispatch.
 
 The plugin takes the place of `protoc-gen-es`, whose generator it runs, and writes the same `<file>_pb.js`, with the codecs added. Services that `protoc-gen-es` generates alone work too, with protobuf-es's encoding.
 
-> **Compatibility:** the plugin shares its version with `@trevrpc/client` and the other TrevRPC runtimes:
-> generated code needs the `@trevrpc/client` of the plugin's version or later. Compatibility
+> **Compatibility:** the plugin shares its version with `trevrpc` and the other TrevRPC runtimes:
+> generated code needs the `trevrpc` of the plugin's version or later. Compatibility
 > across different versions isn't guaranteed yet; that's a milestone for 2.0.
 > `protoc-gen-trevrpc-js --version` prints the plugin's version, as `protoc-gen-trevrpc-js <version>`.
 
 ```sh
-npm install @trevrpc/client @bufbuild/protobuf
+npm install trevrpc @bufbuild/protobuf
 npm install --save-dev @trevrpc/protoc-gen-trevrpc-js
 ```
 
@@ -28,7 +28,7 @@ plugins:
 and use the service as any other:
 
 ```ts
-import { createClient } from "@trevrpc/client";
+import { createClient } from "trevrpc/client";
 
 import { Greeter } from "./gen/greeter_pb.js";
 

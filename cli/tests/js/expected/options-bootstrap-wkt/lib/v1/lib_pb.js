@@ -4,7 +4,7 @@
 
 import { fileDesc } from "../../../codegenv2/file";
 import { messageDesc } from "../../../codegenv2/message";
-import { defineCodec, depthError, foreignError, RecursionLimit } from "@trevrpc/client/codec";
+import { defineCodec, depthError, foreignError, RecursionLimit } from "trevrpc/codec";
 
 /**
  * Describes the file lib/v1/lib.proto.

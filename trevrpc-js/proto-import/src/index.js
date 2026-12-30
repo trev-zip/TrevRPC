@@ -129,7 +129,7 @@ export function protoImport({ roots, compiler: command } = {}) {
         if (importer !== undefined && isOwn(importer) && isOwn(source)) {
           return source;
         }
-        // The generated code imports @bufbuild/protobuf and @trevrpc/client from wherever the
+        // The generated code imports @bufbuild/protobuf and trevrpc from wherever the
         // protos are, which may be outside the project. Use the project's copies, the same as its
         // own code does.
         if (importer !== undefined && isOwn(importer) && !/^[./\0]/.test(source)) {

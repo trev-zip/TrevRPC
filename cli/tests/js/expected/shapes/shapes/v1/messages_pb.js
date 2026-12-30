@@ -6,7 +6,7 @@ import { enumDesc, fileDesc, messageDesc, tsEnum } from "@bufbuild/protobuf/code
 import { AnySchema, BoolValueSchema, DurationSchema, file_google_protobuf_any, file_google_protobuf_duration, file_google_protobuf_struct, file_google_protobuf_timestamp, file_google_protobuf_wrappers, Int32ValueSchema, ListValueSchema, StringValueSchema, TimestampSchema, ValueSchema } from "@bufbuild/protobuf/wkt";
 import { file_other_v1_other, FooCodec, FooSchema } from "../../other/v1/other_pb";
 import { file_shapes_v1_scalars, ScalarsCodec } from "./scalars_pb";
-import { defineCodec, depthError, emptyMessage, foreignError, intKey, readMessage, RecursionLimit, setMapEntry, writeMessage } from "@trevrpc/client/codec";
+import { defineCodec, depthError, emptyMessage, foreignError, intKey, readMessage, RecursionLimit, setMapEntry, writeMessage } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/messages.proto.

@@ -1,5 +1,4 @@
-// The server for Node.js, `@trevrpc/client/internal/server`, which the `@trevrpc/server` package
-// exports. No browser can import it.
+// The server for Node.js, `trevrpc/server`. No browser can import it.
 import type {
   DescMessage,
   DescMethod,
@@ -23,7 +22,7 @@ import type {
   WebTransportCertificateHash,
 } from "./index.js";
 
-// What handlers throw and read, so that a server needs no other package.
+// What handlers throw and read, so that a server needs no other import.
 export { Code, TrevRpcError, codeName } from "./index.js";
 export type { CongestionController } from "./index.js";
 

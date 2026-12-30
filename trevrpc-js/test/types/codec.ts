@@ -1,5 +1,5 @@
 import { create } from "@bufbuild/protobuf";
-import { createClient, type MessageCodec, type Transport } from "@trevrpc/client";
+import { createClient, type MessageCodec, type Transport } from "trevrpc/client";
 
 import {
   Codecs,

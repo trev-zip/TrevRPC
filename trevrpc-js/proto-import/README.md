@@ -1,9 +1,9 @@
 # @trevrpc/proto-import
 
-Import `.proto` files in TypeScript, without generated files in the project, for the [TrevRPC](https://trev.zip/llc/TrevRPC) browser client, [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client):
+Import `.proto` files in TypeScript, without generated files in the project, for the [TrevRPC](https://trev.zip/llc/TrevRPC) browser client, [`trevrpc`](https://www.npmjs.com/package/trevrpc):
 
 ```ts
-import { connect, createClient } from "@trevrpc/client";
+import { connect, createClient } from "trevrpc/client";
 
 import { Greeter } from "../proto/greeter.proto";
 
@@ -21,7 +21,7 @@ An imported file exports what [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npm
 ## Setup
 
 ```sh
-npm install @trevrpc/client @bufbuild/protobuf
+npm install trevrpc @bufbuild/protobuf
 npm install --save-dev @trevrpc/proto-import @trevrpc/protoc-gen-trevrpc-js @trevrpc/cli
 ```
 
@@ -78,7 +78,7 @@ In `tsconfig.json` they go in the mapper's `options`:
 
 `trevrpc` reads `trevrpc.toml`, with `trevrpc roots`, and downloads the `deps` that `trevrpc.lock` pins if its cache lacks them. A project without it, which compiles with `protoc`, sets `roots`. Of `trevrpc.toml`, only the roots apply: the options of `[js]` are those of generated files.
 
-The roots may be outside the project, such as `../proto` in a monorepo: generated code uses the project's `@bufbuild/protobuf` and `@trevrpc/client`.
+The roots may be outside the project, such as `../proto` in a monorepo: generated code uses the project's `@bufbuild/protobuf` and `trevrpc`.
 
 ## Behavior
 

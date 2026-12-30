@@ -6,7 +6,7 @@ import { fileDesc } from "../../../codegenv2/file";
 import { file_google_protobuf_timestamp, TimestampSchema } from "../../google/protobuf/timestamp_pb";
 import { file_lib_v1_lib, ItemCodec, ItemSchema } from "../../lib/v1/lib_pb";
 import { messageDesc } from "../../../codegenv2/message";
-import { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage } from "@trevrpc/client/codec";
+import { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage } from "trevrpc/codec";
 import { serviceDesc } from "../../../codegenv2/service";
 
 /**

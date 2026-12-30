@@ -1,9 +1,9 @@
 /**
  * Where withCodecs() keeps a service's codecs: a symbol of the global registry, so that every copy
- * of this package finds them, such as the one that @trevrpc/server depends on next to an
+ * of this package finds them, such as one that a dependency of an application brings next to the
  * application's own.
  */
-const ServiceCodecs = Symbol.for("@trevrpc/client.codecs");
+const ServiceCodecs = Symbol.for("trevrpc.codecs");
 
 /**
  * Gives `service` the codecs of its request and response types, and returns it. The services of a

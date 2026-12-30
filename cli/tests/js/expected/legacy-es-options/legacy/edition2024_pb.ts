@@ -11,7 +11,7 @@ import { file_google_protobuf_timestamp, file_google_protobuf_wrappers, Timestam
 import type { Envelope, EnvelopeJson } from "./edition2023_pb";
 import { EnvelopeCodec, file_legacy_edition2023 } from "./edition2023_pb";
 import type { Message } from "@bufbuild/protobuf";
-import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, Reader, readMessage, RecursionLimit, writeMessage, Writer } from "@trevrpc/client/codec";
+import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, Reader, readMessage, RecursionLimit, writeMessage, Writer } from "trevrpc/codec";
 
 /**
  * Describes the file legacy/edition2024.proto.

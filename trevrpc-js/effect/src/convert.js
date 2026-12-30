@@ -1,6 +1,6 @@
-// What the clients and the server share: how errors and received messages become Effect values.
-import { Code, TrevRpcError } from "@trevrpc/client";
 import { Cause, Effect, Stream } from "effect";
+// What the clients and the server share: how errors and received messages become Effect values.
+import { Code, TrevRpcError } from "trevrpc/client";
 
 /** Returns a `TrevRpcError` as is, and wraps anything else in one with `Code.Unknown`. */
 export function toTrevRpcError(error) {

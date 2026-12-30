@@ -1,22 +1,22 @@
 # @trevrpc/protovalidate
 
-[protovalidate](https://github.com/bufbuild/protovalidate) request validation for the TrevRPC browser client, [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client): requests that break their [`buf.validate`](https://buf.build/bufbuild/protovalidate) rules fail before they are sent. It is a separate package so that `@trevrpc/client` itself does not depend on protovalidate or CEL.
+[protovalidate](https://github.com/bufbuild/protovalidate) request validation for the TrevRPC browser client, [`trevrpc`](https://www.npmjs.com/package/trevrpc): requests that break their [`buf.validate`](https://buf.build/bufbuild/protovalidate) rules fail before they are sent. It is a separate package so that `trevrpc` itself does not depend on protovalidate or CEL.
 
-> **Versioning:** this package has a version of its own. Each release depends on the `@trevrpc/client` release it was built
-> with, and every `@trevrpc/client` release is followed by one of this package. The TrevRPC runtimes share one version, and
+> **Versioning:** this package has a version of its own. Each release depends on the `trevrpc` release it was built
+> with, and every `trevrpc` release is followed by one of this package. The TrevRPC runtimes share one version, and
 > runtimes of the same version are compatible with each other; compatibility across different versions isn't
 > guaranteed yet, a milestone for 2.0.
 
 ```sh
-npm install @trevrpc/protovalidate @trevrpc/client @bufbuild/protobuf @bufbuild/protovalidate
+npm install @trevrpc/protovalidate trevrpc @bufbuild/protobuf @bufbuild/protovalidate
 ```
 
 Generate the messages with [`protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) as usual, with `buf/validate/validate.proto` on the include path (or a `buf.build/bufbuild/protovalidate` dependency in `buf.yaml`), and pass a request validator to `createClient`:
 
 ```ts
 import { ViolationsSchema } from "@bufbuild/protovalidate/gen/buf/validate/validate_pb.js";
-import { createClient } from "@trevrpc/client";
 import { createRequestValidator } from "@trevrpc/protovalidate";
+import { createClient } from "trevrpc/client";
 
 import { Users } from "./gen/users/v1/users_pb.js";
 

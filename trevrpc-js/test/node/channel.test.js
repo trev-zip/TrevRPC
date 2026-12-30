@@ -569,7 +569,7 @@ test("a channel that reconnects keeps the process running only for who waits for
     return { server, address };
   };
   const script = (port, wait) => `
-    import { connect } from "@trevrpc/client";
+    import { connect } from "trevrpc/client";
     const lost = Promise.withResolvers();
     const channel = await connect("https://127.0.0.1:${port}", {
       tls: { rejectUnauthorized: false },
@@ -605,7 +605,7 @@ test("an idle channel does not keep the process running, and a call does", async
     },
   });
   const { code, output } = await run(`
-    import { connect, createClient } from "@trevrpc/client";
+    import { connect, createClient } from "trevrpc/client";
     import { Echo } from "./build/interop/gen/interop_pb.js";
     const channel = await connect("${url}", { tls: { rejectUnauthorized: false } });
     createClient(Echo, channel).unary({}).then(({ message }) => console.log(message));
@@ -646,8 +646,8 @@ test("a worker that ends takes its calls with it", async (t) => {
 test("the package says what is missing without the addon, and works until it is needed", async () => {
   const { code, output } = await run(
     `
-    import { connect, createClient } from "@trevrpc/client";
-    import { createServer } from "@trevrpc/client/internal/server";
+    import { connect, createClient } from "trevrpc/client";
+    import { createServer } from "trevrpc/server";
     for (const start of [() => connect("https://localhost"), async () => createServer({ developmentCertificate: true })]) {
       await start().catch((error) => console.log(\`\${error.name} \${error.code} \${error.message}\`));
     }
@@ -678,14 +678,12 @@ test("the server cannot be imported in a browser, and the client is the browser'
     const { output } = await build.generate({ format: "esm" });
     return output[0].code;
   };
-  await assert.rejects(bundle("@trevrpc/client/internal/server"), /internal\/server/);
-  const client = await bundle("@trevrpc/client");
+  await assert.rejects(bundle("trevrpc/server"), /trevrpc\/server/);
+  const client = await bundle("trevrpc/client");
   assert.match(client, /WebTransport/);
   assert.doesNotMatch(client, /@trevrpc\/native|node:/);
 
-  const browser = await run(`import "@trevrpc/client/internal/server";`, {}, [
-    "--conditions=browser",
-  ]);
+  const browser = await run(`import "trevrpc/server";`, {}, ["--conditions=browser"]);
   assert.notEqual(browser.code, 0);
   assert.match(browser.output, /ERR_PACKAGE_PATH_NOT_EXPORTED/);
 });

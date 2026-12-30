@@ -1,4 +1,4 @@
-// The entry point of @trevrpc/client in Node.js, with the same exports as the browser's.
+// `trevrpc/client` in Node.js, with the same exports as the browser's.
 export { bearerMetadata } from "../bearer.js";
 export { fetchServerCertificateHashes } from "../certificate-hashes.js";
 export { createClient } from "../client.js";

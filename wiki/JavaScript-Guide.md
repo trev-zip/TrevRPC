@@ -1,6 +1,6 @@
 # JavaScript Guide
 
-`@trevrpc/client` is the client for **browsers and Node.js**, and `@trevrpc/server` the **server for Node.js**, for the messages and service descriptors that [protobuf-es](https://github.com/bufbuild/protobuf-es) generates. The same import gives each platform its own transports: in a browser WebTransport, with QMux over WebSocket as the fallback, and in [Node.js](#nodejs) native QUIC, with QMux over TLS as the fallback, which TrevRPC's Rust runtime carries. Clients, calls and channels are the same on both, so code that uses them runs on either. The [server](#server) is a package of its own, `@trevrpc/server`, which a browser cannot import.
+The npm package `trevrpc` has the client for **browsers and Node.js**, `trevrpc/client`, and the **server for Node.js**, `trevrpc/server`, for the messages and service descriptors that [protobuf-es](https://github.com/bufbuild/protobuf-es) generates. The same client import gives each platform its own transports: in a browser WebTransport, with QMux over WebSocket as the fallback, and in [Node.js](#nodejs) native QUIC, with QMux over TLS as the fallback, which TrevRPC's Rust runtime carries. Clients, calls and channels are the same on both, so code that uses them runs on either. A browser cannot import the [server](#server).
 
 In a browser, the client speaks to Go, Rust, Erlang, and Node.js servers over [WebTransport](WebTransport.md) and falls back to QMux over WebSocket ([TCP Fallback](TCP-Fallback.md)) when WebTransport is missing or UDP is blocked. It is supported on Chromium, Firefox, and Safari with every server. Browsers with no `WebTransport` API use the WebSocket fallback instead of failing.
 
@@ -8,20 +8,19 @@ The TrevRPC runtimes share one version, and runtimes of the same version are com
 
 ## Packages
 
-| Package                                                                                          | Install                                                          | Purpose                                                                                                              |
-| ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client)                               | `npm install @trevrpc/client @bufbuild/protobuf`                 | Client for browsers and Node.js                                                                                      |
-| [`@trevrpc/server`](https://www.npmjs.com/package/@trevrpc/server)                               | `npm install @trevrpc/server @trevrpc/client @bufbuild/protobuf` | [Server](#server) for Node.js                                                                                        |
-| [`@trevrpc/qmux`](https://www.npmjs.com/package/@trevrpc/qmux)                                   | `npm install @trevrpc/qmux`                                      | Standalone [QMux](TCP-Fallback.md) (draft-ietf-quic-qmux-02) over WebSocket, with the WebTransport API               |
-| [`@trevrpc/zstd`](https://www.npmjs.com/package/@trevrpc/zstd)                                   | `npm install @trevrpc/zstd`                                      | Standalone libzstd as WebAssembly: dictionaries, one-shot frames and streams flushed per message                     |
-| [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`          | `protoc` plugin: protobuf-es's messages and services, with [message codecs](#message-codecs) that the services carry |
-| [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`                   | [Imports `.proto` files](#import-proto-files) in TypeScript and Vite without generated files                         |
-| [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                             | [Effect](#effect) clients and [servers](#effect-servers), whose calls and handlers are effects and streams           |
-| [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate`     | Checks requests against [protovalidate](#request-validation) rules before sending                                    |
+| Package                                                                                          | Install                                                      | Purpose                                                                                                              |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| [`trevrpc`](https://www.npmjs.com/package/trevrpc)                                               | `npm install trevrpc @bufbuild/protobuf`                     | Client for browsers and Node.js, `trevrpc/client`, and [server](#server) for Node.js, `trevrpc/server`               |
+| [`@trevrpc/qmux`](https://www.npmjs.com/package/@trevrpc/qmux)                                   | `npm install @trevrpc/qmux`                                  | Standalone [QMux](TCP-Fallback.md) (draft-ietf-quic-qmux-02) over WebSocket, with the WebTransport API               |
+| [`@trevrpc/zstd`](https://www.npmjs.com/package/@trevrpc/zstd)                                   | `npm install @trevrpc/zstd`                                  | Standalone libzstd as WebAssembly: dictionaries, one-shot frames and streams flushed per message                     |
+| [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`      | `protoc` plugin: protobuf-es's messages and services, with [message codecs](#message-codecs) that the services carry |
+| [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`               | [Imports `.proto` files](#import-proto-files) in TypeScript and Vite without generated files                         |
+| [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](#effect) clients and [servers](#effect-servers), whose calls and handlers are effects and streams           |
+| [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against [protovalidate](#request-validation) rules before sending                                    |
 
-npm installs `@trevrpc/native` with `@trevrpc/client` and `@trevrpc/server`, and with it the addon for your platform (about 5 MB), which only Node.js loads. A project that is only ever a web app can leave it out of the client with `npm install --omit=optional`. `@trevrpc/server` depends on `@trevrpc/client` at exactly its own version, whose Node.js runtime it runs on.
+npm installs `@trevrpc/native` with `trevrpc`, and with it the addon for your platform (about 5 MB), which only Node.js loads. A project that is only ever a web app can leave it out with `npm install --omit=optional`; clients and servers in Node.js need it.
 
-The `@trevrpc/client/zstd` entry point provides `createCompression()` for [compressed messages](#compressed-messages); it loads libzstd as WebAssembly from `@trevrpc/zstd` (about 130 KB gzipped), so applications without compression never load it.
+The `trevrpc/zstd` entry point provides `createCompression()` for [compressed messages](#compressed-messages); it loads libzstd as WebAssembly from `@trevrpc/zstd` (about 130 KB gzipped), so applications without compression never load it.
 
 The `trevrpc-js` Nix package provides the plugin: `nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-js`. Complete examples live in [`trevrpc-js/interop-browser`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-js/interop-browser), the interop client.
 
@@ -46,7 +45,7 @@ message HelloReply { string message = 1; }
 ```
 
 ```sh
-npm install @trevrpc/client @bufbuild/protobuf
+npm install trevrpc @bufbuild/protobuf
 npm install --save-dev @trevrpc/protoc-gen-trevrpc-js
 protoc \
   --plugin=protoc-gen-trevrpc-js=node_modules/.bin/protoc-gen-trevrpc-js \
@@ -54,7 +53,7 @@ protoc \
   greeter.proto
 ```
 
-This writes `greeter_pb.ts` with the message schemas (`HelloRequestSchema`, `HelloReplySchema`), their types and codecs, and the `Greeter` service descriptor; `buf generate` with a `local: protoc-gen-trevrpc-js` plugin works the same, and so does [`trevrpc generate --js`](https://trev.zip/llc/TrevRPC/src/branch/main/cli). The plugin takes the options of `protoc-gen-es`, such as `target`, `import_extension` and `json_types`. `@bufbuild/protobuf` is a peer dependency of `@trevrpc/client`, so the generated code and the client share one copy, and the same files serve Connect-ES clients too.
+This writes `greeter_pb.ts` with the message schemas (`HelloRequestSchema`, `HelloReplySchema`), their types and codecs, and the `Greeter` service descriptor; `buf generate` with a `local: protoc-gen-trevrpc-js` plugin works the same, and so does [`trevrpc generate --js`](https://trev.zip/llc/TrevRPC/src/branch/main/cli). The plugin takes the options of `protoc-gen-es`, such as `target`, `import_extension` and `json_types`. `@bufbuild/protobuf` is a peer dependency of `trevrpc`, so the generated code and the client share one copy, and the same files serve Connect-ES clients too.
 
 ### Message Codecs
 
@@ -118,7 +117,7 @@ Messages are protobuf-es messages; its [manual](https://github.com/bufbuild/prot
 - `google.protobuf.Struct` is a JSON object, the wrapper types are their values, and `@bufbuild/protobuf/wkt` has helpers for the others, such as `timestampFromDate`, `timestampDate` and `durationFromMs`.
 
 ```ts
-import { createClient } from "@trevrpc/client";
+import { createClient } from "trevrpc/client";
 import { timestampDate, timestampFromDate } from "@bufbuild/protobuf/wkt";
 
 import { Metrics, TimeInterval } from "./gen/metrics_pb.js";
@@ -135,7 +134,7 @@ const at = sample.at && timestampDate(sample.at);
 ## Client
 
 ```js
-import { connect, createClient } from "@trevrpc/client";
+import { connect, createClient } from "trevrpc/client";
 import { Greeter } from "./gen/greeter_pb.js";
 
 const channel = await connect("https://example.com:4433/trevrpc");
@@ -269,7 +268,7 @@ feed.setPriority({ urgency: 6 });
 
 ### Compressed messages
 
-`connect(url, { compression })` makes the channel compress messages with zstd dictionaries trained on them; see [Compression](Compression.md). Create the settings with `createCompression()` from `@trevrpc/client/zstd`, a separate entry point that loads libzstd as WebAssembly from `@trevrpc/zstd` (about 130 KB gzipped), so applications without compression never load it. Clients pick each message's dictionary by its protobuf type. The option also takes the promise `createCompression()` returns, which `createChannel()` waits for alongside its first session, so a channel created at module scope needs no top-level await. The channel becomes ready once both are done, so calls started meanwhile wait and are compressed, and `channel.compression` is `undefined` until the promise settles. If it rejects, the channel goes on uncompressed, as against a server that lacks the dictionaries, and reports the error as `compressionError` in its next state change to `"ready"`, or to `"closed"` if it closes first (to `reportError()` without `onStateChange`, and once the channel is closed). The channel asks each new session's server which dictionaries it holds, so a message whose dictionary the server lacks travels uncompressed, and request messages are compressed once the answer arrives. A transport other than a `Channel` compresses when it has a `compression` property with these settings.
+`connect(url, { compression })` makes the channel compress messages with zstd dictionaries trained on them; see [Compression](Compression.md). Create the settings with `createCompression()` from `trevrpc/zstd`, a separate entry point that loads libzstd as WebAssembly from `@trevrpc/zstd` (about 130 KB gzipped), so applications without compression never load it. Clients pick each message's dictionary by its protobuf type. The option also takes the promise `createCompression()` returns, which `createChannel()` waits for alongside its first session, so a channel created at module scope needs no top-level await. The channel becomes ready once both are done, so calls started meanwhile wait and are compressed, and `channel.compression` is `undefined` until the promise settles. If it rejects, the channel goes on uncompressed, as against a server that lacks the dictionaries, and reports the error as `compressionError` in its next state change to `"ready"`, or to `"closed"` if it closes first (to `reportError()` without `onStateChange`, and once the channel is closed). The channel asks each new session's server which dictionaries it holds, so a message whose dictionary the server lacks travels uncompressed, and request messages are compressed once the answer arrives. A transport other than a `Channel` compresses when it has a `compression` property with these settings.
 
 The same settings enable [stream compression](Compression.md#stream-compression) on methods marked `COMPRESSION_STREAM`, even without dictionaries (`createCompression()`), in the directions that stream; message types with a field marked `debug_redact` are left out. The `streamCompressionMemory` connect option bounds the memory those contexts hold, and the requests an [optimistic](Protocol-and-Wire-Format.md#optimistic-stream-compression) call keeps until the server accepts it (96 MiB by default; 0 turns it off). Requests are compressed optimistically, without waiting for the server's answer; a call the server refuses is replayed transparently, so callers see neither.
 
@@ -363,7 +362,7 @@ const reply = await client.sayHello(request, {
 `bearerMetadata(token)` builds that metadata for a bearer token, matching what the servers' `BearerToken` and `bearer_token` parse. It throws a `TrevRpcError` with `Code.InvalidArgument` for a token that is not an RFC 6750 `b64token` (ASCII letters, digits and `-._~+/`, then any number of `=`), such as an empty one or one with whitespace, so that a client bug, or a token read back from edited `localStorage`, is not mistaken for an expired session, which a server reports as `Unauthenticated`. It works for a call's `metadata`, an interceptor's `call.metadata` (`Object.assign(call.metadata, bearerMetadata(token))`) and connection metadata:
 
 ```js
-import { bearerMetadata } from "@trevrpc/client";
+import { bearerMetadata } from "trevrpc/client";
 
 const reply = await client.sayHello(request, { metadata: bearerMetadata(token) });
 ```
@@ -541,10 +540,10 @@ console.log(channel.transport); // "webtransport" or "websocket"
 
 ## Node.js
 
-In Node.js 24 or later, `@trevrpc/client` is the same client over other transports: `connect("https://example.com:4433/trevrpc")` opens native QUIC to that host and port, or QMux over TLS to the same TCP port where UDP is blocked. The path of the URL, which browsers need, is ignored, so one URL serves both.
+In Node.js 24 or later, `trevrpc/client` is the same client over other transports: `connect("https://example.com:4433/trevrpc")` opens native QUIC to that host and port, or QMux over TLS to the same TCP port where UDP is blocked. The path of the URL, which browsers need, is ignored, so one URL serves both.
 
 ```ts
-import { connect, createClient } from "@trevrpc/client";
+import { connect, createClient } from "trevrpc/client";
 import { Greeter } from "./gen/greeter_pb.js";
 
 const channel = await connect("https://localhost:4433", {
@@ -577,11 +576,11 @@ An idle channel does not keep the process running, not even while it reconnects;
 
 ### Server
 
-`createServer()` from `@trevrpc/server` returns a server for the same service descriptors. It serves every transport of the Rust server on one UDP and one TCP port: native QUIC and QMux over TLS always, and browsers and HTTP when they are enabled.
+`createServer()` from `trevrpc/server` returns a server for the same service descriptors. It serves every transport of the Rust server on one UDP and one TCP port: native QUIC and QMux over TLS always, and browsers and HTTP when they are enabled.
 
 ```ts
 import { readFile } from "node:fs/promises";
-import { Code, TrevRpcError, createServer } from "@trevrpc/server";
+import { Code, TrevRpcError, createServer } from "trevrpc/server";
 import { Greeter } from "./gen/greeter_pb.js";
 
 const server = createServer({
@@ -675,14 +674,14 @@ ACME, metrics, OpenTelemetry and rate limiting, which the other servers have, ar
 
 ### Effect servers
 
-With [`@trevrpc/effect`](#effect), the server is a `Layer`, and its handlers are effects and streams. `@trevrpc/effect/server` runs on `@trevrpc/server`, so a browser cannot import it either.
+With [`@trevrpc/effect`](#effect), the server is a `Layer`, and its handlers are effects and streams. `@trevrpc/effect/server` runs on `trevrpc/server`, so a browser cannot import it either.
 
 ```sh
-npm install @trevrpc/effect effect @trevrpc/server @trevrpc/client @bufbuild/protobuf
+npm install @trevrpc/effect effect trevrpc @bufbuild/protobuf
 ```
 
 ```ts
-import { Code, TrevRpcError } from "@trevrpc/client";
+import { Code, TrevRpcError } from "trevrpc/client";
 import { serverLayer, service } from "@trevrpc/effect/server";
 import { Effect, Layer, Stream } from "effect";
 

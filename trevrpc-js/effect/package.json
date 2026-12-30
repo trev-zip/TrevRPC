@@ -35,7 +35,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node test/link-server.js && node test/generate.js",
+    "build": "node test/generate.js",
     "bench": "npm run build && node bench/stream-batches.js",
     "format": "oxfmt --write",
     "format:check": "oxfmt --check",
@@ -48,21 +48,14 @@
   "devDependencies": {
     "@bufbuild/protobuf": "^2.17.0",
     "@bufbuild/protoc-gen-es": "^2.17.0",
-    "@trevrpc/client": "file:..",
-    "@trevrpc/server": "file:../server",
     "effect": "^4.2.2",
+    "trevrpc": "file:..",
     "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "@bufbuild/protobuf": "^2.17.0",
-    "@trevrpc/client": "^1.14.1",
-    "@trevrpc/server": "^1.14.1",
-    "effect": "^4.1.2"
-  },
-  "peerDependenciesMeta": {
-    "@trevrpc/server": {
-      "optional": true
-    }
+    "effect": "^4.1.2",
+    "trevrpc": "^1.14.1"
   },
   "engines": {
     "node": ">=24"

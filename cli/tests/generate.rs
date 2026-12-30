@@ -1437,7 +1437,7 @@ fn validate_checks_generators_and_runtimes_against_one_version() {
              go      protoc-gen-trevrpc-go            1.14.1    ok  go tool in {repo}\n  \
              go      trev.zip/llc/trevrpc/trevrpc-go  1.14.1    ok  {repo}/go.mod\n  \
              js      protoc-gen-trevrpc-js            1.14.1    ok  {repo}/node_modules/.bin/protoc-gen-trevrpc-js\n  \
-             js      @trevrpc/client                  -         not found\n  \
+             js      trevrpc                          -         not found\n  \
              python  protoc-gen-trevrpc-py            1.14.1    ok  {repo}/.venv/bin/protoc-gen-trevrpc-py\n  \
              python  trevrpc                          -         not found\n"
         )
@@ -1446,7 +1446,7 @@ fn validate_checks_generators_and_runtimes_against_one_version() {
     // A runtime locked at another version fails it.
     fs::write(
         installs.repo.join("package-lock.json"),
-        r#"{"packages":{"node_modules/@trevrpc/client":{"version":"1.13.0"}}}"#,
+        r#"{"packages":{"node_modules/trevrpc":{"version":"1.13.0"}}}"#,
     )
     .unwrap();
     let output = validate(&installs, &["--trevrpc-version", "1.14.1"]);
@@ -1458,7 +1458,7 @@ fn validate_checks_generators_and_runtimes_against_one_version() {
     );
     assert!(
         stdout.contains(&format!(
-            "@trevrpc/client                  1.13.0    expected 1.14.1  {repo}/package-lock.json\n"
+            "trevrpc                          1.13.0    expected 1.14.1  {repo}/package-lock.json\n"
         )),
         "{stdout}"
     );

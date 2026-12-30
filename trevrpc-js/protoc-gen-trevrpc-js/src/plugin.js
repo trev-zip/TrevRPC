@@ -2,7 +2,7 @@
 // message, and services that carry the codecs of their messages, which their clients and servers
 // then use. A codec encodes and decodes the same protobuf-es messages as toBinary() and
 // fromBinary(), to the same bytes, with code written for its type; see src/codec.js of
-// @trevrpc/client, which runs it.
+// trevrpc, which runs it.
 //
 // The messages, enums and extensions of each file are protoc-gen-es's code (see protoc-gen-es.js),
 // to which this plugin adds:
@@ -29,7 +29,7 @@ import packageJson from "../package.json" with { type: "json" };
 import { protocGenEs } from "./protoc-gen-es.js";
 
 /** Where generated code imports the codec runtime from. */
-const Runtime = "@trevrpc/client/codec";
+const Runtime = "trevrpc/codec";
 const EditionProto3 = 999;
 /** FeatureSet.FieldPresence.IMPLICIT, the presence of proto3 fields without `optional`. */
 const Implicit = 2;

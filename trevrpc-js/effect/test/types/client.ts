@@ -1,6 +1,6 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import { TrevRpcError, type CallOptions, type Transport } from "@trevrpc/client";
 import { Context, Effect, Stream } from "effect";
+import { TrevRpcError, type CallOptions, type Transport } from "trevrpc/client";
 
 import { Echo, EchoRequestSchema, type EchoResponse } from "../../build/test/gen/echo_pb.js";
 import { createEffectClient, toTrevRpcError, type EffectClient } from "../../src/index.js";

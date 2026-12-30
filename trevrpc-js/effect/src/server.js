@@ -1,8 +1,8 @@
-// `@trevrpc/effect/server`: the server of @trevrpc/server as a Layer, whose handlers are effects and
-// streams. An entry point of its own, because browsers can use the clients but not the server.
-import { Code, TrevRpcError } from "@trevrpc/client";
-import { createServer } from "@trevrpc/server";
 import { Cause, Context, Effect, Exit, Fiber, Layer, Option, Stream } from "effect";
+// `@trevrpc/effect/server`: the server of trevrpc/server as a Layer, whose handlers are effects and
+// streams. An entry point of its own, because browsers can use the clients but not the server.
+import { Code, TrevRpcError } from "trevrpc/client";
+import { createServer } from "trevrpc/server";
 
 import { messageStream, toTrevRpcError } from "./convert.js";
 
@@ -101,7 +101,7 @@ function implementation(descriptor, handlers, calls) {
   return methods;
 }
 
-/** How the Effect handlers of each protobuf-es method kind become those of `@trevrpc/server`. */
+/** How the Effect handlers of each protobuf-es method kind become those of `trevrpc/server`. */
 const Adapters = Object.freeze({
   __proto__: null,
   unary: (handler, calls) => (request, context) =>

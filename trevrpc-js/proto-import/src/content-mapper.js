@@ -215,7 +215,11 @@ async function packageSpecifier(specifier, fileName, base) {
     return specifier;
   }
   const { exports } = JSON.parse(await readFile(manifest, "utf8"));
-  const subpath = specifier.split("/").slice(2).join("/");
+  // The package's name has two parts if it is scoped, and one if not.
+  const subpath = specifier
+    .split("/")
+    .slice(specifier.startsWith("@") ? 2 : 1)
+    .join("/");
   let target = exports[subpath === "" ? "." : `./${subpath}`];
   while (typeof target === "object" && target !== null) {
     target = target.types ?? target.import ?? target.default;

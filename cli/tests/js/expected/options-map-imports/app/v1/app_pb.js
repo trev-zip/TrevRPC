@@ -5,7 +5,7 @@
 import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import { file_google_protobuf_timestamp, TimestampSchema } from "@bufbuild/protobuf/wkt";
 import { file_lib_v1_lib, ItemCodec, ItemSchema } from "@acme/lib/lib/v1/lib_pb.js";
-import { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage } from "@trevrpc/client/codec";
+import { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage } from "trevrpc/codec";
 
 /**
  * Describes the file app/v1/app.proto.

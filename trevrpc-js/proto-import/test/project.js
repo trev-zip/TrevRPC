@@ -104,7 +104,7 @@ export async function createProject(t, files = {}) {
   await project.write("web/package.json", '{ "type": "module" }');
   const links = {
     "@bufbuild/protobuf": "node_modules/@bufbuild/protobuf",
-    "@trevrpc/client": "node_modules/@trevrpc/client",
+    trevrpc: "node_modules/trevrpc",
     "@trevrpc/proto-import": ".",
   };
   for (const [name, target] of Object.entries(links)) {

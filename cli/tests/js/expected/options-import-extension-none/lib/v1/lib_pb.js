@@ -3,7 +3,7 @@
 /* eslint-disable */
 
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
-import { defineCodec, depthError, foreignError, RecursionLimit } from "@trevrpc/client/codec";
+import { defineCodec, depthError, foreignError, RecursionLimit } from "trevrpc/codec";
 
 /**
  * Describes the file lib/v1/lib.proto.

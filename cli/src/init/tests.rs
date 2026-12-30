@@ -65,7 +65,7 @@ fn projects_that_use_the_runtimes_are_generated_where_their_tools_keep_sources()
         ),
         (
             "web/package.json",
-            "{\"dependencies\": {\"@trevrpc/client\": \"1.14.1\"}}",
+            "{\"dependencies\": {\"trevrpc\": \"1.14.1\"}}",
         ),
         ("web/tsconfig.json", "{}"),
         // A tool's manifest, which doesn't count once projects use the runtimes.
@@ -97,7 +97,7 @@ inputs = [\"proto\"]
 [go]
 out = \"server/gen\"
 
-# web/package.json depends on @trevrpc/client.
+# web/package.json depends on trevrpc.
 # Its package has a tsconfig.json.
 [js]
 out = \"web/src/gen\"

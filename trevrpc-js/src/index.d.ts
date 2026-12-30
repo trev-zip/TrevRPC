@@ -307,7 +307,7 @@ declare const connectionMetadataBrand: unique symbol;
 declare const streamCompressionBudgetBrand: unique symbol;
 
 /**
- * Compression settings, made by `createCompression()` from `@trevrpc/client/zstd`: the zstd
+ * Compression settings, made by `createCompression()` from `trevrpc/zstd`: the zstd
  * dictionaries a channel holds and the message types each compresses. See `ConnectOptions`.
  */
 export interface Compression {
@@ -926,7 +926,7 @@ export interface ConnectOptions {
   WebTransport?: new (url: string | URL, options?: object) => WebTransportSessionLike;
   /**
    * Compresses messages with the dictionaries these settings hold, from `createCompression()` in
-   * `@trevrpc/client/zstd`. Dictionaries are negotiated with the server per session, so a
+   * `trevrpc/zstd`. Dictionaries are negotiated with the server per session, so a
    * message whose dictionary the server lacks travels uncompressed. Compression settings also
    * enable zstd stream compression on methods that allow it, even without dictionaries. Field
    * compression, which needs no zstd, is on without them; see `fieldCompression`.

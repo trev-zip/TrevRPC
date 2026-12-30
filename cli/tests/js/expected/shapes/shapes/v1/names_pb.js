@@ -4,7 +4,7 @@
 
 import { fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
 import { file_other_v1_other, FooCodec as FooCodec$1, FooSchema } from "../../other/v1/other_pb";
-import { defineCodec as defineCodec$1, depthError, emptyMessage, foreignError, RecursionLimit, setMapEntry, withCodecs } from "@trevrpc/client/codec";
+import { defineCodec as defineCodec$1, depthError, emptyMessage, foreignError, RecursionLimit, setMapEntry, withCodecs } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/names.proto.

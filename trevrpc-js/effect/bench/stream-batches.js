@@ -10,8 +10,8 @@
 // how many chunks (or batches) the consumer saw.
 import { parseArgs } from "node:util";
 
-import { createClient } from "@trevrpc/client";
 import { Effect, Stream } from "effect";
+import { createClient } from "trevrpc/client";
 
 import { encodeMessageFrame, marshalMessage } from "../../src/framing.js";
 import { encodeStatusFrame } from "../../src/wire-server.js";

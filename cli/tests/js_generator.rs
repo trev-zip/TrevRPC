@@ -76,7 +76,7 @@ const CASES: &[Case] = &[
         &[
             "target=ts",
             "rewrite_imports=./**/*_pb.js:@acme/gen/",
-            "rewrite_imports=@trevrpc/client/codec:@acme/codec",
+            "rewrite_imports=trevrpc/codec:@acme/codec",
             "import_extension=js",
         ],
     ),

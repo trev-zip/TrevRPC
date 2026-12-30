@@ -8,7 +8,7 @@
 /* eslint-disable */
 
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
-import { defineCodec, depthError, emptyMessage, foreignError, RecursionLimit, setMapEntry } from "@trevrpc/client/codec";
+import { defineCodec, depthError, emptyMessage, foreignError, RecursionLimit, setMapEntry } from "trevrpc/codec";
 
 /**
  * Describes the file nopackage.proto.

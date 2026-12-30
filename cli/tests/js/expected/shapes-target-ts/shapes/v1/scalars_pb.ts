@@ -9,7 +9,7 @@
 import type { GenEnum, GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
-import { boolKey, defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, int64Key, Int64Zero, intKey, Reader, RecursionLimit, setMapEntry, uint64Key, Writer } from "@trevrpc/client/codec";
+import { boolKey, defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, int64Key, Int64Zero, intKey, Reader, RecursionLimit, setMapEntry, uint64Key, Writer } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/scalars.proto.

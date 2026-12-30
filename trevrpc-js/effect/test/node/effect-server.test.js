@@ -3,8 +3,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { Code, TrevRpcError, connect, createClient } from "@trevrpc/client";
-import { Server } from "@trevrpc/server";
 import {
   Cause,
   Context,
@@ -17,6 +15,8 @@ import {
   Scope,
   Stream,
 } from "effect";
+import { Code, TrevRpcError, connect, createClient } from "trevrpc/client";
+import { Server } from "trevrpc/server";
 
 import { Echo } from "../../build/test/gen/echo_pb.js";
 import { createEffectClient } from "../../src/index.js";

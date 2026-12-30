@@ -1,23 +1,23 @@
 # @trevrpc/effect
 
-[Effect](https://effect.website) adapter for TrevRPC in JavaScript: clients on [`@trevrpc/client`](https://www.npmjs.com/package/@trevrpc/client), for browsers and Node.js, whose calls are effects and streams, and [servers](#servers) on [`@trevrpc/server`](https://www.npmjs.com/package/@trevrpc/server), for Node.js, whose handlers are.
+[Effect](https://effect.website) adapter for TrevRPC in JavaScript: clients for browsers and Node.js, whose calls are effects and streams, and [servers](#servers) for Node.js, whose handlers are, on [`trevrpc`](https://www.npmjs.com/package/trevrpc).
 
-> **Versioning:** this package has a version of its own. Each release depends on the `@trevrpc/client` release it was built
-> with, and every `@trevrpc/client` release is followed by one of this package. The TrevRPC runtimes share one version, and
+> **Versioning:** this package has a version of its own. Each release depends on the `trevrpc` release it was built
+> with, and every `trevrpc` release is followed by one of this package. The TrevRPC runtimes share one version, and
 > runtimes of the same version are compatible with each other; compatibility across different versions isn't
 > guaranteed yet, a milestone for 2.0.
 
 ```sh
-npm install @trevrpc/effect @trevrpc/client @bufbuild/protobuf effect
-npm install @trevrpc/server @effect/platform-node # for servers only
+npm install @trevrpc/effect trevrpc @bufbuild/protobuf effect
+npm install @effect/platform-node # for servers only
 ```
 
 ## Clients
 
 ```ts
-import { createChannel } from "@trevrpc/client";
 import { createEffectClient } from "@trevrpc/effect";
 import { Stream } from "effect";
+import { createChannel } from "trevrpc/client";
 
 import { Greeter } from "./gen/greeter/v1/greeter_pb.js";
 
@@ -36,7 +36,7 @@ const replies = greeter.chat(
 );
 ```
 
-`createEffectClient(service, transport, options?)` takes what `createClient` of `@trevrpc/client` takes: a [protobuf-es](https://github.com/bufbuild/protobuf-es) service descriptor, which [`protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) generates with message codecs, a transport such as a channel, and default call options and interceptors. It returns a client with one method per RPC, named by its `localName`:
+`createEffectClient(service, transport, options?)` takes what `createClient` of `trevrpc/client` takes: a [protobuf-es](https://github.com/bufbuild/protobuf-es) service descriptor, which [`protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) generates with message codecs, a transport such as a channel, and default call options and interceptors. It returns a client with one method per RPC, named by its `localName`:
 
 | RPC kind                | Effect method                                                                           |
 | ----------------------- | --------------------------------------------------------------------------------------- |
@@ -55,7 +55,7 @@ const replies = greeter.chat(
 
 ## Servers
 
-`@trevrpc/effect/server` makes the server a `Layer`. It needs `@trevrpc/server`, and a browser cannot import it.
+`@trevrpc/effect/server` makes the server a `Layer`. It runs on `trevrpc/server`, so a browser cannot import it.
 
 ```ts
 import { NodeRuntime } from "@effect/platform-node";
@@ -78,7 +78,7 @@ const ServerLive = serverLayer({
 NodeRuntime.runMain(Layer.launch(ServerLive));
 ```
 
-`service(descriptor, handlers, options?)` pairs a service descriptor with one handler per RPC, named by its `localName`; an RPC without one is `Unimplemented`. Each also gets the [context](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#server) of `@trevrpc/server`'s handlers:
+`service(descriptor, handlers, options?)` pairs a service descriptor with one handler per RPC, named by its `localName`; an RPC without one is `Unimplemented`. Each also gets the [context](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#server) of `trevrpc/server`'s handlers:
 
 | RPC kind                | Handler                                                                                   |
 | ----------------------- | ----------------------------------------------------------------------------------------- |

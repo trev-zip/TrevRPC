@@ -54,7 +54,7 @@ Runtimes are published to each language's registry. Each runtime guide's Package
 | ------------------------------------------------------------------------------ | --------------------------------------------------- |
 | [Go](Go-Guide.md#packages)                                                     | Module `trev.zip/llc/trevrpc/trevrpc-go`            |
 | [Rust](Rust-Guide.md#packages)                                                 | Crate `trevrpc`                                     |
-| [JavaScript](JavaScript-Guide.md#packages)                                     | npm package `@trevrpc/client`                       |
+| [JavaScript](JavaScript-Guide.md#packages)                                     | npm package `trevrpc`                               |
 | [Kotlin](Kotlin-Guide.md#packages)                                             | Maven Central `zip.trev.trevrpc:core`               |
 | [Python](Python-Guide.md#packages)                                             | PyPI package `trevrpc`                              |
 | [Erlang, Gleam, Elixir](Erlang-Guide.md#packages)                              | Hex package `trevrpc`                               |
@@ -64,7 +64,7 @@ Plugins:
 
 ```sh
 go install trev.zip/llc/trevrpc/trevrpc-go/cmd/protoc-gen-trevrpc-go@latest
-npm install @trevrpc/client @bufbuild/protobuf && npm install --save-dev @trevrpc/protoc-gen-trevrpc-js
+npm install trevrpc @bufbuild/protobuf && npm install --save-dev @trevrpc/protoc-gen-trevrpc-js
 cargo install protoc-gen-trevrpc-rust   # or cargo add --build trevrpc-build, see Rust build scripts
 (cd trevrpc-kotlin && ./gradlew :protoc-gen-trevrpc-kotlin:installDist)   # from a checkout
 pip install trevrpc && pip install protoc-gen-py protoc-gen-trevrpc-py   # or uv add / uv tool install

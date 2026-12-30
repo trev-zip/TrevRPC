@@ -7,7 +7,7 @@ import { file_google_protobuf_empty } from "@bufbuild/protobuf/wkt";
 import { file_other_v1_other, FooCodec } from "../../other/v1/other_pb";
 import { file_shapes_v1_messages, ImportedCodec, TreeCodec } from "./messages_pb";
 import { file_shapes_v1_scalars, ScalarsCodec } from "./scalars_pb";
-import { withCodecs } from "@trevrpc/client/codec";
+import { withCodecs } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/service.proto.

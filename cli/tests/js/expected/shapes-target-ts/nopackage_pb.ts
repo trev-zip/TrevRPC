@@ -10,7 +10,7 @@
 import type { GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
 import type { Message } from "@bufbuild/protobuf";
-import { defineCodec, depthError, emptyMessage, foreignError, Reader, RecursionLimit, setMapEntry, Writer } from "@trevrpc/client/codec";
+import { defineCodec, depthError, emptyMessage, foreignError, Reader, RecursionLimit, setMapEntry, Writer } from "trevrpc/codec";
 
 /**
  * Describes the file nopackage.proto.

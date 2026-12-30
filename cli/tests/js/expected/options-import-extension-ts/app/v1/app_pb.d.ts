@@ -6,7 +6,7 @@ import type { GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegen
 import type { Message } from "@bufbuild/protobuf";
 import type { Item, ItemSchema } from "../../lib/v1/lib_pb.ts";
 import type { Timestamp } from "@bufbuild/protobuf/wkt";
-import type { MessageCodec } from "@trevrpc/client/codec";
+import type { MessageCodec } from "trevrpc/codec";
 
 /**
  * Describes the file app/v1/app.proto.

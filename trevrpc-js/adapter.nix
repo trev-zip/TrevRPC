@@ -17,9 +17,6 @@
   files ? [ ],
   # The other npm packages of this checkout that it links, by name, besides trevrpc-js.
   siblings ? { },
-  # The directories, next to the adapter's, of the siblings that run on trevrpc-js itself. The tests
-  # link them from this checkout and not built, as the built ones bring another copy of trevrpc-js.
-  siblingSources ? { },
   # Programs that its build or tests run, besides protoc.
   tools ? [ ],
   # The names the adapter exports.
@@ -33,7 +30,7 @@ let
   packageLock = lib.importJSON (directory + "/package-lock.json");
   # The packages of this checkout that the adapter links, by name.
   linked = siblings // {
-    "@trevrpc/client" = trevrpc-js;
+    trevrpc = trevrpc-js;
   };
   # Whether `range`, a caret range such as ^1.14.0, accepts `version` as npm reads it: no lower,
   # and the same up to and including the leftmost nonzero component of the range, so ^1.14.0 takes
@@ -73,7 +70,7 @@ let
       };
   };
   moduleOf = name: "${linked.${name}}/lib/node_modules/${name}";
-  trevrpcModule = moduleOf "@trevrpc/client";
+  trevrpcModule = moduleOf "trevrpc";
 in
 buildNpmPackage (final: {
   inherit pname;
@@ -136,12 +133,10 @@ buildNpmPackage (final: {
     )}
     chmod -R u+w ..
     ln -s ${trevrpcModule}/node_modules ../node_modules
-    mkdir -p node_modules/@trevrpc
-    ln -s ../../.. node_modules/@trevrpc/client
+    ln -s ../.. node_modules/trevrpc
     ${lib.concatMapStrings (name: ''
-      ln -s ${
-        if siblingSources ? ${name} then "../../../${siblingSources.${name}}" else moduleOf name
-      } node_modules/${name}
+      mkdir -p "$(dirname node_modules/${name})"
+      ln -s ${moduleOf name} node_modules/${name}
     '') (lib.attrNames siblings)}
   '';
 
@@ -165,6 +160,7 @@ buildNpmPackage (final: {
     mkdir -p "$consumer/${adapterPackage.name}"
     tar -xzf "$TMPDIR/$tarball" -C "$consumer/${adapterPackage.name}" --strip-components=1
     ${lib.concatMapStrings (name: ''
+      mkdir -p "$(dirname "$consumer/${name}")"
       ln -s ${moduleOf name} "$consumer/${name}"
     '') (lib.attrNames linked)}
     for module in ${

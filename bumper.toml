@@ -47,7 +47,6 @@ packages = [
   "trevrpc-js",
   "trevrpc-js/native",
   "trevrpc-js/protoc-gen-trevrpc-js",
-  "trevrpc-js/server",
   "trevrpc-kotlin",
   "trevrpc-nim",
   "trevrpc-py",

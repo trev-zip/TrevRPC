@@ -4,7 +4,7 @@
 
 import type { GenFile, GenMessage } from "../../../codegenv2/types";
 import type { Message } from "../../../types";
-import type { MessageCodec } from "@trevrpc/client/codec";
+import type { MessageCodec } from "trevrpc/codec";
 
 /**
  * Describes the file lib/v1/lib.proto.

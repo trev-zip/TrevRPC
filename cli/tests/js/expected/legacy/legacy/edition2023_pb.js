@@ -8,7 +8,7 @@
 // Editions files get codecs like proto3 ones; the preamble shows the features the file sets.
 
 import { enumDesc, fileDesc, messageDesc, serviceDesc, tsEnum } from "@bufbuild/protobuf/codegenv2";
-import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, RecursionLimit, requiredError, withCodecs } from "@trevrpc/client/codec";
+import { defineCodec, depthError, foreignError, hasOwn, messagePrototype, RecursionLimit, requiredError, withCodecs } from "trevrpc/codec";
 
 /**
  * Describes the file legacy/edition2023.proto.

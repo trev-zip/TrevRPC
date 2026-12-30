@@ -9,7 +9,7 @@ import { file_google_protobuf_timestamp, TimestampSchema } from "@bufbuild/proto
 import type { Item } from "../../lib/v1/lib_pb.js";
 import { file_lib_v1_lib, ItemCodec, ItemSchema } from "../../lib/v1/lib_pb.js";
 import type { Message } from "@bufbuild/protobuf";
-import { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, Reader, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage, Writer } from "@trevrpc/client/codec";
+import { defineCodec, depthError, EmptyBytes, emptyMessage, foreignError, Int64Zero, intKey, Reader, readMessage, RecursionLimit, setMapEntry, withCodecs, writeMessage, Writer } from "trevrpc/codec";
 
 /**
  * Describes the file app/v1/app.proto.

@@ -42,8 +42,8 @@ const roots = ["../proto", "../shared"];
 
 const main = `
 import { create } from "@bufbuild/protobuf";
-import { createClient, type Channel } from "@trevrpc/client";
-import type { MessageCodec as RuntimeCodec } from "@trevrpc/client/codec";
+import { createClient, type Channel } from "trevrpc/client";
+import type { MessageCodec as RuntimeCodec } from "trevrpc/codec";
 import { Kind, type Event } from "../../shared/common/v1/common.proto";
 import {
   GreetReply_Mood, GreetRequestCodec, GreetRequestSchema, Greeter, MessageCodec, MessageCodecCodec,
@@ -374,7 +374,7 @@ test("maps the names of fields, oneofs, enum values, methods and extensions", as
 
 test("the language server goes from uses in TypeScript to the proto, and back", async (t) => {
   const lines = [
-    'import { createClient, type Channel } from "@trevrpc/client";',
+    'import { createClient, type Channel } from "trevrpc/client";',
     'import { GreetReply_Mood, Greeter } from "../../proto/app/v1/greeter.proto";',
     "export async function greet(channel: Channel) {",
     "  const client = createClient(Greeter, channel);",

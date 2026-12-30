@@ -7,7 +7,7 @@ import type { JsonObject, Message } from "@bufbuild/protobuf";
 import type { Foo, Status } from "../../other/v1/other_pb";
 import type { Scalars } from "./scalars_pb";
 import type { Any, BoolValue, Duration, Int32Value, ListValue, StringValue, Timestamp, Value } from "@bufbuild/protobuf/wkt";
-import type { MessageCodec } from "@trevrpc/client/codec";
+import type { MessageCodec } from "trevrpc/codec";
 
 /**
  * Describes the file shapes/v1/messages.proto.

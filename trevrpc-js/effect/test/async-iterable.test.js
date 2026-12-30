@@ -1,4 +1,4 @@
-// What the server adapter relies on of the iterators that Effect makes of streams. @trevrpc/server
+// What the server adapter relies on of the iterators that Effect makes of streams. trevrpc/server
 // takes a handler for done, and may stop, once its iterator is done, failed, or returned.
 import assert from "node:assert/strict";
 import test from "node:test";

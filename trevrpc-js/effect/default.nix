@@ -1,13 +1,10 @@
 {
   callPackage,
   trevrpc-js,
-  trevrpc-js-server,
 }:
 callPackage ../adapter.nix { inherit trevrpc-js; } {
   pname = "trevrpc-js-effect";
   directory = ./.;
-  siblings."@trevrpc/server" = trevrpc-js-server;
-  siblingSources."@trevrpc/server" = "server";
   exports = [
     "createEffectClient"
     "toTrevRpcError"

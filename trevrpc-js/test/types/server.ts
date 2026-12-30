@@ -1,11 +1,11 @@
-import { TrevRpcError, Code, connect, type TransportKind } from "@trevrpc/client";
+import { TrevRpcError, Code, connect, type TransportKind } from "trevrpc/client";
 import {
   createServer,
   type Server,
   type ServerContext,
   type ServerInterceptor,
   type ServiceImplementation,
-} from "@trevrpc/client/internal/server";
+} from "trevrpc/server";
 
 import { Echo, type EchoRequest, type EchoResponse } from "../../build/interop/gen/interop_pb.js";
 

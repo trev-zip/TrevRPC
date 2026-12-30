@@ -1,4 +1,4 @@
-// The zstd codec of compressed messages, the `@trevrpc/client/zstd` entry point: TrevRPC's
+// The zstd codec of compressed messages, the `trevrpc/zstd` entry point: TrevRPC's
 // dictionaries and frame parameters over @trevrpc/zstd, which runs the reference libzstd as
 // WebAssembly (about 130 KB gzipped), so it is a separate entry point that applications without
 // compression never load.

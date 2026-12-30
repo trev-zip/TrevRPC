@@ -98,7 +98,7 @@ npm run typecheck
 
 `wasm/` is the Rust crate that compiles libzstd, from the [`zstd-sys`](https://crates.io/crates/zstd-sys) crate, to the module, without libzstd's error strings and its slower strategies (see [`bench/compression/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/compression/README.md)). `wasm/embed.js` writes it to `src/libzstd.js` from the `libzstd.wasm` that `TREVRPC_ZSTD_WASM` names, which the development shell sets to `nix build .#trevrpc-js-zstd.wasm`. The tests check frames against Node's own zstd in both directions, with the trained dictionary of the shared golden vectors in `../../testdata`.
 
-`nix build .#trevrpc-js-zstd` runs the tests, and the `trevrpc-js-zstd-lint` check runs oxfmt, oxlint and tsc. `@trevrpc/client` depends on this package through the npm workspace in `trevrpc-js/package.json`; flake-release publishes this package to npm before it.
+`nix build .#trevrpc-js-zstd` runs the tests, and the `trevrpc-js-zstd-lint` check runs oxfmt, oxlint and tsc. `trevrpc` depends on this package through the npm workspace in `trevrpc-js/package.json`; flake-release publishes this package to npm before it.
 
 ## License
 

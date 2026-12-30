@@ -1,5 +1,5 @@
-import { createClient } from "@trevrpc/client";
 import { Effect, Stream } from "effect";
+import { createClient } from "trevrpc/client";
 
 import { messageStream, toTrevRpcError } from "./convert.js";
 
