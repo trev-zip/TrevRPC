@@ -530,6 +530,26 @@ class RpcChannelTest {
             call.close()
         }
 
+    /** No socket can join a network here, but on Android alone. The channel works without its backups. */
+    @Test
+    fun `backup networks that fail leave the channel alone`() =
+        runBlocking {
+            val channel = server.channel(server.options().copy(multipath = true))
+            channel.setBackupNetworks(1)
+            val client = Client(channel)
+            assertEquals("a", client.unary(Echo.unary, "a"))
+            channel.setBackupNetworks(1, 2)
+            channel.networkChanged()
+            assertEquals("b", client.unary(Echo.unary, "b"))
+            channel.setBackupNetworks()
+            assertThrows<IllegalArgumentException> { channel.setBackupNetworks(1, 2, 3) }
+            channel.close()
+
+            val without = server.channel()
+            assertThrows<IllegalStateException> { without.setBackupNetworks(1) }
+            without.close()
+        }
+
     /** The server takes 64 calls at a time on a connection, and counts cancelled ones until it notices. */
     @Test
     fun `many threads can call and cancel at once`() =

@@ -25,7 +25,7 @@ The plugin is an executable JAR with its dependencies that runs with `java -jar`
 
 `protovalidate` and `protovalidate-javalite` have versions of their own. `protovalidate` needs protobuf-java, since protovalidate-java reads messages through their descriptors, which protobuf-javalite messages lack; Android apps, which usually generate protobuf-javalite messages, use `protovalidate-javalite`, with rules compiled when the messages are generated. The two have the same API, built for each runtime; see [`protovalidate`](protovalidate) and [`protovalidate-javalite`](protovalidate-javalite).
 
-`core`'s JAR has the Rust client for each of Android's ABIs (`lib/<abi>/libtrevrpc_jni.so`), the R8 rules it needs, and the licenses of what it contains. It needs `minSdk` 24, and the application declares the permissions `INTERNET` and, for `followNetwork`, `ACCESS_NETWORK_STATE`.
+`core`'s JAR has the Rust client for each of Android's ABIs (`lib/<abi>/libtrevrpc_jni.so`), the R8 rules it needs, and the licenses of what it contains. It needs `minSdk` 24, and the application declares the permissions `INTERNET` and, for `followNetwork`, `ACCESS_NETWORK_STATE`, and `CHANGE_NETWORK_STATE` too with `RpcChannelOptions.multipath`.
 
 ## Example
 

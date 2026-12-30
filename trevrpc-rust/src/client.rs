@@ -44,6 +44,7 @@ mod request_check;
 mod resolve;
 mod upload;
 
+pub use crate::networks::Network;
 pub use crate::{ConnectionStats, TransportKind};
 pub use backup_paths::MAX_BACKUP_PATHS;
 pub use builder::ChannelBuilder;

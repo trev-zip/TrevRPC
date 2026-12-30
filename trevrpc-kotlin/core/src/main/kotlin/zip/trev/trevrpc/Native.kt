@@ -103,6 +103,12 @@ internal object Native {
     external fun networkChanged(channel: Long): String?
 
     @JvmStatic
+    external fun setBackupNetworks(
+        channel: Long,
+        handles: LongArray,
+    ): String?
+
+    @JvmStatic
     external fun transport(channel: Long): Int
 
     @JvmStatic

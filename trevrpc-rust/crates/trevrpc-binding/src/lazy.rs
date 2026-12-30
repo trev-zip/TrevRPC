@@ -8,7 +8,7 @@ use futures_util::future::{BoxFuture, Either, Shared};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
-use trevrpc::client::Channel;
+use trevrpc::client::{Channel, Network};
 use trevrpc::{Error, Metadata, Status};
 
 use crate::{Closed, lock};
@@ -28,6 +28,7 @@ enum Phase {
 struct State {
     phase: Phase,
     metadata: Metadata,
+    backup_networks: Vec<Network>,
 }
 
 struct Inner {
@@ -55,6 +56,7 @@ impl LazyChannel {
             state: Mutex::new(State {
                 phase: Phase::Idle,
                 metadata,
+                backup_networks: Vec::new(),
             }),
             closed: Closed::default(),
         }))
@@ -135,6 +137,10 @@ impl LazyChannel {
                         // Replaced meanwhile, and checked then.
                         let _ = channel.set_connection_metadata(state.metadata.clone());
                     }
+                    if !state.backup_networks.is_empty() {
+                        // The caller made a channel that takes them, and few enough.
+                        let _ = channel.set_backup_networks(state.backup_networks.clone());
+                    }
                     state.phase = Phase::Connected(channel.clone());
                     Ok(channel)
                 }
@@ -165,6 +171,23 @@ impl LazyChannel {
                 .map_err(Error::into_status)?;
         }
         state.metadata = metadata;
+        Ok(())
+    }
+
+    /// Replaces the networks that the channel's connections keep backup paths over, now or once it
+    /// connects; see [`Channel::set_backup_networks`].
+    ///
+    /// # Errors
+    ///
+    /// When the channel is connected and refuses them.
+    pub fn set_backup_networks(&self, networks: Vec<Network>) -> Result<(), Status> {
+        let mut state = lock(&self.0.state);
+        if let Phase::Connected(channel) = &state.phase {
+            channel
+                .set_backup_networks(networks.clone())
+                .map_err(Error::into_status)?;
+        }
+        state.backup_networks = networks;
         Ok(())
     }
 

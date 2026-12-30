@@ -7,7 +7,7 @@ use futures_util::FutureExt as _;
 use futures_util::future::{Abortable, abortable};
 use jni::objects::{Global, JObject};
 use tokio::runtime::{Builder, Runtime};
-use trevrpc::client::{CallOptions, Channel, ChannelBuilder};
+use trevrpc::client::{CallOptions, Channel, ChannelBuilder, Network};
 use trevrpc::codec::RawMessage;
 use trevrpc::{
     CompressMessages, CompressStream, Delivery, Error, Metadata, MethodDelivery, RpcKind, Status,
@@ -16,7 +16,7 @@ use trevrpc::{
 use trevrpc_binding::{Closed, Done, LazyChannel, Method, Wire, bounded, lock, worker_threads};
 
 use crate::handles::UNARY;
-use crate::java;
+use crate::{java, network};
 
 /// The threads that carry every channel, unless `TREVRPC_WORKER_THREADS` says otherwise. A phone's
 /// calls seldom keep more than one of them busy.
@@ -78,7 +78,11 @@ pub fn method(path: String, kind: i32, request: String, response: String, flags:
 }
 
 /// A channel, which connects when it is first needed, and then reconnects by itself.
-pub struct Client(LazyChannel);
+pub struct Client {
+    channel: LazyChannel,
+    /// The backup networks, by their handles.
+    backup_networks: Mutex<Vec<(u64, Network)>>,
+}
 
 impl Client {
     /// `builder` starts each attempt to connect until one succeeds, with the metadata that every
@@ -91,28 +95,31 @@ impl Client {
             let builder = builder(metadata);
             async move { Box::pin(builder?.connect()).await }.boxed()
         };
-        Ok(Self(LazyChannel::new(runtime()?, metadata, dial)))
+        Ok(Self {
+            channel: LazyChannel::new(runtime()?, metadata, dial),
+            backup_networks: Mutex::default(),
+        })
     }
 
     /// Whether [`Self::close`] closed the channel.
     pub fn closed(&self) -> &Closed {
-        self.0.closed()
+        self.channel.closed()
     }
 
     /// Waits for the channel to have a connection, within the time that `options` give the call, of
     /// which the result have what is left.
     pub async fn ready(&self, options: CallOptions) -> Result<(Channel, CallOptions), Error> {
         // Usually there is a connection.
-        if let Some(connected) = self.0.connected().now_or_never() {
+        if let Some(connected) = self.channel.connected().now_or_never() {
             return Ok((connected?, options));
         }
-        bounded(options, self.0.connected()).await
+        bounded(options, self.channel.connected()).await
     }
 
     /// Connects now, and tells `callback`, a `DoneCallback`.
     pub fn connect(&self, callback: Global<JObject<'static>>) {
-        let channel = self.0.clone();
-        self.0.runtime().spawn(async move {
+        let channel = self.channel.clone();
+        self.channel.runtime().spawn(async move {
             let failure = channel.connected().await.err();
             java::finished(&callback, failure.as_ref());
         });
@@ -121,8 +128,8 @@ impl Client {
     /// Closes the channel, and tells `callback`, a `DoneCallback`, once it told the server, or could
     /// not (see [`Channel::close_flushed`]).
     pub fn close(&self, callback: Global<JObject<'static>>) {
-        let flushed = self.0.close();
-        self.0.runtime().spawn(async move {
+        let flushed = self.channel.close();
+        self.channel.runtime().spawn(async move {
             flushed.await;
             java::finished(&callback, None);
         });
@@ -131,7 +138,29 @@ impl Client {
     /// Replaces the metadata that every call carries.
     pub fn set_connection_metadata(&self, metadata: Metadata) {
         // Kotlin checked it.
-        let _ = self.0.set_metadata(metadata);
+        let _ = self.channel.set_metadata(metadata);
+    }
+
+    /// Replaces the networks that the QUIC connections keep backup paths over, by their handles.
+    pub fn set_backup_networks(&self, handles: &[u64]) -> Result<(), Status> {
+        let mut current = lock(&self.backup_networks);
+        let known = |handle: u64| {
+            let mut known = current.iter();
+            // The same one again, so that its path stays.
+            known.find_map(|(other, network)| (*other == handle).then(|| network.clone()))
+        };
+        let networks: Vec<_> = handles
+            .iter()
+            .map(|&handle| (handle, known(handle).unwrap_or_else(|| network::of(handle))))
+            .collect();
+        self.channel.set_backup_networks(
+            networks
+                .iter()
+                .map(|(_, network)| network.clone())
+                .collect(),
+        )?;
+        *current = networks;
+        Ok(())
     }
 
     /// Moves the QUIC connection to the network that is the default one now. A connection that
@@ -140,13 +169,13 @@ impl Client {
     /// A TCP connection cannot move. Android ends those of a network that is gone, which the
     /// channel answers with a new one, and lets those of a network that lingers go on.
     pub fn network_changed(&self) -> Result<(), Status> {
-        let Some(channel) = self.0.current() else {
+        let Some(channel) = self.channel.current() else {
             return Ok(());
         };
         if channel.transport() != Some(TransportKind::Quic) {
             return Ok(());
         }
-        let runtime = self.0.runtime();
+        let runtime = self.channel.runtime();
         // The new socket registers with the runtime's reactor.
         let _entered = runtime.enter();
         channel
@@ -167,7 +196,11 @@ impl Client {
 
     /// The transport: 1 for QUIC, 2 for `QMux`, and 0 while there is no connection.
     pub fn transport(&self) -> i32 {
-        match self.0.current().and_then(|channel| channel.transport()) {
+        match self
+            .channel
+            .current()
+            .and_then(|channel| channel.transport())
+        {
             Some(TransportKind::Quic) => 1,
             Some(_) => 2,
             None => 0,
@@ -177,7 +210,7 @@ impl Client {
     /// The fields of Kotlin's `ConnectionStats` after the transport, times in nanoseconds; -1 is
     /// unknown.
     pub fn stats(&self) -> [i64; 9] {
-        let Some(channel) = self.0.current() else {
+        let Some(channel) = self.channel.current() else {
             return [-1; 9];
         };
         let count =
@@ -204,7 +237,12 @@ impl Client {
     /// The UDP payload bytes that the QUIC connections sent and received, and the DATAGRAM frames
     /// they received, for the bench and interop clients.
     pub fn wire(&self) -> [i64; 3] {
-        let wire = self.0.current().as_ref().map(Wire::of).unwrap_or_default();
+        let wire = self
+            .channel
+            .current()
+            .as_ref()
+            .map(Wire::of)
+            .unwrap_or_default();
         [wire.sent, wire.received, wire.datagrams]
             .map(|count| i64::try_from(count).unwrap_or(i64::MAX))
     }
@@ -219,7 +257,7 @@ impl Client {
         callback: Global<JObject<'static>>,
     ) -> i64 {
         let closed = self.closed().clone();
-        let runtime = self.0.runtime();
+        let runtime = self.channel.runtime();
         let handle = UNARY.reserve();
         let done = Done::new(move |result| {
             UNARY.remove(handle);

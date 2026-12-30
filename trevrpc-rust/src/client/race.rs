@@ -11,7 +11,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::backup_paths::BackupPaths;
+use super::backup_paths::{BackupPaths, KeptPaths};
 use super::early::EarlyGeneration;
 use super::pool::{DEFAULT_CROWDED_DIAL_WAIT, QuicPool};
 use super::resolve::{Route, Target, happy_eyeballs, resolve_host};
@@ -455,6 +455,15 @@ impl Dialer {
         Ok(GenerationTransport::Quic(pool))
     }
 
+    /// Keeps the channel's backup paths open on `connection`, which this dialer, a pinned one, made.
+    pub(crate) fn keep_backup_paths(&self, connection: &quinn::Connection) -> Option<KeptPaths> {
+        let Target::Addr { endpoint, .. } = &self.target else {
+            return None;
+        };
+        let paths = self.backup_paths.as_ref()?;
+        Some(paths.keep(connection, endpoint))
+    }
+
     /// This dialer, pinned to `addr`: the connections a generation adds go where its first went.
     fn to(&self, addr: SocketAddr) -> Result<Self> {
         Ok(Self {
@@ -476,6 +485,7 @@ impl Dialer {
             )));
         };
         let connecting = endpoint
+            .quinn
             .connect(*addr, &self.server_name)
             .map_err(Error::transport)?;
         // A connection that resumes a session can send early data before its handshake.

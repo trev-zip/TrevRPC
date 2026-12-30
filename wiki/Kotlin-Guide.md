@@ -119,6 +119,7 @@ channel.close()
 | `connectionMetadata`      | empty                     | See [Connection metadata](#connection-metadata)                                                                                                         |
 | `earlyData`               | `false`                   | Whether calls of methods with the `early_data` option may go as 0-RTT; see [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt) |
 | `sessions`                | the channel's own         | A `SessionCache` of TLS sessions to share with other channels                                                                                           |
+| `multipath`               | `false`                   | Whether QUIC connections may keep a backup path over a second network; see [Changing networks](#changing-networks)                                      |
 | `validator`               | none                      | See [Request validation](#request-validation)                                                                                                           |
 
 `channel.transport` is `Transport.QUIC`, `Transport.QMUX`, or null without a connection, and `channel.connectionStats()` a snapshot of the [connection's stats](Connection-Lifecycle.md#connection-stats).
@@ -126,6 +127,17 @@ channel.close()
 ### Changing networks
 
 `channel.followNetwork(context)` moves the channel's QUIC connection, with the calls on it, to the device's default network whenever that changes, such as from Wi-Fi to mobile data. A connection that does not hear from its server on the new network within 2 seconds is replaced. It needs the permission `ACCESS_NETWORK_STATE` and lasts until the channel is closed. An application that watches networks itself calls `channel.networkChanged()` instead. A TCP connection cannot move: the channel replaces it when Android ends it.
+
+Android tells of a new default network only once it has noticed that the old one failed, which takes a while when Wi-Fi stays connected but no longer gets through. With `RpcChannelOptions(multipath = true)`, `followNetwork` also asks Android to keep mobile data up next to Wi-Fi, and the channel keeps a [backup path](Connection-Lifecycle.md#backup-paths) to the server over it. Its connection then moves to mobile data by itself when Wi-Fi stops working, with the calls on it, and back once Wi-Fi works again. This is off by default:
+
+- It keeps the mobile radio in use, which takes battery, and the backup path takes a little data.
+- It needs the permission `CHANGE_NETWORK_STATE` too, which is granted at installation, as `ACCESS_NETWORK_STATE` is.
+- The server has to support it, as those on the Rust runtime do. With any other, the channel follows the default network alone.
+- It does nothing for an application under a VPN that it may not bypass, as Android then refuses it mobile data next to the VPN. The channel works as without it.
+
+On a Galaxy S25 with Android 17, a stream over Wi-Fi that stopped getting through while it stayed connected went on over LTE after 0.3 to 0.6 seconds, where it stalled for as long as Wi-Fi did without the option. When Wi-Fi was turned off, the pause was about 0.3 seconds instead of 0.8 to 1.
+
+An application that watches networks itself names them with `channel.setBackupNetworks(network.networkHandle)`, and leaves out one that is lost.
 
 ### Trust
 

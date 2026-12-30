@@ -139,7 +139,8 @@ impl ChannelBuilder {
             addr: SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.port)),
             endpoint: None,
         };
-        let target = Target::Host(Arc::new(HostTarget::new(self.host, self.port, quic)));
+        let host = HostTarget::new(self.host, self.port, quic, config.multipath());
+        let target = Target::Host(Arc::new(host));
         Channel::connect_to(target, route, self.server_name, config).await
     }
 }

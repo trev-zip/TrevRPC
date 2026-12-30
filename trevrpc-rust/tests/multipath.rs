@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime as _, UdpSender};
-use trevrpc::client::{Channel, ChannelConfig, MAX_BACKUP_PATHS};
+use trevrpc::client::{Channel, ChannelConfig, MAX_BACKUP_PATHS, Network};
 use trevrpc::server::{RequestContext, Server, ServerOptions};
 use trevrpc::{BoxStream, Code, Status};
 
@@ -115,7 +115,7 @@ impl greeter::Greeter for Greeter {
             .remote_addr()
             .ok_or_else(|| Status::internal("no client address"))?;
         Ok(HelloReply {
-            message: client.ip().to_string(),
+            message: client.to_string(),
         })
     }
 
@@ -189,17 +189,22 @@ impl Test {
         Self::connect(true, ChannelConfig::new().with_multipath(true)).await
     }
 
-    /// The client's address, as the server sees it.
+    /// The client's IP address, as the server sees it.
     async fn client_ip(&self) -> TestResult<IpAddr> {
-        let client = GreeterClient::new(self.channel.clone());
-        let reply = client.say_hello(&HelloRequest::default()).await?;
-        Ok(reply.message.parse()?)
+        Ok(client_addr(&self.channel).await?.ip())
     }
 
     async fn stop(self) -> TestResult {
         self.channel.close();
         self.server.stop(TEST_TIMEOUT).await
     }
+}
+
+/// The address of the client on `channel`, as the server sees it.
+async fn client_addr(channel: &Channel) -> TestResult<SocketAddr> {
+    let client = GreeterClient::new(channel.clone());
+    let reply = client.say_hello(&HelloRequest::default()).await?;
+    Ok(reply.message.parse()?)
 }
 
 /// The local addresses of the backup paths of `connection` that work.
@@ -368,4 +373,151 @@ async fn multipath_needs_both_ends() -> TestResult {
         test.stop().await?;
     }
     Ok(())
+}
+
+/// A channel with an endpoint of its own, which can have sockets on further networks.
+async fn connect_builder() -> TestResult<(Channel, Serving)> {
+    let mut server = Server::new();
+    greeter::register_greeter(&mut server, Greeter);
+    let server = support::serve(server, support::self_signed()?).await?;
+    let channel = Channel::builder(&format!("https://127.0.0.1:{}", server.udp.port()))?
+        .server_name("localhost")
+        .add_root_certificates([server.cert.clone()])
+        .config(ChannelConfig::new().with_multipath(true))
+        .connect()
+        .await?;
+    Ok((channel, server))
+}
+
+/// Waits until the connection of `channel` has `expected` backup paths that work.
+async fn wait_for_networks(channel: &Channel, expected: usize) -> TestResult {
+    within!(TEST_TIMEOUT, async {
+        while channel
+            .quic_connection()
+            .is_none_or(|connection| backups(&connection).len() != expected)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })?;
+    Ok(())
+}
+
+/// Closes the path that the calls of `channel` use, as if its network was lost.
+fn close_active_path(channel: &Channel) -> TestResult {
+    let connection = channel.quic_connection().ok_or("no connection")?;
+    connection
+        .active_path()
+        .close(quinn::TransportErrorCode::APPLICATION_ABANDON_PATH)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backup_network_has_a_socket_of_its_own() -> TestResult {
+    let (channel, server) = connect_builder().await?;
+    let main = client_addr(&channel).await?;
+    ensure_eq!(main.port(), channel.local_addr()?.port());
+
+    let attached = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let network = Network::new({
+        let attached = Arc::clone(&attached);
+        move |socket| {
+            let port = socket.local_addr()?.port();
+            attached
+                .lock()
+                .map_err(|_| io::Error::other("poisoned"))?
+                .push(port);
+            Ok(())
+        }
+    });
+    channel.set_backup_networks([network.clone()])?;
+    wait_for_networks(&channel, 1).await?;
+    ensure_eq!(client_addr(&channel).await?, main, "a backup is not used");
+
+    // Another socket for the channel itself leaves the network's alone.
+    channel.migrate()?;
+    let moved = within!(TEST_TIMEOUT, client_addr(&channel))??;
+    ensure!(moved != main);
+    ensure_eq!(backups(&channel.quic_connection().ok_or("none")?).len(), 1);
+
+    close_active_path(&channel)?;
+    let backup = within!(TEST_TIMEOUT, client_addr(&channel))??;
+    let ports = attached.lock().map_err(|_| "poisoned")?.clone();
+    ensure_eq!(ports, [backup.port()]);
+    ensure_eq!(channel.state().generation(), 1);
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn backup_networks_come_and_go() -> TestResult {
+    let (channel, server) = connect_builder().await?;
+    // One that is not up yet is tried again.
+    let up = Arc::new(AtomicBool::new(false));
+    let late = Network::new({
+        let up = Arc::clone(&up);
+        move |_| {
+            if up.swap(true, Ordering::Relaxed) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::NetworkDown.into())
+            }
+        }
+    });
+    channel.set_backup_networks([late.clone()])?;
+    wait_for_networks(&channel, 1).await?;
+    ensure!(up.load(Ordering::Relaxed));
+
+    let other = Network::new(|_| Ok(()));
+    channel.set_backup_networks([late, other.clone()])?;
+    wait_for_networks(&channel, 2).await?;
+    channel.set_backup_networks([other])?;
+    wait_for_networks(&channel, 1).await?;
+    channel.set_backup_networks([])?;
+    wait_for_networks(&channel, 0).await?;
+    client_addr(&channel).await?;
+    ensure_eq!(channel.state().generation(), 1);
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
+#[tokio::test]
+async fn backup_networks_need_an_endpoint_of_the_channel() -> TestResult {
+    let test = Test::multipath().await?;
+    let refused = test
+        .channel
+        .set_backup_networks([Network::new(|_| Ok(()))])
+        .map_err(|error| error.into_status().code());
+    ensure_eq!(refused, Err(Code::FailedPrecondition));
+    test.stop().await
+}
+
+/// The calls stay on a backup network that is no longer wanted for as long as there is no other path.
+#[tokio::test]
+async fn the_last_path_keeps_its_socket() -> TestResult {
+    let (channel, server) = connect_builder().await?;
+    channel.set_backup_networks([Network::new(|_| Ok(()))])?;
+    wait_for_networks(&channel, 1).await?;
+    close_active_path(&channel)?;
+    let first = within!(TEST_TIMEOUT, client_addr(&channel))??;
+
+    channel.set_backup_networks([])?;
+    // Longer than a socket outlasts its path.
+    let until = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < until {
+        ensure_eq!(within!(TEST_TIMEOUT, client_addr(&channel))??, first);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // It goes once there is another.
+    channel.set_backup_networks([Network::new(|_| Ok(()))])?;
+    within!(TEST_TIMEOUT, async {
+        while client_addr(&channel).await? == first {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        TestResult::Ok(())
+    })??;
+    wait_for_networks(&channel, 1).await?;
+    ensure_eq!(channel.state().generation(), 1);
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
 }

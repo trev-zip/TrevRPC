@@ -2,33 +2,62 @@
 //!
 //! A connection sends on one path at a time. When that stops working, which quinn notices after two
 //! probe timeouts in a row, what it left undelivered and everything after it goes on a backup path,
-//! and the calls go on. The channel names the local addresses to have a backup path from, and every
-//! connection it makes opens them by itself: after a reconnect, and for each connection of a pool.
+//! and the calls go on. The channel names the local addresses or networks to have a backup path
+//! from, and every connection it makes opens them by itself: after a reconnect, and for each connection of a pool.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use quinn::{OpenPathError, PathEvents, PathEventsError, PathStatus, TransportErrorCode};
+use quinn::{
+    ClosePathError, OpenPathError, PathEvent, PathEvents, PathEventsError, PathId, PathStatus,
+    TransportErrorCode,
+};
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use super::channel::{ExponentialBackoff, ReconnectBackoff as _};
+use super::resolve::DialEndpoint;
+use crate::networks::{Network, NetworkSocket};
 use crate::{Error, Result, Status};
 
-/// The most local addresses that [`Channel::set_backup_addrs`](super::Channel::set_backup_addrs)
-/// takes.
+/// The most backup paths that [`Channel::set_backup_addrs`](super::Channel::set_backup_addrs) and
+/// [`Channel::set_backup_networks`](super::Channel::set_backup_networks) take.
 pub const MAX_BACKUP_PATHS: usize = 2;
 
 /// How long a path that failed waits before it is opened again, at first and at most.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 
-/// The local addresses that a channel's connections keep backup paths from.
+/// Where a backup path starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backup {
+    /// A local address, through the endpoint's own socket.
+    Addr(IpAddr),
+    /// A network, through a socket of its own.
+    Network(Network),
+}
+
+impl Backup {
+    /// The path's local address, as Quinn has it.
+    const fn local_ip(&self) -> IpAddr {
+        match self {
+            Self::Addr(addr) => *addr,
+            Self::Network(network) => network.label(),
+        }
+    }
+}
+
+/// How long the socket of a path stays open after the path, for what its connection still sends: the
+/// end of the path, or its own.
+const SOCKET_LINGER: Duration = Duration::from_secs(3);
+
+/// What a channel's connections keep backup paths from.
 #[derive(Clone)]
-pub struct BackupPaths(watch::Sender<Vec<IpAddr>>);
+pub struct BackupPaths(watch::Sender<Vec<Backup>>);
 
 /// Keeps the backup paths of one connection open until it is dropped, which leaves the paths as they
 /// are.
@@ -45,23 +74,28 @@ impl BackupPaths {
         Self(watch::Sender::new(Vec::new()))
     }
 
-    /// Replaces the addresses, for the connections there are and those to come.
+    /// Replaces the backups, for the connections there are and those to come.
     ///
     /// # Errors
     ///
-    /// `InvalidArgument` for more than [`MAX_BACKUP_PATHS`] addresses, or one that no interface can
+    /// `InvalidArgument` for more than [`MAX_BACKUP_PATHS`], or an address that no interface can
     /// have, which leaves them as they were.
-    pub fn set(&self, addrs: impl IntoIterator<Item = IpAddr>) -> Result<()> {
+    pub fn set(&self, backups: impl IntoIterator<Item = Backup>) -> Result<()> {
         let mut wanted = Vec::new();
-        for addr in addrs {
-            let addr = addr.to_canonical();
-            if addr.is_unspecified() || addr.is_multicast() {
+        for backup in backups {
+            let backup = match backup {
+                Backup::Addr(addr) => Backup::Addr(addr.to_canonical()),
+                network @ Backup::Network(_) => network,
+            };
+            if let Backup::Addr(addr) = backup
+                && (addr.is_unspecified() || addr.is_multicast())
+            {
                 return Err(invalid_argument(format!(
                     "{addr} is not the address of a network interface"
                 )));
             }
-            if !wanted.contains(&addr) {
-                wanted.push(addr);
+            if !wanted.contains(&backup) {
+                wanted.push(backup);
             }
         }
         if wanted.len() > MAX_BACKUP_PATHS {
@@ -78,10 +112,12 @@ impl BackupPaths {
         Ok(())
     }
 
-    /// Opens the paths of `connection`, now and whenever they or the addresses change.
-    pub fn keep(&self, connection: &quinn::Connection) -> KeptPaths {
+    /// Opens the paths of `connection`, one of `endpoint`'s, now and whenever they or the backups
+    /// change.
+    pub fn keep(&self, connection: &quinn::Connection, endpoint: &DialEndpoint) -> KeptPaths {
         let keeper = Keeper {
             connection: connection.clone(),
+            endpoint: endpoint.clone(),
             wanted: self.0.subscribe(),
         };
         KeptPaths(tokio::spawn(keeper.run()).abort_handle())
@@ -91,12 +127,13 @@ impl BackupPaths {
 #[derive(Clone)]
 struct Keeper {
     connection: quinn::Connection,
-    wanted: watch::Receiver<Vec<IpAddr>>,
+    endpoint: DialEndpoint,
+    wanted: watch::Receiver<Vec<Backup>>,
 }
 
 /// Why a path is no longer kept.
 enum Ended {
-    /// Its address is no longer wanted.
+    /// The backup of this local address is no longer wanted.
     Unwanted(IpAddr),
     /// The connection has ended, or takes no further paths at all.
     Connection,
@@ -108,9 +145,9 @@ impl Keeper {
         let mut paths = FuturesUnordered::new();
         loop {
             let wanted = self.wanted.borrow_and_update().clone();
-            for addr in wanted {
-                if kept.insert(addr) {
-                    paths.push(self.clone().keep_path(addr));
+            for backup in wanted {
+                if kept.insert(backup.local_ip()) {
+                    paths.push(self.clone().keep_path(backup));
                 }
             }
             tokio::select! {
@@ -128,25 +165,33 @@ impl Keeper {
         }
     }
 
-    /// Keeps a path from `addr` open while it is wanted.
-    async fn keep_path(mut self, addr: IpAddr) -> Ended {
+    /// Keeps a path from `backup` open while it is wanted.
+    async fn keep_path(mut self, backup: Backup) -> Ended {
+        let addr = backup.local_ip();
         let backoff = ExponentialBackoff::new(RETRY_DELAY, MAX_RETRY_DELAY);
         let mut attempt = 0;
         loop {
             // Subscribed before the path is opened, so that its end is not missed.
             let mut events = self.connection.path_events();
-            match self.open(addr).await {
+            match self.open(&backup).await {
                 Ok(Some(path)) => {
                     tracing::debug!(%addr, id = %path.id(), "opened a backup path");
                     attempt = 0;
-                    tokio::select! {
-                        gone = path_gone(&path, &mut events) => if gone.is_err() {
-                            return Ended::Connection;
-                        },
-                        () = unwanted(&mut self.wanted, addr) => {
-                            // The connection's last path stays, or the calls on it would end.
-                            let _ = path.close(TransportErrorCode::APPLICATION_ABANDON_PATH);
+                    loop {
+                        tokio::select! {
+                            gone = path_gone(&path, &mut events) => match gone {
+                                Ok(()) => break,
+                                Err(_) => return Ended::Connection,
+                            },
+                            () = unwanted(&mut self.wanted, &backup) => {}
+                        }
+                        let closed = path.close(TransportErrorCode::APPLICATION_ABANDON_PATH);
+                        if !matches!(closed, Err(ClosePathError::LastPath)) {
                             return Ended::Unwanted(addr);
+                        }
+                        // The calls need the connection's last path. It closes once there is another.
+                        if matches!(events.recv().await, Err(PathEventsError::Closed)) {
+                            return Ended::Connection;
                         }
                     }
                     tracing::debug!(%addr, "a backup path ended");
@@ -166,23 +211,59 @@ impl Keeper {
             attempt = u32::saturating_add(attempt, 1);
             tokio::select! {
                 () = tokio::time::sleep(backoff.delay(attempt)) => {}
-                () = unwanted(&mut self.wanted, addr) => return Ended::Unwanted(addr),
+                () = unwanted(&mut self.wanted, &backup) => return Ended::Unwanted(addr),
             }
         }
     }
 
-    /// Opens a path from `addr`, or returns `None` when that cannot work now: the server's address is
-    /// of the other family, or no interface has `addr`.
-    async fn open(&self, addr: IpAddr) -> std::result::Result<Option<quinn::Path>, OpenPathError> {
+    /// Opens a path from `backup`, or returns `None` when that cannot work now: the server's address is of the other family than `backup`'s, no
+    /// interface has that, or the network is gone.
+    async fn open(
+        &self,
+        backup: &Backup,
+    ) -> std::result::Result<Option<quinn::Path>, OpenPathError> {
         let remote = self.connection.remote_address();
-        if remote.ip().to_canonical().is_ipv4() != addr.is_ipv4() || !is_local(addr) {
-            return Ok(None);
+        let socket = match backup {
+            Backup::Addr(addr) => {
+                if remote.ip().to_canonical().is_ipv4() != addr.is_ipv4() || !is_local(*addr) {
+                    return Ok(None);
+                }
+                None
+            }
+            Backup::Network(network) => match self.endpoint.open(network) {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    tracing::debug!(?network, %error, "cannot open a socket on a backup network");
+                    return Ok(None);
+                }
+            },
+        };
+        // Subscribed before the path is opened, so that its end is not missed.
+        let events = self.connection.path_events();
+        let path = self
+            .connection
+            .open_path(remote, Some(backup.local_ip()), PathStatus::Backup)
+            .await?;
+        if let Some(socket) = socket {
+            tokio::spawn(hold(socket, path.id(), events));
         }
-        self.connection
-            .open_path(remote, Some(addr), PathStatus::Backup)
-            .await
-            .map(Some)
+        Ok(Some(path))
     }
+}
+
+/// Keeps `socket` open for as long as its path, the one with `id`, can send on it, whether or not the
+/// path is still wanted. It does not keep the connection open.
+async fn hold(socket: Arc<NetworkSocket>, id: PathId, mut events: PathEvents) {
+    loop {
+        match events.recv().await {
+            Ok(PathEvent::Abandoned { id: gone, .. }) if gone == id => break,
+            Err(PathEventsError::Closed) => break,
+            // Should the path's end be among events that were missed, the connection's follows.
+            Ok(_) | Err(PathEventsError::Lagged(_)) => {}
+        }
+    }
+    tokio::time::sleep(SOCKET_LINGER).await;
+    drop(socket);
 }
 
 /// Whether an interface has `addr` now.
@@ -207,14 +288,14 @@ async fn path_gone(
     Ok(())
 }
 
-/// Resolves once `addr` is no longer wanted.
-async fn unwanted(wanted: &mut watch::Receiver<Vec<IpAddr>>, addr: IpAddr) {
+/// Resolves once `backup` is no longer wanted.
+async fn unwanted(wanted: &mut watch::Receiver<Vec<Backup>>, backup: &Backup) {
     if wanted
-        .wait_for(|wanted| !wanted.contains(&addr))
+        .wait_for(|wanted| !wanted.contains(backup))
         .await
         .is_err()
     {
-        // The channel and its connections are gone, so nobody changes the addresses any more.
+        // The channel and its connections are gone, so nobody changes the backups any more.
         std::future::pending::<()>().await;
     }
 }
@@ -227,11 +308,16 @@ fn invalid_argument(message: String) -> Error {
 mod tests {
     use std::net::IpAddr;
 
-    use super::{BackupPaths, is_local};
+    use super::{Backup, BackupPaths, is_local};
     use crate::Code;
+    use crate::networks::Network;
 
     fn addr(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    fn from(text: &str) -> Backup {
+        Backup::Addr(addr(text))
     }
 
     #[test]
@@ -239,9 +325,9 @@ mod tests {
         let paths = BackupPaths::new();
         let current = || paths.0.borrow().clone();
         paths
-            .set(["192.0.2.1", "::ffff:192.0.2.1", "2001:db8::1"].map(addr))
+            .set(["192.0.2.1", "::ffff:192.0.2.1", "2001:db8::1"].map(from))
             .unwrap();
-        let set = ["192.0.2.1", "2001:db8::1"].map(addr);
+        let set = ["192.0.2.1", "2001:db8::1"].map(from);
         assert_eq!(current(), set);
 
         for refused in [
@@ -250,13 +336,17 @@ mod tests {
             &["224.0.0.1"],
             &["192.0.2.1", "192.0.2.2", "192.0.2.3"],
         ] {
-            let error = paths.set(refused.iter().copied().map(addr)).unwrap_err();
+            let error = paths.set(refused.iter().copied().map(from)).unwrap_err();
             assert_eq!(error.into_status().code(), Code::InvalidArgument);
             assert_eq!(current(), set, "{refused:?} changed the addresses");
         }
 
         paths.set([]).unwrap();
-        assert_eq!(current(), Vec::<IpAddr>::new());
+        assert_eq!(current(), Vec::<Backup>::new());
+
+        let network = Backup::Network(Network::new(|_| Ok(())));
+        paths.set([network.clone(), network.clone()]).unwrap();
+        assert_eq!(current(), [network]);
     }
 
     #[test]

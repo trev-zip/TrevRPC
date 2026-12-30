@@ -39,7 +39,7 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::{Notify, watch};
 
-use super::backup_paths::{BackupPaths, KeptPaths};
+use super::backup_paths::KeptPaths;
 use super::race::{Dialer, EarlySlot, QuicDial};
 use super::{CallInfo, QuicTransport, RpcTransport, StreamingRpcTransport};
 use crate::sync::RwLockExt as _;
@@ -137,12 +137,8 @@ struct Member {
 }
 
 impl Member {
-    fn new(
-        transport: QuicTransport,
-        pinned: bool,
-        backup_paths: Option<&BackupPaths>,
-    ) -> Arc<Self> {
-        let backup_paths = backup_paths.map(|paths| paths.keep(transport.connection()));
+    fn new(transport: QuicTransport, pinned: bool, dialer: &Dialer) -> Arc<Self> {
+        let backup_paths = dialer.keep_backup_paths(transport.connection());
         let bytes = AtomicU64::new(udp_bytes(transport.connection()));
         let rtt_micros = AtomicU64::new(rtt_micros(transport.connection()));
         Arc::new(Self {
@@ -234,7 +230,7 @@ impl QuicPool {
         let max = dialer.max_quic_connections.max(1);
         let pool = Self {
             inner: Arc::new(Pool {
-                primary: Member::new(primary, true, dialer.backup_paths.as_ref()),
+                primary: Member::new(primary, true, &dialer),
                 added: RwLock::new(Vec::new()),
                 max,
                 min: dialer.min_quic_connections.clamp(1, max),
@@ -547,11 +543,7 @@ impl Pool {
                 transport.connection().close(0_u32.into(), IDLE_REASON);
                 return;
             }
-            let member = Member::new(
-                transport,
-                open < pool.min,
-                pool.dialer.backup_paths.as_ref(),
-            );
+            let member = Member::new(transport, open < pool.min, &pool.dialer);
             added.push(Arc::clone(&member));
             member
         };

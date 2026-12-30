@@ -10,6 +10,9 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
 
+/** The most networks that [RpcChannel.setBackupNetworks] takes. */
+private const val MAX_BACKUP_NETWORKS = 2
+
 /** Which transports a channel uses. */
 enum class TransportPolicy(
     internal val value: Int,
@@ -93,6 +96,14 @@ data class RpcChannelOptions(
     /** The TLS sessions that QUIC connections resume; the channel's own by default. */
     val sessions: SessionCache? = null,
     /**
+     * Whether QUIC connections may keep a backup path to the server over a second network, so that calls
+     * go on when the one they use fails, without waiting for Android to notice. [followNetwork] then
+     * keeps mobile data up next to Wi-Fi for it, which takes battery and some data. The server has to
+     * support it too, as those on TrevRPC's Rust runtime do; with any other, the channel works as
+     * without it.
+     */
+    val multipath: Boolean = false,
+    /**
      * Checks every request message before it is sent, such as with the `buf.validate` rules of
      * `zip.trev.trevrpc:protovalidate-javalite`. A request it rejects is not sent: a unary or
      * server-streaming call fails, and `send` of a client-streaming or bidirectional call throws while
@@ -133,6 +144,7 @@ data class RpcChannelOptions(
             if (fieldCompression) 1 else 0,
             if (earlyData) 1 else 0,
             congestionControl.value,
+            if (multipath) 1 else 0,
         )
 }
 
@@ -169,7 +181,12 @@ class RpcChannel(
             options.sessions?.handle ?: 0,
         )
     private val maxFrameSize = options.maxFrameSize
-    private val isClosed = AtomicBoolean()
+    internal val multipath = options.multipath
+
+    /** Whether [close] was called, which closes what the channel owns before its connections. */
+    internal val isClosed: Boolean
+        get() = closing.get()
+    private val closing = AtomicBoolean()
     private val resources = ConcurrentLinkedQueue<AutoCloseable>()
 
     override val messageValidator: MessageValidator? = options.validator?.let(::MessageValidator)
@@ -235,11 +252,27 @@ class RpcChannel(
     }
 
     /**
+     * Replaces the networks that each QUIC connection keeps a backup path over, by the handles that
+     * `android.net.Network.getNetworkHandle()` gives, two at most. Data takes a backup path only when the
+     * default network's does not work. Leave a network out once Android says that it is lost.
+     * [followNetwork] calls it with mobile data; an application that watches networks itself calls it
+     * instead.
+     *
+     * @throws IllegalStateException without [RpcChannelOptions.multipath].
+     * @throws IllegalArgumentException for more than two networks.
+     */
+    fun setBackupNetworks(vararg handles: Long) {
+        check(multipath) { "backup networks need RpcChannelOptions.multipath" }
+        require(handles.size <= MAX_BACKUP_NETWORKS) { "more than $MAX_BACKUP_NETWORKS backup networks" }
+        Native.setBackupNetworks(channel, handles)?.let { throw IllegalStateException(it) }
+    }
+
+    /**
      * Closes the channel, and returns once the server was told so. Its calls end with
      * [Code.CANCELLED], and so do later ones.
      */
     suspend fun close() {
-        if (!isClosed.compareAndSet(false, true)) return
+        if (!closing.compareAndSet(false, true)) return
         while (true) (resources.poll() ?: break).close()
         suspendCancellableCoroutine { continuation ->
             Native.closeChannel(channel) { continuation.resume(Unit) }
@@ -249,7 +282,7 @@ class RpcChannel(
     /** Closes [resource] with the channel, or now if that is closed. */
     internal fun own(resource: AutoCloseable) {
         resources.add(resource)
-        if (isClosed.get() && resources.remove(resource)) resource.close()
+        if (isClosed && resources.remove(resource)) resource.close()
     }
 
     override suspend fun unary(

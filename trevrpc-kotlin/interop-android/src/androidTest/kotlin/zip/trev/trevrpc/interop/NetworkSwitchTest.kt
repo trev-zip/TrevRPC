@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.util.Base64
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -20,8 +21,14 @@ import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.Interop.EchoRequest
 import zip.trev.trevrpc.RpcChannel
 import zip.trev.trevrpc.RpcChannelOptions
+import zip.trev.trevrpc.ServerVerifier
 import zip.trev.trevrpc.TransportPolicy
 import zip.trev.trevrpc.followNetwork
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
 import java.util.Collections
 
 /**
@@ -29,8 +36,12 @@ import java.util.Collections
  * away and comes back, and reports how long each kept the echoes from arriving and how many streams
  * it broke. Starting on mobile data would show nothing: Android keeps it up for a while next to
  * Wi-Fi, so connections on it go on.
- * Runs alone, with `-e class`, `host`, `port`, `transport` (`quic` or `qmux`) and `follow` (`off` keeps
- * the channel from being told of the networks), on an emulator or a phone.
+ * Runs alone, with `-e class`, `host`, `port`, `transport` (`quic` or `qmux`), `follow` (`off` keeps
+ * the channel from being told of the networks), `multipath` (`on` keeps a backup path over mobile
+ * data), `cut` and `certificate` (the server's, in base64, unless Android trusts it), on an emulator or
+ * a phone. With `cut` as `silent`, which needs root, Wi-Fi stays up and loses every packet, so that
+ * Android notices only much later. As `relay`, for a phone without root, the test asks a relay in front
+ * of the server to do that, with datagrams of `cut` and `restore` over Wi-Fi to the UDP port `control`.
  */
 class NetworkSwitchTest {
     @Test
@@ -60,24 +71,49 @@ class NetworkSwitchTest {
             }
         connectivity.registerDefaultNetworkCallback(callback)
         val policy = if (transport == "qmux") TransportPolicy.QMUX else TransportPolicy.QUIC
-        val channel = RpcChannel(origin, RpcChannelOptions(transport = policy))
+        val multipath = arguments.getString("multipath") == "on"
+        val channel =
+            RpcChannel(
+                origin,
+                RpcChannelOptions(transport = policy, multipath = multipath).let { options ->
+                    val certificate = arguments.getString("certificate") ?: return@let options
+                    options.copy(serverName = "localhost", verifier = ServerVerifier.trusting(certificateOf(certificate)))
+                },
+            )
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         if (arguments.getString("follow") != "off") channel.followNetwork(context)
+        val (lose, restore) =
+            when (arguments.getString("cut")) {
+                "silent" -> {
+                    listOf("I", "D").map { action -> { shell("su 0 iptables -$action OUTPUT -o wlan0 -j DROP") } }
+                }
+
+                "relay" -> {
+                    val relay = InetSocketAddress(arguments.getString("host"), checkNotNull(arguments.getString("control")).toInt())
+                    listOf("cut", "restore").map { command -> { tell(relay, command) } }
+                }
+
+                else -> {
+                    listOf("disable", "enable").map { state -> { shell("svc wifi $state") } }
+                }
+            }
         val arrivals = Collections.synchronizedList(mutableListOf<Long>())
         val failures = Collections.synchronizedList(mutableListOf<String>())
         val marks = mutableListOf<Pair<String, Long>>()
         try {
             runBlocking(Dispatchers.Default) {
                 val calls = launch { keepCalling(EchoClient(channel), arrivals, failures) }
-                for ((name, command) in listOf("start" to null, "Wi-Fi lost" to "svc wifi disable", "Wi-Fi back" to "svc wifi enable")) {
+                val steps = listOf<Pair<String, (() -> Unit)?>>("start" to null, "Wi-Fi lost" to lose, "Wi-Fi back" to restore)
+                for ((name, command) in steps) {
                     marks += name to SystemClock.elapsedRealtime()
-                    command?.let(::shell)
+                    command?.invoke()
                     delay(if (command == null) 3_000 else 15_000)
                 }
                 calls.cancel()
             }
         } finally {
-            shell("svc wifi disable")
+            // Whether or not it got that far.
+            runCatching(restore)
             runBlocking { channel.close() }
             connectivity.unregisterNetworkCallback(callback)
         }
@@ -123,6 +159,20 @@ class NetworkSwitchTest {
             }
             delay(50)
         }
+    }
+
+    private fun certificateOf(base64: String) =
+        CertificateFactory
+            .getInstance("X.509")
+            .generateCertificate(Base64.decode(base64, Base64.DEFAULT).inputStream()) as X509Certificate
+
+    /** Sent more than once, as one may be lost. */
+    private fun tell(
+        relay: InetSocketAddress,
+        command: String,
+    ) = DatagramSocket().use { socket ->
+        val bytes = command.encodeToByteArray()
+        repeat(3) { socket.send(DatagramPacket(bytes, bytes.size, relay)) }
     }
 
     private fun shell(command: String) {

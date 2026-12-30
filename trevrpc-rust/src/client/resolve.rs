@@ -2,13 +2,15 @@
 //! resolved before every dial, whose addresses are tried Happy Eyeballs style (RFC 8305).
 
 use std::future::Future;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt as _, StreamExt as _};
 
+use crate::networks::{Network, NetworkSocket, NetworkSockets};
 use crate::sync::MutexExt as _;
 use crate::{Error, Result, Status};
 
@@ -16,12 +18,79 @@ use crate::{Error, Result, Status};
 /// it, the Connection Attempt Delay RFC 8305 recommends.
 pub const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
+/// An endpoint that a channel dials from.
+#[derive(Clone)]
+pub struct DialEndpoint {
+    pub(crate) quinn: quinn::Endpoint,
+    /// Its sockets on the networks of backup paths, or `None` for one that takes none: without
+    /// multipath, and for the caller's own endpoint, whose socket is not the channel's to choose.
+    networks: Option<NetworkSockets>,
+}
+
+impl DialEndpoint {
+    /// The caller's own endpoint.
+    pub const fn callers(quinn: quinn::Endpoint) -> Self {
+        Self {
+            quinn,
+            networks: None,
+        }
+    }
+
+    /// Binds one on `addr`, which takes backup networks with `multipath`.
+    fn bind(addr: SocketAddr, multipath: bool) -> io::Result<Self> {
+        if !multipath {
+            return crate::udp::client_endpoint(addr).map(Self::callers);
+        }
+        let networks = NetworkSockets::default();
+        let runtime = runtime()?;
+        let socket = runtime.wrap_udp_socket(crate::udp::bind_socket(addr)?)?;
+        let quinn = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            networks.wrap(socket),
+            runtime,
+        )?;
+        Ok(Self {
+            quinn,
+            networks: Some(networks),
+        })
+    }
+
+    /// Whether it takes backup networks.
+    pub const fn takes_networks(&self) -> bool {
+        self.networks.is_some()
+    }
+
+    /// Replaces its own socket, and keeps those of the networks.
+    pub fn rebind(&self, socket: UdpSocket) -> io::Result<()> {
+        match &self.networks {
+            None => self.quinn.rebind(socket),
+            Some(networks) => {
+                let socket = runtime()?.wrap_udp_socket(socket)?;
+                self.quinn.rebind_abstract(networks.wrap(socket))
+            }
+        }
+    }
+
+    /// Opens its socket on `network`, which lasts for as long as somebody holds it.
+    pub fn open(&self, network: &Network) -> io::Result<Arc<NetworkSocket>> {
+        let Some(networks) = &self.networks else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        networks.open(network, self.quinn.local_addr()?.is_ipv6())
+    }
+}
+
+fn runtime() -> io::Result<Arc<dyn quinn::Runtime>> {
+    quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))
+}
+
 /// Where a channel's connections go.
 #[derive(Clone)]
 pub enum Target {
     /// One address, through the caller's endpoint.
     Addr {
-        endpoint: quinn::Endpoint,
+        endpoint: DialEndpoint,
         addr: SocketAddr,
     },
     /// A host name, resolved before every dial.
@@ -34,17 +103,20 @@ pub struct HostTarget {
     host: String,
     port: u16,
     quic: quinn::ClientConfig,
-    v4: Mutex<Option<quinn::Endpoint>>,
-    v6: Mutex<Option<quinn::Endpoint>>,
+    multipath: bool,
+    v4: Mutex<Option<DialEndpoint>>,
+    v6: Mutex<Option<DialEndpoint>>,
 }
 
 impl HostTarget {
-    /// `quic` is every endpoint's client configuration.
-    pub fn new(host: String, port: u16, quic: quinn::ClientConfig) -> Self {
+    /// `quic` is every endpoint's client configuration, which has multipath on or not as `multipath`
+    /// says.
+    pub fn new(host: String, port: u16, quic: quinn::ClientConfig, multipath: bool) -> Self {
         Self {
             host,
             port,
             quic,
+            multipath,
             v4: Mutex::new(None),
             v6: Mutex::new(None),
         }
@@ -55,7 +127,7 @@ impl HostTarget {
     ///
     /// An endpoint stops for good when its socket fails, as iOS makes the sockets of an app it
     /// suspended do, and another one takes its place.
-    fn endpoint(&self, addr: SocketAddr) -> Result<quinn::Endpoint> {
+    fn endpoint(&self, addr: SocketAddr) -> Result<DialEndpoint> {
         let (slot, local) = if addr.is_ipv4() {
             (&self.v4, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
         } else {
@@ -63,12 +135,12 @@ impl HostTarget {
         };
         let mut slot = slot.lock_unpoisoned();
         if let Some(endpoint) = &*slot
-            && !has_stopped(endpoint)
+            && !has_stopped(&endpoint.quinn)
         {
             return Ok(endpoint.clone());
         }
-        let endpoint = crate::udp::client_endpoint(local).map_err(Error::transport)?;
-        endpoint.set_default_client_config(self.quic.clone());
+        let endpoint = DialEndpoint::bind(local, self.multipath).map_err(Error::transport)?;
+        endpoint.quinn.set_default_client_config(self.quic.clone());
         *slot = Some(endpoint.clone());
         drop(slot);
         Ok(endpoint)
@@ -93,20 +165,22 @@ impl Target {
     /// Waits until no endpoint of the target has a connection.
     pub async fn wait_idle(&self) {
         match self {
-            Self::Addr { endpoint, .. } => endpoint.wait_idle().await,
+            Self::Addr { endpoint, .. } => endpoint.quinn.wait_idle().await,
             Self::Host(host) => {
                 let endpoints = [&host.v4, &host.v6]
                     .into_iter()
                     .filter_map(|slot| slot.lock_unpoisoned().clone())
                     .collect::<Vec<_>>();
-                futures_util::future::join_all(endpoints.iter().map(quinn::Endpoint::wait_idle))
-                    .await;
+                futures_util::future::join_all(
+                    endpoints.iter().map(|endpoint| endpoint.quinn.wait_idle()),
+                )
+                .await;
             }
         }
     }
 
     /// The endpoint that dials `addr`.
-    pub fn endpoint(&self, addr: SocketAddr) -> Result<quinn::Endpoint> {
+    pub fn endpoint(&self, addr: SocketAddr) -> Result<DialEndpoint> {
         match self {
             Self::Addr { endpoint, .. } => Ok(endpoint.clone()),
             Self::Host(host) => host.endpoint(addr),
@@ -119,7 +193,7 @@ impl Target {
 #[derive(Clone)]
 pub struct Route {
     pub(crate) addr: SocketAddr,
-    pub(crate) endpoint: Option<quinn::Endpoint>,
+    pub(crate) endpoint: Option<DialEndpoint>,
 }
 
 /// The addresses of a host name, in the order to try them.
@@ -256,7 +330,7 @@ mod tests {
         let quic = crate::client::ChannelConfig::new()
             .quic_config(tls)
             .unwrap();
-        let target = HostTarget::new("localhost".to_owned(), 1, quic);
+        let target = HostTarget::new("localhost".to_owned(), 1, quic, false);
         let dialed = addr("127.0.0.1:1");
         let runtime = || {
             tokio::runtime::Builder::new_current_thread()
@@ -266,7 +340,7 @@ mod tests {
         };
 
         // The driver ends with the runtime it runs on.
-        let stopped = runtime().block_on(async { target.endpoint(dialed).unwrap() });
+        let stopped = runtime().block_on(async { target.endpoint(dialed).unwrap().quinn });
         let connect = |endpoint: &quinn::Endpoint| endpoint.connect(dialed, "localhost").map(drop);
         assert_eq!(
             connect(&stopped),
@@ -274,9 +348,9 @@ mod tests {
         );
 
         runtime().block_on(async {
-            let replaced = target.endpoint(dialed).unwrap();
+            let replaced = target.endpoint(dialed).unwrap().quinn;
             assert_eq!(connect(&replaced), Ok(()));
-            let kept = target.endpoint(dialed).unwrap();
+            let kept = target.endpoint(dialed).unwrap().quinn;
             assert_eq!(kept.local_addr().unwrap(), replaced.local_addr().unwrap());
         });
     }

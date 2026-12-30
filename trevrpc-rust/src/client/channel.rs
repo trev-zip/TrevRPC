@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
 
-use super::backup_paths::BackupPaths;
+use super::backup_paths::{Backup, BackupPaths};
 use super::pool::{
     DEFAULT_BYTE_RATE, DEFAULT_CALL_RATE, DEFAULT_CROWDED_DIAL_WAIT, DEFAULT_IDLE_TIMEOUT,
     default_max_connections,
@@ -14,11 +14,12 @@ use super::race::{
     DEFAULT_FALLBACK_DELAY, DEFAULT_REPROBE_INTERVAL, Dialer, GenerationTransport, TcpDialer,
     TransportPolicy,
 };
-use super::resolve::{Route, Target};
+use super::resolve::{DialEndpoint, Route, Target};
 use super::{CallInfo, RpcTransport, StreamingRpcTransport};
 use crate::compression::{Compression, CompressionConfig, DEFAULT_CLIENT_MEMORY, StreamBudget};
 use crate::congestion::CongestionControl;
 use crate::connection_metadata::ConnectionMetadataSource;
+use crate::networks::Network;
 use crate::sync::MutexExt as _;
 use bytes::Bytes;
 
@@ -682,6 +683,7 @@ impl Channel {
         server_name: impl Into<String>,
         config: ChannelConfig,
     ) -> Result<Self> {
+        let endpoint = DialEndpoint::callers(endpoint);
         let route = Route {
             addr: remote_addr,
             endpoint: Some(endpoint.clone()),
@@ -802,19 +804,48 @@ impl Channel {
     /// The channel's endpoint must be bound to the unspecified address, as those of
     /// [`Channel::builder`] are. Whether a packet from an address leaves through the interface that
     /// has it is up to the system's routing: Linux needs a rule for it (`ip rule add from ADDRESS
-    /// table TABLE`), or sends everything through the default route.
+    /// table TABLE`), or sends everything through the default route. [`Self::set_backup_networks`]
+    /// needs none.
     ///
     /// # Errors
     ///
     /// `FailedPrecondition` without [`ChannelConfig::with_multipath`], and `InvalidArgument` for too
     /// many addresses or one that no interface can have. The addresses stay as they were then.
     pub fn set_backup_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> Result<()> {
-        let Some(paths) = &self.inner.dialer.backup_paths else {
+        self.backup_paths()?
+            .set(addrs.into_iter().map(Backup::Addr))
+    }
+
+    /// Sets the networks that each of the channel's QUIC connections keeps a backup path over, at
+    /// most [`MAX_BACKUP_PATHS`](super::MAX_BACKUP_PATHS). It does what [`Self::set_backup_addrs`]
+    /// does, and replaces what that set, but gives each path a socket of its own, which the
+    /// [`Network`] attaches to the network. So it needs no routing by source address, and also works
+    /// where there is none, as on Android.
+    ///
+    /// Remove a network, by setting the others, once the system says that it is gone.
+    ///
+    /// # Errors
+    ///
+    /// `FailedPrecondition` without [`ChannelConfig::with_multipath`], and for a channel on an
+    /// endpoint of the caller's ([`Self::connect_with_config`]), and `InvalidArgument` for too many
+    /// networks. The backup paths stay as they were then.
+    pub fn set_backup_networks(&self, networks: impl IntoIterator<Item = Network>) -> Result<()> {
+        let paths = self.backup_paths()?;
+        if matches!(&self.inner.dialer.target, Target::Addr { endpoint, .. } if !endpoint.takes_networks())
+        {
             return Err(Error::from(Status::failed_precondition(
-                "backup paths need ChannelConfig::with_multipath",
+                "backup networks need a channel that binds its own endpoint",
             )));
-        };
-        paths.set(addrs)
+        }
+        paths.set(networks.into_iter().map(Backup::Network))
+    }
+
+    fn backup_paths(&self) -> Result<&BackupPaths> {
+        self.inner.dialer.backup_paths.as_ref().ok_or_else(|| {
+            Error::from(Status::failed_precondition(
+                "backup paths need ChannelConfig::with_multipath",
+            ))
+        })
     }
 
     /// Returns the latest lifecycle state.
@@ -1021,7 +1052,7 @@ impl Channel {
     ///
     /// `NotConnected` when a channel that resolves a host name has only connected over `QMux`.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.endpoint()?.local_addr()
+        self.endpoint()?.quinn.local_addr()
     }
 
     /// Switches the UDP socket used by the channel's Quinn endpoint, for example after a network
@@ -1048,7 +1079,7 @@ impl Channel {
     /// whatever binding the socket fails with. The channel keeps its old socket then.
     pub fn migrate(&self) -> std::io::Result<()> {
         let endpoint = self.endpoint()?;
-        let any = if endpoint.local_addr()?.is_ipv6() {
+        let any = if endpoint.quinn.local_addr()?.is_ipv6() {
             SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
         } else {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -1056,7 +1087,7 @@ impl Channel {
         endpoint.rebind(crate::udp::bind_socket(any)?)
     }
 
-    fn endpoint(&self) -> std::io::Result<quinn::Endpoint> {
+    fn endpoint(&self) -> std::io::Result<DialEndpoint> {
         self.inner
             .dialer
             .route

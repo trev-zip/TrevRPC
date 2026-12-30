@@ -182,7 +182,7 @@ let
         for library in "$out"/lib/*/*.so; do
           needed=$("$toolchain/llvm-readelf" --needed-libs "$library" | sed -n 's/^  //p')
           echo "$library needs:" $needed
-          if grep -vxE 'lib(c|m|dl|log)\.so' <<<"$needed"; then
+          if grep -vxE 'lib(c|m|dl|log|android)\.so' <<<"$needed"; then
             echo "$library needs the libraries above, which Android does not have" >&2
             exit 1
           fi

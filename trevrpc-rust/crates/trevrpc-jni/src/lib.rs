@@ -14,6 +14,7 @@
 mod client;
 mod handles;
 mod java;
+mod network;
 mod stream;
 mod tls;
 
@@ -186,10 +187,11 @@ struct Settings {
     field_compression: bool,
     early_data: bool,
     congestion_control: CongestionControl,
+    multipath: bool,
 }
 
 impl Settings {
-    fn new(values: [i64; 11]) -> Self {
+    fn new(values: [i64; 12]) -> Self {
         let [
             connect,
             idle,
@@ -202,6 +204,7 @@ impl Settings {
             fields,
             early,
             congestion,
+            multipath,
         ] = values;
         let size = |value: i64| usize::try_from(value).unwrap_or_default();
         Self {
@@ -219,6 +222,7 @@ impl Settings {
                 1 => CongestionControl::Bbr3,
                 _ => CongestionControl::Cubic,
             },
+            multipath: multipath != 0,
         }
     }
 }
@@ -240,7 +244,7 @@ native! {
         verifier: JObject<'local>,
         sessions: jlong,
     ) -> jlong {
-        let mut values = [0; 11];
+        let mut values = [0; 12];
         settings.get_region(env, 0, &mut values)?;
         let settings = Settings::new(values);
         let mut compression = Compression::new().with_level(settings.level);
@@ -273,7 +277,8 @@ native! {
             .with_stream_compression_memory(settings.stream_compression_memory)
             .with_field_compression(settings.field_compression)
             .with_early_data(settings.early_data)
-            .with_congestion_control(settings.congestion_control);
+            .with_congestion_control(settings.congestion_control)
+            .with_multipath(settings.multipath);
         if !matches!(transport, TransportPolicy::QuicOnly) {
             config = config.with_tcp_fallback(tcp);
         }
@@ -356,6 +361,24 @@ native! {
     /// Tells a channel that the default network changed. Returns why it cannot follow, or null.
     fn Java_zip_trev_trevrpc_Native_networkChanged<'local>(env, channel: jlong) -> JString<'local> {
         match CHANNELS.get(channel).map(|client| client.network_changed()) {
+            Some(Err(status)) => env.new_string(status.message()),
+            _ => Ok(JString::null()),
+        }
+    }
+}
+
+native! {
+    /// Replaces the networks that a channel keeps backup paths over, by their handles. Returns why it
+    /// cannot, or null.
+    fn Java_zip_trev_trevrpc_Native_setBackupNetworks<'local>(
+        env,
+        channel: jlong,
+        handles: JLongArray<'local>,
+    ) -> JString<'local> {
+        let mut values = vec![0; handles.len(env)?];
+        handles.get_region(env, 0, &mut values)?;
+        let handles: Vec<_> = values.into_iter().map(i64::cast_unsigned).collect();
+        match CHANNELS.get(channel).map(|client| client.set_backup_networks(&handles)) {
             Some(Err(status)) => env.new_string(status.message()),
             _ => Ok(JString::null()),
         }
