@@ -2,7 +2,7 @@ import { lossyUnary } from "$lib/data/benchmarks";
 import { Stage } from "$lib/stage";
 
 import { band, Figures, Section } from "../section";
-import { createLossScene, lossRate } from "./scene";
+import { createLossScene } from "./scene";
 
 export function Loss() {
   return (
@@ -24,7 +24,7 @@ export function Loss() {
       visual={
         <Stage
           scene={createLossScene()}
-          label="Two pipes carry the same messages from four calls and lose the same ones. In the TCP pipe, every message behind a lost one stops and greys out while the client sends the lost one again, and moves on once the resend, crossing over them, fills its place. In the QUIC pipe each call has its own lane, and only the lost message's lane stops."
+          label="Two pipes carry the same messages from four calls and lose the same ones. What follows a lost message turns grey and still crosses, but stops at a line at the server, where it stacks up with a number that counts it. In the TCP pipe, every message behind the lost one joins the stack. In the QUIC pipe each call has its own lane, and only the lost message's lane stacks up while the others go on past the line. When the client's resend, with a ring around it, reaches the line, the whole stack is delivered with it."
           class={band("h-[24rem] md:h-[28rem]")}
         />
       }
@@ -35,13 +35,12 @@ export function Loss() {
       </p>
       <p>
         QUIC orders each stream on its own, so the same loss holds up only the call it belonged to.
-        A lost message flashes red and leaves a hole. Everything it holds up stops and greys out
-        while the client sends it again, until the resend catches up and fills the hole.
+        What follows a lost message turns grey. It still reaches the server, but stacks up at the
+        line there, undelivered, until the ringed resend arrives and lets the whole stack go.
       </p>
       <p class="text-sm">
-        The animation loses about 1 in {Math.round(1 / lossRate)} messages, far more than a real
-        link, so that you see it happen. Held-up messages really wait at the server; the animation
-        stops them where they are to show what can't move on.
+        The animation loses messages far more often than a real link does, so that you see it
+        happen.
       </p>
     </Section>
   );

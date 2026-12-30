@@ -1,4 +1,4 @@
-import type { Palette, Scene, View } from "$lib/stage";
+import { prewarmSeconds, type Palette, type Scene, type View } from "$lib/stage";
 
 /** Text a scene drew, with the box it takes, about, and the ball it is written on, if any. */
 export type DrawnText = {
@@ -89,11 +89,17 @@ export function recordingStage(
     scene.draw(view);
     return { texts: [...texts], balls: [...balls] };
   };
+  const run = (seconds: number) => {
+    for (const end = now + seconds; now < end - 1e-9; now += 1 / 60) scene.step(1 / 60);
+  };
   return {
     /** Runs the scene for `seconds` in frames of a 60 Hz screen. */
-    run(seconds: number) {
-      for (const end = now + seconds; now < end - 1e-9; now += 1 / 60) scene.step(1 / 60);
-    },
+    run,
+    /**
+     * Runs the scene as far ahead as a stage does before it first draws it, which is the still frame
+     * that visitors who prefer reduced motion get.
+     */
+    prewarm: () => run(prewarmSeconds(scene)),
     /** The text and the balls the scene draws now. */
     draw,
     /** The text the scene draws now. */

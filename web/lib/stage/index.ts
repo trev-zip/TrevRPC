@@ -25,5 +25,5 @@ export {
 export { gap, QueuedLine } from "./line";
 export { reducedMotion } from "./motion";
 export { onPaletteChange, palette } from "./palette";
-export { Stage, type Scene } from "./stage";
+export { prewarmSeconds, Stage, type Scene } from "./stage";
 export type { Palette } from "./tokens";

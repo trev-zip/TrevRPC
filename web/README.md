@@ -52,12 +52,13 @@ a connection: a queue at the sender, a bandwidth that lets one message at a time
 and a place along it where a message may be lost, such as a check that rejects it or a firewall. A
 `World` runs a scene's links on one clock with the things the scene does on a schedule.
 
-The lost-packets and datagrams sections show what a loss holds up with a `HoldLine`: a lost
-message leaves a hole, and what it holds up (every message behind it on a TCP connection, those of
-its own stream on QUIC, nothing for datagrams) stops where it is, greyed, while the sender sends it
-again: the resend crosses over what waits for it until it fills the hole. The held messages really
-wait at the receiver, but stopping them in place shows what can't move on without piling them up
-out of sight. Losses come from a hash of the message, so every row loses the same ones.
+The lost-packets and datagrams sections show what a loss holds up with a `HoldLine`. What follows a
+lost message keeps coming, greyed, but the server can't deliver it, so it stacks up at a line there
+with a number that counts it: every later message on a TCP connection, those of its own stream on
+QUIC, nothing for datagrams. The client sends the lost message again in its stream's next turn, in
+place of a new one, and when it reaches the line the whole stack is delivered with it. Every row of
+a section sends the same messages at the same times and loses the same ones, so only what happens at
+the line differs.
 
 The compression section needs no simulation:
 its pipes are conveyor belts of balls drawn to scale, packed in staggered rows and spaced so that

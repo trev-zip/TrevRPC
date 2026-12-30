@@ -9,7 +9,7 @@ export {
 } from "./link";
 export {
   HoldLine,
-  type HeldBall,
+  type HoldBall,
   type HoldLineOptions,
   type HoldScope,
   type Hole,

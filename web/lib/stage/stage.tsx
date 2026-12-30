@@ -17,10 +17,17 @@ export type Scene = {
    * how often it sends, stays as it is.
    */
   stretch?(factor: number): void;
+  /**
+   * Seconds the scene runs ahead before it is first drawn, once it is stretched, in place of the
+   * usual 4: for one that takes longer on a wide stage to get to what its still frame should show.
+   */
+  prewarm?(): number;
 };
 
-/** How far ahead a scene runs before it is first drawn, so it never starts empty. */
-const prewarmSeconds = 4;
+/** How far ahead `scene` runs before it is first drawn, so it never starts empty. */
+export function prewarmSeconds(scene: Scene): number {
+  return scene.prewarm?.() ?? 4;
+}
 /** The longest step a frame takes, so that a stalled tab does not jump the scene ahead. */
 const maxStep = 1 / 15;
 /**
@@ -88,7 +95,8 @@ export function Stage(props: StageProps) {
         // checks and walls depend on it, so it draws once before it runs ahead.
         warm = true;
         draw();
-        for (let t = 0; t < prewarmSeconds; t += maxStep) scene.step(maxStep);
+        const ahead = prewarmSeconds(scene);
+        for (let t = 0; t < ahead; t += maxStep) scene.step(maxStep);
       }
       draw();
     });

@@ -57,7 +57,7 @@ describe("the multipath scene", () => {
 
   it("carries the call over mobile data in the still frame that a stage starts with", () => {
     const stage = recordingStage(createMultipathScene(), { width: 640 });
-    stage.run(4);
+    stage.prewarm();
     expect(stage.labels()).toEqual(expect.arrayContaining(["given up", "carrying the call"]));
     expect(stage.labels()).not.toContain("open, standing by");
   });

@@ -1,9 +1,9 @@
 /**
- * What a lost message holds up until it is resent.
+ * What a lost message holds up at the receiver until it is resent.
  *
- * - `connection`: every message behind it, from every stream, as one TCP byte stream does to
+ * - `connection`: every message sent after it, from every stream, as one TCP byte stream does to
  *   gRPC's and Connect's calls.
- * - `stream`: the messages behind it on its own stream, as a QUIC stream does.
+ * - `stream`: the messages sent after it on its own stream, as a QUIC stream does.
  * - `none`: nothing, and it is never resent, as with datagrams.
  */
 export type HoldScope = "connection" | "stream" | "none";
@@ -16,164 +16,189 @@ export type HoldLineOptions = {
   /** Messages a second sent over all the streams together. */
   rate: number;
   scope: HoldScope;
-  /** Where along the line, from 0 to 1, a message is lost, or null when it gets through. */
-  lossAt: (id: number) => number | null;
+  /** Where along the line, from 0 to 1, the receiver holds what it can't deliver yet. */
+  gate: number;
+  /** Seconds until the first message that will be lost is sent. */
+  firstLoss: number;
+  /** Seconds from sending one message that will be lost to the next, which `lossEvery` can change later. */
+  lossEvery: number;
+  /** Where along the line the `n`th loss happens, counted from 0, which is before the gate. */
+  lossAt: (n: number) => number;
   /**
-   * Seconds between a loss and the sender sending the message again, which `resendDelay` can
-   * change later. The resend then crosses at the line's pace to where it was lost.
+   * Seconds after a loss that the sender learns of it, which `resendDelay` can change later. The
+   * lost message then goes again in its stream's next turn, in place of a new one.
    */
   resendDelay: number;
 };
 
-export type HeldBall = {
+export type HoldBall = {
   readonly id: number;
   readonly stream: number;
   /** How far along the line it is, from 0 to 1. */
   at: number;
-  /** Whether this is a resend of a lost message, which has filled its hole. */
+  /** Whether this is a lost message sent again. */
   readonly resent: boolean;
-  /** Whether a lost message ahead of it holds it up. */
+  /** Whether it is behind a lost message that holds it up, so that it will wait at the gate. */
   held: boolean;
+  /** How many messages it is: more than one for a resend and the stack it let go, delivered at once. */
+  count: number;
+  /** Where along the line it will be lost, or null if it gets through. */
+  readonly lossAt: number | null;
 };
 
-/** Where a lost message was, which holds up what is behind it until the resend fills it. */
+/** A lost message that hasn't arrived again yet. */
 export type Hole = {
   readonly id: number;
   readonly stream: number;
-  readonly at: number;
+  /** Where it would be had it not been lost: it moves on with the others, up to the gate. */
+  at: number;
   readonly since: number;
-  /**
-   * How far along the line, from 0, the resend is once the sender has sent it, or null before. It
-   * crosses over what the hole holds up, which waits behind the hole, not for the resend.
-   */
-  resend: number | null;
+  /** The message sent again, once it is. */
+  resend: HoldBall | null;
 };
 
 /** A message lost where and when it was. */
 export type Loss = { readonly stream: number; readonly at: number; readonly time: number };
 
 /**
- * Messages crossing a lossy line that stop where they are while a lost message ahead of them is
- * resent, rather than going on to wait at the receiver: a picture of what a lost message holds up,
- * which keeps every message in sight. The sender of what a loss holds up waits too, so messages
- * keep the spacing they were sent with, and only a resend, crossing over what waits for it, ever
- * overlaps another.
+ * Messages crossing a lossy line to a receiver that delivers them in order. What follows a lost
+ * message keeps coming, but the receiver can't deliver it: it stacks up at the gate until the lost
+ * message, sent again, arrives there, and then all of it is delivered at once.
+ *
+ * Lines with the same options but for their scope send the same messages at the same times and lose
+ * the same ones, so that only what a loss holds up differs. One of datagrams leaves out the resends.
  */
 export class HoldLine {
   now = 0;
   /** Seconds a message takes to cross. Changing it keeps every message where it is. */
   latency: number;
-  /**
-   * Seconds between a loss and the sender sending it again, which a change applies to the holes
-   * whose resend isn't sent yet.
-   */
+  lossEvery: number;
   resendDelay: number;
-  readonly balls: HeldBall[] = [];
+  /** The messages on their way, and those delivered, up to the end of the line. */
+  readonly balls: HoldBall[] = [];
+  /** The messages that wait at the gate, in the order they arrived. */
+  readonly waiting: HoldBall[] = [];
   readonly holes: Hole[] = [];
   /** Recent losses, for a drawing to flash. */
   readonly losses: Loss[] = [];
-  delivered = 0;
   lost = 0;
   private nextId = 0;
-  /** Seconds each stream has been sending, which stops while a loss holds it up. */
-  private readonly sending: number[];
+  private nextLoss: number;
+  private sentLost = 0;
 
   constructor(private readonly options: HoldLineOptions) {
     this.latency = options.latency;
+    this.lossEvery = options.lossEvery;
     this.resendDelay = options.resendDelay;
-    // The streams take turns, evenly spaced.
-    this.sending = Array.from({ length: options.streams }, (_, stream) => -stream / options.rate);
+    this.nextLoss = options.firstLoss;
   }
 
-  /** Whether a hole holds up a message of `stream` that is at `at`. */
-  private holds(hole: Hole, stream: number, at: number): boolean {
-    switch (this.options.scope) {
-      case "connection":
-        return hole.at > at;
-      case "stream":
-        return hole.stream === stream && hole.at > at;
-      case "none":
-        return false;
+  /** Whether a lost message that arrives after `ball` holds it up. */
+  private holds(ball: HoldBall): boolean {
+    const { scope } = this.options;
+    if (scope === "none") return false;
+    return this.holes.some(
+      (hole) =>
+        hole.id < ball.id &&
+        (scope === "connection" || hole.stream === ball.stream) &&
+        (hole.resend === null || hole.resend.at < ball.at),
+    );
+  }
+
+  /** Sends what `stream` has to in its turn at `due`: a lost message again, or a new one. */
+  private send(stream: number, due: number) {
+    const at = (this.now - due) / this.latency;
+    const again = this.holes.find(
+      (hole) =>
+        hole.stream === stream &&
+        hole.resend === null &&
+        due - hole.since >= this.resendDelay - 1e-9,
+    );
+    if (again) {
+      if (this.options.scope === "none") {
+        this.holes.splice(this.holes.indexOf(again), 1);
+        return;
+      }
+      again.resend = {
+        id: again.id,
+        stream,
+        at,
+        resent: true,
+        held: false,
+        count: 1,
+        lossAt: null,
+      };
+      this.balls.push(again.resend);
+      return;
     }
+    let lossAt: number | null = null;
+    if (due >= this.nextLoss) {
+      lossAt = this.options.lossAt(this.sentLost++);
+      this.nextLoss = due + this.lossEvery;
+    }
+    this.balls.push({
+      id: this.nextId++,
+      stream,
+      at,
+      resent: false,
+      held: false,
+      count: 1,
+      lossAt,
+    });
   }
 
-  /** Whether a loss holds up the sender of `stream`, which would send behind every hole. */
-  private paused(stream: number): boolean {
-    return this.holes.some((hole) => this.holds(hole, stream, -Infinity));
+  /** Has `ball` wait at the gate if it is held up, or deliver what waited for it. */
+  private arrive(ball: HoldBall) {
+    if (ball.resent) {
+      this.holes.splice(
+        this.holes.findIndex((hole) => hole.resend === ball),
+        1,
+      );
+    }
+    if (this.holds(ball)) {
+      this.balls.splice(this.balls.indexOf(ball), 1);
+      this.waiting.push(ball);
+      return;
+    }
+    for (let index = 0; index < this.waiting.length;) {
+      if (this.holds(this.waiting[index]!)) {
+        index++;
+        continue;
+      }
+      ball.count += this.waiting.splice(index, 1)[0]!.count;
+    }
   }
 
   /** Moves the line on by `dt` seconds. */
   advance(dt: number): void {
-    const { streams, rate } = this.options;
-    const { latency, resendDelay } = this;
+    const { gate, rate, streams } = this.options;
+    const before = this.now;
     this.now += dt;
-    const interval = streams / rate;
+    const step = dt / this.latency;
 
-    // The sender resends each lost message once it is due, and the resend crosses to its hole and
-    // fills it.
-    for (let index = 0; index < this.holes.length;) {
-      const hole = this.holes[index]!;
-      if (hole.resend === null) {
-        const sent = this.now - hole.since - resendDelay;
-        if (sent >= 0) hole.resend = sent / latency;
-      } else {
-        hole.resend += dt / latency;
-      }
-      if (hole.resend === null || hole.resend < hole.at) {
-        index++;
-        continue;
-      }
-      this.holes.splice(index, 1);
-      this.balls.push({ id: hole.id, stream: hole.stream, at: hole.at, resent: true, held: false });
-    }
-
-    for (let stream = 0; stream < streams; stream++) {
-      if (this.paused(stream)) continue;
-      const before = this.sending[stream]!;
-      this.sending[stream] = before + dt;
-      // A message is due each time the stream's sending time passes a multiple of the interval.
-      for (let due = Math.ceil(before / interval) * interval; due <= before + dt; due += interval) {
-        if (due < 0 || due === before) continue;
-        this.balls.push({
-          id: this.nextId++,
-          stream,
-          at: (before + dt - due) / latency,
-          resent: false,
-          held: false,
-        });
+    for (const hole of this.holes) hole.at = Math.min(gate, hole.at + step);
+    // Front first, so that a resend lets go only what arrived before it.
+    for (const ball of this.balls.toSorted((a, b) => b.at - a.at)) {
+      const from = ball.at;
+      ball.at += step;
+      if (ball.lossAt !== null && ball.at >= ball.lossAt) {
+        this.balls.splice(this.balls.indexOf(ball), 1);
+        this.lost++;
+        const { id, stream, lossAt: at } = ball;
+        this.losses.push({ stream, at, time: this.now });
+        this.holes.push({ id, stream, at, since: this.now, resend: null });
+      } else if (from < gate && ball.at >= gate) {
+        this.arrive(ball);
+      } else if (ball.at > 1) {
+        this.balls.splice(this.balls.indexOf(ball), 1);
       }
     }
 
-    for (let index = 0; index < this.balls.length;) {
-      const ball = this.balls[index]!;
-      ball.held = this.holes.some((hole) => this.holds(hole, ball.stream, ball.at));
-      if (!ball.held) {
-        const to = ball.at + dt / latency;
-        const lossAt = ball.resent ? null : this.options.lossAt(ball.id);
-        if (lossAt !== null && ball.at < lossAt && to >= lossAt) {
-          this.balls.splice(index, 1);
-          this.lost++;
-          this.losses.push({ stream: ball.stream, at: lossAt, time: this.now });
-          if (this.options.scope !== "none") {
-            this.holes.push({
-              id: ball.id,
-              stream: ball.stream,
-              at: lossAt,
-              since: this.now,
-              resend: null,
-            });
-          }
-          continue;
-        }
-        ball.at = to;
-      }
-      if (ball.at > 1) {
-        this.balls.splice(index, 1);
-        this.delivered++;
-        continue;
-      }
-      index++;
+    // The streams take turns, evenly spaced: turn 0 is due at 0.
+    for (let turn = Math.floor(before * rate) + 1; turn <= Math.floor(this.now * rate); turn++) {
+      this.send(turn % streams, turn / rate);
     }
+    for (const ball of this.balls) ball.held = ball.at < gate && this.holds(ball);
 
     while (this.losses.length > 0 && this.now - this.losses[0]!.time > 1) this.losses.shift();
   }

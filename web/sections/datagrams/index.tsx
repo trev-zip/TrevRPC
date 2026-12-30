@@ -2,7 +2,6 @@ import { Code } from "$lib/code";
 import { datagrams } from "$lib/data/benchmarks";
 import { Stage } from "$lib/stage";
 
-import { lossRate } from "../loss/scene";
 import { band, Figures, Section } from "../section";
 import game from "./game.proto?highlight";
 import { createDatagramsScene } from "./scene";
@@ -30,7 +29,7 @@ export function Datagrams() {
       visual={
         <Stage
           scene={createDatagramsScene()}
-          label="Two pipes carry the same stream of messages and lose the same ones. On the stream, the messages after a lost one stop and grey out until the client's resend of it catches up and fills its place. As datagrams, a lost message flashes red and is gone, and the rest fly on."
+          label="Two pipes carry the same messages and lose the same ones. On the stream, the messages after a lost one turn grey and stack up at a line at the server, with a number that counts them, until the client's resend of the lost one arrives and lets them all go. As datagrams, a lost message flashes red and is gone, and the rest fly on past the line."
           class={band("h-[17rem] md:h-[19rem]")}
         />
       }
@@ -46,7 +45,7 @@ export function Datagrams() {
         droppable ones.
       </p>
       <p class="text-sm">
-        As above, the animation loses about 1 in {Math.round(1 / lossRate)} messages.
+        As above, the animation loses messages far more often than a real link does.
       </p>
     </Section>
   );
