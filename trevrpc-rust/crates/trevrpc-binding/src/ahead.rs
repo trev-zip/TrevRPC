@@ -12,7 +12,7 @@ use trevrpc::{Error, MessageTiming, Status};
 /// message. The other language takes all of them at once, so more messages mean fewer trips between
 /// the two.
 pub const MESSAGES: usize = 128;
-const BYTES: usize = 1 << 20;
+pub const BYTES: usize = 1 << 20;
 /// The most messages handed over at once, so that a fast peer's first ones do not wait.
 pub const BATCH: usize = 32;
 
@@ -38,10 +38,11 @@ pub enum Ready {
 }
 
 /// Messages that nobody took yet, and how they ended.
-#[derive(Default)]
 pub struct Ahead {
     messages: VecDeque<Message>,
     bytes: usize,
+    /// How many bytes are read ahead.
+    most: usize,
     /// How they ended, which follows the queued messages.
     pub end: Option<Status>,
     /// The reading task, while it waits for room.
@@ -51,11 +52,28 @@ pub struct Ahead {
 /// How many messages and bytes more may be read.
 pub type Room = (usize, usize);
 
+impl Default for Ahead {
+    fn default() -> Self {
+        Self::new(BYTES)
+    }
+}
+
 impl Ahead {
+    /// Nothing yet, of which `most` bytes are read ahead.
+    pub const fn new(most: usize) -> Self {
+        Self {
+            messages: VecDeque::new(),
+            bytes: 0,
+            most,
+            end: None,
+            reader: None,
+        }
+    }
+
     /// How much more may be read ahead, unless there is no room.
     pub fn room(&self) -> Option<Room> {
         let messages = MESSAGES.saturating_sub(self.messages.len());
-        let bytes = BYTES.saturating_sub(self.bytes);
+        let bytes = self.most.saturating_sub(self.bytes);
         (messages > 0 && bytes > 0).then_some((messages, bytes))
     }
 

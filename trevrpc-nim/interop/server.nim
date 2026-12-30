@@ -4,11 +4,11 @@ import std/[json, options, strutils]
 import chronos
 import chronos/threadsync
 import trevrpc
-import ./[frames, protos]
+import ./[frames, protos, web]
 
 type
   ServeOptions* = object
-    host*, certificate*, privateKey*, dictionary*: string
+    host*, certificate*, privateKey*, dictionary*, webRoot*: string
     port*: uint16
 
   Streamed = RequestStream[EchoRequest] | MessageStream[EchoRequest, EchoResponse]
@@ -257,12 +257,15 @@ proc serve*(options: ServeOptions, scenarios: seq[string]) {.async.} =
     )
   )
   server.addServices()
+  if options.webRoot.len > 0:
+    server.serveFiles(options.webRoot)
   await server.start()
-  # Without the ports of HTTP, over which other servers have the page of the interop client.
   let ready = %*{
     "native": server.port,
+    "http3": server.port,
     "webtransport": server.port,
     "qmux": server.tcpPort,
+    "http2": server.tcpPort,
     "websocket": server.tcpPort,
   }
   ready["scenarios"] = newJArray()

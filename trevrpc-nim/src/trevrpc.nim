@@ -2,8 +2,8 @@
 
 import
   trevrpc/[
-    bearer, calls, certificates, client, details, events, importing, options, server,
-    sessions, status, typed,
+    bearer, calls, certificates, client, details, events, http, importing, options,
+    server, sessions, status, typed,
   ]
 import protobuf_nim/runtime
 
@@ -17,11 +17,15 @@ export
   certificates.newDevelopmentCertificate, certificates.pem
 export events.ConnectionStats
 export
+  http.HttpHeaders, http.HttpRequest, http.HttpResponse, http.HttpVersion, http.header,
+  http.newHttpResponse, http.respond, http.responded, http.send, http.trySend
+export
   server.CallFinish, server.CallInfo, server.ErrorHandler, server.Server,
-  server.ServerCall, server.addInterceptor, server.handle, server.setValue,
-  server.value, server.RequestsReceived, server.info, server.join, server.newServer,
-  server.port, server.requestsReceived, server.sendHeaders, server.setCertificate,
-  server.setTrailers, server.start, server.stats, server.stop, server.tcpPort
+  server.ServerCall, server.addInterceptor, server.handle, server.handleHttp,
+  server.setValue, server.value, server.RequestsReceived, server.info, server.join,
+  server.newServer, server.port, server.requestsReceived, server.sendHeaders,
+  server.setCertificate, server.setTrailers, server.start, server.stats, server.stop,
+  server.tcpPort
 
 export importing.importProto, importing.importServicesFor, typed
 export

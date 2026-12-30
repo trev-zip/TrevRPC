@@ -3,125 +3,79 @@
 //! A request goes to JavaScript as an event with its head, and its body as the messages of a call do.
 //! JavaScript answers with a head, and then with the parts of a body.
 
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version};
-use http_body::{Body, Frame};
-use tokio::task::AbortHandle;
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Version};
 use trevrpc::Status;
-use trevrpc::fallback::{BoxError, FallbackBody};
+use trevrpc::fallback::{BoxError, FallbackBody, HttpFallback};
+use trevrpc_binding::{
+    HttpBody, HttpDispatched, HttpExchange, Responded, http_authority, http_fallback,
+};
 
 use crate::client::sent;
-use crate::events::{Cancelled, Event, Queue};
-use crate::flow::Credit;
+use crate::events::Event;
+use crate::flow::{Credit, poll_stream};
 use crate::runtime::lock;
-use crate::server::{Calls, next_id};
+use crate::server::{Calls, Reports, next_id};
 
-/// How many bytes of a response body may wait to be sent before the next part waits.
-const RESPOND_AHEAD_BYTES: usize = 256 * 1024;
+/// A request, and its response as JavaScript gives it.
+pub type Exchange = HttpExchange<Reports>;
 
 /// The requests that JavaScript has not released.
 pub type Table = Arc<Mutex<HashMap<i64, Arc<Exchange>>>>;
 
-/// The service that hands requests to JavaScript.
-#[derive(Clone)]
-pub struct Fallback {
-    calls: Calls,
-    table: Table,
+/// The fallback that hands requests to JavaScript, which has them in `table`.
+pub fn fallback(calls: Calls, table: Table) -> HttpFallback {
+    http_fallback(move |request| dispatch(&calls, &table, request))
 }
 
-impl Fallback {
-    pub const fn new(calls: Calls, table: Table) -> Self {
-        Self { calls, table }
-    }
+fn dispatch(
+    calls: &Calls,
+    table: &Table,
+    request: Request<FallbackBody>,
+) -> HttpDispatched<Reports> {
+    let (parts, body) = request.into_parts();
+    let id = next_id();
+    let queue = Arc::clone(&calls.queue);
+    let exchange = Exchange::new(Reports {
+        id,
+        queue: Arc::clone(&queue),
+        credit: Credit::default(),
+    });
+    lock(table).insert(id, Arc::clone(&exchange));
+    queue.push(Event::Request {
+        id,
+        server: calls.server,
+        head: encode_head(&parts),
+    });
+    let dispatched = HttpDispatched::new(Arc::clone(&exchange), Arc::clone(&calls.stopping));
+    let task = tokio::spawn(forward_body(exchange, HttpBody::new(body)));
+    dispatched.with_body(task.abort_handle())
 }
 
-/// A request, and its response as JavaScript gives it.
-pub struct Exchange {
-    id: i64,
-    pub credit: Credit,
-    state: Mutex<State>,
+/// Answers with a head, whose `headers` are names and values in turns. Fails for a status, name or
+/// value that HTTP does not allow.
+pub fn respond(exchange: &Exchange, status: u16, headers: &[String]) -> Result<(), BoxError> {
+    let status = StatusCode::from_u16(status)?;
+    let mut map = HeaderMap::new();
+    for [name, value] in headers.as_chunks().0 {
+        map.append(
+            HeaderName::from_bytes(name.as_bytes())?,
+            HeaderValue::from_bytes(&latin1(value)?)?,
+        );
+    }
+    exchange.respond(status, map);
+    Ok(())
 }
 
-#[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each says a thing of its own"
-)]
-struct State {
-    /// The response head, until it goes out.
-    head: Option<(StatusCode, HeaderMap)>,
-    parts: VecDeque<Bytes>,
-    bytes: usize,
-    finished: bool,
-    aborted: bool,
-    /// Whether the client is gone, or got everything.
-    closed: bool,
-    /// Whether JavaScript waits to be told that there is room.
-    waiting: bool,
-    waker: Option<Waker>,
-}
-
-impl Exchange {
-    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
-        let (changed, waker) = {
-            let mut state = lock(&self.state);
-            let changed = change(&mut state);
-            (changed, state.waker.take())
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        changed
-    }
-
-    /// Answers with a head, whose `headers` are names and values in turns. Fails for a status, name
-    /// or value that HTTP does not allow.
-    pub fn respond(&self, status: u16, headers: &[String]) -> Result<(), BoxError> {
-        let status = StatusCode::from_u16(status)?;
-        let mut map = HeaderMap::new();
-        for [name, value] in headers.as_chunks().0 {
-            map.append(
-                HeaderName::from_bytes(name.as_bytes())?,
-                HeaderValue::from_bytes(&latin1(value)?)?,
-            );
-        }
-        self.change(|state| state.head = Some((status, map)));
-        Ok(())
-    }
-
-    /// Sends part of the response body.
-    pub fn send(&self, part: &[u8]) -> u8 {
-        self.change(|state| {
-            if state.closed || state.finished {
-                return sent::CLOSED;
-            }
-            if !part.is_empty() {
-                state.bytes = state.bytes.saturating_add(part.len());
-                state.parts.push_back(Bytes::copy_from_slice(part));
-            }
-            if state.bytes < RESPOND_AHEAD_BYTES {
-                sent::DONE
-            } else {
-                state.waiting = true;
-                sent::WAIT
-            }
-        })
-    }
-
-    /// Ends the response, or resets it if `aborted`.
-    pub fn finish(&self, aborted: bool) {
-        self.change(|state| {
-            if aborted && !state.finished {
-                state.aborted = true;
-            }
-            state.finished = true;
-        });
+/// Sends part of the response body. Returns one of [`sent`].
+pub fn send(exchange: &Exchange, part: &[u8]) -> u8 {
+    match exchange.send(Bytes::copy_from_slice(part)) {
+        Responded::Taken => sent::DONE,
+        Responded::Wait => sent::WAIT,
+        Responded::Closed => sent::CLOSED,
     }
 }
 
@@ -135,101 +89,16 @@ fn latin1(value: &str) -> Result<Vec<u8>, BoxError> {
         .collect()
 }
 
-/// The runtime's side of a request. Dropping it before the response ended cancels the handler.
-struct Client {
-    exchange: Arc<Exchange>,
-    queue: Arc<Queue>,
-    /// The task that passes the request body on.
-    body: AbortHandle,
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        let (cancelled, waiting) = {
-            let mut state = lock(&self.exchange.state);
-            state.closed = true;
-            state.parts.clear();
-            (!state.finished, std::mem::take(&mut state.waiting))
-        };
-        self.body.abort();
-        let id = self.exchange.id;
-        if cancelled {
-            self.queue.push(Event::Cancelled {
-                id,
-                reason: Cancelled::Client,
-            });
-        }
-        if waiting {
-            self.queue.push(Event::Room { id, closed: true });
-        }
-    }
-}
-
-impl tower_service::Service<Request<FallbackBody>> for Fallback {
-    type Response = Response<Reply>;
-    type Error = BoxError;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: Request<FallbackBody>) -> Self::Future {
-        let (parts, body) = request.into_parts();
-        let id = next_id();
-        let exchange = Arc::new(Exchange {
-            id,
-            credit: Credit::default(),
-            state: Mutex::default(),
-        });
-        let queue = Arc::clone(&self.calls.queue);
-        lock(&self.table).insert(id, Arc::clone(&exchange));
-        queue.push(Event::Request {
-            id,
-            server: self.calls.server,
-            head: encode_head(&parts),
-        });
-        let task = tokio::spawn(forward_body(
-            Arc::clone(&exchange),
-            Arc::clone(&queue),
-            body,
-        ));
-        let client = Client {
-            exchange,
-            queue,
-            body: task.abort_handle(),
-        };
-        Box::pin(async move {
-            let (status, headers) = std::future::poll_fn(|cx| client.poll_head(cx)).await?;
-            let mut response = Response::new(Reply(client));
-            *response.status_mut() = status;
-            *response.headers_mut() = headers;
-            Ok(response)
-        })
-    }
-}
-
-/// Passes the request body to JavaScript, without its trailers.
-async fn forward_body(exchange: Arc<Exchange>, queue: Arc<Queue>, mut body: FallbackBody) {
-    let end = exchange
-        .credit
-        .forward(&queue, exchange.id, |cx| {
-            loop {
-                match Pin::new(&mut body).poll_frame(cx) {
-                    Poll::Ready(Some(Ok(frame))) => {
-                        if let Ok(data) = frame.into_data() {
-                            return Poll::Ready(Some(Ok((data, None))));
-                        }
-                    }
-                    Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
-                    Poll::Ready(None) => return Poll::Ready(None),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
+/// Passes the request body to JavaScript.
+async fn forward_body(exchange: Arc<Exchange>, mut body: HttpBody) {
+    let Reports { id, queue, credit } = exchange.handler();
+    let end = credit
+        .forward(queue, *id, |cx| {
+            poll_stream(&mut body, cx).map(|next| next.map(|part| part.map(|part| (part, None))))
         })
         .await;
     queue.push(Event::End {
-        id: exchange.id,
+        id: *id,
         status: end.map_or_else(trevrpc::Error::into_status, |()| Status::ok()),
     });
 }
@@ -244,13 +113,7 @@ fn encode_head(parts: &http::request::Parts) -> Vec<u8> {
         head.extend_from_slice(string);
     };
     add(parts.method.as_str().as_bytes());
-    add(parts.uri.authority().map_or_else(
-        || {
-            let host = parts.headers.get(http::header::HOST);
-            host.map_or(&b""[..], HeaderValue::as_bytes)
-        },
-        |authority| authority.as_str().as_bytes(),
-    ));
+    add(http_authority(parts));
     add(parts
         .uri
         .path_and_query()
@@ -266,62 +129,4 @@ fn encode_head(parts: &http::request::Parts) -> Vec<u8> {
         add(value.as_bytes());
     }
     head
-}
-
-impl Client {
-    fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<(StatusCode, HeaderMap), BoxError>> {
-        let mut state = lock(&self.exchange.state);
-        if let Some(head) = state.head.take() {
-            return Poll::Ready(Ok(head));
-        }
-        if state.finished {
-            return Poll::Ready(Err("the handler gave no response".into()));
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
-
-/// The body of a response.
-pub struct Reply(Client);
-
-impl Body for Reply {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let exchange = &self.0.exchange;
-        let mut state = lock(&exchange.state);
-        if state.aborted {
-            return Poll::Ready(Some(Err("the response failed".into())));
-        }
-        if let Some(part) = state.parts.pop_front() {
-            state.bytes = state.bytes.saturating_sub(part.len());
-            let room = state.waiting && state.bytes <= RESPOND_AHEAD_BYTES / 2;
-            if room {
-                state.waiting = false;
-            }
-            drop(state);
-            if room {
-                self.0.queue.push(Event::Room {
-                    id: exchange.id,
-                    closed: false,
-                });
-            }
-            return Poll::Ready(Some(Ok(Frame::data(part))));
-        }
-        if state.finished {
-            return Poll::Ready(None);
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-
-    fn is_end_stream(&self) -> bool {
-        let state = lock(&self.0.exchange.state);
-        state.finished && !state.aborted && state.parts.is_empty()
-    }
 }

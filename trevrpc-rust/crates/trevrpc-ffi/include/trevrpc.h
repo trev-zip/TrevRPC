@@ -35,8 +35,8 @@ typedef enum TrevrpcResult {
   TREVRPC_RESULT_ENDED = 3,
   // The channel has not connected yet, or the server does not listen yet.
   TREVRPC_RESULT_NOT_CONNECTED = 4,
-  // The call takes no more messages: it has only one, or they were finished. Or its headers were
-  // sent already.
+  // The call takes no more messages: it has only one, or they were finished. Or its headers, or the
+  // head of an HTTP response, were sent already.
   TREVRPC_RESULT_FINISHED = 5,
   // A bug in the library.
   TREVRPC_RESULT_INTERNAL = 6,
@@ -89,6 +89,16 @@ typedef enum TrevrpcEventKind {
   // The channel has a session, after a `trevrpc_channel_session` that returned `WOULD_BLOCK`. A
   // connection of the channel may have resumed it since, which another of these follows.
   TREVRPC_EVENT_KIND_CHANNEL_SESSION = 12,
+  // An HTTP request that is no call arrived at a server with `http_requests`: `handle` is the
+  // request, `user_data` the server's, `http` what it asks for, and `headers` its headers, of which
+  // several can have the same name.
+  //
+  // Its handle is used as that of a call to the server. `trevrpc_call_receive` takes the parts of
+  // its body, after `READABLE` events, and `REQUESTS_ENDED` says that there are no more. Answer it
+  // with `trevrpc_http_respond`, then with `trevrpc_call_send` for each part of the body, and with
+  // `trevrpc_call_end`. A `CALL_ENDED` event says that it ended before that, as its client gave it
+  // up or is gone (1), or the server stops (14).
+  TREVRPC_EVENT_KIND_HTTP_REQUEST = 13,
 } TrevrpcEventKind;
 
 // The congestion controller of QUIC connections, which decides how fast this side sends. The peer
@@ -110,6 +120,16 @@ typedef enum TrevrpcDelivery {
   // In datagrams where they fit.
   TREVRPC_DELIVERY_UNRELIABLE = 2,
 } TrevrpcDelivery;
+
+// The version of HTTP that a request came over.
+typedef enum TrevrpcHttpVersion {
+  // HTTP/1.1 or 1.0, over TLS on TCP.
+  TREVRPC_HTTP_VERSION_HTTP1 = 1,
+  // HTTP/2, over TLS on TCP.
+  TREVRPC_HTTP_VERSION_HTTP2 = 2,
+  // HTTP/3, over QUIC.
+  TREVRPC_HTTP_VERSION_HTTP3 = 3,
+} TrevrpcHttpVersion;
 
 // What a method's calls send and receive.
 typedef enum TrevrpcMethodKind {
@@ -178,6 +198,22 @@ typedef struct TrevrpcMetadata {
   struct TrevrpcBytes value;
 } TrevrpcMetadata;
 
+// What an HTTP request asks for.
+typedef struct TrevrpcHttpRequest {
+  // Such as `GET`.
+  struct TrevrpcBytes method;
+  // The host that the client names, with the port if it does so, or empty.
+  struct TrevrpcBytes authority;
+  // The path, and the query after a '?' if there is one, as they were sent.
+  struct TrevrpcBytes path;
+  // A `TrevrpcHttpVersion`, which also says whether the connection is over QUIC or TCP.
+  uint32_t version;
+  // The client's IP address, as in `TrevrpcCallInfo`.
+  uint8_t address[16];
+  uint32_t address_len;
+  uint32_t port;
+} TrevrpcHttpRequest;
+
 // Something that happened to a channel, a server or a call. What it points to is valid until
 // `trevrpc_event_release`, even after the queue and the runtime are freed.
 typedef struct TrevrpcEvent {
@@ -185,17 +221,17 @@ typedef struct TrevrpcEvent {
   // The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `SERVER_STOPPED` and `REQUESTS_ENDED`,
   // numbered as gRPC's, otherwise 0.
   uint32_t code;
-  // The channel, server or call.
+  // The channel, server or call, or the HTTP request.
   uint64_t handle;
   // The `user_data` of the channel's, server's or call's options, or of the route of a call to a
-  // server.
+  // server, or of the server of an HTTP request.
   uint64_t user_data;
   // The status message, in UTF-8.
   struct TrevrpcBytes text;
   // The response of a unary call that succeeded, or the request of `CALL_RECEIVED`.
   struct TrevrpcBytes message;
   // The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
-  // `CALL_RECEIVED`.
+  // `CALL_RECEIVED`, or the headers of `HTTP_REQUEST`.
   const struct TrevrpcMetadata *headers;
   size_t headers_len;
   // The metadata of the status.
@@ -204,6 +240,8 @@ typedef struct TrevrpcEvent {
   // The details of the status.
   const struct TrevrpcMetadata *details;
   size_t details_len;
+  // What an `HTTP_REQUEST` asks for, otherwise null.
+  const struct TrevrpcHttpRequest *http;
   // Private.
   struct TrevrpcEventBuffer *buffer;
 } TrevrpcEvent;
@@ -458,6 +496,10 @@ typedef struct TrevrpcServerOptions {
   uint32_t tcp_user_timeout_ms;
   // Nonzero to take HTTP requests for names that the certificate is not for.
   uint32_t no_misdirected_request_check;
+  // Nonzero to take the HTTP requests that are no calls, such as those of a browser for a web page,
+  // over HTTP/3, HTTP/2 and HTTP/1.1. They arrive as `HTTP_REQUEST` events, in turns with the
+  // calls. Otherwise the server has no HTTP besides that of `web_transport`.
+  uint32_t http_requests;
   // After how many attempts to connect in a second the next clients must prove their address
   // first, which takes a round trip and keeps a flood of made-up addresses out, or 0 for never.
   uint32_t address_validation_rate;
@@ -528,9 +570,10 @@ typedef struct TrevrpcCallEnd {
   uint32_t code;
   // The status message, in UTF-8, of a failure.
   struct TrevrpcBytes text;
-  // The encoded response of a unary or client-streaming call that succeeds.
+  // The encoded response of a unary or client-streaming call that succeeds, or the last part of the
+  // body of an HTTP response.
   struct TrevrpcBytes message;
-  // The metadata of the status.
+  // The metadata of the status, which an HTTP response has not.
   const struct TrevrpcMetadata *trailers;
   size_t trailers_len;
   // The details of the status, of a failure.
@@ -753,12 +796,12 @@ enum TrevrpcResult trevrpc_call_start(const struct TrevrpcQueue *queue,
                                       uint64_t *call);
 
 // Takes the messages of a streaming call that arrived, all at once, and writes them to `messages`:
-// none, if none did. They are the responses, or the requests of a call to a server. They are then the
-// caller's to release, and the call says with a `READABLE` event when there are more, or that they
-// ended.
+// none, if none did. They are the responses, or the requests of a call to a server, or parts of the
+// body of an HTTP request. They are then the caller's to release, and the call says with a `READABLE`
+// event when there are more, or that they ended.
 //
-// A call reads up to 128 messages or 1 MiB ahead of this, and then holds its peer back. So only
-// take messages when there is somebody to have them.
+// A call reads up to 128 messages or 1 MiB ahead of this, and an HTTP request 128 parts or 64 KiB, and
+// then holds its peer back. So only take messages when there is somebody to have them.
 //
 // # Safety
 //
@@ -776,9 +819,9 @@ enum TrevrpcResult trevrpc_call_receive(const struct TrevrpcQueue *queue,
 void trevrpc_messages_release(struct TrevrpcMessages *messages);
 
 // Sends an encoded message on a client- or bidirectional-streaming call, or a response of a call to a
-// server whose method streams them. It copies the message and
-// never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once
-// the call takes messages again. `options` may be null.
+// server whose method streams them, or part of the body of an HTTP response, after its head. It copies
+// the message and never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event
+// follows once the call takes messages again. `options` may be null.
 //
 // Do not take `WOULD_BLOCK` for a sign of a slow network: seconds of messages may be on their way
 // before a call has no room. A game that sends state that each tick replaces should make it
@@ -918,8 +961,8 @@ enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *que
                                                   struct TrevrpcBytes certificate,
                                                   struct TrevrpcBytes private_key);
 
-// Stops a server, which cancels its calls and tells its clients. A `SERVER_STOPPED` event follows once
-// its ports are free.
+// Stops a server, which cancels its calls and HTTP requests, and tells its clients. A `SERVER_STOPPED`
+// event follows once its ports are free.
 //
 // # Safety
 //
@@ -967,10 +1010,32 @@ enum TrevrpcResult trevrpc_call_send_headers(const struct TrevrpcQueue *queue,
                                              const struct TrevrpcMetadata *headers,
                                              size_t len);
 
+// Answers an HTTP request with the head of a response: a status from 200 to 999, and headers, of which
+// several can have the same name. The body follows with `trevrpc_call_send` and `trevrpc_call_end`.
+// Returns `FINISHED` when the request has a head already, and `INVALID_ARGUMENT`, which sends nothing,
+// for what HTTP does not allow. A response with a body whose length is known should say so with
+// `content-length`, and one to `HEAD`, or with status 204 or 304, must have no body. Over HTTP/1.1,
+// such a request is over once the head went out, which `CALL_ENDED` says if `trevrpc_call_end` did not
+// come before, so call that right away.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `headers` points to `len` entries whose
+// bytes are valid.
+enum TrevrpcResult trevrpc_http_respond(const struct TrevrpcQueue *queue,
+                                        uint64_t request,
+                                        uint32_t status,
+                                        const struct TrevrpcMetadata *headers,
+                                        size_t len);
+
 // Ends a call to a server, after the responses it took, and releases its handle: no event of the call
 // follows. Returns `ENDED` when the call ended before. Its `CALL_ENDED` event, which says how, then
 // still follows unless it came already, and releases the handle. `end` may be null for a success
 // without a message or metadata.
+//
+// It ends the response of an HTTP request in the same way, with `message` as the last part of the body,
+// for which there is always room. With a `code` that is not 0, or without a head, the client gets
+// status 500, or, after the head, sees that the body was cut off.
 //
 // # Safety
 //
@@ -1056,8 +1121,8 @@ enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *que
                                                   struct TrevrpcBytes certificate,
                                                   struct TrevrpcBytes private_key);
 
-// Stops a server, which cancels its calls and tells its clients. A `SERVER_STOPPED` event follows once
-// its ports are free.
+// Stops a server, which cancels its calls and HTTP requests, and tells its clients. A `SERVER_STOPPED`
+// event follows once its ports are free.
 //
 // # Safety
 //
@@ -1105,10 +1170,32 @@ enum TrevrpcResult trevrpc_call_send_headers(const struct TrevrpcQueue *queue,
                                              const struct TrevrpcMetadata *headers,
                                              size_t len);
 
+// Answers an HTTP request with the head of a response: a status from 200 to 999, and headers, of which
+// several can have the same name. The body follows with `trevrpc_call_send` and `trevrpc_call_end`.
+// Returns `FINISHED` when the request has a head already, and `INVALID_ARGUMENT`, which sends nothing,
+// for what HTTP does not allow. A response with a body whose length is known should say so with
+// `content-length`, and one to `HEAD`, or with status 204 or 304, must have no body. Over HTTP/1.1,
+// such a request is over once the head went out, which `CALL_ENDED` says if `trevrpc_call_end` did not
+// come before, so call that right away.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `headers` points to `len` entries whose
+// bytes are valid.
+enum TrevrpcResult trevrpc_http_respond(const struct TrevrpcQueue *queue,
+                                        uint64_t request,
+                                        uint32_t status,
+                                        const struct TrevrpcMetadata *headers,
+                                        size_t len);
+
 // Ends a call to a server, after the responses it took, and releases its handle: no event of the call
 // follows. Returns `ENDED` when the call ended before. Its `CALL_ENDED` event, which says how, then
 // still follows unless it came already, and releases the handle. `end` may be null for a success
 // without a message or metadata.
+//
+// It ends the response of an HTTP request in the same way, with `message` as the last part of the body,
+// for which there is always room. With a `code` that is not 0, or without a head, the client gets
+// status 500, or, after the head, sees that the body was cut off.
 //
 // # Safety
 //

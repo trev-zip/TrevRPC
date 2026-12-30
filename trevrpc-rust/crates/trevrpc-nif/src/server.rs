@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustler::{Atom, Encoder, Env, Error, LocalPid, Monitor, NifResult, ResourceArc, Term};
-use trevrpc::fallback::HttpFallback;
 use trevrpc::server::{
     AddressValidation, RouteOptions, Server, ServerOptions, WebTransportAdmission,
     WebTransportAdmissionRequest,
@@ -319,7 +318,7 @@ fn server_start<'a>(
     }
     if option(options, atoms::http_fallback())?.unwrap_or(false) {
         let fallback = Fallback(Arc::clone(&dispatchers));
-        settings = settings.with_http_fallback(Some(HttpFallback::new(fallback)));
+        settings = settings.with_http_fallback(Some(fallback.into_service()));
     }
     let mut server = Server::new();
     server.set_options(settings);

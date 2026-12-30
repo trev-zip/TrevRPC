@@ -12,4 +12,10 @@ rename_variants = "QualifiedScreamingSnakeCase"
 [export]
 # Named only in documentation: the struct fields that hold it are integers, so that a value C made
 # up is an error instead of undefined behaviour.
-include = ["TrevrpcCongestionControl", "TrevrpcDelivery", "TrevrpcMethodKind", "TrevrpcTransport"]
+include = [
+  "TrevrpcCongestionControl",
+  "TrevrpcDelivery",
+  "TrevrpcHttpVersion",
+  "TrevrpcMethodKind",
+  "TrevrpcTransport",
+]

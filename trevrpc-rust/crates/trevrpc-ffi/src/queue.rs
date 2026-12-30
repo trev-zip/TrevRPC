@@ -21,8 +21,9 @@ use trevrpc_binding::{
 };
 
 use crate::events::{EventQueue, Item, Later, Waiter, WakeFunction};
+use crate::http::{HttpHead, HttpRequest};
 use crate::runtime::{Threads, Trust};
-use crate::serving::{Answering, ServerEntry};
+use crate::serving::{Announced, Answering, ServerEntry};
 use crate::{TrevrpcEventKind, TrevrpcResult};
 
 /// How a call that the application cancels ends.
@@ -38,6 +39,8 @@ pub struct Event {
     /// The response of a unary call, or the request of one to a server.
     pub body: Bytes,
     pub headers: Metadata,
+    /// What an HTTP request asks for.
+    pub http: Option<Box<HttpHead>>,
 }
 
 impl Event {
@@ -49,6 +52,7 @@ impl Event {
             status: None,
             body: Bytes::new(),
             headers: Metadata::new(),
+            http: None,
         }
     }
 
@@ -124,6 +128,8 @@ pub enum Call {
     Streaming(Arc<Streaming>),
     /// One to a server, which the application answers.
     Incoming(Arc<Answering>),
+    /// An HTTP request that is no call, which the application answers.
+    Http(Arc<HttpRequest>),
 }
 
 #[derive(Default)]
@@ -253,27 +259,35 @@ impl Queue {
             }
             Item::Call(waiter) => match self.call(waiter.call) {
                 Ok(Call::Streaming(call)) => self.call_event(&call, waiter),
-                Ok(Call::Incoming(call)) => call.event(waiter),
+                Ok(Call::Incoming(call)) => call.reports().event(waiter),
+                Ok(Call::Http(request)) => request.reports().event(waiter),
                 // It ended, and its last event was taken.
                 _ => None,
             },
-            Item::Incoming(call) => {
-                let (answering, body) = self.shared.announce(call)?;
-                Some(Event {
-                    body,
-                    headers: answering.context().metadata().clone(),
-                    ..Event::new(TrevrpcEventKind::CallReceived, call, answering.user_data)
-                })
-            }
+            Item::Incoming(call) => Some(match self.shared.announce(call)? {
+                Announced::Call(answering, body) => {
+                    let user_data = answering.reports().user_data;
+                    Event {
+                        body,
+                        headers: answering.context().metadata().clone(),
+                        ..Event::new(TrevrpcEventKind::CallReceived, call, user_data)
+                    }
+                }
+                Announced::Http(user_data, head) => Event {
+                    http: Some(head),
+                    ..Event::new(TrevrpcEventKind::HttpRequest, call, user_data)
+                },
+            }),
             Item::Cancelled { call, status } => {
                 // The application may have answered it since.
-                let Some(Call::Incoming(answering)) =
-                    lock(&self.shared.handles).calls.remove(&call)
-                else {
-                    return None;
+                let ended = lock(&self.shared.handles).calls.remove(&call);
+                let user_data = match ended? {
+                    Call::Incoming(answering) => answering.reports().user_data,
+                    Call::Http(request) => request.reports().user_data,
+                    Call::Unary(_) | Call::Streaming(_) => return None,
                 };
                 let kind = TrevrpcEventKind::CallEnded;
-                Some(Event::ended(kind, call, answering.user_data, status))
+                Some(Event::ended(kind, call, user_data, status))
             }
         }
     }
@@ -502,7 +516,18 @@ impl Queue {
         let call = match self.call(id)? {
             Call::Streaming(call) => call,
             // Its messages have no times.
-            Call::Incoming(call) => return call.receive().map(|taken| (taken, Instant::now())),
+            Call::Incoming(call) => {
+                return call
+                    .reports()
+                    .receive()
+                    .map(|taken| (taken, Instant::now()));
+            }
+            Call::Http(request) => {
+                return request
+                    .reports()
+                    .receive()
+                    .map(|taken| (taken, Instant::now()));
+            }
             Call::Unary(_) => return Err(TrevrpcResult::InvalidArgument),
         };
         let messages = match call.stream.take() {
@@ -518,6 +543,7 @@ impl Queue {
         let call = match self.call(id) {
             Ok(Call::Streaming(call)) => call,
             Ok(Call::Incoming(call)) => return call.respond(body, options),
+            Ok(Call::Http(request)) => return request.send(body),
             Ok(Call::Unary(_)) => return TrevrpcResult::Finished,
             Err(result) => return result,
         };
@@ -542,7 +568,7 @@ impl Queue {
     pub fn finish(&self, call: u64) -> TrevrpcResult {
         match self.call(call) {
             Ok(Call::Unary(_)) => TrevrpcResult::Finished,
-            Ok(Call::Incoming(_)) => TrevrpcResult::InvalidArgument,
+            Ok(Call::Incoming(_) | Call::Http(_)) => TrevrpcResult::InvalidArgument,
             Ok(Call::Streaming(call)) => {
                 if call.stream.status().is_some() || call.finished.swap(true, Ordering::SeqCst) {
                     return call.sending_ended();
@@ -580,6 +606,7 @@ impl Queue {
     ) -> TrevrpcResult {
         match self.call(call) {
             Ok(Call::Unary(_)) => TrevrpcResult::Ok,
+            Ok(Call::Http(_)) => TrevrpcResult::InvalidArgument,
             Ok(Call::Incoming(call)) => {
                 if call.is_closed() {
                     return TrevrpcResult::Ended;
@@ -602,7 +629,7 @@ impl Queue {
         match self.call(id) {
             // Its UnaryEnd reports the end.
             Ok(Call::Unary(task)) => task.abort(),
-            Ok(Call::Incoming(_)) => return TrevrpcResult::InvalidArgument,
+            Ok(Call::Incoming(_) | Call::Http(_)) => return TrevrpcResult::InvalidArgument,
             Ok(Call::Streaming(call)) => {
                 call.cancelled.store(true, Ordering::SeqCst);
                 if !call.stream.cancel(CANCELLED) {
@@ -642,6 +669,7 @@ impl Drop for Queue {
                     call.stream.cancel(CANCELLED);
                 }
                 Call::Incoming(call) => call.abandon(),
+                Call::Http(request) => request.abandon(),
             }
         }
         for entry in channels.into_values() {

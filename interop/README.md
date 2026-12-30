@@ -34,8 +34,8 @@ The Python client calls native QUIC and QMux over TLS, falling back from one to 
 every scenario.
 
 The Nim server and client, `trevrpc-nim` on `trevrpc-ffi`, are how interop covers the C ABI. The server
-serves native QUIC, QMux over TLS, WebTransport and QMux over WebSocket, but neither the interop page
-nor `validation` (see [Partial runtimes](#partial-runtimes)). The client calls native QUIC and QMux
+serves native QUIC, QMux over TLS, WebTransport and QMux over WebSocket, and the app lanes' page, but not
+`validation` (see [Partial runtimes](#partial-runtimes)). The client calls native QUIC and QMux
 over TLS, falling back from one to the other, and runs every scenario. The `safari`, `ios` and
 `android` workflows leave the server out.
 
@@ -79,8 +79,8 @@ regression in a complete runtime cannot pass as a skip. Neither the packaged mat
 runner takes a `--may-skip` of its own, which lets it skip only the scenarios the server leaves
 out of its readiness line.
 
-A few exemptions hold without `--may-skip`, for as long as they are listed in `SCENARIO_EXEMPTIONS` and
-`PORT_EXEMPTIONS` in [`harness.py`](harness.py). The first is that the Erlang runtime may skip the `editions` scenario, as a server or as
+Two exemptions hold without `--may-skip`, for as long as they are listed in `SCENARIO_EXEMPTIONS` in
+[`harness.py`](harness.py). The first is that the Erlang runtime may skip the `editions` scenario, as a server or as
 a client, because gpb cannot represent editions files, so `protoc-gen-trevrpc-erlang` refuses
 [`editions.proto`](proto/editions.proto) ([#1111](https://trev.zip/llc/TrevRPC/issues/1111)). Its server leaves `editions` out of the scenarios in its
 readiness line, so every client skips it against that server, and its client prints
@@ -95,11 +95,8 @@ deleting its entry in `harness.py`, once the Erlang runtime serves and calls `Ed
 then putting `editions` back in `server_scenarios` of the Erlang server and replacing its
 client's `unsupported` entry with the scenario.
 
-The other two are for the Nim server alone, and its client may skip nothing. It leaves `validation` out
-of its scenarios, since there is no protovalidate for Nim. It also leaves the ports `http2` and `http3`
-out of its readiness line, since the C ABI that it is on has no hook for HTTP requests that are no
-calls, so that it cannot serve the interop page: the app cells of browsers, which need one of these
-ports, are skipped. A cell that needs another port that a Nim server leaves out still fails.
+The other is for the Nim server alone, and its client may skip nothing. It leaves `validation` out
+of its scenarios, since there is no protovalidate for Nim.
 
 Every run that skipped
 anything ends with a summary of the skipped cells and of the passing cells that

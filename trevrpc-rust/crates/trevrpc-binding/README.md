@@ -17,6 +17,7 @@ For the servers of Node.js, Erlang and the C ABI:
 - **Calls to a server:** what a handler in the other language answers through, from any thread, and the runtime's side, which waits for that and says with the `Handler` trait when there is room for more responses and when the call is over, and why.
 - **Authorizers:** a question to the other language for each call, whose answer the runtime waits for without holding a thread, and which goes to the call's handler with what the authorizer found. The C ABI does not use it yet.
 - **Reading requests ahead,** as clients do responses.
+- **HTTP requests that are no calls:** the same two sides as for calls, with the head of a response and the parts of its body, and the request's body in parts.
 - **The certificate a server presents,** which can be replaced while it runs.
 
 A binding says how to wake whoever waits, with the `Wake` trait: Python resolves futures through its event loop's queue, Kotlin calls back into the JVM, Swift resumes continuations, and the C ABI queues events. No lock of this crate is held while it does. The rest of a binding turns values into the other language's.

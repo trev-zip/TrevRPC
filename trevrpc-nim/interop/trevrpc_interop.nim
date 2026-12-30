@@ -46,6 +46,7 @@ proc runServer(arguments: seq[string]) =
       certificate: flags.required("cert"),
       privateKey: flags.required("key"),
       dictionary: flags.getOrDefault("dictionary"),
+      webRoot: flags.getOrDefault("web-root"),
     ),
     scenarioNames,
   )

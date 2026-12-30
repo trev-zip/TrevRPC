@@ -6,6 +6,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use trevrpc::server::{
     AddressValidation, DevelopmentCertificate, ServerOptions, WebTransportAdmission,
 };
@@ -16,8 +17,8 @@ use trevrpc_binding::{Identity, Listen, TcpPort};
 use crate::serving::{Presented, Route, ServeOptions, Settings};
 use crate::{
     TREVRPC_UNKNOWN, TrevrpcBytes, TrevrpcDictionary, TrevrpcMetadata, TrevrpcMethod, TrevrpcQueue,
-    TrevrpcResult, TrevrpcStats, array, compression, congestion_control, count, free, guard,
-    nanoseconds, priority, queue_ref, read_metadata, texts, transport_number,
+    TrevrpcResult, TrevrpcStats, address, array, compression, congestion_control, count, free,
+    guard, nanoseconds, priority, queue_ref, read_metadata, texts, transport_number,
 };
 
 /// As a timeout or a limit of a server, that there is none.
@@ -108,6 +109,10 @@ pub struct TrevrpcServerOptions {
     pub tcp_user_timeout_ms: u32,
     /// Nonzero to take HTTP requests for names that the certificate is not for.
     pub no_misdirected_request_check: u32,
+    /// Nonzero to take the HTTP requests that are no calls, such as those of a browser for a web page,
+    /// over HTTP/3, HTTP/2 and HTTP/1.1. They arrive as `HTTP_REQUEST` events, in turns with the
+    /// calls. Otherwise the server has no HTTP besides that of `web_transport`.
+    pub http_requests: u32,
     /// After how many attempts to connect in a second the next clients must prove their address
     /// first, which takes a round trip and keeps a flood of made-up addresses out, or 0 for never.
     pub address_validation_rate: u32,
@@ -181,9 +186,10 @@ pub struct TrevrpcCallEnd {
     pub code: u32,
     /// The status message, in UTF-8, of a failure.
     pub text: TrevrpcBytes,
-    /// The encoded response of a unary or client-streaming call that succeeds.
+    /// The encoded response of a unary or client-streaming call that succeeds, or the last part of the
+    /// body of an HTTP response.
     pub message: TrevrpcBytes,
-    /// The metadata of the status.
+    /// The metadata of the status, which an HTTP response has not.
     pub trailers: *const TrevrpcMetadata,
     pub trailers_len: usize,
     /// The details of the status, of a failure.
@@ -339,6 +345,7 @@ fn settings(
     };
     Ok(Settings {
         options: server,
+        http_requests: options.http_requests != 0,
         presented,
         listen: Listen {
             address: SocketAddr::new(ip, udp_port),
@@ -605,8 +612,8 @@ pub unsafe extern "C" fn trevrpc_server_set_certificate(
     })
 }
 
-/// Stops a server, which cancels its calls and tells its clients. A `SERVER_STOPPED` event follows once
-/// its ports are free.
+/// Stops a server, which cancels its calls and HTTP requests, and tells its clients. A `SERVER_STOPPED`
+/// event follows once its ports are free.
 ///
 /// # Safety
 ///
@@ -639,26 +646,13 @@ pub unsafe extern "C" fn trevrpc_call_info(
         }
         let read = queue.incoming(call, |call| {
             let context = call.context();
-            let (mut address, mut address_len) = ([0; 16], 0);
-            match context.remote_addr().map(|address| address.ip()) {
-                Some(IpAddr::V4(ip)) => {
-                    address[..4].copy_from_slice(&ip.octets());
-                    address_len = 4;
-                }
-                Some(IpAddr::V6(ip)) => {
-                    address = ip.octets();
-                    address_len = 16;
-                }
-                None => {}
-            }
+            let (address, address_len, port) = address(context.remote_addr());
             let priority = context.request_priority();
             Ok(TrevrpcCallInfo {
                 transport: transport_number(context.transport()),
                 address,
                 address_len,
-                port: context
-                    .remote_addr()
-                    .map_or(0, |address| address.port().into()),
+                port,
                 early_data: context.early_data().into(),
                 has_priority: priority.is_some().into(),
                 urgency: priority.map_or(0, |priority| priority.urgency().into()),
@@ -754,10 +748,72 @@ pub unsafe extern "C" fn trevrpc_call_send_headers(
     })
 }
 
+/// Answers an HTTP request with the head of a response: a status from 200 to 999, and headers, of which
+/// several can have the same name. The body follows with `trevrpc_call_send` and `trevrpc_call_end`.
+/// Returns `FINISHED` when the request has a head already, and `INVALID_ARGUMENT`, which sends nothing,
+/// for what HTTP does not allow. A response with a body whose length is known should say so with
+/// `content-length`, and one to `HEAD`, or with status 204 or 304, must have no body. Over HTTP/1.1,
+/// such a request is over once the head went out, which `CALL_ENDED` says if `trevrpc_call_end` did not
+/// come before, so call that right away.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed. `headers` points to `len` entries whose
+/// bytes are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_http_respond(
+    queue: *const TrevrpcQueue,
+    request: u64,
+    status: u32,
+    headers: *const TrevrpcMetadata,
+    len: usize,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let (queue, headers) = unsafe { (queue_ref(queue)?, http_headers(headers, len)?) };
+        let status = u16::try_from(status)
+            .ok()
+            .and_then(|status| StatusCode::from_u16(status).ok())
+            // The others announce a response, and are none.
+            .filter(|status| !status.is_informational())
+            .ok_or(TrevrpcResult::InvalidArgument)?;
+        queue.respond_http(request, status, headers)
+    })
+}
+
+/// The `len` headers at `entries`.
+///
+/// # Safety
+///
+/// `entries` points to `len` entries, unless it is null, whose bytes are valid.
+unsafe fn http_headers(
+    entries: *const TrevrpcMetadata,
+    len: usize,
+) -> Result<HeaderMap, TrevrpcResult> {
+    let mut headers = HeaderMap::new();
+    // SAFETY: the caller's.
+    for entry in unsafe { array(entries, len) }? {
+        // SAFETY: the caller's.
+        let (name, value) = unsafe { (entry.key.as_slice()?, entry.value.as_slice()?) };
+        let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
+        else {
+            return Err(TrevrpcResult::InvalidArgument);
+        };
+        headers
+            .try_append(name, value)
+            .map_err(|_| TrevrpcResult::InvalidArgument)?;
+    }
+    Ok(headers)
+}
+
 /// Ends a call to a server, after the responses it took, and releases its handle: no event of the call
 /// follows. Returns `ENDED` when the call ended before. Its `CALL_ENDED` event, which says how, then
 /// still follows unless it came already, and releases the handle. `end` may be null for a success
 /// without a message or metadata.
+///
+/// It ends the response of an HTTP request in the same way, with `message` as the last part of the body,
+/// for which there is always room. With a `code` that is not 0, or without a head, the client gets
+/// status 500, or, after the head, sees that the body was cut off.
 ///
 /// # Safety
 ///

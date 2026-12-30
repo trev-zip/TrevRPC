@@ -140,7 +140,7 @@ proc main() {.async.} =
 waitFor main()
 ```
 
-A handler is an async proc. It returns the response of a unary or client-streaming method, and nothing for the others, which `send` theirs. An `RpcError` that it raises is how the call fails. Anything else that it raises fails the call as `INTERNAL`, and goes to `onError`, or to the standard error output without one. `newDevelopmentCertificate` makes a certificate for local development.
+A handler is an async proc. It returns the response of a unary or client-streaming method, and nothing for the others, which `send` theirs. An `RpcError` that it raises is how the call fails. Anything else that it raises fails the call as `INTERNAL`, and goes to `onError`, or to the standard error output without one. The `call` that `onError` gets is a `ServerCall`, or an `HttpRequest` (see [HTTP requests](#http-requests)). `newDevelopmentCertificate` makes a certificate for local development.
 
 The `raw` of a streaming handler's call is its `ServerCall`, with the metadata and the rest.
 
@@ -167,6 +167,38 @@ server.addInterceptor do(call: ServerCall) {.async.}:
 - `setValue` passes something on, of which a call has one of each type: here `call.value(User)` is a `some` in later interceptors and the handler.
 - The `CallFinish` that one may return is called once, when the call is over and its handler is done, the last interceptor's first. Its `status` is what the client got, or why the call ended before: the client cancelled it (`Cancelled`) or is gone (`Unavailable`), its deadline passed (`DeadlineExceeded`), or the server stops (`Unavailable`). `info` and `stats` of the call are gone by then, so ask for them in the interceptor.
 - They leave the messages of a call to its handler, and see no calls of methods that the server does not have, which fail as `Unimplemented` whoever asks.
+
+### HTTP requests
+
+`handleHttp` answers the HTTP requests that are no calls, over HTTP/3, HTTP/2 and HTTP/1.1, so that a web page or a health check shares the ports of the server with its calls (see [HTTP Fallback](https://trev.zip/llc/TrevRPC/wiki/HTTP-Fallback)). Its handler is an async proc too, which returns a response:
+
+```nim
+server.handleHttp do(request: HttpRequest) -> Future[HttpResponse] {.async.}:
+  case request.path
+  of "/":
+    return newHttpResponse(page, headers = @[("content-type", "text/html; charset=utf-8")])
+  of "/healthz":
+    return newHttpResponse("ok")
+  else:
+    return newHttpResponse("not found", 404)
+```
+
+Or it returns nothing, and sends the response in parts as it has them:
+
+```nim
+server.handleHttp do(request: HttpRequest) {.async.}:
+  request.respond(200, @[("content-type", "application/octet-stream")])
+  while (let part = await request.receive(); part.isSome):
+    if not await request.send(part.get):
+      break # The client is gone.
+```
+
+- A request has its `httpMethod`, `authority`, `path`, `query`, `version`, `headers` and `peer`. `request.headers.header("range")` is the first value of a header, or an empty string.
+- `receive` gives the parts of its body, and none after the last. They have no limit but the one that the handler sets.
+- `send` waits while the client is slower than the handler. Without `respond` before it, the status is 200. It returns false once the client takes no more, which is right away for a request of `HEAD`, whose response has no body. One without a body, which those with status 204 and 304 are too, can end the request as soon as `respond` sent it, which cancels the handler, so do what is left before that.
+- What the handler raises, an `RpcError` too, goes to `onError`. The client gets status 500, or sees that the response was cut off once that has begun. The handler is cancelled when its client is gone or the server stops, which then answers 503 if the response has not begun.
+- Interceptors do not see these requests, and `maxCalls` does not count them, but `maxCallsPerConnection` does.
+- Without `handleHttp`, a server has no HTTP besides what browsers call through with `webTransport`, and answers 404 there.
 
 ## Failures
 
@@ -230,20 +262,20 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 ## Model
 
 - **Clients and servers belong to their thread.** The library's threads, which all of the process share, only signal that thread's event loop, which then takes the events. They run no Nim code that touches garbage-collected memory. Methods belong to no thread: make them once, as global `let`s.
-- **Backpressure.** The library reads a call up to 128 messages or 1 MiB ahead of `receive`, and `send` waits while the call has no room, for clients and servers alike.
+- **Backpressure.** The library reads a call up to 128 messages or 1 MiB ahead of `receive`, and an HTTP request 128 parts or 64 KiB, and `send` waits while the call has no room, for clients and servers alike.
 - **Cancellation.** Cancelling the future of `unary` or `connect` cancels what it does. A cancelled `receive` loses no message, and a cancelled `send` sent none. The handler of a call that ends early, because its client cancelled it or is gone, its deadline passed, a request was refused, such as one that is too large, or the server stops, is cancelled. One that waits in `receive` or `send` may hear of it there first, by an `RpcError` or by false.
 - **Failures** raise an `RpcError`, whose `status` has the code, message, trailing metadata and details.
 - **Closing.** `close` ends the calls of a client at once. `stop` cancels the handlers of a server, and waits until they ended and its ports are free. As the process exits, it waits until servers heard that their channels closed: a few milliseconds, and a quarter of a second at most.
 
 ## Not there yet
 
-An authorizer, which runs before it is known whether a method exists, metrics, a rate limit, a server whose handlers run on several threads, for which the C ABI is ready, validation, and answering HTTP requests that are no calls, as a server of web pages does. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+An authorizer, which runs before it is known whether a method exists, metrics, a rate limit, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
-The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
+The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, and `tests/bearer.nim` bearer tokens. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, and `tests/bearer.nim` bearer tokens. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

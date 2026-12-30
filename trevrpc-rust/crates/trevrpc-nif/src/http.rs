@@ -1,69 +1,83 @@
 //! The HTTP fallback: the requests that `TrevRPC` does not claim, which Erlang processes answer.
 
-use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Version};
-use http_body::{Body, Frame};
-use http_body_util::BodyExt as _;
+use futures_util::StreamExt as _;
+use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Version};
 use rustler::{Atom, Encoder, Env, LocalPid, Monitor, NifResult, ResourceArc, Term};
 use tokio::sync::Notify;
-use trevrpc::fallback::{BoxError, FallbackBody, RemoteAddr};
+use trevrpc::fallback::{FallbackBody, HttpFallback, RemoteAddr};
+use trevrpc_binding::{
+    Cancelled, Handler, Headed, HttpBody, HttpDispatched, HttpExchange, Responded, http_authority,
+    http_fallback,
+};
 
 use crate::call::Dispatchers;
-use crate::client::QUEUE_BYTES;
 use crate::term::{atoms, binary, encode_addr, iodata, lock, optional_term, send};
 use crate::{next_id, runtime};
 
-/// The service that hands requests to processes.
-#[derive(Clone)]
+/// Hands requests to processes.
 pub struct Fallback(pub Arc<Dispatchers>);
 
+impl Fallback {
+    pub fn into_service(self) -> HttpFallback {
+        http_fallback(move |request| self.dispatch(request))
+    }
+
+    fn dispatch(&self, request: Request<FallbackBody>) -> HttpDispatched<Process> {
+        let dispatcher = self.0.next();
+        let (parts, body) = request.into_parts();
+        let exchange = Exchange::new(Process {
+            id: next_id(),
+            dispatcher,
+            pid: Mutex::default(),
+            body: Mutex::new(Some(HttpBody::new(body))),
+            gone: Notify::new(),
+        });
+        if let Some(pid) = self.0.idle().or(dispatcher) {
+            send(pid, |env| encode_request(env, &exchange, &parts));
+        }
+        // Why a request ends does not matter to its process.
+        HttpDispatched::new(exchange, Arc::default())
+    }
+}
+
 /// A request, and its response as its process gives it.
-struct Exchange {
+type Exchange = HttpExchange<Process>;
+
+/// The process that answers a request, and the request body it reads.
+struct Process {
     id: u64,
-    state: Mutex<State>,
+    /// The dispatcher that stops it.
+    dispatcher: Option<LocalPid>,
+    /// The process, once it registered.
+    pid: Mutex<Option<LocalPid>>,
+    /// The request body, unless a task reads it or the runtime is done with the request.
+    body: Mutex<Option<HttpBody>>,
     /// Tells the task that reads the request body that the client is gone, or got everything.
     gone: Notify,
 }
 
-#[derive(Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each says a thing of its own"
-)]
-struct State {
-    process: Option<LocalPid>,
-    /// The request body, unless a task reads it.
-    body: Option<FallbackBody>,
-    /// The response head, until it goes out.
-    head: Option<(StatusCode, HeaderMap)>,
-    answered: bool,
-    queue: VecDeque<Bytes>,
-    queued: usize,
-    finished: bool,
-    aborted: bool,
-    /// Whether the client is gone, or got everything.
-    closed: bool,
-    /// Whether the process waits for room.
-    waiting: bool,
-    waker: Option<Waker>,
-}
-
-impl Exchange {
-    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
-        let mut state = lock(&self.state);
-        let changed = change(&mut state);
-        let waker = state.waker.take();
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
+impl Handler for Process {
+    fn room(&self) {
+        let pid = *lock(&self.pid);
+        if let Some(pid) = pid {
+            send(pid, |env| {
+                (atoms::trevrpc(), self.id, atoms::room()).encode(env)
+            });
         }
-        changed
+    }
+
+    fn gone(&self, cancelled: Option<Cancelled>, _waiting: bool) {
+        let body = lock(&self.body).take();
+        drop(body);
+        // Kept for a task that does not wait yet.
+        self.gone.notify_one();
+        let pid = *lock(&self.pid);
+        if let (Some(_), Some(pid), Some(dispatcher)) = (cancelled, pid, &self.dispatcher) {
+            send(*dispatcher, |env| (atoms::cancel(), pid).encode(env));
+        }
     }
 }
 
@@ -79,74 +93,15 @@ impl rustler::Resource for HttpRequest {
 }
 
 impl HttpRequest {
-    /// Aborts the response, unless its process ended it.
+    /// Cuts the response off, unless its process ended it.
     fn exited(&self) {
-        self.0.change(|state| state.aborted |= !state.finished);
+        self.0.fail();
     }
 }
 
 impl Drop for HttpRequest {
     fn drop(&mut self) {
         self.exited();
-    }
-}
-
-/// The runtime's side of a request. Dropping it before the response ended stops the process.
-struct Client {
-    exchange: Arc<Exchange>,
-    dispatcher: Option<LocalPid>,
-}
-
-impl Drop for Client {
-    fn drop(&mut self) {
-        let mut state = lock(&self.exchange.state);
-        state.closed = true;
-        let body = state.body.take();
-        let process = state.process.filter(|_| !state.finished);
-        drop(state);
-        drop(body);
-        // Kept for a task that does not wait yet.
-        self.exchange.gone.notify_one();
-        if let (Some(process), Some(dispatcher)) = (process, &self.dispatcher) {
-            send(*dispatcher, |env| (atoms::cancel(), process).encode(env));
-        }
-    }
-}
-
-impl tower_service::Service<Request<FallbackBody>> for Fallback {
-    type Response = Response<Reply>;
-    type Error = BoxError;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: Request<FallbackBody>) -> Self::Future {
-        let dispatcher = self.0.next();
-        let (parts, body) = request.into_parts();
-        let exchange = Arc::new(Exchange {
-            id: next_id(),
-            state: Mutex::new(State {
-                body: Some(body),
-                ..State::default()
-            }),
-            gone: Notify::new(),
-        });
-        if let Some(pid) = self.0.idle().or(dispatcher) {
-            send(pid, |env| encode_request(env, &exchange, &parts));
-        }
-        let client = Client {
-            exchange,
-            dispatcher,
-        };
-        Box::pin(async move {
-            let (status, headers) = std::future::poll_fn(|cx| client.poll_head(cx)).await?;
-            let mut response = Response::new(Reply(client));
-            *response.status_mut() = status;
-            *response.headers_mut() = headers;
-            Ok(response)
-        })
     }
 }
 
@@ -174,95 +129,31 @@ fn encode_request<'a>(
             )
         })
         .collect::<Vec<_>>();
-    let authority = parts.uri.authority().map_or_else(
-        || {
-            let host = parts.headers.get(http::header::HOST);
-            host.map_or(&b""[..], HeaderValue::as_bytes)
-        },
-        |authority| authority.as_str().as_bytes(),
-    );
     let peer = parts.extensions.get::<RemoteAddr>();
     let request = (
         binary(env, parts.method.as_str().as_bytes()),
         binary(env, parts.uri.path().as_bytes()),
         binary(env, parts.uri.query().unwrap_or_default().as_bytes()),
         headers,
-        binary(env, authority),
+        binary(env, http_authority(parts)),
         binary(env, protocol(parts.version).as_bytes()),
         optional_term(env, peer, |env, peer| encode_addr(env, peer.0)),
     );
     let resource = ResourceArc::new(HttpRequest(Arc::clone(exchange)));
-    (atoms::request(), resource, exchange.id, request).encode(env)
-}
-
-impl Client {
-    fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<(StatusCode, HeaderMap), BoxError>> {
-        let mut state = lock(&self.exchange.state);
-        if let Some(head) = state.head.take() {
-            return Poll::Ready(Ok(head));
-        }
-        if state.aborted {
-            return Poll::Ready(Err("the handler exited without a response".into()));
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
-
-/// The body of a response.
-pub struct Reply(Client);
-
-impl Body for Reply {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let exchange = &self.0.exchange;
-        let mut state = lock(&exchange.state);
-        if let Some(data) = state.queue.pop_front() {
-            state.queued = state.queued.saturating_sub(data.len());
-            let waiting = if state.waiting && state.queued <= QUEUE_BYTES / 2 {
-                state.waiting = false;
-                state.process
-            } else {
-                None
-            };
-            drop(state);
-            if let Some(process) = waiting {
-                send(process, |env| {
-                    (atoms::trevrpc(), exchange.id, atoms::room()).encode(env)
-                });
-            }
-            return Poll::Ready(Some(Ok(Frame::data(data))));
-        }
-        if state.finished {
-            return Poll::Ready(None);
-        }
-        if state.aborted {
-            return Poll::Ready(Some(Err("the handler did not end its response".into())));
-        }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-
-    fn is_end_stream(&self) -> bool {
-        let state = lock(&self.0.exchange.state);
-        state.finished && state.queue.is_empty()
-    }
+    (atoms::request(), resource, exchange.handler().id, request).encode(env)
 }
 
 /// Makes the calling process the one that answers the request, unless its client is gone.
 #[rustler::nif]
 fn http_start(env: Env<'_>, request: ResourceArc<HttpRequest>) -> Atom {
-    let mut state = lock(&request.0.state);
-    if state.closed {
-        return atoms::cancelled();
+    {
+        // Held until it is decided who sees the other: this, or the end of the request.
+        let mut pid = lock(&request.0.handler().pid);
+        if request.0.is_over() {
+            return atoms::cancelled();
+        }
+        *pid = Some(env.pid());
     }
-    state.process = Some(env.pid());
-    drop(state);
     // It runs, so this does not fail.
     let _ = request.monitor(Some(env), &env.pid());
     atoms::ok()
@@ -281,36 +172,28 @@ enum Part {
 #[rustler::nif]
 fn http_read(env: Env<'_>, request: ResourceArc<HttpRequest>) -> Atom {
     let exchange = Arc::clone(&request.0);
-    let Some(mut body) = lock(&exchange.state).body.take() else {
+    let Some(mut body) = lock(&exchange.handler().body).take() else {
         return atoms::closed();
     };
     let pid = env.pid();
     runtime().spawn(async move {
-        // Trailers are left out.
-        let read = async {
-            loop {
-                match body.frame().await {
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
-                            break Part::Data(data);
-                        }
-                    }
-                    Some(Err(error)) => break Part::Failed(error),
-                    None => break Part::Eof,
-                }
-            }
-        };
+        let process = exchange.handler();
         // The end of the response does not end the request, whose client may never finish it.
         let next = tokio::select! {
             biased;
-            part = read => part,
-            () = exchange.gone.notified() => Part::Closed,
+            part = body.next() => match part {
+                Some(Ok(part)) => Part::Data(part),
+                Some(Err(error)) => Part::Failed(error),
+                None => Part::Eof,
+            },
+            () = process.gone.notified() => Part::Closed,
         };
-        let mut state = lock(&exchange.state);
-        if !state.closed {
-            state.body = Some(body);
+        {
+            let mut kept = lock(&process.body);
+            if !exchange.is_closed() {
+                *kept = Some(body);
+            }
         }
-        drop(state);
         send(pid, |env| {
             let part = match &next {
                 Part::Data(data) => binary(env, data),
@@ -318,7 +201,7 @@ fn http_read(env: Env<'_>, request: ResourceArc<HttpRequest>) -> Atom {
                 Part::Failed(error) => env.error_tuple(binary(env, error.to_string().as_bytes())),
                 Part::Closed => env.error_tuple(atoms::closed()),
             };
-            (atoms::trevrpc(), exchange.id, atoms::body(), part).encode(env)
+            (atoms::trevrpc(), process.id, atoms::body(), part).encode(env)
         });
     });
     atoms::ok()
@@ -346,15 +229,10 @@ fn http_respond<'a>(
         };
         map.append(name, value);
     }
-    let sent = request.0.change(|state| {
-        if state.closed {
-            return atoms::closed();
-        }
-        if !std::mem::replace(&mut state.answered, true) {
-            state.head = Some((status, map));
-        }
-        atoms::ok()
-    });
+    let sent = match request.0.respond(status, map) {
+        Headed::Taken | Headed::Twice => atoms::ok(),
+        Headed::Closed => atoms::closed(),
+    };
     Ok(sent.encode(env))
 }
 
@@ -367,22 +245,18 @@ fn send_body(
     fin: bool,
 ) -> NifResult<Atom> {
     let data = Bytes::from(iodata(data)?);
-    Ok(request.0.change(|state| {
-        if state.closed {
-            return atoms::closed();
-        }
-        if !data.is_empty() {
-            state.queued = state.queued.saturating_add(data.len());
-            state.queue.push_back(data);
-        }
-        state.finished |= fin;
-        if state.queued < QUEUE_BYTES || fin {
+    if fin {
+        return Ok(if request.0.finish(data) {
             atoms::ok()
         } else {
-            state.waiting = true;
-            atoms::wait()
-        }
-    }))
+            atoms::closed()
+        });
+    }
+    Ok(match request.0.send(data) {
+        Responded::Taken => atoms::ok(),
+        Responded::Wait => atoms::wait(),
+        Responded::Closed => atoms::closed(),
+    })
 }
 
 by_size! { http_send_small, http_send_large:

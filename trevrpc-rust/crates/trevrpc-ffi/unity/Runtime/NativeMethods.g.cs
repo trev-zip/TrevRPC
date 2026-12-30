@@ -271,12 +271,12 @@ namespace TrevRpc.Native
 
         /// <summary>
         ///  Takes the messages of a streaming call that arrived, all at once, and writes them to `messages`:
-        ///  none, if none did. They are the responses, or the requests of a call to a server. They are then the
-        ///  caller's to release, and the call says with a `READABLE` event when there are more, or that they
-        ///  ended.
+        ///  none, if none did. They are the responses, or the requests of a call to a server, or parts of the
+        ///  body of an HTTP request. They are then the caller's to release, and the call says with a `READABLE`
+        ///  event when there are more, or that they ended.
         ///
-        ///  A call reads up to 128 messages or 1 MiB ahead of this, and then holds its peer back. So only
-        ///  take messages when there is somebody to have them.
+        ///  A call reads up to 128 messages or 1 MiB ahead of this, and an HTTP request 128 parts or 64 KiB, and
+        ///  then holds its peer back. So only take messages when there is somebody to have them.
         ///
         ///  # Safety
         ///
@@ -298,9 +298,9 @@ namespace TrevRpc.Native
 
         /// <summary>
         ///  Sends an encoded message on a client- or bidirectional-streaming call, or a response of a call to a
-        ///  server whose method streams them. It copies the message and
-        ///  never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event follows once
-        ///  the call takes messages again. `options` may be null.
+        ///  server whose method streams them, or part of the body of an HTTP response, after its head. It copies
+        ///  the message and never waits: with `WOULD_BLOCK` the message was not taken, and a `SEND_READY` event
+        ///  follows once the call takes messages again. `options` may be null.
         ///
         ///  Do not take `WOULD_BLOCK` for a sign of a slow network: seconds of messages may be on their way
         ///  before a call has no room. A game that sends state that each tick replaces should make it
@@ -713,6 +713,36 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
+    ///  What an HTTP request asks for.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcHttpRequest
+    {
+        /// <summary>
+        ///  Such as `GET`.
+        /// </summary>
+        public TrevrpcBytes method;
+        /// <summary>
+        ///  The host that the client names, with the port if it does so, or empty.
+        /// </summary>
+        public TrevrpcBytes authority;
+        /// <summary>
+        ///  The path, and the query after a '?' if there is one, as they were sent.
+        /// </summary>
+        public TrevrpcBytes path;
+        /// <summary>
+        ///  A `TrevrpcHttpVersion`, which also says whether the connection is over QUIC or TCP.
+        /// </summary>
+        public uint version;
+        /// <summary>
+        ///  The client's IP address, as in `TrevrpcCallInfo`.
+        /// </summary>
+        public fixed byte address[16];
+        public uint address_len;
+        public uint port;
+    }
+
+    /// <summary>
     ///  What keeps the data of an event alive.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -734,12 +764,12 @@ namespace TrevRpc.Native
         /// </summary>
         public uint code;
         /// <summary>
-        ///  The channel, server or call.
+        ///  The channel, server or call, or the HTTP request.
         /// </summary>
         public ulong handle;
         /// <summary>
         ///  The `user_data` of the channel's, server's or call's options, or of the route of a call to a
-        ///  server.
+        ///  server, or of the server of an HTTP request.
         /// </summary>
         public ulong user_data;
         /// <summary>
@@ -752,7 +782,7 @@ namespace TrevRpc.Native
         public TrevrpcBytes message;
         /// <summary>
         ///  The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
-        ///  `CALL_RECEIVED`.
+        ///  `CALL_RECEIVED`, or the headers of `HTTP_REQUEST`.
         /// </summary>
         public TrevrpcMetadata* headers;
         public nuint headers_len;
@@ -766,6 +796,10 @@ namespace TrevRpc.Native
         /// </summary>
         public TrevrpcMetadata* details;
         public nuint details_len;
+        /// <summary>
+        ///  What an `HTTP_REQUEST` asks for, otherwise null.
+        /// </summary>
+        public TrevrpcHttpRequest* http;
         /// <summary>
         ///  Private.
         /// </summary>
@@ -834,8 +868,8 @@ namespace TrevRpc.Native
         /// </summary>
         NotConnected = 4,
         /// <summary>
-        ///  The call takes no more messages: it has only one, or they were finished. Or its headers were
-        ///  sent already.
+        ///  The call takes no more messages: it has only one, or they were finished. Or its headers, or the
+        ///  head of an HTTP response, were sent already.
         /// </summary>
         Finished = 5,
         /// <summary>
@@ -918,6 +952,18 @@ namespace TrevRpc.Native
         ///  connection of the channel may have resumed it since, which another of these follows.
         /// </summary>
         ChannelSession = 12,
+        /// <summary>
+        ///  An HTTP request that is no call arrived at a server with `http_requests`: `handle` is the
+        ///  request, `user_data` the server's, `http` what it asks for, and `headers` its headers, of which
+        ///  several can have the same name.
+        ///
+        ///  Its handle is used as that of a call to the server. `trevrpc_call_receive` takes the parts of
+        ///  its body, after `READABLE` events, and `REQUESTS_ENDED` says that there are no more. Answer it
+        ///  with `trevrpc_http_respond`, then with `trevrpc_call_send` for each part of the body, and with
+        ///  `trevrpc_call_end`. A `CALL_ENDED` event says that it ended before that, as its client gave it
+        ///  up or is gone (1), or the server stops (14).
+        /// </summary>
+        HttpRequest = 13,
     }
 
 

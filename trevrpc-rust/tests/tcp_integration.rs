@@ -1167,11 +1167,12 @@ async fn qmux_over_websocket_handlers_are_cancelled_when_the_client_connection_d
 }
 
 /// Answers with the request's HTTP version, method and path, then the request body. A request to
-/// `/hold` first signals `held` and waits for `release`.
+/// `/hold` first signals `held` and waits for `release`, or signals `dropped`.
 #[derive(Clone, Default)]
 pub(crate) struct EchoFallback {
     held: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    dropped: Arc<tokio::sync::Notify>,
 }
 
 type EchoFallbackFuture = std::pin::Pin<
@@ -1202,8 +1203,10 @@ impl tower_service::Service<http::Request<FallbackBody>> for EchoFallback {
         Box::pin(async move {
             use http_body_util::BodyExt as _;
             if request.uri().path() == "/hold" {
+                let dropped = NotifyOnDrop(&this.dropped);
                 this.held.notify_one();
                 this.release.notified().await;
+                std::mem::forget(dropped);
             }
             let mut reply = format!(
                 "fallback {:?} {} {}\n",
@@ -1219,6 +1222,15 @@ impl tower_service::Service<http::Request<FallbackBody>> for EchoFallback {
                 reply,
             ))))
         })
+    }
+}
+
+/// Signals when it is dropped.
+struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 
@@ -1489,6 +1501,49 @@ async fn http_fallback_serves_every_http_version_alongside_sessions() -> TestRes
         .await?
         .map_err(|status| format!("WebSocket upgrade refused with {status}"))?;
     session.close(0, "done");
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A client that gives a request up before there is a response ends its handler.
+#[tokio::test]
+async fn http_fallback_handlers_end_with_their_client() -> TestResult {
+    use tokio::io::AsyncWriteExt as _;
+
+    let fallback = EchoFallback::default();
+    let server = spawn_server(fallback_options(test_options(), &fallback)).await?;
+
+    let mut tls = connect_tls(&server, b"http/1.1").await?;
+    tls.write_all(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await?;
+    within!(TEST_TIMEOUT, fallback.held.notified())?;
+    drop(tls);
+    within!(TEST_TIMEOUT, fallback.dropped.notified())?;
+
+    // The others keep the connection, and reset the stream.
+    let sender = http2_sender(&server).await?;
+    let request = get_request("localhost", server.tcp.port(), "/hold")?;
+    let held = sender.clone().ready().await?.send_request(request, true)?;
+    within!(TEST_TIMEOUT, fallback.held.notified())?;
+    drop(held);
+    within!(TEST_TIMEOUT, fallback.dropped.notified())?;
+    ensure_eq!(
+        http2_fallback_request(&server, &sender, "GET", "/after", "")
+            .await?
+            .0,
+        http::StatusCode::OK
+    );
+
+    let (_endpoint, mut sender) = http3_sender(&server, false).await?;
+    let request = get_request("localhost", server.udp.port(), "/hold")?;
+    let mut held = sender.send_request(request).await?;
+    held.finish().await?;
+    within!(TEST_TIMEOUT, fallback.held.notified())?;
+    held.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+    within!(TEST_TIMEOUT, fallback.dropped.notified())?;
+    let request = get_request("localhost", server.udp.port(), "/after")?;
+    let (response, _) = http3_exchange(&mut sender, request, Bytes::new()).await?;
+    ensure_eq!(response.status(), http::StatusCode::OK);
+
     server.stop(TEST_TIMEOUT).await
 }
 

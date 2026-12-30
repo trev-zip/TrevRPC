@@ -9,8 +9,7 @@ A runtime that does not implement everything yet takes part in what it does: a c
 when its server reports no port for the transport it needs or its client exits 77 for a transport
 it lacks, and clients skip the scenarios their server does not list. Only cells of the
 runtimes named by `--may-skip` may skip; a skip anywhere else fails the run, except the scenarios
-that harness.SCENARIO_EXEMPTIONS lets a runtime skip and the cells that need ports that
-harness.PORT_EXEMPTIONS lets its server leave out, which every run reports.
+that harness.SCENARIO_EXEMPTIONS lets a runtime skip, which every run reports.
 Browsers run through `trevrpc-interop-browser`, by default over every lane: WebTransport, QMux over
 WebSocket, the fallback from a blocked UDP port to WebSocket, and the app lanes, where the server
 itself serves the page through its HTTP fallback, as a web app's server would, and the page calls
@@ -35,12 +34,10 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[1] / "interop"))
 
 from harness import (
-    PORT_EXEMPTIONS,
     SCENARIO_EXEMPTIONS,
     Certificate,
     Failure,
     NamedCommand,
-    PortExemption,
     RunnerError,
     ScenarioExemption,
     Server,
@@ -50,7 +47,6 @@ from harness import (
     generate_certificate,
     named_command,
     parse_with_defaults,
-    port_exemption,
     run_checked,
     run_with_deadline,
     scenario_exemption,
@@ -84,8 +80,6 @@ class Cell:
     runtimes: tuple[str, ...] = ()
     # Why the cell cannot run, such as a transport its server does not serve.
     skip: str | None = None
-    # The ports it needs that its server does not serve.
-    missing: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,15 +88,6 @@ class Skipped:
 
     name: str
     reason: str
-    # The runtimes of the cell and the ports its server does not serve, which decide the skips
-    # PORT_EXEMPTIONS allows it.
-    runtimes: tuple[str, ...] = ()
-    missing: tuple[str, ...] = ()
-
-    def exemption(self) -> PortExemption | None:
-        """The PORT_EXEMPTIONS entry that allows the skip."""
-        _, server = self.runtimes or (None, None)
-        return port_exemption(server, self.missing)
 
 
 @dataclass(frozen=True)
@@ -148,15 +133,10 @@ class Outcomes:
     def has_skips(self) -> bool:
         return bool(self.skipped) or any(cell.skipped_scenarios for cell in self.passed)
 
-    def exemptions_used(self) -> list[ScenarioExemption | PortExemption]:
-        """The SCENARIO_EXEMPTIONS and PORT_EXEMPTIONS entries that cells of the run relied on, in
-        their order."""
-        scenarios = {exemption for cell in self.passed for _, exemption in cell.exempt()}
-        ports = {cell.exemption() for cell in self.skipped}
-        return [
-            *(exemption for exemption in SCENARIO_EXEMPTIONS if exemption in scenarios),
-            *(exemption for exemption in PORT_EXEMPTIONS if exemption in ports),
-        ]
+    def exemptions_used(self) -> list[ScenarioExemption]:
+        """The SCENARIO_EXEMPTIONS entries that cells of the run relied on, in their order."""
+        used = {exemption for cell in self.passed for _, exemption in cell.exempt()}
+        return [exemption for exemption in SCENARIO_EXEMPTIONS if exemption in used]
 
     def skip_summary(self) -> str:
         """The skipped cells and scenarios, so a runtime that implements only part of the matrix
@@ -164,9 +144,7 @@ class Outcomes:
         exemptions follow with their reasons."""
         scenarios = sum(len(cell.skipped_scenarios) for cell in self.passed)
         lines = [f"skipped: {len(self.skipped)} cells, {scenarios} scenarios in passing cells"]
-        for cell in self.skipped:
-            suffix = "" if cell.exemption() is None else " (exempt)"
-            lines.append(f"    {cell.name}: {cell.reason}{suffix}")
+        lines += [f"    {cell.name}: {cell.reason}" for cell in self.skipped]
         for cell in self.passed:
             if not cell.skipped_scenarios:
                 continue
@@ -177,29 +155,25 @@ class Outcomes:
             lines.append(f"    {cell.name}: {len(names)} scenarios: {', '.join(names)}")
         if used := self.exemptions_used():
             lines.append(
-                "exempt skips, which are not failures (SCENARIO_EXEMPTIONS and PORT_EXEMPTIONS in "
-                "harness.py):"
+                "exempt skips, which are not failures (SCENARIO_EXEMPTIONS in harness.py):"
             )
-            lines += [f"    {e.who} may skip {e.what}: {e.reason}" for e in used]
+            lines += [f"    {e.who} may skip {e.scenario}: {e.reason}" for e in used]
         return "\n".join(lines)
 
     def allowed(self, may_skip: list[str]) -> str:
         """Why a run that skipped something passed, for the line that ends it."""
         reasons: list[str] = []
-        if any(cell.exemption() is None for cell in self.skipped) or any(
-            cell.unexempt() for cell in self.passed
-        ):
+        if self.skipped or any(cell.unexempt() for cell in self.passed):
             reasons.append(f"the skips above are allowed for {', '.join(may_skip)}")
         if used := self.exemptions_used():
-            allowed = ", ".join(f"{e.what} for {e.who}" for e in used)
+            allowed = ", ".join(f"{e.scenario} for {e.who}" for e in used)
             reasons.append(f"the exempt skips are {allowed}")
         return "; ".join(reasons)
 
 
 def skipped_cell(name: str, runtimes: tuple[str, ...], server: Server, ports: list[str]) -> Cell:
     """A cell skipped because `server` serves none of `ports`."""
-    reason = f"server {server.name} does not serve {', '.join(ports)}"
-    return Cell(name, [], runtimes, skip=reason, missing=tuple(ports))
+    return Cell(name, [], runtimes, skip=f"server {server.name} does not serve {', '.join(ports)}")
 
 
 def unexpected_skip(
@@ -207,13 +181,12 @@ def unexpected_skip(
 ) -> Failure | None:
     """A failure for a skipped cell, or a passing cell that skipped scenarios, when none of its
     runtimes may skip, so that a regression in a complete runtime cannot pass as a skip. The
-    scenarios that SCENARIO_EXEMPTIONS lets the cell's runtimes skip are not failures, nor is a cell
-    that lacks only ports that PORT_EXEMPTIONS lets its server leave out."""
+    scenarios that SCENARIO_EXEMPTIONS lets the cell's runtimes skip are not failures."""
     if any(runtime in may_skip for runtime in cell.runtimes):
         return None
     allowed = f"none of {', '.join(cell.runtimes)} may skip (--may-skip)"
     match outcome:
-        case Skipped() if outcome.exemption() is None:
+        case Skipped():
             return Failure(cell.name, [f"skipped, but {allowed}: {outcome.reason}"])
         case Passed() if skipped := outcome.unexempt():
             return Failure(
@@ -369,7 +342,7 @@ def run_cell(cell: Cell, server: Server, out: Path) -> Failure | Skipped | Passe
     print(f"== {cell.name}", flush=True)
     if cell.skip is not None:
         print(f"skipped: {cell.skip}", flush=True)
-        return Skipped(cell.name, cell.skip, cell.runtimes, cell.missing)
+        return Skipped(cell.name, cell.skip)
     log = out / f"{cell.name}.log"
     offset = server.log_size()
     with log.open("w", encoding="utf-8") as output:
@@ -384,7 +357,7 @@ def run_cell(cell: Cell, server: Server, out: Path) -> Failure | Skipped | Passe
     if result.returncode == UNSUPPORTED:
         reason = (text.strip().splitlines() or ["the client does not support this transport"])[-1]
         print(f"skipped: {reason}", flush=True)
-        return Skipped(cell.name, reason, cell.runtimes)
+        return Skipped(cell.name, reason)
     details = failure_details(text) or [f"exited {result.returncode} without output"]
     # After the client's own lines, which say whether it printed any.
     stalls = "".join(f"{line}\n" for line in result.stalls)

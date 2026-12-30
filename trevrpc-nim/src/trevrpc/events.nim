@@ -170,6 +170,19 @@ proc toStats*(stats: FfiStats): ConnectionStats =
     packetsLost: stats.packets_lost.toCount,
   )
 
+proc toAddress*(address: array[16, byte], len, port: uint32): Option[TransportAddress] =
+  var peer: TransportAddress
+  case len
+  of 4:
+    peer = TransportAddress(family: AddressFamily.IPv4, port: Port(port))
+    copyMem(addr peer.address_v4[0], unsafeAddr address[0], 4)
+  of 16:
+    peer = TransportAddress(family: AddressFamily.IPv6, port: Port(port))
+    copyMem(addr peer.address_v6[0], unsafeAddr address[0], 16)
+  else:
+    return none(TransportAddress)
+  some(peer)
+
 proc check*(res: FfiResult, ended: string) {.raises: [RpcError].} =
   ## Raises unless `res` is a success. `ended` says what a handle that is gone means.
   case res

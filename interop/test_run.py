@@ -323,45 +323,6 @@ class RunCellTest(unittest.TestCase):
         self.assertIsNotNone(self.unexpected(("nim", "go"), "validation"))
         self.assertIsNotNone(self.unexpected(("go", "nim"), "editions"))
 
-    def skipped(self, server: str, *missing: str) -> run.Skipped:
-        """What a browser's cell to `server`, which does not serve `missing`, comes to."""
-        cell = run.skipped_cell("x", ("firefox", server), FakeServer(server), list(missing))
-        self.assertIsNotNone(cell.skip)
-        with contextlib.redirect_stdout(io.StringIO()):
-            outcome = run.run_cell(cell, FakeServer(server), Path())
-        assert isinstance(outcome, run.Skipped)
-        return outcome
-
-    def test_a_nim_server_may_leave_out_the_ports_of_the_page_alone(self) -> None:
-        for server, missing, exempt in [
-            ("nim", ("http2",), True),
-            ("nim", ("http3",), True),
-            ("nim", ("websocket",), False),
-            ("nim", ("http2", "websocket"), False),
-            ("go", ("http2",), False),
-        ]:
-            with self.subTest(server=server, missing=missing):
-                cell = run.Cell("x", [], ("firefox", server))
-                failure = run.unexpected_skip(cell, self.skipped(server, *missing), [])
-                self.assertEqual(exempt, failure is None)
-
-    def test_the_summary_reports_exempt_cells_and_why(self) -> None:
-        outcomes = run.Outcomes([], [self.skipped("nim", "http2")], [])
-
-        [exemption] = harness.PORT_EXEMPTIONS
-        self.assertEqual(
-            "skipped: 1 cells, 0 scenarios in passing cells\n"
-            "    x: server nim does not serve http2 (exempt)\n"
-            "exempt skips, which are not failures (SCENARIO_EXEMPTIONS and PORT_EXEMPTIONS in "
-            "harness.py):\n"
-            f"    nim servers may skip cells over http2 and http3: {exemption.reason}",
-            outcomes.skip_summary(),
-        )
-        self.assertEqual(
-            "the exempt skips are cells over http2 and http3 for nim servers",
-            outcomes.allowed([]),
-        )
-
     def test_a_skipped_cell_is_not_exempt_for_erlang(self) -> None:
         cell = run.Cell("go-qmux-to-erlang", [], ("go", "erlang"))
         outcome = run.Skipped("go-qmux-to-erlang", "no qmux")
@@ -398,8 +359,7 @@ class RunCellTest(unittest.TestCase):
             "skipped: 0 cells, 2 scenarios in passing cells\n"
             "    go-to-erlang: 1 scenarios: editions (exempt)\n"
             "    erlang-to-go: 1 scenarios: editions (exempt)\n"
-            "exempt skips, which are not failures (SCENARIO_EXEMPTIONS and PORT_EXEMPTIONS in "
-            "harness.py):\n"
+            "exempt skips, which are not failures (SCENARIO_EXEMPTIONS in harness.py):\n"
             f"    erlang may skip editions: {exemption.reason}",
             outcomes.skip_summary(),
         )

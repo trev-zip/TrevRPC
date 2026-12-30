@@ -539,11 +539,6 @@ class ScenarioExemption:
         """The runtime the exemption covers, and in which role, such as `erlang servers`."""
         return f"{self.runtime} {self.role}s" if self.role is not None else self.runtime
 
-    @property
-    def what(self) -> str:
-        """What may be skipped."""
-        return self.scenario
-
     def covers(self, client: str | None, server: str | None) -> bool:
         """Whether the exemption covers a cell with this client and server."""
         if self.role == "client":
@@ -580,47 +575,6 @@ def scenario_exemption(
     unknown, skip SCENARIO."""
     for exemption in SCENARIO_EXEMPTIONS:
         if exemption.scenario == scenario and exemption.covers(client, server):
-            return exemption
-    return None
-
-
-@dataclass(frozen=True)
-class PortExemption:
-    """Ports that one runtime's server may leave out of its readiness line without `--may-skip`,
-    because it cannot serve what they are for yet: the cells that need one of them, and no other
-    port that is missing, are skipped. As for scenarios, runs report every exempt skip."""
-
-    runtime: str
-    ports: frozenset[str]
-    reason: str
-
-    @property
-    def who(self) -> str:
-        """The runtime the exemption covers, as a server."""
-        return f"{self.runtime} servers"
-
-    @property
-    def what(self) -> str:
-        """What may be skipped."""
-        return f"cells over {' and '.join(sorted(self.ports))}"
-
-
-# The ports servers may leave out. Delete an entry once its runtime serves them, and the skipped
-# cells fail again.
-PORT_EXEMPTIONS = (
-    PortExemption(
-        "nim",
-        frozenset({"http2", "http3"}),
-        "trevrpc-ffi, which the Nim runtime is on, has no hook for HTTP requests that are no "
-        "calls, so its server cannot serve the interop page",
-    ),
-)
-
-
-def port_exemption(server: str | None, missing: Collection[str]) -> PortExemption | None:
-    """The exemption that lets a cell with this server be skipped for all of its MISSING ports."""
-    for exemption in PORT_EXEMPTIONS:
-        if exemption.runtime == server and missing and exemption.ports.issuperset(missing):
             return exemption
     return None
 

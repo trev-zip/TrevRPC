@@ -236,14 +236,13 @@ async fn serve_fallback(
     remote_addr: SocketAddr,
     stream: H3RequestStream,
 ) {
-    let (send, recv) = stream.split();
-    let response = fallback
-        .call(
-            request.map(|()| FallbackBody::http3(recv)),
-            remote_addr,
-            None,
-        )
-        .await;
+    let (mut send, recv) = stream.split();
+    let request = request.map(|()| FallbackBody::http3(recv));
+    let response = tokio::select! {
+        response = fallback.call(request, remote_addr, None) => response,
+        // The client gave the request up, or is gone, before there was a response.
+        _ = async { stopped(send.stopped().await).await } => return,
+    };
     send_response(response, send).await;
 }
 

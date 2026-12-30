@@ -21,7 +21,6 @@ workspace = true
 bytes = "1"
 futures-util = "0.3"
 http = "1"
-http-body = "1"
 # Node-API 8 is in every supported Node.js, and in Bun, Deno and Electron. The addon has a tokio
 # runtime of its own, so napi's stays off.
 napi = { version = "3.18.0", default-features = false, features = ["napi8"] }
@@ -30,7 +29,6 @@ prost = "0.14.4"
 # For the rustls that trevrpc uses.
 quinn = { package = "trev-quinn", version = "0.1.4", default-features = false }
 tokio = { version = "1.48.0", features = ["net", "rt-multi-thread", "sync", "time"] }
-tower-service = "0.3"
 # By path alone: this crate is only ever built from the workspace.
 trevrpc = { path = "../..", features = ["dev-certificate"] }
 trevrpc-binding = { path = "../trevrpc-binding" }

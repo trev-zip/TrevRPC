@@ -16,14 +16,14 @@ use bytes::Bytes;
 use futures_util::Stream;
 use quinn::rustls::ServerConfig;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
 use trevrpc::server::{CancellationSource, RequestContext, RouteOptions, Server};
 use trevrpc::tcp::{self, IpPrefix, TcpFallback};
 use trevrpc::udp::{self, QuicEndpoint, SocketClosing};
 use trevrpc::{BoxStream, Error, MessageOptions, RpcKind, Status};
 
-use crate::ahead::{Ahead, Ready, Taken, poll_batch};
+use crate::ahead::{Ahead, BYTES, Ready, Taken, poll_batch};
 use crate::{Wake, lock};
 
 /// How long a stopped server waits for its UDP socket to close, so that the next one can bind it
@@ -35,6 +35,7 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(1);
 pub struct Stop {
     stopping: Arc<AtomicBool>,
     sender: Mutex<Option<oneshot::Sender<()>>>,
+    watched: watch::Sender<bool>,
 }
 
 impl Stop {
@@ -52,9 +53,17 @@ impl Stop {
         requested
     }
 
+    /// Becomes true once the server is to stop, for what the server lets finish otherwise, as it does
+    /// HTTP requests.
+    #[must_use]
+    pub fn watch(&self) -> watch::Receiver<bool> {
+        self.watched.subscribe()
+    }
+
     /// Stops the server, which cancels the calls that run.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
+        self.watched.send_replace(true);
         let sender = lock(&self.sender).take();
         if let Some(sender) = sender {
             let _ = sender.send(());
@@ -252,7 +261,7 @@ impl From<CancellationSource> for Cancelled {
     }
 }
 
-/// How the other language hears what becomes of a call.
+/// How the other language hears what becomes of a call, or of an HTTP request that is none.
 pub trait Handler: Send + Sync + 'static {
     /// The call takes responses again, after one that said to wait.
     fn room(&self);
@@ -279,6 +288,16 @@ impl Limit {
         messages: 1,
         bytes: usize::MAX,
     };
+
+    pub(crate) const fn is_full(self, messages: usize, bytes: usize) -> bool {
+        messages >= self.messages || bytes >= self.bytes
+    }
+
+    /// Whether a handler that waits may go on: once half is free, so that it does not wait again for
+    /// every message.
+    pub(crate) const fn has_room(self, messages: usize, bytes: usize) -> bool {
+        messages <= self.messages / 2 && bytes <= self.bytes / 2
+    }
 }
 
 /// What became of a response message.
@@ -314,13 +333,11 @@ struct Responding {
 
 impl Responding {
     fn is_full(&self, limit: Limit) -> bool {
-        self.messages.len() >= limit.messages || self.bytes >= limit.bytes
+        limit.is_full(self.messages.len(), self.bytes)
     }
 
-    /// Whether a handler that waits may go on: once half is free, so that it does not wait again for
-    /// every message.
     fn has_room(&self, limit: Limit) -> bool {
-        self.messages.len() <= limit.messages / 2 && self.bytes <= limit.bytes / 2
+        limit.has_room(self.messages.len(), self.bytes)
     }
 
     fn push(&mut self, body: Vec<u8>, options: Option<MessageOptions>) {
@@ -641,10 +658,15 @@ struct RequestState<T> {
 
 impl<W: Wake> Requests<W> {
     pub fn new(wake: W) -> Self {
+        Self::reading_ahead(wake, BYTES)
+    }
+
+    /// Some of which this many bytes are read ahead.
+    pub(crate) fn reading_ahead(wake: W, bytes: usize) -> Self {
         Self {
             wake,
             state: Mutex::new(RequestState {
-                ahead: Ahead::default(),
+                ahead: Ahead::new(bytes),
                 waiters: Vec::new(),
             }),
         }

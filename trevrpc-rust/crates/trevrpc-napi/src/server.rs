@@ -19,7 +19,6 @@ use napi_derive::napi;
 use quinn::rustls;
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
-use trevrpc::fallback::HttpFallback;
 use trevrpc::server::{
     AddressValidation, DevelopmentCertificate, RouteOptions, Server, ServerOptions,
     WebTransportAdmission,
@@ -39,7 +38,7 @@ use crate::convert::{
 };
 use crate::events::{Event, Queue};
 use crate::flow::{Credit, poll_stream};
-use crate::http::Fallback;
+use crate::http::fallback;
 use crate::runtime::{lock, runtime};
 
 /// A self-signed certificate for local development, which rotates.
@@ -254,8 +253,8 @@ impl NativeServer {
             (None, None) => return Err(invalid("a server needs a certificate")),
         };
         if options.fetch {
-            let fallback = Fallback::new(calls.clone(), Arc::clone(&bridge.requests));
-            settings = settings.with_http_fallback(Some(HttpFallback::new(fallback)));
+            let fallback = fallback(calls.clone(), Arc::clone(&bridge.requests));
+            settings = settings.with_http_fallback(Some(fallback));
         }
         let mut server = Server::new();
         server.set_options(settings);
@@ -438,10 +437,10 @@ pub fn next_id() -> i64 {
 /// A call as JavaScript hears of it and answers it.
 pub type ServerCall = trevrpc_binding::ServerCall<Reports>;
 
-/// Tells JavaScript what becomes of a call.
+/// Tells JavaScript what becomes of a call, or of an HTTP request that is none.
 pub struct Reports {
-    id: i64,
-    queue: Arc<Queue>,
+    pub id: i64,
+    pub queue: Arc<Queue>,
     pub credit: Credit,
 }
 

@@ -28,7 +28,19 @@ What it shares with the runtimes of the other languages is in [`trevrpc-binding`
 - **Limits of concurrent calls** count calls and not their handlers: a handler that goes on after its call ended no longer counts.
 - **Certificates** are PEM, and `trevrpc_server_set_certificate` replaces one while the server runs. `trevrpc_development_certificate_new` makes one for local development.
 
-There are no hooks yet for authorization, interceptors, metrics or HTTP requests that are no calls. A binding can check the metadata of a call before it runs the handler.
+There are no hooks yet for authorization, interceptors or metrics. A binding can check the metadata of a call before it runs the handler.
+
+### HTTP requests
+
+With `http_requests`, a server also takes the HTTP requests that are no calls, such as those of a browser for a web page (see [HTTP Fallback](https://trev.zip/llc/TrevRPC/wiki/HTTP-Fallback)). They are handled as calls are, in the same queues and with the same functions:
+
+- **A request arrives as an event,** `HTTP_REQUEST`, whose `http` has its method, authority, path and query, HTTP version and client address, and whose `headers` are its headers. The version also says whether the connection is over QUIC or TCP.
+- **Its body** comes in parts, as the messages of a streaming call do: `READABLE` and `trevrpc_call_receive`, until `REQUESTS_ENDED`.
+- **`trevrpc_http_respond` sends the head of the response,** a status and headers, once. Parts of the body follow with `trevrpc_call_send`, which returns `WOULD_BLOCK` when there is no room, and `SEND_READY` follows.
+- **`trevrpc_call_end` ends the response,** with its last part if it has one. A code other than 0 says that it failed: the client gets status 500, or sees that the body was cut off after the head. So it does if there never was a head.
+- **`CALL_ENDED` says that the request ended before that,** as its client gave it up or is gone, or the server stops. It is the last event of the request, and as for a call, it still follows a `trevrpc_call_end` that returned `ENDED`.
+- **Requests that nobody answers** get status 503 when the server stops, or when the queue that has them is freed. `trevrpc_server_stop` ends requests at once, as it does calls, and does not let them finish.
+- **Memory.** The library reads up to 128 parts or 64 KiB of a body ahead, and takes 64 parts or 256 KiB of a response before it says `WOULD_BLOCK`. `max_calls_per_connection` and `max_connections` limit how many requests there can be, and `max_calls` does not count them. A request that ended before its event was taken keeps nothing, and has no event.
 
 The servers' functions make the shared library 16 MB instead of 10 MB on Linux. Games that only call servers build it without them, with `--no-default-features`.
 

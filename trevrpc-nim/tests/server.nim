@@ -69,7 +69,7 @@ template counted(seen: Seen, body: untyped) =
 
 proc newTestServer(seen: Seen, options: ServerOptions): Server =
   result = newServer(options)
-  result.onError = proc(call: ServerCall, error: ref CatchableError) =
+  result.onError = proc(call: Call, error: ref CatchableError) =
     seen.errors.add error.msg
 
   result.handle(Echo) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
@@ -530,7 +530,7 @@ proc newWatchedServer(watched: Watched, certificate: DevelopmentCertificate): Se
   let server =
     newServer(ServerOptions(address: "127.0.0.1", developmentCertificate: certificate))
   result = server
-  server.onError = proc(call: ServerCall, error: ref CatchableError) =
+  server.onError = proc(call: Call, error: ref CatchableError) =
     watched.seen.errors.add error.msg
 
   server.addInterceptor do(call: ServerCall) -> Future[CallFinish] {.async.}:

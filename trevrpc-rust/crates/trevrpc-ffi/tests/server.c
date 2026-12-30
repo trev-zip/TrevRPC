@@ -287,6 +287,7 @@ static void test_unary(Test *test) {
     CHECK(is(event.message, "hello"));
     CHECK(event.headers_len == 1 && is(event.headers[0].key, "test-key") &&
           is(event.headers[0].value, "value"));
+    CHECK(!event.http);
     trevrpc_event_release(&event);
 
     TrevrpcCallInfo info;
@@ -310,6 +311,9 @@ static void test_unary(Test *test) {
     CHECK(trevrpc_call_send(queue, answer, text("x"), NULL) == TREVRPC_RESULT_FINISHED);
     CHECK(trevrpc_call_finish(queue, answer) == TREVRPC_RESULT_INVALID_ARGUMENT);
     CHECK(trevrpc_call_cancel(queue, answer) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    /* It is no HTTP request. */
+    CHECK(trevrpc_http_respond(queue, answer, 200, NULL, 0) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_http_respond(queue, 99, 200, NULL, 0) == TREVRPC_RESULT_ENDED);
 
     TrevrpcMetadata invalid = {text("no spaces"), text("value")};
     CHECK(trevrpc_call_send_headers(queue, answer, &invalid, 1) ==

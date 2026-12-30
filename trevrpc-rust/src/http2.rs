@@ -115,7 +115,7 @@ async fn handle_request(
     server: Server,
     remote_addr: SocketAddr,
     request: Request<h2::RecvStream>,
-    respond: h2::server::SendResponse<Bytes>,
+    mut respond: h2::server::SendResponse<Bytes>,
     alt_svc: Option<HeaderValue>,
 ) {
     let options = server.options();
@@ -128,9 +128,11 @@ async fn handle_request(
         // HTTP/1.1 upgrades.
         send_response(method_not_allowed(""), respond).await;
     } else if let Some(fallback) = options.http_fallback() {
-        let response = fallback
-            .call(request.map(FallbackBody::http2), remote_addr, alt_svc)
-            .await;
+        let response = tokio::select! {
+            response = fallback.call(request.map(FallbackBody::http2), remote_addr, alt_svc) => response,
+            // The client gave the request up, or is gone, before there was a response.
+            _ = poll_fn(|context| respond.poll_reset(context)) => return,
+        };
         send_response(response, respond).await;
     } else {
         reject(respond, StatusCode::NOT_FOUND);

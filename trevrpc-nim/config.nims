@@ -52,7 +52,12 @@ task test, "compile the tests, as debug and as release builds, and run them":
   let dir = thisDir() / "build"
   for mode in ["debug", "release"]:
     for (name, finished) in [
-      ("client", 6), ("server", 0), ("services", 0), ("schema", 0), ("bearer", 0)
+      ("client", 6),
+      ("server", 0),
+      ("http", 0),
+      ("services", 0),
+      ("schema", 0),
+      ("bearer", 0),
     ]:
       let program = dir / mode / name
       compile "tests" / name & ".nim", program, "-d:" & mode

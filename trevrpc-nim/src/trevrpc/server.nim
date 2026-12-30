@@ -2,7 +2,7 @@
 
 import std/[options, tables]
 import chronos
-import ./calls, ./certificates, ./events, ./ffi, ./options, ./status
+import ./calls, ./certificates, ./events, ./ffi, ./http, ./options, ./status
 
 {.push raises: [], gcsafe.}
 
@@ -56,8 +56,12 @@ type
     rpcMethod: RpcMethod
     handler: Handler
 
-  ErrorHandler* =
-    proc(call: ServerCall, error: ref CatchableError) {.gcsafe, raises: [].}
+  HttpHandler = proc(
+    request: HttpRequest
+  ): Future[Option[HttpResponse]].Raising([CatchableError]) {.gcsafe, raises: [].}
+
+  ErrorHandler* = proc(call: Call, error: ref CatchableError) {.gcsafe, raises: [].}
+    ## `call` is a `ServerCall`, or an `HttpRequest` whose handler failed.
 
   Run = ref object
     ## A server from a start to its end. Whoever waits for something of it keeps this, as the server may
@@ -70,6 +74,7 @@ type
     options: ServerOptions
     routes: seq[Route]
     interceptors: seq[Interceptor]
+    httpHandler: HttpHandler ## Nil if the server takes no HTTP requests.
     running: Table[uint64, Future[void].Raising([])] ## The handlers.
     id: uint64
     run: Run ## The last one, or the one that the next start begins.
@@ -77,8 +82,9 @@ type
     stops: uint64 ## How often `stop` was called.
     udpPort, tcpPort: uint16
     onError*: ErrorHandler
-      ## Hears what a handler or an interceptor raised that was no `RpcError`, of which the client only
-      ## hears that the handler failed. By default it goes to the standard error output.
+      ## Hears what a handler or an interceptor raised that was no `RpcError`, and whatever the handler
+      ## of HTTP requests raised, of which the client only hears that the handler failed. By default it
+      ## goes to the standard error output.
 
 const CallOver = "the call is over"
 
@@ -136,6 +142,31 @@ proc addInterceptor*[F](
 
   server.interceptors.add intercept
 
+proc handleHttp*[F](
+    server: Server, handler: proc(request: HttpRequest): F {.gcsafe, raises: [].}
+) =
+  ## Has `handler`, an async proc, answer the HTTP requests that are no calls, such as those of a browser
+  ## for a web page. It returns an `HttpResponse`, or nothing if it `respond`s and `send`s the body by
+  ## itself. Without one, the server takes no such requests.
+  ##
+  ## Whatever it raises goes to `onError`. The client gets status 500, or, once the response has begun,
+  ## sees that it was cut off. As the handler of a call, it is cancelled when its client is gone or the
+  ## server stops. Interceptors do not see these requests, and `maxCalls` does not count them.
+  doAssert server.raw.isNil, "the server was started already"
+  doAssert server.httpHandler.isNil, "the server handles HTTP requests already"
+  const returns = compiles:
+    let response: HttpResponse = waitFor handler(default(HttpRequest))
+
+  proc answer(
+      request: HttpRequest
+  ): Future[Option[HttpResponse]] {.async: (raises: [CatchableError]).} =
+    when returns:
+      return some(await handler(request))
+    else:
+      await handler(request)
+
+  server.httpHandler = answer
+
 # Calls.
 
 proc setValue*[T](call: ServerCall, value: T) =
@@ -160,7 +191,7 @@ proc conclude(call: ServerCall) =
   while call.finishes.len > 0:
     call.finishes.pop()(call.ended.get)
 
-proc report(server: Server, call: ServerCall, error: ref CatchableError) =
+proc report(server: Server, call: Call, error: ref CatchableError) =
   if not server.onError.isNil:
     server.onError(call, error)
     return
@@ -250,6 +281,38 @@ proc received(server: Server, event: Event) =
   if not handling.finished:
     server.running[handle] = handling
 
+proc answer(server: Server, request: HttpRequest) {.async: (raises: []).} =
+  ## Has the handler answer an HTTP request, and ends that unless it ended before.
+  var ended = false
+  try:
+    let response = await server.httpHandler(request)
+    if response.isSome:
+      ended = request.finish(response.get)
+    elif request.responded or not request.isOpen:
+      ended = request.finish(Ok)
+    else:
+      raise newException(ValueError, "the handler gave no response")
+  except CancelledError:
+    ended = request.finish(Cancelled)
+  except CatchableError as error:
+    ended = request.finish(Internal)
+    # One that the end of the request or of its body raised is not the handler's.
+    let gone = not ended or request.finished.get(Status()).code != Ok
+    if not (gone and error of RpcError):
+      server.report(request, error)
+  server.running.del(request.handle)
+  # Otherwise its last event is on the way, or came already.
+  if ended:
+    server.calls.del(request.handle)
+    request.over(Status())
+
+proc requested(server: Server, event: Event) =
+  let request = newHttpRequest(server, event)
+  server.calls[request.handle] = request
+  let handling = server.answer(request)
+  if not handling.finished:
+    server.running[request.handle] = handling
+
 proc handle(queue: EventQueue, event: Event) =
   let server = Server(queue)
   case event.raw.kind
@@ -265,6 +328,8 @@ proc handle(queue: EventQueue, event: Event) =
     server.run.changed.fire()
   of evCallReceived:
     server.received(event)
+  of evHttpRequest:
+    server.requested(event)
   of evCallEnded:
     var call: Call
     if server.calls.pop(event.raw.handle, call):
@@ -272,7 +337,8 @@ proc handle(queue: EventQueue, event: Event) =
       server.running.withValue(event.raw.handle, handling):
         handling[].cancelSoon()
       call.over(event.status)
-      ServerCall(call).conclude()
+      if call of ServerCall:
+        ServerCall(call).conclude()
   else:
     server.handleCall(event)
 
@@ -292,19 +358,6 @@ proc setTrailers*(call: ServerCall, trailers: Metadata) =
   ## Sets the metadata that the call ends with.
   call.trailers = trailers
 
-proc toAddress(info: FfiCallInfo): Option[TransportAddress] =
-  var address: TransportAddress
-  case info.address_len
-  of 4:
-    address = TransportAddress(family: AddressFamily.IPv4, port: Port(info.port))
-    copyMem(addr address.address_v4[0], unsafeAddr info.address[0], 4)
-  of 16:
-    address = TransportAddress(family: AddressFamily.IPv6, port: Port(info.port))
-    copyMem(addr address.address_v6[0], unsafeAddr info.address[0], 16)
-  else:
-    return none(TransportAddress)
-  some(address)
-
 proc info*(call: ServerCall): CallInfo {.raises: [RpcError].} =
   ## What is known of the call now.
   if not call.isOpen:
@@ -313,7 +366,7 @@ proc info*(call: ServerCall): CallInfo {.raises: [RpcError].} =
   trevrpc_call_info(call.queue.raw, call.handle, addr info).check(CallOver)
   CallInfo(
     transport: Transport(info.transport),
-    peer: info.toAddress,
+    peer: toAddress(info.address, info.address_len, info.port),
     earlyData: info.early_data != 0,
     priority:
       if info.has_priority == 0:
@@ -393,6 +446,7 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     shutdown_timeout_ms: options.shutdownTimeout.boundMs,
     tcp_user_timeout_ms: options.tcpUserTimeout.boundMs,
     no_misdirected_request_check: uint32(options.noMisdirectedRequestCheck),
+    http_requests: uint32(not server.httpHandler.isNil),
     address_validation_rate: options.addressValidationRate,
     validate_all_addresses: uint32(options.validateAllAddresses),
     trusted_udp_proxies: udpProxies.first,
@@ -428,7 +482,8 @@ proc stopOnce(server: Server) {.async: (raises: []).} =
   await server.closeQueue()
   var left: seq[ServerCall]
   for call in server.calls.values:
-    left.add ServerCall(call)
+    if call of ServerCall:
+      left.add ServerCall(call)
   server.overAll(Status(code: Unavailable, message: "the server stops"))
   for call in left:
     call.conclude()

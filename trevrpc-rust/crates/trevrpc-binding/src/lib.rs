@@ -7,6 +7,7 @@
 mod ahead;
 mod authorize;
 mod channel;
+mod http;
 mod lazy;
 mod method;
 mod networks;
@@ -22,6 +23,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub use ahead::{Message, Ready, Taken};
 pub use authorize::{Asked, Authorization, authorize, authorized};
 pub use channel::{Closed, Connect, bounded, connected};
+pub use http::{
+    Headed, HttpBody, HttpDispatched, HttpExchange, authority as http_authority, http_fallback,
+};
 pub use lazy::LazyChannel;
 pub use method::Method;
 pub use networks::BackupNetworks;

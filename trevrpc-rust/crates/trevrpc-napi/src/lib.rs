@@ -93,7 +93,7 @@ impl Drop for Bridge {
             authorization.answer(Err(gone()));
         }
         for (_, request) in lock(&self.requests).drain() {
-            request.finish(true);
+            request.fail();
         }
     }
 }
@@ -193,7 +193,7 @@ impl Bridge {
         } else if let Some(call) = self.call(id) {
             call.handler().credit.consumed(messages, bytes);
         } else if let Some(request) = self.request(id) {
-            request.credit.consumed(messages, bytes);
+            request.handler().credit.consumed(messages, bytes);
         }
         Ok(())
     }
@@ -352,9 +352,7 @@ impl Bridge {
     #[napi]
     pub fn respond_head(&self, id: i64, status: u16, headers: Vec<String>) -> Result<()> {
         self.request(id).map_or(Ok(()), |request| {
-            request
-                .respond(status, &headers)
-                .map_err(|error| invalid(error.to_string()))
+            http::respond(&request, status, &headers).map_err(|error| invalid(error.to_string()))
         })
     }
 
@@ -362,7 +360,7 @@ impl Bridge {
     #[napi]
     pub fn respond_part(&self, id: i64, part: &[u8]) -> u8 {
         self.request(id)
-            .map_or(sent::CLOSED, |request| request.send(part))
+            .map_or(sent::CLOSED, |request| http::send(&request, part))
     }
 
     /// Ends an HTTP response, or resets it if it failed, and releases it.
@@ -370,7 +368,11 @@ impl Bridge {
     pub fn respond_end(&self, id: i64, failed: bool) {
         let request = lock(&self.requests).remove(&id);
         if let Some(request) = request {
-            request.finish(failed);
+            if failed {
+                request.fail();
+            } else {
+                request.finish(bytes::Bytes::new());
+            }
         }
     }
 }

@@ -108,6 +108,7 @@
               nimble
               nimlangserver
               nph
+              curl # makes the HTTP requests of the tests
 
               # erlang / gleam
               beamMinimal29Packages.erlang

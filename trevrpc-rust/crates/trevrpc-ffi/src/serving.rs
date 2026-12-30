@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use bytes::Bytes;
+use http::{HeaderMap, StatusCode};
 use quinn::rustls::ServerConfig;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use trevrpc::server::{DevelopmentCertificate, RequestContext, Server, ServerOptions};
 use trevrpc::{Delivery, MessageOptions, Metadata, Priority, RpcKind, Status};
@@ -17,6 +18,7 @@ use trevrpc_binding::{
 };
 
 use crate::events::{EventQueue, Item, Waiter};
+use crate::http::{HttpHead, Origin, fallback};
 use crate::queue::{Call, End, Event, Queue, Shared};
 use crate::{TrevrpcEventKind, TrevrpcResult};
 
@@ -45,6 +47,8 @@ pub struct Route {
 /// What a server is, besides its routes.
 pub struct Settings {
     pub options: ServerOptions,
+    /// Whether the application takes the HTTP requests that are no calls.
+    pub http_requests: bool,
     pub presented: Presented,
     pub listen: Listen,
 }
@@ -100,8 +104,11 @@ impl Queue {
         };
         let running = run(
             options,
-            stop.stopping(),
-            stop.requested(),
+            Stopping {
+                requested: stop.requested(),
+                cancels: stop.stopping(),
+                watched: stop.watch(),
+            },
             Arc::clone(&ports),
             end,
         );
@@ -168,69 +175,106 @@ impl Queue {
     ) -> Result<T, TrevrpcResult> {
         match self.call(call)? {
             Call::Incoming(call) => body(&call),
-            Call::Unary(_) | Call::Streaming(_) => Err(TrevrpcResult::InvalidArgument),
+            Call::Unary(_) | Call::Streaming(_) | Call::Http(_) => {
+                Err(TrevrpcResult::InvalidArgument)
+            }
         }
     }
 
-    /// Ends a call to a server, of which nothing more is heard, unless it ended before: then its last
-    /// event says how. `end` is what it ends with, and the metadata that follows a success.
+    /// Answers an HTTP request with a head.
+    pub fn respond_http(
+        &self,
+        request: u64,
+        status: StatusCode,
+        headers: HeaderMap,
+    ) -> Result<(), TrevrpcResult> {
+        match self.call(request)? {
+            Call::Http(request) => request.respond(status, headers),
+            _ => Err(TrevrpcResult::InvalidArgument),
+        }
+    }
+
+    /// Ends a call to a server, or the response of an HTTP request, of which nothing more is heard,
+    /// unless it ended before: then its last event says how. `end` is what it ends with, and the
+    /// metadata that follows a success.
     pub fn answer(
         &self,
         id: u64,
         end: Result<(Vec<u8>, Metadata), Status>,
     ) -> Result<(), TrevrpcResult> {
-        let end = self.incoming(id, |call| {
-            let (body, trailers) = match end {
-                Ok(end) => end,
-                Err(status) => return Ok(Err(status)),
-            };
-            if !call.has_one_response() && !body.is_empty() {
-                return Err(TrevrpcResult::InvalidArgument);
+        match self.call(id)? {
+            Call::Http(request) => {
+                let end = match end {
+                    Ok((last, trailers)) if trailers.is_empty() => Ok(last),
+                    Ok(_) => return Err(TrevrpcResult::InvalidArgument),
+                    Err(status) => Err(status),
+                };
+                self.release(id, || request.end(end))
             }
-            for (key, value) in trailers {
-                call.context()
-                    .set_response_metadata(&key, value)
-                    .map_err(|_| TrevrpcResult::InvalidArgument)?;
+            Call::Incoming(call) => {
+                let end = call.end(end)?;
+                self.release(id, || call.call.end(end))
             }
-            Ok(Ok(call.has_one_response().then_some(body)))
-        })?;
+            Call::Unary(_) | Call::Streaming(_) => Err(TrevrpcResult::InvalidArgument),
+        }
+    }
+
+    /// Releases a call if `end` ends it.
+    fn release(&self, id: u64, end: impl FnOnce() -> bool) -> Result<(), TrevrpcResult> {
         let ended = {
             // Held until the call is released, so that no event of it is taken in between.
             let mut handles = lock(&self.shared.handles);
-            match handles.calls.get(&id) {
-                Some(Call::Incoming(call)) if call.call.end(end) => handles.calls.remove(&id),
-                // The runtime or another thread was first.
-                _ => None,
+            // Otherwise the runtime or another thread was first.
+            if handles.calls.contains_key(&id) && end() {
+                handles.calls.remove(&id)
+            } else {
+                None
             }
         };
         ended.map(drop).ok_or(TrevrpcResult::Ended)
     }
 }
 
+/// How a server hears that it is to stop.
+struct Stopping {
+    requested: oneshot::Receiver<()>,
+    /// Says why calls end then.
+    cancels: Arc<AtomicBool>,
+    /// Ends the HTTP requests.
+    watched: watch::Receiver<bool>,
+}
+
 /// Listens, and serves until told to stop.
-async fn run(
-    options: ServeOptions,
-    stopping: Arc<AtomicBool>,
-    stop: oneshot::Receiver<()>,
-    ports: Arc<OnceLock<Ports>>,
-    mut end: End,
-) {
+async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>, mut end: End) {
     let served = async {
         let Settings {
-            options: settings,
+            options: mut settings,
+            http_requests,
             presented,
             listen: at,
         } = options.settings?;
+        let turns = Arc::new(Turns {
+            queues: if options.queues.is_empty() {
+                vec![Arc::clone(&end.shared)]
+            } else {
+                options.queues
+            },
+            next: AtomicUsize::new(0),
+        });
+        if http_requests {
+            let origin = Origin {
+                user_data: options.user_data,
+                stopping: Arc::clone(&stop.cancels),
+                stop: stop.watched,
+            };
+            let fallback = fallback(Arc::clone(&turns), origin);
+            settings = settings.with_http_fallback(Some(fallback));
+        }
         let mut server = Server::new();
         server.set_options(settings);
-        let queues: Arc<[_]> = if options.queues.is_empty() {
-            [Arc::clone(&end.shared)].into()
-        } else {
-            options.queues.into()
-        };
-        register(&mut server, options.routes, &queues, &stopping)?;
+        register(&mut server, options.routes, &turns, &stop.cancels)?;
         let (quic, tcp) = (presented.config(), presented.config());
-        let listening = listen(server, quic, tcp, at, stop).await?;
+        let listening = listen(server, quic, tcp, at, stop.requested).await?;
         let _ = ports.set(Ports {
             udp: listening.udp_port,
             tcp: listening.tcp_port,
@@ -242,22 +286,40 @@ async fn run(
     end.status = served.err();
 }
 
+/// The queues of a server, which take turns.
+pub struct Turns {
+    queues: Vec<Arc<Shared>>,
+    next: AtomicUsize,
+}
+
+impl Turns {
+    /// Has the next queue that is still there `receive` what arrived, or goes on with that if none is.
+    pub fn take<T, D>(
+        &self,
+        arrived: T,
+        receive: impl Fn(T, &Arc<Shared>) -> ControlFlow<D, T>,
+    ) -> ControlFlow<D, T> {
+        let turn = self.next.fetch_add(1, Ordering::Relaxed);
+        let first = turn.checked_rem(self.queues.len()).unwrap_or_default();
+        let (before, after) = self.queues.split_at(first);
+        after.iter().chain(before).try_fold(arrived, receive)
+    }
+}
+
 fn register(
     server: &mut Server,
     routes: Vec<Route>,
-    queues: &Arc<[Arc<Shared>]>,
+    turns: &Arc<Turns>,
     stopping: &Arc<AtomicBool>,
 ) -> Result<(), Status> {
-    let turn = Arc::new(AtomicUsize::new(0));
     for route in routes {
         let options = route.method.route_options(route.priority)?;
         let (path, kind) = (route.method.path().to_owned(), route.method.kind());
         let before = server.route_count();
         let twice = format!("two routes for {path}");
-        let (queues, stopping, turn) =
-            (Arc::clone(queues), Arc::clone(stopping), Arc::clone(&turn));
+        let (turns, stopping) = (Arc::clone(turns), Arc::clone(stopping));
         trevrpc_binding::route(server, path, kind, options, move |incoming| {
-            dispatch(&queues, &turn, &route, &stopping, incoming)
+            dispatch(&turns, &route, &stopping, incoming)
         });
         if server.route_count() == before {
             return Err(Status::invalid_argument(twice));
@@ -266,33 +328,20 @@ fn register(
     Ok(())
 }
 
-/// Hands a call to the next queue that is still there.
+/// Hands a call to a queue.
 fn dispatch(
-    queues: &[Arc<Shared>],
-    turn: &AtomicUsize,
+    turns: &Turns,
     route: &Route,
     stopping: &Arc<AtomicBool>,
     incoming: Incoming,
 ) -> Dispatched<Reports> {
-    let turn = turn.fetch_add(1, Ordering::Relaxed);
-    let first = turn.checked_rem(queues.len()).unwrap_or_default();
-    let (before, after) = queues.split_at(first);
-    let context = match after
-        .iter()
-        .chain(before)
-        .try_fold(incoming, |incoming, queue| {
-            queue.receive(route, stopping, incoming)
-        }) {
+    let context = match turns.take(incoming, |incoming, queue| {
+        queue.receive(route, stopping, incoming)
+    }) {
         ControlFlow::Break(dispatched) => return dispatched,
         ControlFlow::Continue(incoming) => incoming.context,
     };
-    let reports = Reports {
-        shared: Weak::new(),
-        events: Arc::default(),
-        id: 0,
-        requests: None,
-    };
-    let call = ServerCall::new(context, reports, Limit::ONE);
+    let call = ServerCall::new(context, Reports::nobodys(), Limit::ONE);
     call.end(Err(gone()));
     Dispatched::new(call, Arc::clone(stopping))
 }
@@ -316,7 +365,6 @@ impl Shared {
         } else {
             Limit::ONE
         };
-        let events = Arc::clone(&self.events);
         let (call, requests) = {
             let mut handles = lock(&self.handles);
             if handles.closed {
@@ -328,21 +376,15 @@ impl Shared {
                 body,
                 requests,
             } = incoming;
-            let reports = Reports {
-                shared: Arc::downgrade(self),
-                events,
-                id,
-                requests: requests
-                    .is_some()
-                    .then(|| Requests::new(Arc::clone(&self.events))),
-            };
+            let ahead = requests
+                .is_some()
+                .then(|| Requests::new(Arc::clone(&self.events)));
+            let reports = Reports::new(self, id, route.user_data, ahead);
             let call = ServerCall::new(context, reports, limit);
             let answering = Answering {
                 call: Arc::clone(&call),
                 method: Arc::clone(method),
-                user_data: route.user_data,
                 unannounced: Mutex::new(Some(body.unwrap_or_default())),
-                waiting: AtomicBool::new(false),
             };
             let answering = Arc::new(answering);
             handles
@@ -350,37 +392,46 @@ impl Shared {
                 .insert(id, Call::Incoming(Arc::clone(&answering)));
             (answering, requests)
         };
-        let id = call.call.handler().id;
+        let id = call.reports().id;
         self.events.push(Item::Incoming(id));
         let dispatched = Dispatched::new(Arc::clone(&call.call), Arc::clone(stopping));
         let Some(messages) = requests else {
             return ControlFlow::Break(dispatched);
         };
         // After the call was queued.
-        call.resume();
+        call.reports().resume();
         let task = tokio::spawn(async move {
-            if let Some(requests) = &call.call.handler().requests {
+            if let Some(requests) = &call.reports().requests {
                 requests.read(messages).await;
             }
         });
         ControlFlow::Break(dispatched.with_requests(task.abort_handle()))
     }
 
-    /// A call that the application is told of now, and its request message if it has only one, unless
-    /// it ended before.
-    pub fn announce(&self, id: u64) -> Option<(Arc<Answering>, Bytes)> {
+    /// A call or an HTTP request that the application is told of now, unless it ended before.
+    pub fn announce(&self, id: u64) -> Option<Announced> {
         // Held until it is decided who releases the call: this, or the call's end.
         let mut handles = lock(&self.handles);
-        let Some(Call::Incoming(call)) = handles.calls.get(&id).cloned() else {
-            return None;
+        let (over, announced) = match handles.calls.get(&id)? {
+            Call::Incoming(call) => (
+                call.is_closed(),
+                call.announce()
+                    .map(|body| Announced::Call(Arc::clone(call), body)),
+            ),
+            Call::Http(request) => (
+                request.is_over(),
+                request
+                    .announce()
+                    .map(|head| Announced::Http(request.reports().user_data, head)),
+            ),
+            Call::Unary(_) | Call::Streaming(_) => return None,
         };
-        if call.is_closed() {
+        if over {
             // Nobody heard of it, so nobody needs to hear that it ended.
             handles.calls.remove(&id);
             return None;
         }
-        let body = lock(&call.unannounced).take()?;
-        Some((call, body))
+        announced
     }
 
     /// Releases a call that ended before the application was told of it, with all it has, and returns
@@ -389,27 +440,128 @@ impl Shared {
     fn release_unannounced(&self, id: u64) -> bool {
         let released = {
             let mut handles = lock(&self.handles);
-            match handles.calls.get(&id) {
-                Some(Call::Incoming(call)) if lock(&call.unannounced).is_some() => {
-                    handles.calls.remove(&id)
-                }
+            let unannounced = match handles.calls.get(&id) {
+                Some(Call::Incoming(call)) => lock(&call.unannounced).is_some(),
+                Some(Call::Http(request)) => request.is_unannounced(),
                 // Released by `announce`.
                 None => return true,
-                _ => None,
+                Some(Call::Unary(_) | Call::Streaming(_)) => false,
+            };
+            if unannounced {
+                handles.calls.remove(&id)
+            } else {
+                None
             }
         };
         released.is_some()
     }
 }
 
-/// Queues what becomes of a call to a server.
+/// What the application is told of.
+pub enum Announced {
+    /// A call, with its request message if it has only one.
+    Call(Arc<Answering>, Bytes),
+    /// An HTTP request, with the `user_data` of its server.
+    Http(u64, Box<HttpHead>),
+}
+
+/// Queues what becomes of a call to a server, or of an HTTP request.
 pub struct Reports {
     /// The queue, which has the call.
     shared: Weak<Shared>,
     events: Arc<EventQueue>,
     id: u64,
-    /// The request messages, of a method that streams them.
-    requests: Option<Requests<Arc<EventQueue>>>,
+    pub user_data: u64,
+    /// The request messages, of a method that streams them, or the parts of an HTTP request's body.
+    pub requests: Option<Requests<Arc<EventQueue>>>,
+    /// Whether the call says by itself when there are requests or they ended: an event of that is
+    /// waited for or queued, or the end was reported. Otherwise the application has it, and `receive`
+    /// starts over.
+    waiting: AtomicBool,
+}
+
+impl Reports {
+    pub fn new(
+        shared: &Arc<Shared>,
+        id: u64,
+        user_data: u64,
+        requests: Option<Requests<Arc<EventQueue>>>,
+    ) -> Self {
+        Self {
+            shared: Arc::downgrade(shared),
+            events: Arc::clone(&shared.events),
+            id,
+            user_data,
+            requests,
+            waiting: AtomicBool::new(false),
+        }
+    }
+
+    /// Those of a call that no queue has.
+    pub fn nobodys() -> Self {
+        Self {
+            shared: Weak::new(),
+            events: Arc::default(),
+            id: 0,
+            user_data: 0,
+            requests: None,
+            waiting: AtomicBool::new(false),
+        }
+    }
+
+    /// What `waiter` waited for, unless that is over.
+    pub fn event(&self, waiter: Waiter) -> Option<Event> {
+        let event = |kind| Event::new(kind, waiter.call, self.user_data);
+        if matches!(waiter.event, Wait::Send) {
+            return Some(event(TrevrpcEventKind::SendReady));
+        }
+        let requests = self.requests.as_ref()?;
+        match requests.ready() {
+            Ready::Messages => {
+                self.waiting.store(false, Ordering::SeqCst);
+                Some(event(TrevrpcEventKind::Readable))
+            }
+            Ready::End(status) => Some(Event {
+                status: Some(status),
+                ..event(TrevrpcEventKind::RequestsEnded)
+            }),
+            Ready::Nothing => {
+                // The application took them before it was told.
+                self.wait(requests, waiter);
+                None
+            }
+        }
+    }
+
+    fn wait(&self, requests: &Requests<Arc<EventQueue>>, waiter: Waiter) {
+        if let Some(waiter) = requests.wait(waiter) {
+            self.events.push(Item::Call(waiter));
+        }
+    }
+
+    /// Has the call say again when there are requests or they ended, unless it does.
+    pub fn resume(&self) {
+        let Some(requests) = &self.requests else {
+            return;
+        };
+        if !self.waiting.swap(true, Ordering::SeqCst) {
+            let (call, event) = (self.id, Wait::Response);
+            self.wait(requests, Waiter { call, event });
+        }
+    }
+
+    /// The request messages that arrived.
+    pub fn receive(&self) -> Result<VecDeque<Message>, TrevrpcResult> {
+        let requests = self.requests.as_ref();
+        let requests = requests.ok_or(TrevrpcResult::InvalidArgument)?;
+        let messages = match requests.take() {
+            Taken::Messages(messages) => messages,
+            // The end comes as an event.
+            Taken::Nothing | Taken::End(_) => VecDeque::new(),
+        };
+        self.resume();
+        Ok(messages)
+    }
 }
 
 impl Handler for Reports {
@@ -443,14 +595,9 @@ impl Handler for Reports {
 pub struct Answering {
     call: Arc<ServerCall<Reports>>,
     method: Arc<Method>,
-    pub user_data: u64,
     /// The request message, or an empty one if the call has none or streams them, until the
     /// application is told of the call.
     unannounced: Mutex<Option<Bytes>>,
-    /// Whether the call says by itself when there are requests or they ended: an event of that is
-    /// waited for or queued, or the end was reported. Otherwise the application has it, and `receive`
-    /// starts over.
-    waiting: AtomicBool,
 }
 
 impl Answering {
@@ -458,8 +605,16 @@ impl Answering {
         self.call.context()
     }
 
+    pub fn reports(&self) -> &Reports {
+        self.call.handler()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.call.is_closed()
+    }
+
+    fn announce(&self) -> Option<Bytes> {
+        lock(&self.unannounced).take()
     }
 
     /// Whether the end of the call has its only response message.
@@ -475,58 +630,24 @@ impl Answering {
         self.call.end(Err(gone()));
     }
 
-    /// What `waiter` waited for, unless that is over.
-    pub fn event(&self, waiter: Waiter) -> Option<Event> {
-        let event = |kind| Event::new(kind, waiter.call, self.user_data);
-        if matches!(waiter.event, Wait::Send) {
-            return Some(event(TrevrpcEventKind::SendReady));
-        }
-        let requests = self.call.handler().requests.as_ref()?;
-        match requests.ready() {
-            Ready::Messages => {
-                self.waiting.store(false, Ordering::SeqCst);
-                Some(event(TrevrpcEventKind::Readable))
-            }
-            Ready::End(status) => Some(Event {
-                status: Some(status),
-                ..event(TrevrpcEventKind::RequestsEnded)
-            }),
-            Ready::Nothing => {
-                // The application took them before it was told.
-                self.wait(requests, waiter);
-                None
-            }
-        }
-    }
-
-    fn wait(&self, requests: &Requests<Arc<EventQueue>>, waiter: Waiter) {
-        if let Some(waiter) = requests.wait(waiter) {
-            self.call.handler().events.push(Item::Call(waiter));
-        }
-    }
-
-    /// Has the call say again when there are requests or they ended, unless it does.
-    fn resume(&self) {
-        let Some(requests) = &self.call.handler().requests else {
-            return;
+    /// What the call ends with, whose trailers are set.
+    fn end(
+        &self,
+        end: Result<(Vec<u8>, Metadata), Status>,
+    ) -> Result<Result<Option<Vec<u8>>, Status>, TrevrpcResult> {
+        let (body, trailers) = match end {
+            Ok(end) => end,
+            Err(status) => return Ok(Err(status)),
         };
-        if !self.waiting.swap(true, Ordering::SeqCst) {
-            let (call, event) = (self.call.handler().id, Wait::Response);
-            self.wait(requests, Waiter { call, event });
+        if !self.has_one_response() && !body.is_empty() {
+            return Err(TrevrpcResult::InvalidArgument);
         }
-    }
-
-    /// The request messages that arrived.
-    pub fn receive(&self) -> Result<VecDeque<Message>, TrevrpcResult> {
-        let requests = self.call.handler().requests.as_ref();
-        let requests = requests.ok_or(TrevrpcResult::InvalidArgument)?;
-        let messages = match requests.take() {
-            Taken::Messages(messages) => messages,
-            // The end comes as an event.
-            Taken::Nothing | Taken::End(_) => VecDeque::new(),
-        };
-        self.resume();
-        Ok(messages)
+        for (key, value) in trailers {
+            self.context()
+                .set_response_metadata(&key, value)
+                .map_err(|_| TrevrpcResult::InvalidArgument)?;
+        }
+        Ok(Ok(self.has_one_response().then_some(body)))
     }
 
     pub fn respond(&self, body: &[u8], options: MessageOptions) -> TrevrpcResult {

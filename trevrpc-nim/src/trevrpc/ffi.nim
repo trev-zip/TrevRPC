@@ -31,6 +31,7 @@ type
     evCallReceived = 10
     evRequestsEnded = 11
     evChannelSession = 12
+    evHttpRequest = 13
 
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
   FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
@@ -53,6 +54,12 @@ type
     messages*: ptr FfiBytes
     messages_len*: csize_t
 
+  FfiHttpRequest* {.importc: "TrevrpcHttpRequest", header: header.} = object
+    `method`*, authority*, path*: FfiBytes
+    version*: uint32
+    address*: array[16, byte]
+    address_len*, port*: uint32
+
   FfiEvent* {.importc: "TrevrpcEvent", header: header, incompleteStruct.} = object
     kind*: FfiEventKind
     code*: uint32
@@ -60,6 +67,7 @@ type
     text*, message*: FfiBytes
     headers*, trailers*, details*: ptr UncheckedArray[FfiMetadata]
     headers_len*, trailers_len*, details_len*: csize_t
+    http*: ptr FfiHttpRequest
 
   FfiMessage* {.importc: "TrevrpcMessage", header: header.} = object
     body*: FfiBytes
@@ -146,7 +154,7 @@ type
     max_call_messages*, max_call_bytes*: uint32
     request_timeout_ms*, stream_idle_timeout_ms*, idle_timeout_ms*: uint32
     shutdown_timeout_ms*, tcp_user_timeout_ms*: uint32
-    no_misdirected_request_check*: uint32
+    no_misdirected_request_check*, http_requests*: uint32
     address_validation_rate*, validate_all_addresses*: uint32
     trusted_udp_proxies*: ptr FfiBytes
     trusted_udp_proxies_len*: csize_t
@@ -305,6 +313,14 @@ proc trevrpc_call_requests_received*(
 
 proc trevrpc_call_send_headers*(
   queue: ptr FfiQueue, call: uint64, headers: ptr FfiMetadata, len: csize_t
+): FfiResult
+
+proc trevrpc_http_respond*(
+  queue: ptr FfiQueue,
+  request: uint64,
+  status: uint32,
+  headers: ptr FfiMetadata,
+  len: csize_t,
 ): FfiResult
 
 proc trevrpc_call_end*(

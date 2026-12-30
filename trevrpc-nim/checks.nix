@@ -13,7 +13,7 @@
     script = ''
       nph --check "$src"
       for source in src/trevrpc.nim src/protoc_gen_trevrpc_nim.nim \
-          tests/bearer.nim tests/client.nim tests/server.nim; do
+          tests/bearer.nim tests/client.nim tests/http.nim tests/server.nim; do
         nim check --hints:off --styleCheck:usages --styleCheck:error "$source"
       done
     '';
