@@ -713,6 +713,58 @@ namespace TrevRpc.Native
     }
 
     /// <summary>
+    ///  What a server reports of a call. `CALL_STARTED` and `CALL_FINISHED` have one each.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe partial struct TrevrpcCallReport
+    {
+        /// <summary>
+        ///  A number that both events have, and those of no other call. It is not a handle.
+        /// </summary>
+        public ulong call;
+        /// <summary>
+        ///  The path of the method, or empty if the call named none.
+        /// </summary>
+        public TrevrpcBytes path;
+        /// <summary>
+        ///  Nonzero if the server has the method. Otherwise the path is whatever the client sent, up to 256
+        ///  bytes of it. So do not count calls by it, or clients can have you keep any number of counters.
+        /// </summary>
+        public uint registered;
+        /// <summary>
+        ///  The `TrevrpcMethodKind` that the client called the method as, or `TREVRPC_NONE` if its request
+        ///  could not be read.
+        /// </summary>
+        public uint kind;
+        /// <summary>
+        ///  A `TrevrpcTransport`.
+        /// </summary>
+        public uint transport;
+        /// <summary>
+        ///  The client's address, as in `TrevrpcCallInfo`.
+        /// </summary>
+        public fixed byte address[16];
+        public uint address_len;
+        public uint port;
+        /// <summary>
+        ///  The bytes of the request message, of a method that takes one.
+        /// </summary>
+        public nuint request_size;
+        /// <summary>
+        ///  The bytes of all response messages, once the call finished.
+        /// </summary>
+        public nuint response_size;
+        /// <summary>
+        ///  The nanoseconds that the call took, once it finished.
+        /// </summary>
+        public ulong elapsed;
+        /// <summary>
+        ///  How many calls the server left out so far, as too many of these events waited.
+        /// </summary>
+        public ulong unreported;
+    }
+
+    /// <summary>
     ///  What an HTTP request asks for.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -759,8 +811,8 @@ namespace TrevRpc.Native
     {
         public TrevrpcEventKind kind;
         /// <summary>
-        ///  The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `SERVER_STOPPED` and `REQUESTS_ENDED`,
-        ///  numbered as gRPC's, otherwise 0.
+        ///  The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `CALL_FINISHED`, `SERVER_STOPPED` and
+        ///  `REQUESTS_ENDED`, numbered as gRPC's, otherwise 0.
         /// </summary>
         public uint code;
         /// <summary>
@@ -801,6 +853,10 @@ namespace TrevRpc.Native
         ///  What an `HTTP_REQUEST` asks for, otherwise null.
         /// </summary>
         public TrevrpcHttpRequest* http;
+        /// <summary>
+        ///  What `CALL_STARTED` and `CALL_FINISHED` report, otherwise null.
+        /// </summary>
+        public TrevrpcCallReport* report;
         /// <summary>
         ///  Private.
         /// </summary>
@@ -978,6 +1034,19 @@ namespace TrevRpc.Native
         ///  does.
         /// </summary>
         CallAuthorize = 14,
+        /// <summary>
+        ///  A call to a server with `report_starts` started, as `report` says: any call, also of a method that
+        ///  the server does not have, or one that is refused. `handle` is the server, whose queue gets these.
+        ///
+        ///  When 16384 of these and of `CALL_FINISHED` wait to be polled, the calls that start are left out,
+        ///  with both of their events, and counted in the `unreported` of the others.
+        /// </summary>
+        CallStarted = 15,
+        /// <summary>
+        ///  A call to a server with `report_ends` finished, with `code` and `text`, which may say what the
+        ///  client does not hear. Every one that a `CALL_STARTED` event was of does, before `SERVER_STOPPED`.
+        /// </summary>
+        CallFinished = 16,
     }
 
 

@@ -730,6 +730,166 @@ static void test_authorize(Test *test) {
     }
 }
 
+/* Takes the reports of a call that started and finished, and returns the latter's. */
+static TrevrpcEvent reported(TrevrpcQueue *queue, uint64_t server, const char *path, uint32_t kind,
+                             uint32_t code) {
+    static uint64_t last;
+    TrevrpcEvent event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_STARTED, server);
+    CHECK(event.user_data == 7 && event.code == 0 && event.report);
+    uint64_t call = event.report->call;
+    CHECK(call > last && event.report->elapsed == 0 && event.report->response_size == 0);
+    last = call;
+    trevrpc_event_release(&event);
+    CHECK(!event.report);
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_FINISHED, server);
+    if (event.code != code) fprintf(stderr, "code %u\n", event.code);
+    CHECK(event.user_data == 7 && event.code == code);
+    const TrevrpcCallReport *report = event.report;
+    CHECK(report && report->call == call && is(report->path, path) && report->kind == kind);
+    CHECK(report->transport == TREVRPC_TRANSPORT_QUIC && report->port && !report->unreported);
+    CHECK(report->address_len == 4 && memcmp(report->address, "\x7f\0\0\1", 4) == 0);
+    CHECK(report->elapsed > 0 && report->elapsed != TREVRPC_UNKNOWN);
+    return event;
+}
+
+/* A server reports its calls, in the queue that started it, which need not be the one that has them. */
+static void test_metrics(Test *test) {
+    static const char MISSING[] = "/test.v1.Test/Missing";
+    TrevrpcQueue *queue = test->queues[0], *calls = trevrpc_queue_new(test->runtime);
+    const TrevrpcQueue *queues[1] = {calls};
+    TrevrpcServerOptions options = {0};
+    options.routes = test->routes;
+    options.routes_len = ROUTES;
+    options.queues = queues;
+    options.queues_len = 1;
+    options.report_starts = options.report_ends = 1;
+    uint64_t server = start(test, options);
+    TrevrpcEvent event = next_kind(queue, TREVRPC_EVENT_KIND_SERVER_LISTENING, server);
+    CHECK(!event.report);
+    uint32_t port;
+    CHECK(trevrpc_server_ports(queue, server, &port, NULL) == TREVRPC_RESULT_OK);
+    uint64_t channel = try_connect(test, port, bytes(test->roots, test->roots_len));
+    CHECK(channel);
+
+    uint64_t handle;
+    for (int fails = 0; fails < 2; fails++) {
+        CHECK(trevrpc_call_start(test->client, channel, test->methods[UNARY - 1], text("hello"),
+                                 NULL, &handle) == TREVRPC_RESULT_OK);
+        event = next(calls);
+        CHECK(event.kind == TREVRPC_EVENT_KIND_CALL_RECEIVED && !event.report);
+        TrevrpcCallEnd end = {0};
+        if (fails) {
+            end.code = RESOURCE_EXHAUSTED;
+            end.text = text("too much");
+        } else {
+            end.message = text("hi");
+        }
+        CHECK(trevrpc_call_end(calls, event.handle, &end) == TREVRPC_RESULT_OK);
+        trevrpc_event_release(&event);
+        ended(test, handle, end.code, fails ? "" : "hi");
+        event = reported(queue, server, PATHS[UNARY - 1], TREVRPC_METHOD_KIND_UNARY, end.code);
+        CHECK(event.report->registered && is(event.text, fails ? "too much" : ""));
+        CHECK(event.report->request_size == 5);
+        CHECK(event.report->response_size == (fails ? 0 : 2));
+        trevrpc_event_release(&event);
+    }
+
+    /* One that no handler gets. */
+    TrevrpcMethodOptions missing = {0};
+    missing.path = text(MISSING);
+    TrevrpcMethod *method;
+    CHECK(trevrpc_method_new(&missing, &method) == TREVRPC_RESULT_OK);
+    CHECK(trevrpc_call_start(test->client, channel, method, text(""), NULL, &handle) ==
+          TREVRPC_RESULT_OK);
+    trevrpc_method_free(method);
+    ended(test, handle, UNIMPLEMENTED, "");
+    event = reported(queue, server, MISSING, TREVRPC_METHOD_KIND_UNARY, UNIMPLEMENTED);
+    CHECK(!event.report->registered);
+    trevrpc_event_release(&event);
+
+    /* One that its client cancels, and one that the server's end does. */
+    for (int stops = 0; stops < 2; stops++) {
+        CHECK(trevrpc_call_start(test->client, channel, test->methods[CHAT - 1], text(""), NULL,
+                                 &handle) == TREVRPC_RESULT_OK);
+        event = next(calls);
+        while (event.kind != TREVRPC_EVENT_KIND_CALL_RECEIVED) {
+            trevrpc_event_release(&event);
+            event = next(calls);
+        }
+        trevrpc_event_release(&event);
+        if (stops)
+            CHECK(trevrpc_server_stop(queue, server) == TREVRPC_RESULT_OK);
+        else
+            CHECK(trevrpc_call_cancel(test->client, handle) == TREVRPC_RESULT_OK);
+        event = reported(queue, server, PATHS[CHAT - 1],
+                         TREVRPC_METHOD_KIND_BIDIRECTIONAL_STREAMING,
+                         stops ? UNAVAILABLE : CANCELLED);
+        trevrpc_event_release(&event);
+    }
+    CHECK(stopped(queue, server, "") == 0);
+    quiet(queue);
+    trevrpc_queue_free(calls);
+    CHECK(trevrpc_channel_close(test->client, channel) == TREVRPC_RESULT_OK);
+    do {
+        event = next(test->client);
+        trevrpc_event_release(&event);
+    } while (event.kind != TREVRPC_EVENT_KIND_CHANNEL_CLOSED);
+}
+
+/* More reports than wait for an application that does not take them, which hears how many calls it
+ * missed, and of the others twice. */
+static void test_unreported(Test *test) {
+    enum { CALLS = 10000, AT_ONCE = 50, MOST = 16384 };
+    TrevrpcQueue *queue = test->queues[0];
+    TrevrpcServerOptions options = {0};
+    options.report_starts = options.report_ends = 1;
+    uint64_t server = start(test, options);
+    TrevrpcEvent event = next_kind(queue, TREVRPC_EVENT_KIND_SERVER_LISTENING, server);
+    uint32_t port;
+    CHECK(trevrpc_server_ports(queue, server, &port, NULL) == TREVRPC_RESULT_OK);
+    uint64_t channel = try_connect(test, port, bytes(test->roots, test->roots_len));
+    CHECK(channel);
+    for (int calls = 0; calls < CALLS; calls += AT_ONCE) {
+        for (int index = 0; index < AT_ONCE; index++) {
+            uint64_t handle;
+            CHECK(trevrpc_call_start(test->client, channel, test->methods[UNARY - 1], text(""),
+                                     NULL, &handle) == TREVRPC_RESULT_OK);
+        }
+        for (int index = 0; index < AT_ONCE; index++) {
+            event = next(test->client);
+            CHECK(event.kind == TREVRPC_EVENT_KIND_CALL_ENDED && event.code == UNIMPLEMENTED);
+            trevrpc_event_release(&event);
+        }
+    }
+    CHECK(trevrpc_server_stop(queue, server) == TREVRPC_RESULT_OK);
+
+    /* Every call has ended, so all of them were counted when the first report is taken. */
+    uint64_t started = 0, finished = 0, unreported = 0, sum = 0;
+    while ((event = next(queue)).kind != TREVRPC_EVENT_KIND_SERVER_STOPPED) {
+        CHECK(event.handle == server && event.report);
+        if (event.kind == TREVRPC_EVENT_KIND_CALL_STARTED) {
+            started++;
+            sum += event.report->call;
+        } else {
+            CHECK(event.kind == TREVRPC_EVENT_KIND_CALL_FINISHED);
+            finished++;
+            sum -= event.report->call;
+        }
+        CHECK(event.report->unreported >= unreported);
+        unreported = event.report->unreported;
+        trevrpc_event_release(&event);
+    }
+    CHECK(event.code == 0 && started == finished && sum == 0);
+    CHECK(started + unreported == CALLS && unreported > 0);
+    /* Besides the ends of the calls that ran when there was no more room. */
+    CHECK(started + finished >= MOST && started + finished <= MOST + 2 * AT_ONCE);
+    CHECK(trevrpc_channel_close(test->client, channel) == TREVRPC_RESULT_OK);
+    do {
+        event = next(test->client);
+        trevrpc_event_release(&event);
+    } while (event.kind != TREVRPC_EVENT_KIND_CHANNEL_CLOSED);
+}
+
 int main(int argc, char **argv) {
     static Test test;
     CHECK(argc == 5);
@@ -772,6 +932,8 @@ int main(int argc, char **argv) {
     test_queues(&test);
     test_stop(&test, options);
     test_authorize(&test);
+    test_metrics(&test);
+    test_unreported(&test);
 
     /* With a call that nobody answered, and one that nobody took. */
     TrevrpcQueue *queue;

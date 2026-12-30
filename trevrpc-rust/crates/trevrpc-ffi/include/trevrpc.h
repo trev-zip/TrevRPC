@@ -110,6 +110,15 @@ typedef enum TrevrpcEventKind {
   // server has the method. Otherwise, and when the call ends before it is decided on, `CALL_ENDED`
   // does.
   TREVRPC_EVENT_KIND_CALL_AUTHORIZE = 14,
+  // A call to a server with `report_starts` started, as `report` says: any call, also of a method that
+  // the server does not have, or one that is refused. `handle` is the server, whose queue gets these.
+  //
+  // When 16384 of these and of `CALL_FINISHED` wait to be polled, the calls that start are left out,
+  // with both of their events, and counted in the `unreported` of the others.
+  TREVRPC_EVENT_KIND_CALL_STARTED = 15,
+  // A call to a server with `report_ends` finished, with `code` and `text`, which may say what the
+  // client does not hear. Every one that a `CALL_STARTED` event was of does, before `SERVER_STOPPED`.
+  TREVRPC_EVENT_KIND_CALL_FINISHED = 16,
 } TrevrpcEventKind;
 
 // The congestion controller of QUIC connections, which decides how fast this side sends. The peer
@@ -225,12 +234,40 @@ typedef struct TrevrpcHttpRequest {
   uint32_t port;
 } TrevrpcHttpRequest;
 
+// What a server reports of a call. `CALL_STARTED` and `CALL_FINISHED` have one each.
+typedef struct TrevrpcCallReport {
+  // A number that both events have, and those of no other call. It is not a handle.
+  uint64_t call;
+  // The path of the method, or empty if the call named none.
+  struct TrevrpcBytes path;
+  // Nonzero if the server has the method. Otherwise the path is whatever the client sent, up to 256
+  // bytes of it. So do not count calls by it, or clients can have you keep any number of counters.
+  uint32_t registered;
+  // The `TrevrpcMethodKind` that the client called the method as, or `TREVRPC_NONE` if its request
+  // could not be read.
+  uint32_t kind;
+  // A `TrevrpcTransport`.
+  uint32_t transport;
+  // The client's address, as in `TrevrpcCallInfo`.
+  uint8_t address[16];
+  uint32_t address_len;
+  uint32_t port;
+  // The bytes of the request message, of a method that takes one.
+  size_t request_size;
+  // The bytes of all response messages, once the call finished.
+  size_t response_size;
+  // The nanoseconds that the call took, once it finished.
+  uint64_t elapsed;
+  // How many calls the server left out so far, as too many of these events waited.
+  uint64_t unreported;
+} TrevrpcCallReport;
+
 // Something that happened to a channel, a server or a call. What it points to is valid until
 // `trevrpc_event_release`, even after the queue and the runtime are freed.
 typedef struct TrevrpcEvent {
   enum TrevrpcEventKind kind;
-  // The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `SERVER_STOPPED` and `REQUESTS_ENDED`,
-  // numbered as gRPC's, otherwise 0.
+  // The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `CALL_FINISHED`, `SERVER_STOPPED` and
+  // `REQUESTS_ENDED`, numbered as gRPC's, otherwise 0.
   uint32_t code;
   // The channel, server or call, or the HTTP request.
   uint64_t handle;
@@ -254,6 +291,8 @@ typedef struct TrevrpcEvent {
   size_t details_len;
   // What an `HTTP_REQUEST` asks for, otherwise null.
   const struct TrevrpcHttpRequest *http;
+  // What `CALL_STARTED` and `CALL_FINISHED` report, otherwise null.
+  const struct TrevrpcCallReport *report;
   // Private.
   struct TrevrpcEventBuffer *buffer;
 } TrevrpcEvent;
@@ -541,6 +580,11 @@ typedef struct TrevrpcServerOptions {
   // to, in the queue that the call then goes on in. A client may send a call again whose
   // compression the server does not take, which is authorized again.
   uint32_t authorize;
+  // Nonzero for a `CALL_STARTED` event of every call, in the queue that starts the server, for
+  // metrics. It costs some time for each call.
+  uint32_t report_starts;
+  // The same for a `CALL_FINISHED` event.
+  uint32_t report_ends;
   // Returned in the server's events.
   uint64_t user_data;
 } TrevrpcServerOptions;

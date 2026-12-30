@@ -6,7 +6,7 @@ import trevrpc
 type Log* = AsyncQueue[string]
   ## What servers did, in order, which the tests wait for and compare.
 
-const Patience = 40.seconds
+const Patience* = 40.seconds
   ## Less than the tests' time limit, so that they say what is missing.
 
 proc bytes*(text: string): seq[byte] =

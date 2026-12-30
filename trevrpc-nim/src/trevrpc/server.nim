@@ -55,6 +55,29 @@ type
     plainCompressed*, dictionaryCompressed*: uint64
       ## Compressed on their own, without a dictionary and with one.
 
+  CallReport* = object
+    ## What the server says of a call, once as it starts and once as it finishes, for metrics.
+    call*: uint64 ## A number that both have, and those of no other call.
+    path*: string
+      ## Of the method, as in `/package.Service/Method`, or empty if the call named none.
+    registered*: bool
+      ## Whether the server has the method. Otherwise the path is whatever the client sent, up to 256
+      ## bytes of it: metrics with a label for each would grow without end.
+    kind*: Option[MethodKind]
+      ## That the client called it as, or none if the request could not be read.
+    transport*: Transport
+    peer*: Option[TransportAddress]
+    requestSize*: int ## The bytes of the request message, of a method that takes one.
+    responseSize*: int ## The bytes of all response messages, once the call finished.
+    status*: Status
+      ## How the call finished, without metadata and details. It may say what the client does not hear.
+    elapsed*: Duration ## How long the call took, once it finished.
+    unreported*: uint64
+      ## How many calls of the server were left out so far, since this thread was too slow for them:
+      ## 16384 reports wait at most, besides the ends of calls that run.
+
+  CallReporter* = proc(report: CallReport) {.gcsafe, raises: [].}
+
   Handler = proc(call: ServerCall): Future[seq[byte]].Raising([CatchableError]) {.
     gcsafe, raises: []
   .}
@@ -108,6 +131,9 @@ type
       ## of HTTP requests raised, of which the client only hears that the handler failed. By default it
       ## goes to the standard error output.
     onAuthorizerError*: AuthorizerErrorHandler ## The same for the authorizers.
+    onCallStarted*, onCallFinished*: CallReporter
+      ## Hear of every call, also of those that are refused or whose method the server does not have.
+      ## Set them before `start`: what nobody hears of is not reported, which saves some time.
 
 const CallOver = "the call is over"
 
@@ -437,6 +463,31 @@ proc ask(server: Server, event: Event) =
   if not authorizing.finished:
     server.running[handle] = authorizing
 
+proc report(reporter: CallReporter, event: Event) =
+  if reporter.isNil:
+    # It was unset since the start.
+    return
+  let report = event.raw.report
+  reporter(
+    CallReport(
+      call: report.call,
+      path: report.path.copyText,
+      registered: report.registered != 0,
+      kind:
+        if report.kind == noBound:
+          none(MethodKind)
+        else:
+          some(MethodKind(report.kind)),
+      transport: Transport(report.transport),
+      peer: toAddress(report.address, report.address_len, report.port),
+      requestSize: int(report.request_size),
+      responseSize: int(report.response_size),
+      status: event.status,
+      elapsed: report.elapsed.toDuration.get(ZeroDuration),
+      unreported: report.unreported,
+    )
+  )
+
 proc handle(queue: EventQueue, event: Event) =
   let server = Server(queue)
   case event.raw.kind
@@ -450,6 +501,10 @@ proc handle(queue: EventQueue, event: Event) =
   of evServerStopped:
     server.run.ended = some(event.status)
     server.run.changed.fire()
+  of evCallStarted:
+    server.onCallStarted.report(event)
+  of evCallFinished:
+    server.onCallFinished.report(event)
   of evCallAuthorize:
     server.ask(event)
   of evCallReceived:
@@ -602,6 +657,8 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     dictionaries_len: csize_t(views.dictionaries.len),
     stream_compression_memory: csize_t(options.streamCompressionMemory),
     authorize: uint32(server.authorizers.len > 0),
+    report_starts: uint32(not server.onCallStarted.isNil),
+    report_ends: uint32(not server.onCallFinished.isNil),
   )
   server.open(handle)
   # Its events are only handled once this returned to the event loop.

@@ -219,6 +219,23 @@ server.addInterceptor newRateLimit(
 - It keeps 10,000 buckets (`maxBuckets`), one for each client and method, and replaces the least recently used one.
 - A rate limit belongs to the thread that made it, as a server does. Servers of that thread can share one, and then count together. Those of other threads need their own, which count on their own.
 
+### Metrics
+
+`onCallStarted` and `onCallFinished` hear of every call, also of those that are refused or whose method the server does not have, which interceptors don't see:
+
+```nim
+server.onCallFinished = proc(report: CallReport) =
+  let path = if report.registered: report.path else: "unknown"
+  calls.inc(labels = [path, $report.status.code])
+  seconds.observe(report.elapsed.nanoseconds.float / 1e9, labels = [path])
+```
+
+- A `CallReport` has the `path` and `kind` of the method, the `transport` and the `peer`, and the `requestSize`. Once the call finished, it also has its `status`, the `responseSize` and the time that it took, `elapsed`. Both reports of a call have the same `call` number.
+- The `path` is whatever the client sent unless the method is `registered`, so don't make it a label then: clients could have you keep any number of them.
+- Set them before `start`. They run on the event loop, so they should be quick. While 16384 reports wait for it, the calls that start are left out, both as they start and as they finish, and `unreported` counts them.
+
+There is no integration with OpenTelemetry.
+
 ### HTTP requests
 
 `handleHttp` answers the HTTP requests that are no calls, over HTTP/3, HTTP/2 and HTTP/1.1, so that a web page or a health check shares the ports of the server with its calls (see [HTTP Fallback](https://trev.zip/llc/TrevRPC/wiki/HTTP-Fallback)). Its handler is an async proc too, which returns a response:
@@ -320,13 +337,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-Metrics, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

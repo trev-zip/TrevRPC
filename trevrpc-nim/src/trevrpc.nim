@@ -24,12 +24,12 @@ export
   http.newHttpResponse, http.respond, http.responded, http.send, http.trySend
 export
   server.AuthorizationRequest, server.AuthorizerErrorHandler, server.CallFinish,
-  server.CallInfo, server.ErrorHandler, server.Server, server.ServerCall,
-  server.addAuthorizer, server.addInterceptor, server.handle, server.handleHttp,
-  server.setValue, server.value, server.RequestsReceived, server.info, server.join,
-  server.newServer, server.port, server.requestsReceived, server.sendHeaders,
-  server.setCertificate, server.setTrailers, server.start, server.stats, server.stop,
-  server.tcpPort
+  server.CallInfo, server.CallReport, server.CallReporter, server.ErrorHandler,
+  server.Server, server.ServerCall, server.addAuthorizer, server.addInterceptor,
+  server.handle, server.handleHttp, server.setValue, server.value,
+  server.RequestsReceived, server.info, server.join, server.newServer, server.port,
+  server.requestsReceived, server.sendHeaders, server.setCertificate,
+  server.setTrailers, server.start, server.stats, server.stop, server.tcpPort
 
 export importing.importProto, importing.importServicesFor, typed
 export

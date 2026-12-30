@@ -16,8 +16,8 @@ use trevrpc::{
     SupersedeFilter,
 };
 use trevrpc_binding::{
-    Authorization, Closed, Connect, Event as Wait, Message, Method, Ready, Sent, Session, Sessions,
-    Stream, Taken, Wire, connected, lock,
+    Authorization, Closed, Connect, Event as Wait, Message, Method, Ready, Report, Sent, Session,
+    Sessions, Stream, Taken, Wire, connected, lock,
 };
 
 use crate::authorizing::Question;
@@ -44,6 +44,8 @@ pub struct Event {
     pub headers: Metadata,
     /// What an HTTP request asks for.
     pub http: Option<Box<HttpHead>>,
+    /// What a server reports of a call, and how many calls it did not report so far.
+    pub report: Option<(Box<Report>, u64)>,
 }
 
 impl Event {
@@ -57,6 +59,7 @@ impl Event {
             body: Bytes::new(),
             headers: Metadata::new(),
             http: None,
+            report: None,
         }
     }
 
@@ -270,6 +273,11 @@ impl Queue {
                 // It ended, and its last event was taken.
                 _ => None,
             },
+            Item::Report {
+                server,
+                user_data,
+                report,
+            } => self.report_event(server, user_data, report),
             Item::Authorize(call) => {
                 let (question, path, headers) = self.shared.announce_question(call)?;
                 let kind = TrevrpcEventKind::CallAuthorize;
@@ -306,6 +314,27 @@ impl Queue {
                 Some(Event::ended(kind, call, user_data, status))
             }
         }
+    }
+
+    /// What a server reports of a call, unless the server is gone.
+    fn report_event(&self, server: u64, user_data: u64, report: Box<Report>) -> Option<Event> {
+        let unreported = report.taken();
+        // Nothing comes after the server's end.
+        if !lock(&self.shared.handles).servers.contains_key(&server) {
+            return None;
+        }
+        let (kind, status) = match &report.end {
+            Some(end) => (
+                TrevrpcEventKind::CallFinished,
+                Some(Status::new(end.code, end.message.as_str())),
+            ),
+            None => (TrevrpcEventKind::CallStarted, None),
+        };
+        Some(Event {
+            status,
+            report: Some((report, unreported)),
+            ..Event::new(kind, server, user_data)
+        })
     }
 
     fn call_event(&self, call: &Streaming, waiter: Waiter) -> Option<Event> {

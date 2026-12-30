@@ -11,14 +11,14 @@ use trevrpc::server::{
     AddressValidation, DevelopmentCertificate, ServerOptions, WebTransportAdmission,
 };
 use trevrpc::tcp::IpPrefix;
-use trevrpc::{Code, Detail, Metadata, Priority, RpcKind, Status};
-use trevrpc_binding::{Identity, Listen, TcpPort};
+use trevrpc::{Code, Detail, Metadata, Priority, Status};
+use trevrpc_binding::{Identity, Listen, Reported, TcpPort};
 
 use crate::serving::{Presented, Route, ServeOptions, Settings};
 use crate::{
     TREVRPC_UNKNOWN, TrevrpcBytes, TrevrpcDictionary, TrevrpcMetadata, TrevrpcMethod, TrevrpcQueue,
     TrevrpcResult, TrevrpcStats, address, array, compression, congestion_control, count, free,
-    guard, nanoseconds, priority, queue_ref, read_metadata, texts, transport_number,
+    guard, kind_number, nanoseconds, priority, queue_ref, read_metadata, texts, transport_number,
 };
 
 /// As a timeout or a limit of a server, that there is none.
@@ -142,6 +142,11 @@ pub struct TrevrpcServerOptions {
     /// to, in the queue that the call then goes on in. A client may send a call again whose
     /// compression the server does not take, which is authorized again.
     pub authorize: u32,
+    /// Nonzero for a `CALL_STARTED` event of every call, in the queue that starts the server, for
+    /// metrics. It costs some time for each call.
+    pub report_starts: u32,
+    /// The same for a `CALL_FINISHED` event.
+    pub report_ends: u32,
     /// Returned in the server's events.
     pub user_data: u64,
 }
@@ -219,16 +224,6 @@ fn with_bounds<T, const N: usize>(
         .fold(server, |server, (value, with)| {
             with(server, (value != TREVRPC_NONE).then(|| convert(value)))
         })
-}
-
-/// The `TrevrpcMethodKind` of a call.
-const fn kind_number(kind: RpcKind) -> u32 {
-    match kind {
-        RpcKind::Unary => 0,
-        RpcKind::ClientStreaming => 1,
-        RpcKind::ServerStreaming => 2,
-        RpcKind::BidirectionalStreaming => 3,
-    }
 }
 
 fn port(value: u32) -> Result<u16, TrevrpcResult> {
@@ -438,6 +433,10 @@ unsafe fn serve_options(options: &TrevrpcServerOptions) -> Result<ServeOptions, 
         queues: queues.collect::<Result<_, TrevrpcResult>>()?,
         settings: settings(server, options, strings, (udp_port, tcp), presented),
         authorize: options.authorize != 0,
+        reported: Reported {
+            starts: options.report_starts != 0,
+            ends: options.report_ends != 0,
+        },
         user_data: options.user_data,
     })
 }

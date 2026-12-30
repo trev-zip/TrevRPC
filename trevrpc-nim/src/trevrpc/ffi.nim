@@ -33,6 +33,8 @@ type
     evChannelSession = 12
     evHttpRequest = 13
     evCallAuthorize = 14
+    evCallStarted = 15
+    evCallFinished = 16
 
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
   FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
@@ -61,6 +63,15 @@ type
     address*: array[16, byte]
     address_len*, port*: uint32
 
+  FfiCallReport* {.importc: "TrevrpcCallReport", header: header.} = object
+    call*: uint64
+    path*: FfiBytes
+    registered*, kind*, transport*: uint32
+    address*: array[16, byte]
+    address_len*, port*: uint32
+    request_size*, response_size*: csize_t
+    elapsed*, unreported*: uint64
+
   FfiEvent* {.importc: "TrevrpcEvent", header: header, incompleteStruct.} = object
     kind*: FfiEventKind
     code*: uint32
@@ -69,6 +80,7 @@ type
     headers*, trailers*, details*: ptr UncheckedArray[FfiMetadata]
     headers_len*, trailers_len*, details_len*: csize_t
     http*: ptr FfiHttpRequest
+    report*: ptr FfiCallReport
 
   FfiMessage* {.importc: "TrevrpcMessage", header: header.} = object
     body*: FfiBytes
@@ -166,7 +178,7 @@ type
     no_field_compression*: uint32
     dictionaries*: ptr FfiDictionary
     dictionaries_len*, stream_compression_memory*: csize_t
-    authorize*: uint32
+    authorize*, report_starts*, report_ends*: uint32
     user_data*: uint64
 
   FfiCallInfo* {.importc: "TrevrpcCallInfo", header: header.} = object

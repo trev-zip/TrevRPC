@@ -25,6 +25,9 @@ const MOST: usize = 16 * 1024;
 const MOST_PATH: usize = 256;
 const MOST_MESSAGE: usize = 1024;
 
+/// How long a server that stopped waits for the reports of calls that it had to abort.
+const TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Which reports the other language wants. The others cost nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Reported {
@@ -113,9 +116,13 @@ struct Reporter<F> {
 pub struct ReportedCalls(watch::Receiver<usize>);
 
 impl ReportedCalls {
-    /// Waits until no call runs whose end is still to be reported, for `timeout` at the most. A server
+    /// Waits until no call runs whose end is still to be reported, for a second at the most. A server
     /// that stopped has ended every call, but those that it aborted say so from tasks of their own.
-    pub async fn ended(&mut self, timeout: Duration) {
+    pub async fn ended(&mut self) {
+        self.ended_within(TIMEOUT).await;
+    }
+
+    async fn ended_within(&mut self, timeout: Duration) {
         let ended = self.0.wait_for(|&running| running == 0);
         let _ = tokio::time::timeout(timeout, ended).await;
     }
@@ -384,18 +391,18 @@ mod tests {
         server.route(KNOWN, |_: Bytes| std::future::pending());
         let runtime = runtime();
         // Nothing runs yet.
-        runtime.block_on(reports.ended(Duration::MAX));
+        runtime.block_on(reports.ended_within(Duration::MAX));
         let call = runtime.spawn(async move {
             let request = RpcRequest::new(KNOWN);
             server.handle_request(request, Bytes::new()).await
         });
         let id = started.recv_timeout(WAIT).expect("a start");
-        runtime.block_on(reports.ended(Duration::from_millis(1)));
+        runtime.block_on(reports.ended_within(Duration::from_millis(1)));
         assert!(received.try_recv().is_err());
 
         // It ends on a task that nobody joins.
         call.abort();
-        runtime.block_on(reports.ended(WAIT));
+        runtime.block_on(reports.ended_within(WAIT));
         assert_eq!(received.try_recv(), Ok(id));
     }
 

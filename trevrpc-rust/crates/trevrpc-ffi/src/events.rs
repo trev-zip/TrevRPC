@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use trevrpc::{ResponseEnvelope, Status};
-use trevrpc_binding::lock;
+use trevrpc_binding::{Report, lock};
 
 use crate::TrevrpcEventKind;
 
@@ -35,6 +35,12 @@ pub enum Item {
     },
     /// Something that a call waited for happened.
     Call(Waiter),
+    /// A call to a server started or finished, which the server reports.
+    Report {
+        server: u64,
+        user_data: u64,
+        report: Box<Report>,
+    },
     /// A call to a server is to be authorized.
     Authorize(u64),
     /// A call to a server arrived.

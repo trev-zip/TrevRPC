@@ -61,18 +61,17 @@ proc newQueue(): ptr FfiQueue {.raises: [RpcError].} =
 
 # Queues.
 
-proc drain(queue: EventQueue) =
-  ## Handles every event that arrived.
-  while not queue.raw.isNil:
-    var
-      events {.noinit.}: array[PollBatch, FfiEvent]
-      count: csize_t
-    let polled = trevrpc_queue_poll(queue.raw, addr events[0], PollBatch, 0, addr count)
-    doAssert polled == resOk, "trevrpc_queue_poll: " & $polled
-    for index in 0 ..< int(count):
-      queue.handle(queue, Event(raw: events[index]))
-    if count < PollBatch:
-      break
+proc handleBatch(queue: EventQueue): bool =
+  ## Handles the events that arrived, or as many of them as a batch has, and says whether there may be
+  ## more.
+  var
+    events {.noinit.}: array[PollBatch, FfiEvent]
+    count: csize_t
+  let polled = trevrpc_queue_poll(queue.raw, addr events[0], PollBatch, 0, addr count)
+  doAssert polled == resOk, "trevrpc_queue_poll: " & $polled
+  for index in 0 ..< int(count):
+    queue.handle(queue, Event(raw: events[index]))
+  count == PollBatch
 
 proc run(queue: EventQueue) {.async: (raises: []).} =
   try:
@@ -82,7 +81,12 @@ proc run(queue: EventQueue) {.async: (raises: []).} =
         # The signal came just before `close`, whose cancellation is lost then: this must end by
         # itself, as `close` waits for it.
         break
-      queue.drain()
+      while queue.handleBatch():
+        # Peers can have events come faster than they are handled, which must not keep the event loop
+        # from anything else.
+        await sleepAsync(ZeroDuration)
+        if queue.raw.isNil:
+          return
   except CancelledError:
     discard
   except AsyncError as error:

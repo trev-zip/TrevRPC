@@ -17,7 +17,7 @@ For the servers of Node.js, Erlang and the C ABI:
 - **Calls to a server:** what a handler in the other language answers through, from any thread, and the runtime's side, which waits for that and says with the `Handler` trait when there is room for more responses and when the call is over, and why.
 - **Authorizers:** a question to the other language for each call, whose answer the runtime waits for without holding a thread, and which goes to the call's handler with what the authorizer found.
 - **Admission of browser sessions:** a question to the other language for each session, which waits for the answer in the same way and only for a few seconds. The C ABI does not use it yet.
-- **Reports of a server's calls,** that each started and how it finished, for metrics in the other language: those that wait to be taken are bounded, as a server can refuse calls faster than the language hears of it. Erlang and the C ABI do not use it yet.
+- **Reports of a server's calls,** that each started and how it finished, for metrics in the other language: those that wait to be taken are bounded, as a server can refuse calls faster than the language hears of it. Erlang does not use it yet.
 - **Reading requests ahead,** as clients do responses.
 - **HTTP requests that are no calls:** the same two sides as for calls, with the head of a response and the parts of its body, and the request's body in parts.
 - **The TLS of a server:** the certificates it presents, by server name, which can be replaced while it runs, those that answer the TLS-ALPN-01 challenges of an ACME certificate authority, and the authorities whose certificates it asks its clients for. The C ABI has one certificate only so far, and Erlang, which asks a function for each, shares the last part.

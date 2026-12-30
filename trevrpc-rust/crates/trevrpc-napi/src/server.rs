@@ -293,9 +293,6 @@ pub struct NativeServer {
     reported: ReportedCalls,
 }
 
-/// How long a server that stopped waits for the reports of calls that it had to abort.
-const REPORTS_TIMEOUT: Duration = Duration::from_secs(1);
-
 #[napi]
 impl NativeServer {
     /// A server with one route for each of `methods`, whose calls name its index.
@@ -418,7 +415,7 @@ impl NativeServer {
             });
             let served = listening.serve().await;
             // Nobody hears of a call after the server stopped.
-            reported.ended(REPORTS_TIMEOUT).await;
+            reported.ended().await;
             queue.push(match served {
                 Ok(()) => Event::Done {
                     id: stopped,

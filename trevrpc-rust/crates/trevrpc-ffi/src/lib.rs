@@ -157,6 +157,15 @@ pub enum TrevrpcEventKind {
     /// server has the method. Otherwise, and when the call ends before it is decided on, `CALL_ENDED`
     /// does.
     CallAuthorize = 14,
+    /// A call to a server with `report_starts` started, as `report` says: any call, also of a method that
+    /// the server does not have, or one that is refused. `handle` is the server, whose queue gets these.
+    ///
+    /// When 16384 of these and of `CALL_FINISHED` wait to be polled, the calls that start are left out,
+    /// with both of their events, and counted in the `unreported` of the others.
+    CallStarted = 15,
+    /// A call to a server with `report_ends` finished, with `code` and `text`, which may say what the
+    /// client does not hear. Every one that a `CALL_STARTED` event was of does, before `SERVER_STOPPED`.
+    CallFinished = 16,
 }
 
 /// The version of HTTP that a request came over.
@@ -432,6 +441,36 @@ pub struct TrevrpcMessages {
     pub buffer: *mut TrevrpcMessagesBuffer,
 }
 
+/// What a server reports of a call. `CALL_STARTED` and `CALL_FINISHED` have one each.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct TrevrpcCallReport {
+    /// A number that both events have, and those of no other call. It is not a handle.
+    pub call: u64,
+    /// The path of the method, or empty if the call named none.
+    pub path: TrevrpcBytes,
+    /// Nonzero if the server has the method. Otherwise the path is whatever the client sent, up to 256
+    /// bytes of it. So do not count calls by it, or clients can have you keep any number of counters.
+    pub registered: u32,
+    /// The `TrevrpcMethodKind` that the client called the method as, or `TREVRPC_NONE` if its request
+    /// could not be read.
+    pub kind: u32,
+    /// A `TrevrpcTransport`.
+    pub transport: u32,
+    /// The client's address, as in `TrevrpcCallInfo`.
+    pub address: [u8; 16],
+    pub address_len: u32,
+    pub port: u32,
+    /// The bytes of the request message, of a method that takes one.
+    pub request_size: usize,
+    /// The bytes of all response messages, once the call finished.
+    pub response_size: usize,
+    /// The nanoseconds that the call took, once it finished.
+    pub elapsed: u64,
+    /// How many calls the server left out so far, as too many of these events waited.
+    pub unreported: u64,
+}
+
 /// What an HTTP request asks for.
 #[repr(C)]
 pub struct TrevrpcHttpRequest {
@@ -499,6 +538,8 @@ fn address(address: Option<SocketAddr>) -> ([u8; 16], u32, u32) {
 #[derive(Default)]
 pub struct TrevrpcEventBuffer {
     http: Option<HttpBuffer>,
+    path: String,
+    report: Option<TrevrpcCallReport>,
     message: Bytes,
     text: String,
     headers: Entries,
@@ -541,8 +582,8 @@ impl Entries {
 #[repr(C)]
 pub struct TrevrpcEvent {
     pub kind: TrevrpcEventKind,
-    /// The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `SERVER_STOPPED` and `REQUESTS_ENDED`,
-    /// numbered as gRPC's, otherwise 0.
+    /// The status code of `CHANNEL_CLOSED`, `CALL_ENDED`, `CALL_FINISHED`, `SERVER_STOPPED` and
+    /// `REQUESTS_ENDED`, numbered as gRPC's, otherwise 0.
     pub code: u32,
     /// The channel, server or call, or the HTTP request.
     pub handle: u64,
@@ -566,6 +607,8 @@ pub struct TrevrpcEvent {
     pub details_len: usize,
     /// What an `HTTP_REQUEST` asks for, otherwise null.
     pub http: *const TrevrpcHttpRequest,
+    /// What `CALL_STARTED` and `CALL_FINISHED` report, otherwise null.
+    pub report: *const TrevrpcCallReport,
     /// Private.
     pub buffer: *mut TrevrpcEventBuffer,
 }
@@ -610,6 +653,25 @@ impl From<Event> for TrevrpcEvent {
             code = status_code.as_u32();
             buffer.text = text;
         }
+        if let Some((report, unreported)) = event.report {
+            let (address, address_len, port) = address(report.address);
+            let end = report.end.as_ref();
+            buffer.report = Some(TrevrpcCallReport {
+                call: report.call,
+                path: TrevrpcBytes::EMPTY,
+                registered: report.registered.into(),
+                kind: report.kind.map_or(u32::MAX, kind_number),
+                transport: transport_number(report.transport),
+                address,
+                address_len,
+                port,
+                request_size: report.request_size,
+                response_size: end.map_or(0, |end| end.response_size),
+                elapsed: end.map_or(0, |end| nanoseconds(Some(end.elapsed))),
+                unreported,
+            });
+            buffer.path = report.path;
+        }
         let mut raw = Self {
             kind: event.kind,
             code,
@@ -624,11 +686,15 @@ impl From<Event> for TrevrpcEvent {
             details: ptr::null(),
             details_len: 0,
             http: ptr::null(),
+            report: ptr::null(),
             buffer: ptr::null_mut(),
         };
         // Most events have nothing to keep.
         if buffer.is_empty() {
             return raw;
+        }
+        if let Some(report) = &mut buffer.report {
+            report.path = buffer.path.as_bytes().into();
         }
         let buffer = Box::new(buffer);
         raw.text = buffer.text.as_bytes().into();
@@ -640,11 +706,13 @@ impl From<Event> for TrevrpcEvent {
         raw.details = buffer.details.as_ptr();
         raw.details_len = buffer.details.entries.len();
         let buffer = Box::into_raw(buffer);
-        // SAFETY: it was just made, and only the event has it.
-        let http = unsafe { &(*buffer).http };
+        // SAFETY: it was just made, and only the event has it. Nothing changes or frees it before the
+        // event is released.
+        let (http, report) = unsafe { (&(*buffer).http, &(*buffer).report) };
         raw.http = http
             .as_ref()
             .map_or_else(ptr::null, |http| &raw const http.request);
+        raw.report = report.as_ref().map_or_else(ptr::null, ptr::from_ref);
         raw.buffer = buffer;
         raw
     }
@@ -655,6 +723,7 @@ impl TrevrpcEventBuffer {
         self.http.is_none()
             && self.message.is_empty()
             && self.text.is_empty()
+            && self.report.is_none()
             && [&self.headers, &self.trailers, &self.details]
                 .iter()
                 .all(|entries| entries.entries.is_empty())
@@ -693,6 +762,16 @@ const fn transport_number(transport: Option<TransportKind>) -> u32 {
         Some(TransportKind::Qmux) => 2,
         Some(TransportKind::WebTransport) => 3,
         Some(TransportKind::WebSocket) => 4,
+    }
+}
+
+/// The `TrevrpcMethodKind` of a call.
+const fn kind_number(kind: RpcKind) -> u32 {
+    match kind {
+        RpcKind::Unary => 0,
+        RpcKind::ClientStreaming => 1,
+        RpcKind::ServerStreaming => 2,
+        RpcKind::BidirectionalStreaming => 3,
     }
 }
 
@@ -1220,6 +1299,7 @@ pub unsafe extern "C" fn trevrpc_event_release(event: *mut TrevrpcEvent) {
     event.details = ptr::null();
     event.details_len = 0;
     event.http = ptr::null();
+    event.report = ptr::null();
     // SAFETY: it came from Box::into_raw, and the event no longer has it.
     unsafe { free(buffer) }
 }

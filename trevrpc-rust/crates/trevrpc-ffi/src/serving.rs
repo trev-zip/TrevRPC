@@ -14,8 +14,8 @@ use trevrpc::server::{DevelopmentCertificate, RequestContext, Server, ServerOpti
 use trevrpc::{Delivery, MessageOptions, Metadata, Priority, RpcKind, Status};
 use trevrpc_binding::{
     Authorization, Cancelled, Dispatched, Event as Wait, Handler, Identity, Incoming, Limit,
-    Listen, Message, Method, Ready, Requests, Responded, ServerCall, Stop, Taken, authorize,
-    authorized, listen, lock,
+    Listen, Message, Method, Ready, Reported, Requests, Responded, ServerCall, Stop, Taken,
+    authorize, authorized, listen, lock, report_calls,
 };
 
 use crate::authorizing::{Question, ask};
@@ -66,6 +66,8 @@ pub struct ServeOptions {
     pub queues: Vec<Arc<Shared>>,
     /// Whether the application authorizes calls.
     pub authorize: bool,
+    /// What the server reports of its calls.
+    pub reported: Reported,
     pub user_data: u64,
 }
 
@@ -315,6 +317,16 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
         if options.authorize {
             authorize_calls(&mut server, options.user_data, &turns, &stop.cancels);
         }
+        let mut reported = {
+            let (events, id) = (Arc::clone(&end.shared.events), end.id);
+            report_calls(&mut server, options.reported, move |report| {
+                events.push(Item::Report {
+                    server: id,
+                    user_data: options.user_data,
+                    report: Box::new(report),
+                });
+            })
+        };
         register(&mut server, options.routes, &turns, &stop.cancels)?;
         let (quic, tcp) = (presented.config(), presented.config());
         let listening = listen(server, quic, tcp, at, stop.requested).await?;
@@ -323,7 +335,10 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
             tcp: listening.tcp_port,
         });
         end.push(TrevrpcEventKind::ServerListening);
-        listening.serve().await.map_err(trevrpc::Error::into_status)
+        let end = listening.serve().await;
+        // Nothing is heard of a call after the server's end.
+        reported.ended().await;
+        end.map_err(trevrpc::Error::into_status)
     };
     let served: Result<(), Status> = served.await;
     end.status = served.err();

@@ -100,17 +100,17 @@ proc settingsCode(generator: Generator, rpc: Method, fullName: string): string =
 
 const libraryTypes = [
   "AuthorizationRequest", "AuthorizerErrorHandler", "BidirectionalMethod", "Call",
-  "CallFinish", "CallInfo", "CallOptions", "ChannelOptions", "ChannelState", "Client",
-  "ClientStreamingMethod", "CongestionControl", "ConnectionStats", "Delivery",
-  "DevelopmentCertificate", "Dictionary", "DictionaryViews", "ErrorHandler",
-  "HttpHeaders", "HttpRequest", "HttpResponse", "HttpVersion", "MessageOptions",
-  "MessageStream", "Metadata", "MethodKind", "MethodOptions", "Priority",
-  "ProtobufError", "RateLimit", "RateLimitOptions", "RatePolicy", "RequestCall",
-  "RequestStream", "RequestsReceived", "Response", "ResponseCall", "ResponseStream",
-  "RpcChannel", "RpcError", "RpcMethod", "SendResult", "Server", "ServerCall",
-  "ServerOptions", "ServerStreamingMethod", "Session", "Status", "StatusCode",
-  "StatusDetail", "StreamingCall", "TimedMessage", "Transport", "UnaryMethod",
-  "UnaryResponse", "UnknownFields", "Wire",
+  "CallFinish", "CallInfo", "CallOptions", "CallReport", "CallReporter",
+  "ChannelOptions", "ChannelState", "Client", "ClientStreamingMethod",
+  "CongestionControl", "ConnectionStats", "Delivery", "DevelopmentCertificate",
+  "Dictionary", "DictionaryViews", "ErrorHandler", "HttpHeaders", "HttpRequest",
+  "HttpResponse", "HttpVersion", "MessageOptions", "MessageStream", "Metadata",
+  "MethodKind", "MethodOptions", "Priority", "ProtobufError", "RateLimit",
+  "RateLimitOptions", "RatePolicy", "RequestCall", "RequestStream", "RequestsReceived",
+  "Response", "ResponseCall", "ResponseStream", "RpcChannel", "RpcError", "RpcMethod",
+  "SendResult", "Server", "ServerCall", "ServerOptions", "ServerStreamingMethod",
+  "Session", "Status", "StatusCode", "StatusDetail", "StreamingCall", "TimedMessage",
+  "Transport", "UnaryMethod", "UnaryResponse", "UnknownFields", "Wire",
 ] ## What a program that imports `trevrpc` has already.
 
 proc splitReference(generator: Generator, fullName: string): (string, string) =
