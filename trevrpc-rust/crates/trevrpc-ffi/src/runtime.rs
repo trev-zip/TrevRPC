@@ -7,7 +7,7 @@ use tokio::runtime::{Builder, Handle};
 use tokio::task::{JoinHandle, JoinSet};
 use trevrpc::Status;
 use trevrpc::client::Channel;
-use trevrpc_binding::{Configs, add_roots, block_sigpipe, lock};
+use trevrpc_binding::{Configs, add_roots, block_signals, lock, with_signals_blocked};
 
 use std::sync::{Arc, Mutex};
 
@@ -89,12 +89,13 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(worker_threads: usize) -> std::io::Result<Self> {
-        let tokio = Builder::new_multi_thread()
+        let mut builder = Builder::new_multi_thread();
+        builder
             .worker_threads(worker_threads)
             .thread_name("trevrpc")
-            .on_thread_start(block_sigpipe)
-            .enable_all()
-            .build()?;
+            .on_thread_start(block_signals)
+            .enable_all();
+        let tokio = with_signals_blocked(|| builder.build())?;
         Ok(Self {
             threads: Arc::new(Threads {
                 handle: tokio.handle().clone(),

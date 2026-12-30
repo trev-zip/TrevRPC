@@ -1,6 +1,7 @@
 ## The server of the interop tests, whose services are as interop/README.md says.
 
 import std/[json, options, strutils]
+from std/posix import nil
 import chronos
 import chronos/threadsync
 import trevrpc
@@ -233,11 +234,9 @@ proc addServices(server: Server) =
 
 proc readToEnd(signal: ThreadSignalPtr) {.thread.} =
   ## Fires once the standard input ends.
+  # Not with `stdin`, whose lock this would hold while it waits, and exiting the process would wait for.
   var buffer: array[256, char]
-  try:
-    while stdin.readBuffer(addr buffer[0], buffer.len) > 0:
-      discard
-  except IOError:
+  while posix.read(posix.STDIN_FILENO, addr buffer[0], buffer.len) > 0:
     discard
   discard signal.fireSync()
 
@@ -259,6 +258,9 @@ proc serve*(options: ServeOptions, scenarios: seq[string]) {.async.} =
   server.addServices()
   if options.webRoot.len > 0:
     server.serveFiles(options.webRoot)
+  # Before anyone hears that the server is ready, and before the thread below is there, which would take
+  # them otherwise.
+  let told = [waitSignal(SIGTERM), waitSignal(SIGINT)]
   await server.start()
   let ready = %*{
     "native": server.port,
@@ -278,5 +280,5 @@ proc serve*(options: ServeOptions, scenarios: seq[string]) {.async.} =
   let ended = ThreadSignalPtr.new().expect("a signal")
   var reader: Thread[ThreadSignalPtr]
   reader.createThread(readToEnd, ended)
-  discard await race(ended.wait(), waitSignal(SIGTERM), waitSignal(SIGINT))
+  discard await race(ended.wait(), told[0], told[1])
   await server.stop()

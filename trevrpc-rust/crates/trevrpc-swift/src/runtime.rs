@@ -3,7 +3,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use tokio::runtime::{Builder, Runtime};
-use trevrpc_binding::{block_sigpipe, lock, worker_threads};
+use trevrpc_binding::{block_signals, lock, with_signals_blocked, worker_threads};
 
 /// The most threads that carry every channel, on a device with as many cores, unless
 /// `TREVRPC_WORKER_THREADS` says otherwise. Messages are encoded and decoded on Swift's threads, but
@@ -23,11 +23,12 @@ pub fn runtime() -> std::io::Result<&'static Runtime> {
         return Ok(runtime);
     }
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let runtime = Builder::new_multi_thread()
+    let mut builder = Builder::new_multi_thread();
+    builder
         .worker_threads(worker_threads(cores.min(MAX_WORKER_THREADS)))
         .thread_name("trevrpc")
-        .on_thread_start(block_sigpipe)
-        .enable_all()
-        .build()?;
+        .on_thread_start(block_signals)
+        .enable_all();
+    let runtime = with_signals_blocked(|| builder.build())?;
     Ok(RUNTIME.get_or_init(|| runtime))
 }

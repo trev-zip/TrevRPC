@@ -144,6 +144,19 @@ A handler is an async proc. It returns the response of a unary or client-streami
 
 The `raw` of a streaming handler's call is its `ServerCall`, with the metadata and the rest.
 
+`stop` cancels the calls that run and tells the clients. To do so when the process is told to end, as by systemd or a container runtime, wait for that too:
+
+```nim
+let told = waitSignal(SIGTERM) # Of std/posix.
+await server.start()
+let ended = server.join()
+discard await race(told, ended)
+await server.stop()
+await ended # Raises why, if the server ended by itself.
+```
+
+`waitSignal` keeps the signal from the thread that calls it, and from those that this thread starts afterwards. So call it before the program starts threads of its own, which would take the signal otherwise, and end the process. The library's threads never do.
+
 ### Interceptors
 
 An interceptor is an async proc that runs before the handler of every call, for what each call needs, such as checking a token or a log line:

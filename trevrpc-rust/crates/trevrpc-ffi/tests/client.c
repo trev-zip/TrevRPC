@@ -965,9 +965,10 @@ static void test_queues(TrevrpcRuntime *runtime, const char *url, TrevrpcBytes r
     trevrpc_queue_free(NULL);
 }
 
-/* The runtime's threads block SIGPIPE, which writing to a TCP connection that a server closed raises,
- * and which ends a process like this one, that does not ignore it. */
-static void test_sigpipe(void) {
+/* The runtime's threads block the signals of the process, which are for the application's own: SIGPIPE,
+ * which writing to a TCP connection that a server closed raises, and which ends a process like this one,
+ * that does not ignore it, and those that somebody sends. */
+static void test_signals(void) {
     DIR *tasks = opendir("/proc/self/task");
     struct dirent *task;
     int blocking = 0;
@@ -986,6 +987,9 @@ static void test_sigpipe(void) {
         fclose(status);
         if (!ours) continue;
         CHECK(blocked >> (SIGPIPE - 1) & 1);
+        CHECK(blocked >> (SIGTERM - 1) & 1);
+        CHECK(blocked >> (SIGCHLD - 1) & 1);
+        CHECK(!(blocked >> (SIGSEGV - 1) & 1));
         blocking++;
     }
     closedir(tasks);
@@ -1027,7 +1031,7 @@ int main(int argc, char **argv) {
     CHECK(queue != NULL);
     test_arguments(queue);
     uint64_t channel = connect(queue, argv[1], roots, TREVRPC_CONGESTION_CONTROL_CUBIC);
-    test_sigpipe();
+    test_signals();
     test_unary(queue, channel);
     test_metadata(queue, channel);
     test_details(queue, channel);

@@ -2,6 +2,7 @@
 # it does not run the library's tests again.
 {
   lib,
+  openssl,
   protobuf,
   trev,
   trevrpc-ffi,
@@ -52,12 +53,26 @@ trev.libs.mkNimPackage {
   '';
 
   doInstallCheck = true;
+  nativeInstallCheckInputs = [ openssl ];
+  __darwinAllowLocalNetworking = true;
   installCheckPhase = ''
     runHook preInstallCheck
     status=0
     "$out/bin/trevrpc-interop-nim" 2>usage || status=$?
     test "$status" -eq 2
     grep -q 'usage: trevrpc-interop-nim server' usage
+
+    # A server stops when it is told to, while it still reads its standard input.
+    openssl req -x509 -newkey ed25519 -nodes -subj /CN=localhost -keyout key.pem -out cert.pem
+    mkfifo input ready
+    # Otherwise `timeout` sends the signal twice, of which the second ends a server that is stopping.
+    timeout --foreground 60 "$out/bin/trevrpc-interop-nim" server --cert cert.pem --key key.pem <input >ready &
+    server=$!
+    exec 3>input
+    read -r _ <ready
+    kill -TERM "$server"
+    wait "$server"
+    exec 3>&-
     runHook postInstallCheck
   '';
 

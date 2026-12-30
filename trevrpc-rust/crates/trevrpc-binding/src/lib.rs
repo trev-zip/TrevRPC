@@ -75,22 +75,66 @@ pub fn worker_threads(default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// Has a write to a TCP connection that its server closed fail with `EPIPE`, on this thread, instead
-/// of raising `SIGPIPE`, which ends a process that does not ignore it. For the threads of a runtime in
-/// a process that may not, as most languages' do not. The rest of the process keeps its signals: it
-/// is not a library's to ignore one for the whole of it.
-pub fn block_sigpipe() {
+/// Blocks every signal on this thread but those of its own faults. For the threads of a runtime, which
+/// the rest of the process knows nothing about: one that is sent to the process goes to any thread that
+/// does not block it. So on these it would miss who waits for it on another thread, as an event loop
+/// does with `signalfd`, and end the process instead.
+///
+/// That includes `SIGPIPE`, so that a write to a TCP connection that its peer closed fails with `EPIPE`.
+/// The rest of the process keeps its signals: it is not a library's to change those.
+pub fn block_signals() {
     #[cfg(unix)]
     {
         let mut signals = std::mem::MaybeUninit::uninit();
-        // SAFETY: `sigemptyset` initializes the set that the others take, and only this thread's mask
+        // SAFETY: `sigfillset` initializes the set that the others take, and only this thread's mask
         // changes.
         unsafe {
-            libc::sigemptyset(signals.as_mut_ptr());
-            libc::sigaddset(signals.as_mut_ptr(), libc::SIGPIPE);
+            libc::sigfillset(signals.as_mut_ptr());
+            for fault in [
+                libc::SIGABRT,
+                libc::SIGBUS,
+                libc::SIGFPE,
+                libc::SIGILL,
+                libc::SIGSEGV,
+                libc::SIGSYS,
+                libc::SIGTRAP,
+            ] {
+                libc::sigdelset(signals.as_mut_ptr(), fault);
+            }
             libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut());
         }
     }
+}
+
+/// Runs `start` with the signals blocked as [`block_signals`] does, and then has them as before. The
+/// threads that it starts have them blocked from their first moment, before they could do so
+/// themselves.
+pub fn with_signals_blocked<T>(start: impl FnOnce() -> T) -> T {
+    #[cfg(unix)]
+    let _restored = {
+        struct Restored(libc::sigset_t);
+        impl Drop for Restored {
+            fn drop(&mut self) {
+                // SAFETY: the set is one that `pthread_sigmask` wrote.
+                unsafe {
+                    libc::pthread_sigmask(
+                        libc::SIG_SETMASK,
+                        &raw const self.0,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        let mut before = std::mem::MaybeUninit::uninit();
+        // SAFETY: without a set to change to, this only writes the mask that the thread has.
+        let before = unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), before.as_mut_ptr());
+            before.assume_init()
+        };
+        block_signals();
+        Restored(before)
+    };
+    start()
 }
 
 #[cfg(test)]
@@ -108,5 +152,38 @@ mod testing {
                 .build()
                 .expect("a runtime")
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{block_signals, with_signals_blocked};
+
+    fn blocks(signal: libc::c_int) -> bool {
+        let mut mask = std::mem::MaybeUninit::uninit();
+        // SAFETY: without a set to change to, this only writes the mask that the thread has.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), mask.as_mut_ptr());
+            libc::sigismember(mask.as_ptr(), signal) == 1
+        }
+    }
+
+    fn is_blocked() -> [bool; 4] {
+        [libc::SIGTERM, libc::SIGCHLD, libc::SIGPIPE, libc::SIGSEGV].map(blocks)
+    }
+
+    #[test]
+    fn threads_get_no_signals_of_the_process() {
+        let spawn = || std::thread::spawn(is_blocked);
+        // On a thread of its own, whose mask nobody else has.
+        let test = std::thread::spawn(move || {
+            assert_eq!(is_blocked(), [false; 4]);
+            let blocked = with_signals_blocked(spawn).join();
+            assert_eq!(blocked.expect("no panic"), [true, true, true, false]);
+            assert_eq!(is_blocked(), [false; 4], "this thread has them again");
+            block_signals();
+            assert_eq!(is_blocked(), [true, true, true, false]);
+        });
+        test.join().expect("no panic");
     }
 }
