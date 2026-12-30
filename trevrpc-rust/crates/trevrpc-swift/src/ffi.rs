@@ -35,7 +35,7 @@ use crate::waiter::{Waiter, Wake};
 
 /// The version of this ABI, which `trv_abi_version` returns. It changes when a struct or a function
 /// does.
-pub const TRV_ABI_VERSION: u32 = 2;
+pub const TRV_ABI_VERSION: u32 = 3;
 
 /// A time, in nanoseconds, that there is none of.
 pub const TRV_NONE: u64 = u64::MAX;
@@ -352,6 +352,8 @@ pub struct TrvChannelOptions {
     pub quic_connection_idle_timeout: u64,
     /// A `TrvCongestionControl`.
     pub congestion_control: u8,
+    /// Whether QUIC connections may keep a backup path (see `trv_channel_set_backup_interface`).
+    pub multipath: bool,
     pub compression: *const TrvCompression,
     pub stream_compression_memory: usize,
     pub field_compression: bool,
@@ -452,6 +454,7 @@ pub unsafe extern "C" fn trv_channel_new(
         .with_idle_timeout(duration(options.idle_timeout))
         .with_max_frame_size(options.max_frame_size)
         .with_congestion_control(congestion_control)
+        .with_multipath(options.multipath)
         .with_compression(unsafe { &*options.compression }.0.clone())
         .with_stream_compression_memory(options.stream_compression_memory)
         .with_field_compression(options.field_compression)
@@ -585,6 +588,26 @@ pub unsafe extern "C" fn trv_channel_set_metadata(
     let metadata = unsafe { metadata(entries, count) };
     let client = &unsafe { &*channel }.0;
     let _ = guard(Ok(()), || client.set_metadata(metadata));
+}
+
+/// Moves the channel's QUIC connection to the network that is the system's default now.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trv_channel_network_changed(channel: *const TrvChannel) {
+    let client = &unsafe { &*channel }.0;
+    // Without a socket the connection stays on the old network for as long as that works.
+    let _ = guard(Ok(()), || client.network_changed());
+}
+
+/// Has the channel's QUIC connections keep a backup path over the network interface `name`, or none if
+/// it is empty. It does nothing without `multipath`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trv_channel_set_backup_interface(
+    channel: *const TrvChannel,
+    name: TrvSlice,
+) {
+    let name = Some(unsafe { name.text() }).filter(|name| !name.is_empty());
+    let client = &unsafe { &*channel }.0;
+    let _ = guard(Ok(()), || client.set_backup_interface(name));
 }
 
 /// What the transport knows about a connection: times in nanoseconds, and `TRV_NONE` for what it

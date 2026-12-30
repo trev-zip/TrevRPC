@@ -9,6 +9,7 @@ mod authorize;
 mod channel;
 mod lazy;
 mod method;
+mod networks;
 mod server;
 mod stream;
 mod tls;
@@ -23,6 +24,7 @@ pub use authorize::{Asked, Authorization, authorize, authorized};
 pub use channel::{Closed, Connect, bounded, connected};
 pub use lazy::LazyChannel;
 pub use method::Method;
+pub use networks::BackupNetworks;
 pub use server::{
     Cancelled, Dispatched, Handler, Incoming, Limit, Listen, ListenError, Listening, Requests,
     Responded, ServerCall, Stop, TcpPort, listen, route,

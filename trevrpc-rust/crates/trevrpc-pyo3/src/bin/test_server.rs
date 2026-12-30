@@ -15,7 +15,8 @@
 //!
 //! - `Unary` echoes the value with the `suffix` metadata appended. `fail:<code>:<message>` fails
 //!   with that status, trailing metadata `{t: 2}` and a `google.rpc.RetryInfo` of 1.5 seconds;
-//!   `headers` sends headers `{h: 1}` and trailers `{t: 2}`; `hang` never answers.
+//!   `headers` sends headers `{h: 1}` and trailers `{t: 2}`; `hang` never answers; `peer` answers
+//!   with the client's address.
 //! - `Early` is `Unary` for early data, and answers `early` or `late`.
 //! - `Invalid` fails as a validating server does, with a `buf.validate.Violations` detail.
 //! - `Undecodable` answers with bytes that are no message.
@@ -146,6 +147,12 @@ async fn unary(state: State, context: RequestContext, body: Bytes) -> Result<Vec
         "hang" => {
             state.watch(&context);
             std::future::pending::<()>().await;
+        }
+        "peer" => {
+            let peer = context
+                .remote_addr()
+                .ok_or_else(|| Status::internal("no client address"))?;
+            return Ok(message(&peer.to_string()));
         }
         _ => {}
     }

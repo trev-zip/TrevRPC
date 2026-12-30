@@ -448,6 +448,26 @@ async fn a_backup_network_has_a_socket_of_its_own() -> TestResult {
     server.stop(TEST_TIMEOUT).await
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[tokio::test]
+async fn an_interface_carries_calls() -> TestResult {
+    let loopback = if cfg!(target_os = "linux") {
+        "lo"
+    } else {
+        "lo0"
+    };
+    let (channel, server) = connect_builder().await?;
+    channel.set_backup_networks([Network::interface("trevrpc0"), Network::interface(loopback)])?;
+    // There is no interface of the first name.
+    wait_for_networks(&channel, 1).await?;
+    let main = client_addr(&channel).await?;
+    close_active_path(&channel)?;
+    ensure!(within!(TEST_TIMEOUT, client_addr(&channel))?? != main);
+    ensure_eq!(channel.state().generation(), 1);
+    channel.close();
+    server.stop(TEST_TIMEOUT).await
+}
+
 #[tokio::test]
 async fn backup_networks_come_and_go() -> TestResult {
     let (channel, server) = connect_builder().await?;

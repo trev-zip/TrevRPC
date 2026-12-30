@@ -7,13 +7,15 @@ use futures_util::FutureExt as _;
 use futures_util::future::{Abortable, abortable};
 use jni::objects::{Global, JObject};
 use tokio::runtime::{Builder, Runtime};
-use trevrpc::client::{CallOptions, Channel, ChannelBuilder, Network};
+use trevrpc::client::{CallOptions, Channel, ChannelBuilder};
 use trevrpc::codec::RawMessage;
 use trevrpc::{
     CompressMessages, CompressStream, Delivery, Error, Metadata, MethodDelivery, RpcKind, Status,
     TransportKind,
 };
-use trevrpc_binding::{Closed, Done, LazyChannel, Method, Wire, bounded, lock, worker_threads};
+use trevrpc_binding::{
+    BackupNetworks, Closed, Done, LazyChannel, Method, Wire, bounded, lock, worker_threads,
+};
 
 use crate::handles::UNARY;
 use crate::{java, network};
@@ -21,9 +23,6 @@ use crate::{java, network};
 /// The threads that carry every channel, unless `TREVRPC_WORKER_THREADS` says otherwise. A phone's
 /// calls seldom keep more than one of them busy.
 const WORKER_THREADS: usize = 2;
-/// How long a connection that moved to a new network has to hear from its server there before the
-/// channel replaces it.
-const MOVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The runtime of the process, which lives as long as it does.
 pub fn runtime() -> Result<&'static Runtime, Status> {
@@ -81,7 +80,7 @@ pub fn method(path: String, kind: i32, request: String, response: String, flags:
 pub struct Client {
     channel: LazyChannel,
     /// The backup networks, by their handles.
-    backup_networks: Mutex<Vec<(u64, Network)>>,
+    backup_networks: BackupNetworks<u64>,
 }
 
 impl Client {
@@ -97,7 +96,7 @@ impl Client {
         };
         Ok(Self {
             channel: LazyChannel::new(runtime()?, metadata, dial),
-            backup_networks: Mutex::default(),
+            backup_networks: BackupNetworks::default(),
         })
     }
 
@@ -143,55 +142,15 @@ impl Client {
 
     /// Replaces the networks that the QUIC connections keep backup paths over, by their handles.
     pub fn set_backup_networks(&self, handles: &[u64]) -> Result<(), Status> {
-        let mut current = lock(&self.backup_networks);
-        let known = |handle: u64| {
-            let mut known = current.iter();
-            // The same one again, so that its path stays.
-            known.find_map(|(other, network)| (*other == handle).then(|| network.clone()))
-        };
-        let networks: Vec<_> = handles
-            .iter()
-            .map(|&handle| (handle, known(handle).unwrap_or_else(|| network::of(handle))))
-            .collect();
-        self.channel.set_backup_networks(
-            networks
-                .iter()
-                .map(|(_, network)| network.clone())
-                .collect(),
-        )?;
-        *current = networks;
-        Ok(())
+        let handles = handles.iter().copied();
+        self.backup_networks
+            .set(&self.channel, handles, |&handle| network::of(handle))
     }
 
-    /// Moves the QUIC connection to the network that is the default one now. A connection that
-    /// does not get through there, such as when only the old network had IPv6, is replaced.
-    ///
-    /// A TCP connection cannot move. Android ends those of a network that is gone, which the
-    /// channel answers with a new one, and lets those of a network that lingers go on.
+    /// Moves the QUIC connection to the network that is the default one now; see
+    /// [`LazyChannel::network_changed`].
     pub fn network_changed(&self) -> Result<(), Status> {
-        let Some(channel) = self.channel.current() else {
-            return Ok(());
-        };
-        if channel.transport() != Some(TransportKind::Quic) {
-            return Ok(());
-        }
-        let runtime = self.channel.runtime();
-        // The new socket registers with the runtime's reactor.
-        let _entered = runtime.enter();
-        channel
-            .migrate()
-            .map_err(|error| Status::unavailable(format!("cannot open a new socket: {error}")))?;
-        for connection in channel.quic_connections() {
-            // Quinn pings the server from the new socket at once, so a path that works answers.
-            let received = connection.stats().udp_rx.datagrams;
-            runtime.spawn(async move {
-                tokio::time::sleep(MOVE_TIMEOUT).await;
-                if connection.stats().udp_rx.datagrams == received {
-                    connection.close(0_u32.into(), b"the network changed");
-                }
-            });
-        }
-        Ok(())
+        self.channel.network_changed()
     }
 
     /// The transport: 1 for QUIC, 2 for `QMux`, and 0 while there is no connection.

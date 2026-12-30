@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trv_abi_version` returns. It changes when a struct or a function
 // does.
-#define TRV_ABI_VERSION 2
+#define TRV_ABI_VERSION 3
 
 // A time, in nanoseconds, that there is none of.
 #define TRV_NONE UINT64_MAX
@@ -152,6 +152,8 @@ typedef struct TrvChannelOptions {
   uint64_t quic_connection_idle_timeout;
   // A `TrvCongestionControl`.
   uint8_t congestion_control;
+  // Whether QUIC connections may keep a backup path (see `trv_channel_set_backup_interface`).
+  bool multipath;
   const struct TrvCompression *compression;
   size_t stream_compression_memory;
   bool field_compression;
@@ -307,6 +309,14 @@ uint8_t trv_channel_transport(const struct TrvChannel *channel);
 void trv_channel_set_metadata(const struct TrvChannel *channel,
                               const struct TrvEntry *entries,
                               size_t count);
+
+// Moves the channel's QUIC connection to the network that is the system's default now.
+void trv_channel_network_changed(const struct TrvChannel *channel);
+
+// Has the channel's QUIC connections keep a backup path over the network interface `name`, or none if
+// it is empty. It does nothing without `multipath`.
+void trv_channel_set_backup_interface(const struct TrvChannel *channel,
+                                      struct TrvSlice name);
 
 // Reads the stats of the channel's connection into `stats`, and returns its transport, as a
 // `TrvTransport`.

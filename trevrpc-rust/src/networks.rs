@@ -52,18 +52,41 @@ impl Network {
         }
     }
 
-    /// The network of the interface `name`, such as `wlan0`. The system needs a route to the server
-    /// through it, as the default route that network managers give each interface.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// The network of the interface `name`, such as `wlan0`, or `pdp_ip0`, an iPhone's mobile data. The
+    /// system needs a route to the server through it, as the default route that network managers give
+    /// each interface. The interface need not be there yet.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[must_use]
     pub fn interface(name: impl Into<String>) -> Self {
         let name = name.into();
-        Self::new(move |socket| socket2::SockRef::from(socket).bind_device(Some(name.as_bytes())))
+        Self::new(move |socket| bind_to_interface(socket, &name))
     }
 
     /// What Quinn knows it by.
     pub(crate) const fn label(&self) -> IpAddr {
         self.label
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_to_interface(socket: &UdpSocket, name: &str) -> io::Result<()> {
+    socket2::SockRef::from(socket).bind_device(Some(name.as_bytes()))
+}
+
+#[cfg(target_vendor = "apple")]
+fn bind_to_interface(socket: &UdpSocket, name: &str) -> io::Result<()> {
+    let name = std::ffi::CString::new(name)?;
+    // SAFETY: `name` is a string that ends with a zero, and is only read.
+    #[allow(unsafe_code)]
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    // An index changes when an interface comes back, so it is not kept.
+    let index = Some(std::num::NonZeroU32::new(index).ok_or_else(io::Error::last_os_error)?);
+    let ipv6 = socket.local_addr()?.is_ipv6();
+    let socket = socket2::SockRef::from(socket);
+    if ipv6 {
+        socket.bind_device_by_index_v6(index)
+    } else {
+        socket.bind_device_by_index_v4(index)
     }
 }
 
@@ -193,7 +216,49 @@ struct NetworkedSocket {
 const RECEIVE_ATTEMPTS: usize = 4;
 const RECEIVE_RETRY: Duration = Duration::from_millis(100);
 
+/// Whether `error`, from receiving, tells of a route rather than of the socket, which goes on. macOS
+/// and iOS fail a receive this way when an interface or a route goes, on a socket that is bound to
+/// none.
+fn is_lost_route(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+    )
+}
+
+/// Receives from `socket`, and asks it again after an error that `passes`: an error leaves it ready,
+/// without having registered to be woken. Returns one that does not pass, or that keeps coming.
+fn poll_recv_again(
+    socket: &mut dyn AsyncUdpSocket,
+    passes: impl Fn(&io::Error) -> bool,
+    cx: &mut Context<'_>,
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [RecvMeta],
+) -> Poll<io::Result<usize>> {
+    let mut attempts = 0_usize;
+    loop {
+        match socket.poll_recv(cx, bufs, meta) {
+            Poll::Ready(Err(error)) => {
+                attempts = attempts.saturating_add(1);
+                if attempts == RECEIVE_ATTEMPTS || !passes(&error) {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            received => return received,
+        }
+    }
+}
+
 impl NetworkedSocket {
+    /// Looks again at a socket that kept failing after a while.
+    fn retry_later(&mut self) {
+        self.retry
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(RECEIVE_RETRY)));
+    }
+
     /// Receives from the sockets on further networks, but the first `skip`.
     fn poll_networks(
         &mut self,
@@ -209,35 +274,27 @@ impl NetworkedSocket {
                 continue;
             };
             let mut socket = socket.0.lock_unpoisoned();
-            let mut attempts = 0_usize;
-            loop {
-                match socket.poll_recv(cx, bufs, meta) {
-                    Poll::Ready(Ok(received)) => {
-                        for meta in meta.iter_mut().take(received) {
-                            meta.dst_ip = Some(*label);
-                        }
-                        // The one after it, where the endpoint's own is 0.
-                        self.next = index.saturating_add(2);
-                        return Poll::Ready(received);
+            match poll_recv_again(&mut **socket, |_| true, cx, bufs, meta) {
+                Poll::Ready(Ok(received)) => {
+                    for meta in meta.iter_mut().take(received) {
+                        meta.dst_ip = Some(*label);
                     }
-                    Poll::Pending => break,
-                    // An error here would end the endpoint. It leaves the socket ready, without
-                    // having registered to be woken, so it has to be asked again.
-                    Poll::Ready(Err(error)) => {
-                        tracing::debug!(%label, %error, "cannot receive on a backup network");
-                        attempts = attempts.saturating_add(1);
-                        if attempts == RECEIVE_ATTEMPTS {
-                            failing = true;
-                            break;
-                        }
-                    }
+                    // The one after it, where the endpoint's own is 0.
+                    self.next = index.saturating_add(2);
+                    return Poll::Ready(received);
+                }
+                Poll::Pending => {}
+                // An error here would end the endpoint.
+                Poll::Ready(Err(error)) => {
+                    tracing::debug!(%label, %error, "cannot receive on a backup network");
+                    failing = true;
                 }
             }
         }
         shared.receiver = Some(cx.waker().clone());
         drop(shared);
-        if failing && self.retry.is_none() {
-            self.retry = Some(Box::pin(tokio::time::sleep(RECEIVE_RETRY)));
+        if failing {
+            self.retry_later();
         }
         Poll::Pending
     }
@@ -270,9 +327,19 @@ impl AsyncUdpSocket for NetworkedSocket {
         {
             return Poll::Ready(Ok(received));
         }
-        if let Poll::Ready(received) = self.main.poll_recv(cx, bufs, meta) {
-            self.next = 1;
-            return Poll::Ready(received);
+        match poll_recv_again(&mut *self.main, is_lost_route, cx, bufs, meta) {
+            // The backup paths are for when this socket's network goes. Any other error is the end of
+            // the socket, as when iOS suspends the application, and so of the endpoint, which the
+            // channel replaces.
+            Poll::Ready(Err(error)) if is_lost_route(&error) => {
+                tracing::debug!(%error, "cannot receive on the default network");
+                self.retry_later();
+            }
+            Poll::Ready(received) => {
+                self.next = 1;
+                return Poll::Ready(received);
+            }
+            Poll::Pending => {}
         }
         self.next = 0;
         let received = self.poll_networks(0, cx, bufs, meta).map(Ok);
@@ -327,7 +394,6 @@ impl fmt::Debug for NetworkSender {
 impl NetworkedSender {
     /// The sender for the network of `label`, or `None` if its socket is gone.
     fn other(&mut self, label: IpAddr) -> Option<&mut NetworkSender> {
-        self.others.retain(|other| other.socket.strong_count() > 0);
         if !self.others.iter().any(|other| other.label == label) {
             let socket = self.networks.get(label)?;
             let sender = socket.0.lock_unpoisoned().create_sender();
@@ -347,6 +413,8 @@ impl UdpSender for NetworkedSender {
         transmit: &Transmit<'_>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
+        // A sender has a share in its socket, so one whose network ended would keep that open.
+        self.others.retain(|other| other.socket.strong_count() > 0);
         let Some(label) = transmit.src_ip.filter(|ip| is_label(*ip)) else {
             return self.main.as_mut().poll_send(transmit, cx);
         };
@@ -387,7 +455,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
 
-    use quinn::udp::RecvMeta;
+    use quinn::udp::{RecvMeta, Transmit};
 
     use super::{Network, NetworkSockets, RECEIVE_RETRY, is_label};
 
@@ -428,14 +496,23 @@ mod tests {
         }
     }
 
+    /// Sends nowhere. It has a share in its [`Script`], as a real one has in its socket.
+    #[derive(Debug)]
+    struct Nowhere(#[allow(dead_code)] Arc<AtomicUsize>);
+
+    impl quinn::UdpSender for Nowhere {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            _transmit: &Transmit<'_>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     impl quinn::AsyncUdpSocket for Script {
         fn create_sender(&self) -> Pin<Box<dyn quinn::UdpSender>> {
-            quinn::Runtime::wrap_udp_socket(
-                &quinn::TokioRuntime,
-                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
-            )
-            .unwrap()
-            .create_sender()
+            Box::pin(Nowhere(Arc::clone(&self.polls)))
         }
 
         fn poll_recv(
@@ -508,6 +585,44 @@ mod tests {
         assert!((20..=120).contains(&polls), "asked {polls} times");
     }
 
+    /// macOS and iOS report a route that is gone to whoever waits for a datagram, and the socket goes
+    /// on. Ending the endpoint then would take the backup path along, just when it is needed.
+    #[tokio::test(start_paused = true)]
+    async fn the_endpoints_socket_outlasts_a_lost_route() {
+        for lost in [
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::AddrNotAvailable,
+        ] {
+            let sockets = NetworkSockets::default();
+            let mut socket = sockets.wrap(Box::new(Script::new([Err(lost), Ok(1)])));
+            assert_eq!(receive(&mut socket).await, Some(1), "{lost}");
+
+            // While it goes on failing, the others are heard, and it is asked again later.
+            let failing = Script::endless(Err(lost));
+            let polls = Arc::clone(&failing.polls);
+            let mut socket = sockets.wrap(Box::new(failing));
+            let label = Network::new(|_| Ok(())).label();
+            let _held = sockets.insert(label, Box::new(Script::new([Ok(2)])));
+            assert_eq!(receive(&mut socket).await, Some(2), "{lost}");
+            let waiting = poll_fn(|cx| socket.poll_recv(cx, &mut [], &mut []).map(drop));
+            let ended = tokio::time::timeout(10 * RECEIVE_RETRY, waiting).await;
+            assert!(ended.is_err(), "there is nothing to receive");
+            let polls = polls.load(Ordering::Relaxed);
+            assert!((20..=120).contains(&polls), "asked {polls} times");
+        }
+    }
+
+    /// As the socket of an app that iOS suspended: the endpoint has to end for another to replace it.
+    #[tokio::test]
+    async fn the_endpoint_ends_with_its_socket() {
+        let broken = Script::endless(Err(io::ErrorKind::NotConnected));
+        let mut socket = NetworkSockets::default().wrap(Box::new(broken));
+        let received = poll_fn(|cx| socket.poll_recv(cx, &mut [], &mut [])).await;
+        assert_eq!(received.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+
     /// Attaching may take long, or use the channel, whose connections send and receive meanwhile.
     #[tokio::test]
     async fn sockets_work_while_a_network_is_attached() {
@@ -518,6 +633,59 @@ mod tests {
             Ok(())
         });
         assert!(sockets.open(&network, false).is_ok());
+    }
+
+    /// The loopback interface, which reaches this machine alone.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn an_interface_takes_a_sockets_packets() {
+        const LOOPBACK: &str = if cfg!(target_os = "linux") {
+            "lo"
+        } else {
+            "lo0"
+        };
+        for local in ["127.0.0.1", "::1"] {
+            let Ok(server) = std::net::UdpSocket::bind((local, 0)) else {
+                assert_eq!(local, "::1", "there may be no IPv6");
+                continue;
+            };
+            let any = if local == "::1" { "::" } else { "0.0.0.0" };
+            let client = std::net::UdpSocket::bind((any, 0)).unwrap();
+            (Network::interface(LOOPBACK).attach)(&client).unwrap();
+            let sent = client.send_to(b"hello", server.local_addr().unwrap());
+            assert_eq!(sent.unwrap(), 5);
+            let elsewhere = client.send_to(b"hello", (IpAddr::from([192, 0, 2, 1]), 9));
+            assert!(elsewhere.is_err() || cfg!(target_os = "linux"));
+
+            let gone = (Network::interface("trevrpc0").attach)(&client);
+            assert!(gone.is_err(), "there is no such interface");
+        }
+    }
+
+    /// A sender has a share in its socket, which would stay open for as long as the connection.
+    #[tokio::test]
+    async fn a_connection_lets_go_of_a_network_that_ended() {
+        let sockets = NetworkSockets::default();
+        let mut sender = sockets.wrap(Box::new(Script::new([]))).create_sender();
+        let mut send = async |src_ip| {
+            let transmit = Transmit {
+                destination: SocketAddr::from(([127, 0, 0, 1], 1)),
+                ecn: None,
+                contents: b"x",
+                segment_size: None,
+                src_ip,
+            };
+            poll_fn(|cx| sender.as_mut().poll_send(&transmit, cx)).await
+        };
+        let label = Network::new(|_| Ok(())).label();
+        let network = Script::new([]);
+        let shares = Arc::downgrade(&network.polls);
+        let held = sockets.insert(label, Box::new(network));
+        send(Some(label)).await.unwrap();
+        drop(held);
+        assert_eq!(shares.strong_count(), 1, "the sender's");
+        send(None).await.unwrap();
+        assert_eq!(shares.strong_count(), 0);
     }
 
     #[tokio::test]

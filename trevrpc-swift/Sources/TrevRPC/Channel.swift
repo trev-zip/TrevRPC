@@ -1,6 +1,7 @@
 // Channels: a connection to one server, which generated clients make calls on.
 
 import SwiftProtobuf
+import Synchronization
 internal import TrevRPCNative
 
 /// Largest frame accepted or sent by default, in bytes.
@@ -121,6 +122,14 @@ public struct ChannelOptions: Sendable {
     /// The congestion controller of the channel's QUIC connections; ``CongestionControl/cubic`` by
     /// default. ``CongestionControl/bbr3`` is experimental.
     public var congestionControl: CongestionControl
+    /// Whether the channel follows the device from one network to another, and keeps a backup path to
+    /// the server over mobile data while the device is on Wi-Fi, so that calls go on when Wi-Fi stops
+    /// getting through, without waiting for the system to notice; off by default. It takes battery and
+    /// some mobile data. There is no backup path under a VPN, in Low Data Mode, or where the user
+    /// turned mobile data off for the app. The server has to support it too, as those on TrevRPC's Rust
+    /// runtime do; with any other, the channel only follows the device. It concerns QUIC connections, on
+    /// Apple's platforms.
+    public var multipath: Bool
     /// Checks every request message before it is sent, such as `TrevRPCProtoValidate`'s
     /// `ProtoValidateValidator()` for `buf.validate` rules. A request it rejects is not sent: a
     /// unary or server-streaming call fails with its error, and `send(_:)` of a client-streaming or
@@ -153,6 +162,7 @@ public struct ChannelOptions: Sendable {
         quicCrowdedDialWait: Duration? = nil,
         quicConnectionIdleTimeout: Duration? = nil,
         congestionControl: CongestionControl = .cubic,
+        multipath: Bool = false,
         validator: (any RequestValidator)? = nil
     ) {
         self.transport = transport
@@ -178,6 +188,7 @@ public struct ChannelOptions: Sendable {
         self.quicCrowdedDialWait = quicCrowdedDialWait
         self.quicConnectionIdleTimeout = quicConnectionIdleTimeout
         self.congestionControl = congestionControl
+        self.multipath = multipath
         self.validator = validator
     }
 }
@@ -217,6 +228,8 @@ public final class Channel: Sendable {
     let native: NativePointer
     /// Checks request messages with ``ChannelOptions/validator``, if there is one.
     let validator: MessageValidator?
+    /// Watches the device's networks, with ``ChannelOptions/multipath``, until the channel closes.
+    private let follower = Mutex<NetworkFollower?>(nil)
 
     /// Creates a channel to `address`, the server's `host:port`, which connects at the first call.
     /// Throws `INVALID_ARGUMENT` for an address or options it cannot use.
@@ -235,6 +248,10 @@ public final class Channel: Sendable {
         self.options = options
         validator = options.validator.map(MessageValidator.init)
         native = try Self.create(address, serverName, metadata, options)
+        if options.multipath {
+            let networks = NetworkFollower { [weak self] in self?.follow($0) }
+            follower.withLock { $0 = networks }
+        }
     }
 
     private static func create(
@@ -275,6 +292,7 @@ public final class Channel: Sendable {
                         quic_crowded_dial_wait: options.quicCrowdedDialWait?.nanoseconds ?? .max,
                         quic_connection_idle_timeout: options.quicConnectionIdleTimeout?.nanoseconds ?? .max,
                         congestion_control: UInt8(options.congestionControl.native.rawValue),
+                        multipath: options.multipath,
                         compression: compression.native.raw,
                         stream_compression_memory: max(options.streamCompressionMemory, 0),
                         field_compression: options.fieldCompression,
@@ -360,8 +378,21 @@ public final class Channel: Sendable {
         if let failure = await connectFailure({ trv_channel_connect(native.raw, $0, $1) }) { throw failure }
     }
 
+    /// Does what a change of the device's networks asks for.
+    func follow(_ action: NetworkState.Action) {
+        switch action {
+        case .follow:
+            trv_channel_network_changed(native.raw)
+        case .backUp(let interface):
+            var arena = Arena()
+            let name = arena.add(interface ?? "")
+            arena.withSlices { trv_channel_set_backup_interface(native.raw, $0(name)) }
+        }
+    }
+
     /// Closes the connections; calls still running fail with `CANCELLED`.
     public func close() {
+        follower.withLock { $0 = nil }
         trv_channel_close(native.raw)
     }
 

@@ -271,6 +271,11 @@ if let stats = channel.connectionStats(), let rtt = stats.smoothedRTT {
 - **`maxQUICConnections`** and the options after it: a channel that starts many calls or moves many bytes a second spreads
   them over up to four QUIC connections. See
   [Connection Lifecycle](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle).
+- **`multipath`**: whether the channel follows the device from one network to another, and keeps a
+  [backup path](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle#backup-paths) to the server over mobile data
+  while the device is on Wi-Fi, so that calls go on when Wi-Fi stops getting through. It takes battery and some mobile
+  data, so it is off by default. There is no backup path under a VPN, in Low Data Mode, or where the user turned mobile
+  data off for the app. The server has to support it, as those on TrevRPC's Rust runtime do. On Linux it does nothing.
 - **`congestionControl`**: what decides how fast the client sends over QUIC, `.cubic` (the default) or `.bbr3`, which is
   experimental. The server picks its own for what it sends. See
   [Congestion Control](https://trev.zip/llc/TrevRPC/wiki/Congestion-Control).
@@ -354,8 +359,8 @@ The client is early because it still lacks:
 
 - A first release. TrevRPC 1.14 came before this package, so the steps under [Installing](#installing) only work from the
   release after it.
-- Handling of network changes. The channel doesn't follow a device from Wi-Fi to mobile data, or keep a backup path over
-  mobile data, as the Kotlin client [can](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide#changing-networks).
+- Handling of network changes that has proven itself. Only a channel with `multipath` follows a device from Wi-Fi to mobile
+  data, and it hasn't run on an iPhone yet: its parts are tested on Linux and macOS, which have no mobile data.
 - Tests on a real device. The `ios` workflow runs the client in the iOS Simulator, which shares the Mac's network, so
   mobile data, switching networks and suspension in the background are untested.
 

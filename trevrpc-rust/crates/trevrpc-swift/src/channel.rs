@@ -5,10 +5,12 @@ use std::sync::Arc;
 use futures_util::FutureExt as _;
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
-use trevrpc::client::{CallOptions, Channel};
+use trevrpc::client::{CallOptions, Channel, Network};
 use trevrpc::codec::RawMessage;
 use trevrpc::{Metadata, Status};
-use trevrpc_binding::{Connect, Done, LazyChannel, Method, Session, Sessions, Stream, bounded};
+use trevrpc_binding::{
+    BackupNetworks, Connect, Done, LazyChannel, Method, Session, Sessions, Stream, bounded,
+};
 
 use crate::tls::Trust;
 use crate::waiter::{Waiter, Wake};
@@ -24,6 +26,8 @@ pub struct Settings {
 pub struct Client {
     channel: LazyChannel,
     sessions: Arc<Sessions<Wake>>,
+    /// By the names of their interfaces.
+    backup_networks: Arc<BackupNetworks<String>>,
 }
 
 impl Client {
@@ -48,7 +52,11 @@ impl Client {
             }
             .boxed()
         });
-        Self { channel, sessions }
+        Self {
+            channel,
+            sessions,
+            backup_networks: Arc::default(),
+        }
     }
 
     pub fn runtime(&self) -> &'static Runtime {
@@ -67,6 +75,18 @@ impl Client {
 
     pub fn set_metadata(&self, metadata: Metadata) -> Result<(), Status> {
         self.channel.set_metadata(metadata)
+    }
+
+    /// Moves the QUIC connection to the network that is the default one now; see
+    /// [`LazyChannel::network_changed`].
+    pub fn network_changed(&self) -> Result<(), Status> {
+        self.channel.network_changed()
+    }
+
+    /// Keeps a backup path over the interface of this name, or none.
+    pub fn set_backup_interface(&self, name: Option<String>) -> Result<(), Status> {
+        self.backup_networks
+            .set(&self.channel, name, |name| Network::interface(name.clone()))
     }
 
     pub fn is_closed(&self) -> bool {

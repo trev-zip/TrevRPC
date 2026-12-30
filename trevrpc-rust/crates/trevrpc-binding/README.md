@@ -7,6 +7,7 @@ For the clients, of which those of Node.js and Erlang have their own code still:
 - **Streaming calls:** a task that reads the responses ahead, and the state that the other language's threads take them from and hand their requests to.
 - **Method descriptors,** and how a call is made with one.
 - **Channels:** one that connects when it is first needed (Kotlin and Swift), connecting with one TLS configuration for QUIC and for TCP, and how calls end when their channel closes.
+- **Following a device** from one network to another, and keeping backup paths over its other networks (Kotlin and Swift).
 - **Unary calls** that say how they ended exactly once, however they do.
 - **TLS sessions** that a channel's next connection resumes, and the configurations that channels with the same trust share. Kotlin's channels keep sessions in their own way: they share one store of sessions for many servers.
 
