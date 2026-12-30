@@ -12,6 +12,7 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime as _, UdpSender};
+use tokio::time::MissedTickBehavior;
 use trevrpc::client::{BackupPaths, Channel, ChannelConfig, MAX_BACKUP_PATHS, Network};
 use trevrpc::server::{RequestContext, Server, ServerOptions};
 use trevrpc::{BoxStream, Code, Status};
@@ -101,7 +102,7 @@ impl UdpSender for NetworksSender {
     }
 }
 
-/// Answers with the client's address, and echoes.
+/// Answers with the client's address, echoes, and counts requests.
 struct Greeter;
 
 #[trevrpc::async_trait]
@@ -130,9 +131,16 @@ impl greeter::Greeter for Greeter {
     async fn lots_of_greetings(
         &self,
         _context: RequestContext,
-        _requests: BoxStream<HelloRequest>,
+        mut requests: BoxStream<HelloRequest>,
     ) -> Result<HelloReply, Status> {
-        Err(Status::unimplemented("not used"))
+        let mut count = 0_usize;
+        while let Some(request) = requests.next().await {
+            request?;
+            count = count.saturating_add(1);
+        }
+        Ok(HelloReply {
+            message: count.to_string(),
+        })
     }
 
     async fn bidi_hello(
@@ -259,6 +267,44 @@ async fn calls_go_on_over_a_backup_path() -> TestResult {
         }
         TestResult::Ok(())
     })??;
+    test.stop().await
+}
+
+/// Nothing comes back meanwhile, so only the client can notice, although it goes on sending. Quinn used
+/// to do so once the congestion window was full.
+#[tokio::test]
+async fn small_messages_do_not_hold_up_the_backup_path() -> TestResult {
+    let test = Test::multipath().await?;
+    test.channel.set_backup_addrs([BACKUP])?;
+    within!(TEST_TIMEOUT, wait_for_backups(&test.channel, 1, &[BACKUP]))?;
+    let connection = test.channel.quic_connection().ok_or("no connection")?;
+
+    let client = GreeterClient::new(test.channel.clone());
+    let greetings = client.lots_of_greetings().await?;
+    let mut sent = 0_usize;
+    // Messages are sent more often than a probe timeout takes, which is at least 25 ms.
+    let mut interval = tokio::time::interval(Duration::from_millis(10));
+    // Those that a stall delays do not all go out at once, which would count against the limit below.
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut greet = async || {
+        interval.tick().await;
+        sent = sent.saturating_add(1);
+        greetings.send(HelloRequest::default()).await
+    };
+    for _ in 0..20 {
+        greet().await?;
+    }
+    test.main_fails.store(true, Ordering::Relaxed);
+    let mut unanswered = 0;
+    while connection.active_path().local_ip()? != Some(BACKUP) {
+        // About 10 are usual, and 290 fill the window.
+        ensure!(unanswered < 150, "the path is still in use");
+        unanswered += 1;
+        greet().await?;
+    }
+    let reply = within!(TEST_TIMEOUT, greetings.close_and_recv())??;
+    ensure_eq!(reply.message, sent.to_string());
+    ensure_eq!(test.channel.state().generation(), 1);
     test.stop().await
 }
 
