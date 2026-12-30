@@ -19,6 +19,7 @@
     reason = "locks are held on purpose for a whole change of state"
 )]
 
+mod authorize;
 mod client;
 mod convert;
 mod events;
@@ -44,7 +45,7 @@ use crate::server::ServerCall;
 /// The version of what bridge.js and the addon expect of each other. It goes up with every change to
 /// it, so that a pair of different releases fails when it loads.
 #[napi]
-pub const ABI: u32 = 3;
+pub const ABI: u32 = 4;
 
 /// What a server's handler asks about its call.
 #[napi(object, object_from_js = false)]
@@ -66,6 +67,7 @@ pub struct Bridge {
     queue: Arc<Queue>,
     streams: Streams,
     calls: server::Table,
+    authorizations: authorize::Table,
     requests: http::Table,
 }
 
@@ -79,6 +81,9 @@ impl Drop for Bridge {
         let gone = || trevrpc::Status::unavailable("the server is gone");
         for (_, call) in lock(&self.calls).drain() {
             call.end(Err(gone()));
+        }
+        for (_, authorization) in lock(&self.authorizations).drain() {
+            authorization.answer(Err(gone()));
         }
         for (_, request) in lock(&self.requests).drain() {
             request.finish(true);
@@ -117,6 +122,7 @@ impl Bridge {
             queue: Arc::new(Queue::new(wake)),
             streams: Streams::default(),
             calls: server::Table::default(),
+            authorizations: authorize::Table::default(),
             requests: http::Table::default(),
         })
     }
@@ -210,6 +216,23 @@ impl Bridge {
         } else if let Some(call) = self.call(id) {
             call.context().set_priority(priority);
         }
+    }
+
+    /// Accepts a call that a server had to authorize, or refuses it with a status, given as
+    /// `RpcStatus`. `keep` says that JavaScript keeps something for the call's handler, so that it is
+    /// told if the call never gets to one.
+    #[napi]
+    pub fn authorize(&self, id: i64, keep: bool, refusal: Option<&[u8]>) -> Result<()> {
+        let answer = match refusal {
+            Some(status) => Err(convert::status(Some(status))?),
+            None => Ok(()),
+        };
+        let authorization = lock(&self.authorizations).remove(&id);
+        if let Some(authorization) = authorization {
+            authorization.asked().keep(keep);
+            authorization.answer(answer);
+        }
+        Ok(())
     }
 
     /// Sends a response message of a server's call, with options if it `tagged`. Returns one of

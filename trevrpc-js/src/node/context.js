@@ -1,4 +1,5 @@
-// What a server's handler and interceptors know about their call, and do to it besides answering.
+// What a server's authorizer, interceptors and handler know about their call, and do to it besides
+// answering.
 import { checkMessageOptions, supersedeSelection } from "../message-options.js";
 import { normalizeMetadata } from "../metadata.js";
 import { checkPriority } from "../priority.js";
@@ -23,10 +24,8 @@ function cancellation(reason, refusal) {
   }
 }
 
-/** The context of one call. ServerCall in server.js drives it; index.d.ts documents it. */
-export class CallContext {
-  #native;
-  #id;
+/** What is known of a call as it arrives, and how it ends. server.d.ts documents the contexts. */
+class ArrivedContext {
   #method;
   #transport;
   #earlyData;
@@ -35,23 +34,16 @@ export class CallContext {
   #deadline;
   #controller;
   #cancelled;
-  #headers;
-  #headersSent = false;
-  #trailers;
-  #messageOptions;
   #values;
-  #address;
-  /** What the addon knew about the call when it was cancelled. */
-  #lastInfo;
 
-  constructor(native, method, { id, metadata, timeoutMs, transport, earlyData }) {
-    this.#native = native;
-    this.#id = id;
+  /** `values` are those of the context before this one, if the call had one. */
+  constructor(method, { metadata, timeoutMs, transport, earlyData }, values) {
     this.#method = method;
     this.#transport = transport;
     this.#earlyData = earlyData;
     this.#encodedMetadata = metadata;
     this.#deadline = timeoutMs < 0 ? undefined : performance.now() + timeoutMs;
+    this.#values = values;
   }
 
   get method() {
@@ -86,10 +78,6 @@ export class CallContext {
     return this.#earlyData;
   }
 
-  get remoteAddress() {
-    return (this.#address ??= addressOf(this.#info));
-  }
-
   get signal() {
     if (this.#controller === undefined) {
       this.#controller = new AbortController();
@@ -110,13 +98,72 @@ export class CallContext {
     return (this.#values ??= new Map());
   }
 
+  // For server.js. server.d.ts leaves these out.
+
+  /** Whether anything is in `values`. */
+  get hasValues() {
+    return this.#values !== undefined && this.#values.size > 0;
+  }
+
+  /** What ended the call before its handler or authorizer did, if anything. */
+  get cancelled() {
+    return this.#cancelled;
+  }
+
+  /**
+   * Ends the call before its handler or authorizer does, for a reason of CancelReason and with the
+   * error that came with it, and returns what it ends with.
+   */
+  cancel(reason, refusal) {
+    this.#cancelled = cancellation(reason, refusal);
+    this.#controller?.abort(this.#cancelled);
+    return this.#cancelled;
+  }
+}
+
+/** The context of a call that is to be authorized. */
+export class AuthorizationContext extends ArrivedContext {
+  #address;
+
+  constructor(method, arrived) {
+    super(method, arrived);
+    this.#address = addressOf(arrived);
+  }
+
+  get remoteAddress() {
+    return this.#address;
+  }
+}
+
+/** The context of a call that has a handler. ServerCall in server.js drives it. */
+export class CallContext extends ArrivedContext {
+  #native;
+  #id;
+  #headers;
+  #headersSent = false;
+  #trailers;
+  #messageOptions;
+  #address;
+  /** What the addon knew about the call when it was cancelled. */
+  #lastInfo;
+
+  constructor(native, method, arrived, values) {
+    super(method, arrived, values);
+    this.#native = native;
+    this.#id = arrived.id;
+  }
+
+  get remoteAddress() {
+    return (this.#address ??= addressOf(this.#info));
+  }
+
   get priority() {
     const code = this.#info?.priority;
     return code == null ? undefined : priorityOf(code);
   }
 
   connectionStats() {
-    const stats = this.#info?.stats ?? { transport: this.#transport };
+    const stats = this.#info?.stats ?? { transport: this.transport };
     return Object.fromEntries(Object.entries(stats).filter(([, value]) => value != null));
   }
 
@@ -171,7 +218,7 @@ export class CallContext {
     return this.#lastInfo ?? this.#native.callInfo(this.#id) ?? undefined;
   }
 
-  // For ServerCall. index.d.ts leaves these out.
+  // For ServerCall. server.d.ts leaves these out.
 
   /** The headers to send now, encoded, or undefined for none. They are then sent. */
   takeHeaders() {
@@ -198,21 +245,10 @@ export class CallContext {
     return this.#messageOptions;
   }
 
-  /** What ended the call before its handler did, if anything. */
-  get cancelled() {
-    return this.#cancelled;
-  }
-
-  /**
-   * Ends the call before its handler does, for a reason of CancelReason and with the error that came
-   * with it, and returns what it ends with.
-   */
   cancel(reason, refusal) {
     // The addon forgets the call next, though its handler may go on for a while.
     this.#lastInfo = this.#info;
-    this.#cancelled = cancellation(reason, refusal);
-    this.#controller?.abort(this.#cancelled);
-    return this.#cancelled;
+    return super.cancel(reason, refusal);
   }
 }
 

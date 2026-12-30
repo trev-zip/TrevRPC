@@ -5,6 +5,7 @@
 )]
 
 mod ahead;
+mod authorize;
 mod channel;
 mod lazy;
 mod method;
@@ -18,6 +19,7 @@ mod wire;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use ahead::{Message, Ready, Taken};
+pub use authorize::{Asked, Authorization, authorize, authorized};
 pub use channel::{Closed, Connect, bounded, connected};
 pub use lazy::LazyChannel;
 pub use method::Method;

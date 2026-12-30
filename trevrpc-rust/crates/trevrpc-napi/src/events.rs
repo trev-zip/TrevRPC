@@ -4,6 +4,7 @@
 //! batch crosses as one array of numbers and a few buffers that hold the bodies, so that what it
 //! costs hardly depends on how many events it has. trevrpc-js/src/node/bridge.js reads it.
 
+use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,9 @@ use bytes::Bytes;
 use napi::bindgen_prelude::{ArrayBuffer, Env, Float64ArraySlice, Result};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use prost::Message as _;
-use trevrpc::{Code, MessageTiming, Metadata, RpcHeaders, RpcStatus, Status, TransportKind};
+use trevrpc::{
+    Code, MessageTiming, Metadata, RpcHeaders, RpcKind, RpcStatus, Status, TransportKind,
+};
 pub use trevrpc_binding::Cancelled;
 
 use crate::runtime::lock;
@@ -48,10 +51,24 @@ pub enum Event {
     Room { id: i64, closed: bool },
     /// A message that waited in a call's outgoing side was not sent, nor will any more be.
     SendFailed { id: i64, status: Status },
-    /// A client called a server.
+    /// A server has to authorize a call, of the method at `path`, which it may not have.
+    Authorize {
+        id: i64,
+        server: i64,
+        path: String,
+        kind: RpcKind,
+        metadata: Metadata,
+        address: Option<SocketAddr>,
+        timeout: Option<Duration>,
+        transport: Option<TransportKind>,
+        early_data: bool,
+    },
+    /// A client called a server. `authorization` is the ID of the [`Event::Authorize`] whose answer
+    /// kept something for the handler, or zero.
     Call {
         id: i64,
         server: i64,
+        authorization: i64,
         route: usize,
         body: Option<Bytes>,
         metadata: Metadata,
@@ -59,7 +76,8 @@ pub enum Event {
         transport: Option<TransportKind>,
         early_data: bool,
     },
-    /// A call to a server ended before its handler did.
+    /// A call to a server ended before its handler or authorizer did, or after the authorizer kept
+    /// something for a handler that it does not get to.
     Cancelled { id: i64, reason: Cancelled },
     /// An HTTP request that is no call arrived at a server. `head` is its head, as
     /// [`crate::http`] encodes it.
@@ -221,6 +239,32 @@ impl Batch {
         }
     }
 
+    /// An IP address, as text, and a port.
+    fn address(&mut self, address: Option<SocketAddr>) {
+        if let Some(address) = address {
+            self.bytes(address.ip().to_string().as_bytes());
+        } else {
+            self.none();
+        }
+        self.words
+            .push(address.map_or(0.0, |address| f64::from(address.port())));
+    }
+
+    /// What is left of a call's timeout, or minus one without one, and how the call arrived.
+    fn origin(
+        &mut self,
+        timeout: Option<Duration>,
+        transport: Option<TransportKind>,
+        early_data: bool,
+    ) {
+        self.words.extend([
+            timeout.map_or(-1.0, |timeout| timeout.as_secs_f64() * 1000.0),
+            size(transport_number(transport)),
+            f64::from(u8::from(early_data)),
+        ]);
+    }
+
+    #[expect(clippy::too_many_lines, reason = "an arm for each kind of event")]
     fn add(&mut self, event: Event) {
         match event {
             Event::Done { id, values } => {
@@ -272,9 +316,29 @@ impl Batch {
                 self.event(9, id);
                 self.status(status);
             }
+            Event::Authorize {
+                id,
+                server,
+                path,
+                kind,
+                metadata,
+                address,
+                timeout,
+                transport,
+                early_data,
+            } => {
+                self.event(13, id);
+                self.words
+                    .extend([id_number(server), f64::from(i32::from(kind))]);
+                self.bytes(path.as_bytes());
+                self.metadata(metadata);
+                self.address(address);
+                self.origin(timeout, transport, early_data);
+            }
             Event::Call {
                 id,
                 server,
+                authorization,
                 route,
                 body,
                 metadata,
@@ -283,17 +347,14 @@ impl Batch {
                 early_data,
             } => {
                 self.event(10, id);
-                self.words.extend([id_number(server), size(route)]);
+                self.words
+                    .extend([id_number(server), id_number(authorization), size(route)]);
                 match body {
                     Some(body) => self.body(&body),
                     None => self.none(),
                 }
                 self.metadata(metadata);
-                self.words.extend([
-                    timeout.map_or(-1.0, |timeout| timeout.as_secs_f64() * 1000.0),
-                    size(transport_number(transport)),
-                    f64::from(u8::from(early_data)),
-                ]);
+                self.origin(timeout, transport, early_data);
             }
             Event::Cancelled { id, reason } => {
                 self.event(11, id);

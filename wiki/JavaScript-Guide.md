@@ -653,7 +653,33 @@ server.addService(Accounts, accounts, {
 });
 ```
 
-They do not see calls of methods the server does not have, which are `Unimplemented` whoever asks. The Go, Rust and Erlang servers have authorizers for that.
+They do not see calls of methods the server does not have, which are `Unimplemented` whoever asks. An authorizer does.
+
+#### Authorization
+
+The `authorizer` option of `createServer()` decides about every call [before its method is looked up](Operations-Limits-and-Security.md#request-metadata-authorization), so that callers it refuses cannot tell which methods exist. `bearerAuthorizer(token)` accepts calls with one fixed token. For tokens that vary, write one that looks them up, and hand what it found to the handlers, so that a call needs one lookup, not two:
+
+```ts
+import { Code, TrevRpcError, bearerToken, createServer } from "trevrpc/server";
+
+const server = createServer({
+  tls,
+  async authorizer({ metadata, values, signal }) {
+    const user = await sessions.find(bearerToken(metadata), { signal });
+    if (user === undefined) {
+      throw new TrevRpcError(Code.Unauthenticated, "session expired");
+    }
+    values.set("user", user); // for interceptors and the handler, as context.values.get("user")
+  },
+});
+```
+
+- **It accepts a call by returning, and refuses it by throwing.** A `TrevRpcError` is the call's status; any other error goes to `onError`, and the client learns only that the call failed as `Internal`. It must return nothing: one that returns `true` or `false` refuses every call, and `onError` is told why.
+- **Its context** has what the handler's has of the request: `metadata`, `method`, `kind`, `transport`, `remoteAddress`, `earlyData`, `timeRemainingMs`, `signal` and `values`. The signal aborts when the call ends while the authorizer waits.
+- **`descriptor`** is the method's, to read [options](#interceptors) such as "this method is public" with `getOption()`, or `undefined` for a method that the server does not have. Refuse those like any method without the option: accepting them tells everybody that they do not exist.
+- **It can run twice for a call** that the server refused for [optimistic stream compression](Protocol-and-Wire-Format.md#optimistic-stream-compression) and the client sends again, so it must have no effects, such as counting calls. Interceptors run once.
+- **Calls that wait for it count** towards `maxConcurrentRequests`.
+- **`bearerToken(metadata)`** reads the token of the `authorization` metadata, and throws `Unauthenticated` if there is none. `metadataAuthorizer(key, value)` accepts calls with one exact metadata value, and `chainAuthorizers(...)` runs several in order, each of which has to accept the call.
 
 | Option                                                                                           | Meaning                                                                                                                                                                                                                                   |
 | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -661,6 +687,7 @@ They do not see calls of methods the server does not have, which are `Unimplemen
 | `developmentCertificate`                                                                         | `true`, or a list of hosts: a self-signed certificate for [local development](WebTransport.md#development-certificates) instead of `tls`. `server.developmentCertificate` has its hashes and PEM.                                         |
 | `webTransport`                                                                                   | Serves browsers: `true` for pages of the server's own origin, `{ allowedOrigins }` for others too, or `"*"` for all.                                                                                                                      |
 | `fetch`                                                                                          | Answers every other HTTP request ([details](HTTP-Fallback.md)), over HTTP/3, HTTP/2 and HTTP/1.1, with a `Response` for a `Request`, so that a web app and its API share a port. Frameworks with a `fetch` handler, such as Hono, fit it. |
+| `authorizer`                                                                                     | Decides [which calls may go on](#authorization).                                                                                                                                                                                          |
 | `path`                                                                                           | The path of browser sessions, `/trevrpc`.                                                                                                                                                                                                 |
 | `compression`, `streamCompressionMemory`, `fieldCompression`                                     | As for [channels](#compressed-messages) in Node.js.                                                                                                                                                                                       |
 | `earlyData`                                                                                      | Accepts 0-RTT early data, for methods with the `early_data` option.                                                                                                                                                                       |
@@ -723,7 +750,7 @@ const ServerLive = serverLayer({
 - **Streams:** each chunk of a request stream holds the requests that arrived together, as `batches()` does. The server pulls the next chunk of a response stream only while the client keeps up.
 - **Priority and supersession:** the server reads `setMessageOptions()` as it sends a message, so set the options in a `Stream.tap` at the end of the stream, which hands on one message at a time. Operators after it that buffer or run ahead, such as `Stream.buffer`, give the options to the wrong messages.
 
-Interceptors, validators and `fetch` are those of the plain server, and not effects.
+The authorizer, interceptors, validators and `fetch` are those of the plain server, and not effects. Handlers find what the authorizer passed on in `context.values`.
 
 ## Development
 

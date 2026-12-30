@@ -16,9 +16,9 @@ use rustler::{Atom, Encoder, Env, LocalPid, Monitor, NifResult, ResourceArc, Ter
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use trevrpc::{BoxStream, Metadata, Status};
-use trevrpc_binding::{Cancelled, Dispatched, Handler, Incoming, Limit, Responded};
+use trevrpc_binding::{Cancelled, Dispatched, Handler, Incoming, Limit, Responded, authorized};
 
-use crate::hooks::{Authorized, Registered, encode_left};
+use crate::hooks::{Authorizing, Registered, encode_left};
 use crate::server::RunningServer;
 use crate::term::{
     atoms, binaries, binary, decode_metadata, decode_priority, decode_status, encode_addr,
@@ -136,15 +136,20 @@ impl Handler for Process {
         if let Some(forwarder) = forwarder {
             forwarder.abort();
         }
-        if let (Some(cancelled), Some(pid), Some(dispatcher)) = (cancelled, pid, &self.dispatcher) {
-            // A server that stops gives its handlers time to clean up.
-            let stop = match cancelled {
-                Cancelled::Shutdown => atoms::shutdown(),
-                _ => atoms::cancel(),
-            };
-            send(*dispatcher, |env| (stop, pid).encode(env));
+        if let (Some(cancelled), Some(pid), Some(dispatcher)) = (cancelled, pid, self.dispatcher) {
+            stop(dispatcher, pid, Some(&cancelled));
         }
     }
+}
+
+/// Has `dispatcher` stop `process`, whose call ended.
+pub fn stop(dispatcher: LocalPid, process: LocalPid, cancelled: Option<&Cancelled>) {
+    // A server that stops gives its handlers time to clean up.
+    let stop = match cancelled {
+        Some(Cancelled::Shutdown) => atoms::shutdown(),
+        _ => atoms::cancel(),
+    };
+    send(dispatcher, |env| (stop, process).encode(env));
 }
 
 /// Sends the call to a process, with its request message if it has only one.
@@ -160,8 +165,8 @@ pub fn dispatch(
         requests,
     } = incoming;
     // The one that authorized the call runs it.
-    let authorized = context.extensions().get::<Arc<Authorized>>();
-    let authorized = authorized.and_then(|authorized| authorized.take());
+    let authorized = authorized::<Authorizing>(&context);
+    let authorized = authorized.and_then(|authorized| authorized.asked().process());
     let dispatcher = dispatchers.next();
     let process = Process {
         id: next_id(),

@@ -1,7 +1,13 @@
+import type { DescMethod } from "@bufbuild/protobuf";
 import { TrevRpcError, Code, connect, type TransportKind } from "trevrpc/client";
 import {
+  bearerAuthorizer,
+  bearerToken,
+  chainAuthorizers,
   createServer,
+  type AuthorizationContext,
   type Server,
+  type ServerAuthorizer,
   type ServerContext,
   type ServerInterceptor,
   type ServiceImplementation,
@@ -16,6 +22,18 @@ const authenticate: ServerInterceptor = async (context) => {
   context.values.set("user", "u");
   return ({ code, error }) => console.log(context.method, code, error);
 };
+
+const authorize: ServerAuthorizer = async (context) => {
+  context.descriptor satisfies DescMethod | undefined;
+  context.values.set("token", bearerToken(context.metadata));
+  // @ts-expect-error the call has no response yet
+  context.setResponseHeader("key", "value");
+};
+// @ts-expect-error an authorizer throws to refuse a call
+(() => false) satisfies ServerAuthorizer;
+// @ts-expect-error also one that waits
+(async () => true) satisfies ServerAuthorizer;
+null as unknown as ServerContext satisfies AuthorizationContext;
 
 const implementation: ServiceImplementation<typeof Echo> = {
   unary(request, context) {
@@ -50,6 +68,7 @@ const implementation: ServiceImplementation<typeof Echo> = {
 const server: Server = createServer({
   developmentCertificate: ["localhost"],
   webTransport: { allowedOrigins: ["http://localhost:5173"] },
+  authorizer: chainAuthorizers(bearerAuthorizer("token"), authorize),
   interceptors: [authenticate],
   addressValidation: { aboveRate: 1000 },
   congestionController: "bbr3",

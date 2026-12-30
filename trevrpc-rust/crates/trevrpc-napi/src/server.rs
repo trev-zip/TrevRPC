@@ -27,10 +27,12 @@ use trevrpc::server::{
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{BoxStream, Delivery, RpcKind, Status};
 use trevrpc_binding::{
-    Cancelled, Dispatched, Handler, Identity, Incoming, Limit, Listen, Stop, TcpPort, listen, route,
+    Cancelled, Dispatched, Handler, Identity, Incoming, Limit, Listen, Stop, TcpPort, authorize,
+    listen, route,
 };
 
 use crate::Bridge;
+use crate::authorize::{ask, kept};
 use crate::client::{Kind, MethodInfo, MethodOptions};
 use crate::convert::{
     self, CompressionOptions, bytes_size, invalid, limit, thrown, timeout_option,
@@ -76,6 +78,8 @@ impl NativeDevelopmentCertificate {
 #[napi(object, object_to_js = false)]
 pub struct NativeServerOptions {
     pub web_transport: bool,
+    /// Whether JavaScript authorizes the calls.
+    pub authorize: bool,
     /// Whether requests that are no calls go to JavaScript.
     pub fetch: bool,
     pub path: Option<String>,
@@ -235,6 +239,7 @@ impl NativeServer {
         let calls = Calls {
             queue: Arc::clone(&bridge.queue),
             table: Arc::clone(&bridge.calls),
+            authorizations: Arc::clone(&bridge.authorizations),
             server: id,
             stopping: stop.stopping(),
         };
@@ -254,6 +259,12 @@ impl NativeServer {
         }
         let mut server = Server::new();
         server.set_options(settings);
+        if options.authorize {
+            let calls = calls.clone();
+            authorize(&mut server, stop.stopping(), move |request| {
+                Ok(ask(&calls, request))
+            });
+        }
         for (index, method) in methods.into_iter().enumerate() {
             register(&mut server, &calls, index, MethodInfo::new(method)?)?;
         }
@@ -412,12 +423,13 @@ pub type Table = Arc<Mutex<HashMap<i64, Arc<ServerCall>>>>;
 pub struct Calls {
     pub queue: Arc<Queue>,
     pub table: Table,
+    pub authorizations: crate::authorize::Table,
     pub server: i64,
     /// Whether the server stops, which ends its calls before it says why.
     pub stopping: Arc<AtomicBool>,
 }
 
-/// An ID that no other call to a server, or request, has.
+/// An ID that no other call to a server, question about one, or HTTP request has.
 pub fn next_id() -> i64 {
     static LAST: AtomicI64 = AtomicI64::new(0);
     LAST.fetch_sub(1, Ordering::Relaxed).saturating_sub(1)
@@ -462,6 +474,7 @@ impl Calls {
         let event = Event::Call {
             id,
             server: self.server,
+            authorization: kept(&context),
             route,
             body,
             metadata: context.metadata().clone(),

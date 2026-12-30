@@ -2,6 +2,7 @@ import type { DescMessage, DescService, MessageInitShape, MessageShape } from "@
 import type { Cause, Context, Effect, Layer, Scope, Stream } from "effect";
 import type { TrevRpcError } from "trevrpc/client";
 import type {
+  AuthorizationContext,
   ListenOptions,
   Server,
   ServerAddress,
@@ -109,15 +110,16 @@ export interface EffectServerOptions<
   /** Where the server listens: on a free port of every address by default. */
   listen?: ListenOptions;
   /**
-   * Runs for each defect of a handler, and for each error that an interceptor or `fetch` threw and
-   * that is no `TrevRpcError`, with the context of its call unless it was an HTTP request. Also runs,
+   * Runs for each defect of a handler, and for each error that the authorizer, an interceptor or
+   * `fetch` threw and that is no `TrevRpcError`, with the context of its call unless it was an HTTP
+   * request. Also runs,
    * without a context, if the server stops because it failed, or closes while handlers still run.
    * Logs the cause as an error by default, annotated with the call's method as `rpc.method`. It runs
    * in a scope of its own.
    */
   onError?: (
     cause: Cause.Cause<unknown>,
-    context: ServerContext | undefined,
+    context: AuthorizationContext | undefined,
   ) => Effect.Effect<unknown, never, R>;
 }
 

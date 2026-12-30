@@ -155,6 +155,11 @@ export function invalidArgument(message, cause) {
   return statusError(Code.InvalidArgument, message, {}, cause);
 }
 
+/** Creates an UNAUTHENTICATED TrevRPC error. */
+export function unauthenticated(message) {
+  return statusError(Code.Unauthenticated, message);
+}
+
 /** Creates a failed-precondition status. */
 export function failedPrecondition(message, cause) {
   return statusError(Code.FailedPrecondition, message, {}, cause);

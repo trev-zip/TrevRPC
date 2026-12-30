@@ -9,7 +9,9 @@ import { hold, release } from "./keep-alive.js";
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 3;
+const Abi = 4;
+
+const utf8 = new TextDecoder();
 
 /** What a send did; see `sent` in the addon. */
 export const Sent = Object.freeze({ Done: 0, Wait: 1, Closed: 2 });
@@ -93,7 +95,7 @@ class Bridge {
     return this.#lastId;
   }
 
-  /** Registers what hears about a call to a server, which the addon numbered. */
+  /** Registers what hears about something that arrived at a server, which the addon numbered. */
   adopt(id, target) {
     this.#targets.set(id, target);
   }
@@ -223,16 +225,15 @@ class Bridge {
       }
       case 10: {
         const server = this.#targets.get(batch.number());
+        const authorization = this.#targets.get(batch.number());
         const call = {
           id,
           route: batch.number(),
           body: batch.bytes(),
           metadata: batch.bytes(),
-          timeoutMs: batch.number(),
-          transport: TransportNames[batch.number()],
-          earlyData: batch.number() !== 0,
+          ...batch.origin(),
         };
-        server?.call(call);
+        server?.call(call, authorization);
         break;
       }
       case 11: {
@@ -245,6 +246,20 @@ class Bridge {
         const server = this.#targets.get(batch.number());
         const head = batch.bytes();
         server?.request(id, head);
+        break;
+      }
+      case 13: {
+        const server = this.#targets.get(batch.number());
+        const call = {
+          id,
+          rpcKind: batch.number(),
+          path: batch.string(),
+          metadata: batch.bytes(),
+          address: batch.string(),
+          port: batch.number(),
+          ...batch.origin(),
+        };
+        server?.authorize(call);
         break;
       }
       default:
@@ -281,6 +296,21 @@ class Batch {
     return buffer < 0
       ? undefined
       : new Uint8Array(this.#buffers[buffer], this.#words[at + 1], this.#words[at + 2]);
+  }
+
+  /** A string, or undefined for none. */
+  string() {
+    const bytes = this.bytes();
+    return bytes === undefined ? undefined : utf8.decode(bytes);
+  }
+
+  /** What is left of a call's timeout, or -1 without one, and how the call arrived. */
+  origin() {
+    return {
+      timeoutMs: this.number(),
+      transport: TransportNames[this.number()],
+      earlyData: this.number() !== 0,
+    };
   }
 
   message(target, timed) {

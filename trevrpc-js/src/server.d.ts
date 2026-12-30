@@ -29,8 +29,8 @@ export type { CongestionController } from "./index.js";
 /** The transports a server's calls arrive over. */
 export type ServerTransportKind = "quic" | "qmux" | "webtransport" | "websocket";
 
-/** What a handler or interceptor knows about its call, and does to it besides answering. */
-export interface ServerContext {
+/** What an authorizer knows about the call it decides on. */
+export interface AuthorizationContext {
   /** The method's full path, such as `/example.greeter.Greeter/SayHello`. */
   readonly method: string;
   /** The service's full name, such as `example.greeter.Greeter`. */
@@ -38,8 +38,12 @@ export interface ServerContext {
   /** The method's name, such as `SayHello`. */
   readonly name: string;
   readonly kind: CallKind;
-  /** The method's protobuf-es descriptor, to read its options with `getOption()`. */
-  readonly descriptor: DescMethod;
+  /**
+   * The method's protobuf-es descriptor, to read its options with `getOption()`, or undefined for a
+   * method that the server does not have. Treat that like a method without the option, so that
+   * callers cannot tell which methods exist.
+   */
+  readonly descriptor: DescMethod | undefined;
   /** The request metadata, the client's connection metadata included. */
   readonly metadata: Metadata;
   /** The transport the call arrived over. */
@@ -52,18 +56,27 @@ export interface ServerContext {
    */
   readonly earlyData: boolean;
   /**
-   * Aborts when the call ends before its handler does, with a TrevRpcError that says why: the
-   * client cancelled it (`Cancelled`), its deadline passed (`DeadlineExceeded`), its connection was
-   * lost or the server stops (`Unavailable`), or a request was refused, such as one that is too large.
-   * Receiving requests fails with the same error, after this aborted. They can also fail without
+   * Aborts when the call ends before its authorizer or handler does, with a TrevRpcError that says
+   * why: the client cancelled it (`Cancelled`), its deadline passed (`DeadlineExceeded`), its
+   * connection was lost or the server stops (`Unavailable`), or a request was refused, such as one
+   * that is too large. Receiving requests fails with the same error, after this aborted. They can also fail without
    * this, as when they time out, and the handler can still answer then. Pass it to what the handler
    * waits for.
    */
   readonly signal: AbortSignal;
   /** How long the client still waits, in milliseconds, or undefined for a call without timeout. */
   readonly timeRemainingMs: number | undefined;
-  /** What interceptors pass on to the handler, such as the user they authenticated. */
+  /**
+   * What the authorizer and interceptors pass on to those after them and to the handler, such as the
+   * user they authenticated.
+   */
   readonly values: Map<unknown, unknown>;
+}
+
+/** What a handler or interceptor knows about its call, and does to it besides answering. */
+export interface ServerContext extends AuthorizationContext {
+  /** The method's protobuf-es descriptor, to read its options with `getOption()`. */
+  readonly descriptor: DescMethod;
   /** The priority the client gave the call last, or undefined if it gave none. */
   readonly priority: Priority | undefined;
   /** What the server knows about the call's connection now. */
@@ -182,6 +195,46 @@ export type ServiceImplementation<S extends DescService> = {
 };
 
 /**
+ * Decides whether a call may go on, before the server looks its method up, so that callers it refuses
+ * cannot tell which methods exist. It accepts the call by returning, and refuses it by throwing: a
+ * TrevRpcError such as `Unauthenticated` is the call's status, and any other error goes to `onError`
+ * and is an `Internal` one to the client. It may wait, and add to `context.values`. It must return
+ * nothing: one that returns whether it accepts the call refuses them all.
+ *
+ * A client can send a call again that the server refused for the compression of its requests, which is
+ * then authorized again. So an authorizer must have no effect that a second time would repeat, such as
+ * counting calls: that is for a `ServerInterceptor`, which runs once for each time the handler does.
+ */
+export type ServerAuthorizer = (context: AuthorizationContext) => void | Promise<void>;
+
+/**
+ * Returns an authorizer that accepts the calls that carry `token` in their `authorization` metadata, as
+ * `bearerMetadata(token)` has them do, compared in constant time, and refuses the others as
+ * `Unauthenticated`. Throws `InvalidArgument` for a token that no client could send, such as an empty
+ * one.
+ */
+export function bearerAuthorizer(token: string): ServerAuthorizer;
+
+/**
+ * Returns an authorizer that accepts the calls whose metadata has exactly `value` under `key`, compared
+ * in constant time, and refuses the others as `Unauthenticated`.
+ */
+export function metadataAuthorizer(key: string, value: MetadataValue): ServerAuthorizer;
+
+/**
+ * Returns an authorizer that runs `authorizers` in order, each with the `values` that those before it
+ * set, and accepts a call only if all of them do. The first one that throws refuses it.
+ */
+export function chainAuthorizers(...authorizers: readonly ServerAuthorizer[]): ServerAuthorizer;
+
+/**
+ * Returns the token of the `authorization` entry of `metadata`, which has to be `Bearer` in any case, one
+ * or more spaces, and a token as RFC 6750 defines it. Throws a TrevRpcError with `Unauthenticated` if it
+ * is missing or anything else.
+ */
+export function bearerToken(metadata: Metadata): string;
+
+/**
  * Runs before the handler of each call, in order with the others. It may add to `context.values`,
  * wait, throw a TrevRpcError to refuse the call, and return a function that is called once when the
  * call ends, with how it ended. Finish functions run innermost first. It does not see calls of
@@ -228,6 +281,8 @@ export interface ServerOptions extends ServiceOptions {
    * `["http://localhost:5173"]`, and `"*"` every page.
    */
   webTransport?: boolean | { allowedOrigins?: readonly string[] | "*" };
+  /** Authorizes every call before its method is looked up; without one, every call may go on. */
+  authorizer?: ServerAuthorizer;
   /** The path of browser sessions, `/trevrpc` by default. */
   path?: string;
   /**
@@ -236,12 +291,12 @@ export interface ServerOptions extends ServiceOptions {
    */
   fetch?: (request: Request, info: { protocol: string }) => Awaitable<Response>;
   /**
-   * Called with each error that a handler, an interceptor or `fetch` threw and that is no
-   * TrevRpcError, and with the call's context unless it was an HTTP request. Also called, without a
+   * Called with each error that a handler, an interceptor, the authorizer or `fetch` threw and that
+   * is no TrevRpcError, and with the context that it got unless it was `fetch`. Also called, without a
    * context, if handlers still run when `shutdownTimeoutMs` has passed. Logs the error with
    * `console.error` by default.
    */
-  onError?: (error: unknown, context?: ServerContext) => void;
+  onError?: (error: unknown, context?: AuthorizationContext) => void;
   /** Settings of compressed messages, from `createCompression()`: dictionaries and the level. */
   compression?: Compression;
   /** The memory, in bytes, that the compression state of streaming calls may hold. */
@@ -267,8 +322,9 @@ export interface ServerOptions extends ServiceOptions {
   /** The calls of one connection that run at a time, 64 by default. Others are refused. */
   maxStreamsPerConnection?: number;
   /**
-   * The calls that run at a time, 1024 by default. Others are refused. One that was cancelled counts
-   * until its handler is done, so have handlers heed `context.signal`.
+   * The calls that run at a time, 1024 by default, those that are being authorized included. Others
+   * are refused. One that was cancelled counts until its handler or authorizer is done, so have them
+   * heed `context.signal`.
    */
   maxConcurrentRequests?: number;
   /** The most messages of one stream; unlimited by default. */

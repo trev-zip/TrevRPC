@@ -3022,6 +3022,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "http",
  "libc",
  "tokio",
  "trev-quinn",

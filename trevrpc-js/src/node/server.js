@@ -9,7 +9,7 @@ import { codecsOf } from "../codecs.js";
 import { checkFrameLength, marshalMessage, unmarshalMessage } from "../framing.js";
 import { interceptorList, runFinishes } from "../interceptor.js";
 import { DefaultMaxFrameSize } from "../limits.js";
-import { methodPath, methodSettings } from "../method-options.js";
+import { kindName, methodPath, methodSettings } from "../method-options.js";
 import {
   Code,
   TrevRpcError,
@@ -20,9 +20,10 @@ import {
   unavailable,
 } from "../status.js";
 import { requestValidation } from "../validator.js";
+import { checkAuthorized } from "./authorizer.js";
 import { Sent, checked, nativeBridge, reportUncaught } from "./bridge.js";
 import { bytesOf, nativeCompression } from "./channel.js";
-import { CallContext } from "./context.js";
+import { AuthorizationContext, CallContext } from "./context.js";
 import { HttpExchange } from "./http.js";
 import { Incoming } from "./incoming.js";
 import { Forever, hold, release } from "./keep-alive.js";
@@ -31,7 +32,9 @@ import { Turns } from "./turns.js";
 import { marshalStatus } from "./wire.js";
 
 // What handlers throw and read, so that a server needs no other package.
+export { bearerToken } from "../bearer.js";
 export { Code, TrevRpcError, codeName } from "../status.js";
+export { bearerAuthorizer, chainAuthorizers, metadataAuthorizer } from "./authorizer.js";
 
 /** The names of the addon's limits and timeouts, which pass through; see `NativeServerOptions`. */
 const LimitOptions = Object.freeze([
@@ -64,20 +67,21 @@ export class Server {
   #native;
   #id;
   #development;
+  #authorizer;
   #interceptors;
   #validator;
   #onError;
   #fetch;
   #maxFrameSize;
-  /** The methods, by the index their calls name. */
+  /** The methods, by the index their calls name, and by their path. */
   #routes = [];
-  #paths = new Set();
+  #routesByPath = new Map();
   #closed = deferred();
   /** Whether listen() was called and did not fail. */
   #isListening = false;
   /** When close() was first called, by performance.now(), once it was. */
   #closingAt;
-  /** The handlers that run, of cancelled calls too, and the most that may. */
+  /** The handlers and authorizers that run, of cancelled calls too, and the most that may. */
   #running = 0;
   #maxRunning;
   /** The HTTP requests that `fetch` answers, those that were given up too. */
@@ -94,18 +98,23 @@ export class Server {
   closed = this.#closed.promise;
 
   constructor(options) {
-    const { tls, developmentCertificate, interceptors, validator, onError, fetch } = options;
+    const { tls, developmentCertificate, authorizer, interceptors, validator, onError, fetch } =
+      options;
     if ((tls === undefined) === (developmentCertificate === undefined)) {
       throw invalidArgument("a server needs either tls or developmentCertificate");
     }
     if (tls !== undefined && (tls.cert === undefined || tls.key === undefined)) {
       throw invalidArgument("tls needs a cert and a key");
     }
+    if (authorizer !== undefined && typeof authorizer !== "function") {
+      throw invalidArgument("authorizer must be a function");
+    }
     if (fetch !== undefined && typeof fetch !== "function") {
       throw invalidArgument("fetch must be a function");
     }
     this.#bridge = nativeBridge();
     this.#options = options;
+    this.#authorizer = authorizer;
     this.#interceptors = interceptorList(interceptors, "interceptors");
     this.#validator = validator;
     this.#fetch = fetch;
@@ -146,12 +155,11 @@ export class Server {
         throw invalidArgument(`${service.typeName}.${method.localName} must be a function`);
       }
       const path = methodPath(service, method);
-      if (this.#paths.has(path)) {
+      if (this.#routesByPath.has(path)) {
         throw invalidArgument(`${path} is served already`);
       }
       const settings = methodSettings(method);
-      this.#paths.add(path);
-      this.#routes.push({
+      const route = {
         path,
         service: service.typeName,
         name: method.name,
@@ -165,7 +173,9 @@ export class Server {
         requestCodec: codecs.get(method.input),
         responseCodec: codecs.get(method.output),
         validate: requestValidation(validator, method.input),
-      });
+      };
+      this.#routes.push(route);
+      this.#routesByPath.set(path, route);
     }
     return this;
   }
@@ -295,6 +305,7 @@ export class Server {
     const origins = webTransport === true ? [] : (webTransport.allowedOrigins ?? []);
     const settings = {
       webTransport: webTransport !== false,
+      authorize: this.#authorizer !== undefined,
       fetch: this.#fetch !== undefined,
       path: options.path,
       allowedOrigins: origins === "*" ? undefined : [...origins],
@@ -386,10 +397,23 @@ export class Server {
 
   // Events, which the bridge calls.
 
-  /** A call arrived. */
-  call(arrived) {
+  /** A call arrived that has to be authorized, perhaps of a method that the server does not have. */
+  authorize(arrived) {
+    const { id, path, rpcKind } = arrived;
+    const method = this.#routesByPath.get(path) ?? unknownMethod(path);
+    // The kind is the one that the client named, whatever that of the method is.
+    const context = new AuthorizationContext({ ...method, kind: kindName(rpcKind) }, arrived);
+    const authorization = new Authorization(this.#bridge, id, context, (error) =>
+      this.#report(error, context),
+    );
+    this.#bridge.adopt(id, authorization);
+    void this.#run(authorization, this.#authorizer);
+  }
+
+  /** A call arrived, which `authorization` accepted if that kept something for its handler. */
+  call(arrived, authorization) {
     const route = this.#routes[arrived.route];
-    const context = new CallContext(this.#bridge.native, route, arrived);
+    const context = new CallContext(this.#bridge.native, route, arrived, authorization?.take());
     const call = new ServerCall(this.#bridge, route, context, arrived, {
       maxFrameSize: this.#maxFrameSize,
       onError: (error) => this.#report(error, context),
@@ -399,10 +423,10 @@ export class Server {
   }
 
   /**
-   * Runs a call, unless too many handlers run. The addon limits the calls, of which a cancelled one
-   * is over at once, but its handler goes on until it notices.
+   * Runs a call or an authorization with `input`, unless too many run. The addon limits the calls, of
+   * which a cancelled one is over at once, but its handler goes on until it notices.
    */
-  async #run(call, body) {
+  async #run(call, input) {
     if (this.#running >= this.#maxRunning) {
       // Those that were cancelled along with the arrival of this call may just be ending.
       await nextTurn();
@@ -414,7 +438,7 @@ export class Server {
     }
     this.#running += 1;
     try {
-      await call.run(body);
+      await call.run(input);
     } finally {
       this.#running -= 1;
       this.#handlerDone();
@@ -451,6 +475,106 @@ export class Server {
 
 function identityOf({ cert, key }) {
   return { cert: bytesOf(cert), key: bytesOf(key) };
+}
+
+/** What an authorizer is told of a method that the server does not have. */
+function unknownMethod(path) {
+  const slash = path.lastIndexOf("/");
+  return {
+    path,
+    service: path.slice(1, slash),
+    name: path.slice(slash + 1),
+    descriptor: undefined,
+  };
+}
+
+/**
+ * The status that an error, which a handler, interceptor or authorizer threw, fails its call with.
+ * `onError` hears of one that is no status, and the client learns only that it failed.
+ */
+function failure(error, context, onError) {
+  if (error instanceof TrevRpcError && error.code !== Code.Ok) {
+    return error;
+  }
+  if (context.cancelled === undefined) {
+    onError(error);
+  }
+  return internal("internal server error", error);
+}
+
+/** Encodes the status of an error, without what of it does not encode, which `onError` hears of. */
+function encodeStatus(error, onError) {
+  try {
+    return marshalStatus(error);
+  } catch (thrown) {
+    onError(thrown);
+    return marshalStatus(statusError(error.code, error.statusMessage));
+  }
+}
+
+/** One call that a server has to authorize: runs its authorizer, and answers whether it may go on. */
+class Authorization {
+  #bridge;
+  #id;
+  #context;
+  #onError;
+  #ended = false;
+
+  constructor(bridge, id, context, onError) {
+    this.#bridge = bridge;
+    this.#id = id;
+    this.#context = context;
+    this.#onError = onError;
+  }
+
+  async run(authorizer) {
+    if (this.#ended) {
+      return;
+    }
+    const context = this.#context;
+    try {
+      checkAuthorized(await authorizer(context));
+    } catch (thrown) {
+      this.refuse(failure(thrown, context, this.#onError));
+      return;
+    }
+    if (this.#ended) {
+      return;
+    }
+    this.#ended = true;
+    // Those of a call that never gets to a handler go when the addon says so.
+    const keeps = context.hasValues;
+    if (!keeps) {
+      this.#bridge.forget(this.#id);
+    }
+    this.#bridge.native.authorize(this.#id, keeps, undefined);
+  }
+
+  refuse(error) {
+    if (this.#ended) {
+      return;
+    }
+    this.#ended = true;
+    this.#bridge.forget(this.#id);
+    this.#bridge.native.authorize(this.#id, false, encodeStatus(error, this.#onError));
+  }
+
+  /** Hands over what the authorizer found, for the call's handler. */
+  take() {
+    this.#bridge.forget(this.#id);
+    return this.#context.values;
+  }
+
+  // Events.
+
+  /** The call ended before the authorizer did, or was accepted and gets to no handler. */
+  cancelled(reason, refusal) {
+    this.#bridge.forget(this.#id);
+    if (!this.#ended) {
+      this.#ended = true;
+      this.#context.cancel(reason, refusal);
+    }
+  }
 }
 
 /** One call to a server: runs its handler, and answers with what that returns. */
@@ -510,7 +634,7 @@ class ServerCall {
         this.#succeed(response);
       }
     } catch (thrown) {
-      error = this.#failure(thrown);
+      error = failure(thrown, this.#context, this.#onError);
     }
     error = this.#context.cancelled ?? error;
     if (error !== undefined) {
@@ -638,17 +762,6 @@ class ServerCall {
     return body;
   }
 
-  /** The status that a thrown error fails the call with. Its client learns only that it failed. */
-  #failure(error) {
-    if (error instanceof TrevRpcError && error.code !== Code.Ok) {
-      return error;
-    }
-    if (this.#context.cancelled === undefined) {
-      this.#onError(error);
-    }
-    return internal("internal server error", error);
-  }
-
   #end() {
     this.#ended = true;
     this.#bridge.forget(this.#id);
@@ -665,14 +778,7 @@ class ServerCall {
       return;
     }
     this.#end();
-    let status;
-    try {
-      status = marshalStatus(error);
-    } catch (failure) {
-      this.#onError(failure);
-      status = marshalStatus(statusError(error.code, error.statusMessage));
-    }
-    this.#native.fail(this.#id, status);
+    this.#native.fail(this.#id, encodeStatus(error, this.#onError));
   }
 
   // Events.

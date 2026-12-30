@@ -310,7 +310,7 @@ pub fn handle_stream<W, R>(
     mut send: W,
     mut recv: R,
     incoming: IncomingRequest,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> impl Future<Output = ()>
 where
     W: ResponseWriter,
@@ -343,9 +343,27 @@ where
         let admitted = if request.rpc_kind() == RpcKind::Unary {
             None
         } else {
-            match server.admit(&request, origin, &cancellation).await {
-                Ok(admitted) => Some(admitted),
-                Err(status) => {
+            // The authorizer may wait, for as long as there is somebody to answer.
+            let admitted = tokio::select! {
+                biased;
+                admitted = server.admit(&request, origin, &cancellation) => Ok(admitted),
+                stopped = recorded(send.stopped(), &cancellation, |stopped| Some(stop_source(stopped))) => {
+                    Err(stop_source(&stopped))
+                }
+                _ = recorded(shutdown.changed(), &cancellation, |_| Some(CancellationSource::ServerShutdown)) => {
+                    Err(CancellationSource::ServerShutdown)
+                }
+            };
+            match admitted {
+                Ok(Ok(admitted)) => Some(admitted),
+                Err(source) => {
+                    drop(stream_permit);
+                    server.record_rejected_request(&request, body.len(), origin, &source.status());
+                    send.reset();
+                    recv.stop_trevrpc();
+                    return;
+                }
+                Ok(Err(status)) => {
                     drop(stream_permit);
                     server.record_rejected_request(&request, body.len(), origin, &status);
                     reject_with_status(&server, &mut send, &mut recv, &request, budget, status)
@@ -454,7 +472,7 @@ where
                 }
                 Err(failure.status().clone())
             },
-            stopped = recorded(call.send.stopped(), &call.cancellation, stop_source) => {
+            stopped = recorded(call.send.stopped(), &call.cancellation, |stopped| Some(stop_source(stopped))) => {
                 request_end.settle(call.response_stopped(&stopped));
                 return;
             }
@@ -547,7 +565,7 @@ where
     }
 }
 
-/// Answers a request with a lone STATUS, then lets a request that is not left open finish.
+/// Answers a request with a lone STATUS, as [`wire_status`] makes it of `status`, then lets a request that is not left open finish.
 async fn reject_with_status<W, R>(
     server: &Server,
     send: &mut W,
@@ -560,7 +578,7 @@ async fn reject_with_status<W, R>(
     R: RequestPumpReader,
 {
     if send
-        .write_frames(&mut vec![ResponseFrame::Status(status)])
+        .write_frames(&mut vec![ResponseFrame::Status(wire_status(status))])
         .await
         .is_ok()
     {
@@ -681,7 +699,10 @@ impl<W: ResponseWriter> Call<W> {
     /// Ends the call because the client stopped reading its response, or the connection was lost.
     fn response_stopped(&mut self, stopped: &Result<()>) -> RequestPumpSettle {
         tracing::debug!("client stopped the response stream before the RPC completed");
-        self.abandon(stop_source(stopped), RequestPumpSettle::ResponseStopped)
+        self.abandon(
+            Some(stop_source(stopped)),
+            RequestPumpSettle::ResponseStopped,
+        )
     }
 
     /// Ends the call because the server is shutting down. The client sees a cancelled call: a
@@ -877,12 +898,11 @@ fn failure_source(
 
 /// Why a call ended whose client stopped reading its response, or lost its connection, as
 /// [`ResponseWriter::stopped`] says.
-#[expect(clippy::unnecessary_wraps, reason = "what `recorded` takes")]
-const fn stop_source(stopped: &Result<()>) -> Option<CancellationSource> {
-    Some(match stopped {
+const fn stop_source(stopped: &Result<()>) -> CancellationSource {
+    match stopped {
         Ok(()) => CancellationSource::PeerReset,
         Err(_) => CancellationSource::ConnectionLost,
-    })
+    }
 }
 
 /// Runs `operation` on a call's response unless the call's `deadline` passes or the server begins
@@ -1084,7 +1104,7 @@ async fn handle_streaming_rpc<W, R>(
             }
             crate::stream::from_iter([ResponseFrame::Status(failure.status().clone())])
         },
-        stopped = recorded(call.send.stopped(), &call.cancellation, stop_source) => {
+        stopped = recorded(call.send.stopped(), &call.cancellation, |stopped| Some(stop_source(stopped))) => {
             let settle = call.response_stopped(&stopped);
             let _ = request_pump.settle(settle).await;
             return;

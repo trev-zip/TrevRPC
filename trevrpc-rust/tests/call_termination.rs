@@ -15,7 +15,10 @@ use quinn::rustls::pki_types::CertificateDer;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use trevrpc::client::{CallOptions, QuicTransport, StreamingRpcTransport};
-use trevrpc::server::{Finish, Interceptor, RequestContext, Server, ServerOptions};
+use trevrpc::server::{
+    AuthorizationRequest, Authorizer, CancellationSource, CancellationToken, Finish, Interceptor,
+    RequestContext, Server, ServerOptions,
+};
 use trevrpc::{Code, RpcKind, Status};
 
 /// The wires these tests run over.
@@ -1035,6 +1038,200 @@ over_each_wire!(
     an_interceptor_wait_ends_when_the_server_shuts_down,
     [quic, qmux],
     |wire| interceptor_wait_ends(wire, Ending::ServerShutsDown)
+);
+
+/// Never returns from `authorize`, as a session store that hangs might not; reports when it starts,
+/// and why the call ended once the server drops it.
+struct PendingAuthorizer {
+    entered: Arc<Notify>,
+    dropped: mpsc::UnboundedSender<Option<CancellationSource>>,
+}
+
+/// Sends what the token says when dropped.
+struct DropSource(
+    CancellationToken,
+    mpsc::UnboundedSender<Option<CancellationSource>>,
+);
+
+impl Drop for DropSource {
+    fn drop(&mut self) {
+        let _ = self.1.send(self.0.source());
+    }
+}
+
+#[trevrpc::async_trait]
+impl Authorizer for PendingAuthorizer {
+    async fn authorize(&self, request: &AuthorizationRequest<'_>) -> Result<(), Status> {
+        let _dropped = DropSource(request.cancellation.clone(), self.dropped.clone());
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Makes a call of `kind` and reads one response, if any.
+async fn call_of_kind(
+    transport: Arc<dyn StreamingRpcTransport>,
+    kind: RpcKind,
+) -> trevrpc::Result<()> {
+    let client = greeter::GreeterClient::new(transport);
+    match kind {
+        RpcKind::Unary => client.say_hello(&name(0)).await.map(drop),
+        RpcKind::ServerStreaming => {
+            let mut replies = client.lots_of_replies(&name(0)).await?;
+            replies.next().await.transpose().map(drop)
+        }
+        _ => {
+            let mut call = client.bidi_hello().await?;
+            call.recv().await.map(drop)
+        }
+    }
+}
+
+/// The kinds of calls that stream nothing, their responses, and both ways.
+const KINDS: [RpcKind; 3] = [
+    RpcKind::Unary,
+    RpcKind::ServerStreaming,
+    RpcKind::BidirectionalStreaming,
+];
+
+/// Refuses every call with an `Internal` status that says why.
+struct BrokenAuthorizer;
+
+#[trevrpc::async_trait]
+impl Authorizer for BrokenAuthorizer {
+    async fn authorize(&self, _request: &AuthorizationRequest<'_>) -> Result<(), Status> {
+        let metadata = trevrpc::Metadata::from([("host".to_owned(), b"10.0.0.5".to_vec())]);
+        Err(Status::internal("the sessions at 10.0.0.5 are gone").with_metadata(metadata))
+    }
+}
+
+/// The client learns nothing of an authorizer's `Internal` status but that it is one, whatever the
+/// kind of the call.
+async fn an_internal_status_of_an_authorizer_is_redacted(wire: Wire) -> TestResult {
+    let server = spawn_server_with(ServerOptions::new(), |server| {
+        server.set_authorizer(BrokenAuthorizer);
+    })
+    .await?;
+    let (endpoint, transport, close) = connect(wire, &server).await?;
+    for kind in KINDS {
+        let status = within!(TEST_TIMEOUT, call_of_kind(Arc::clone(&transport), kind))?
+            .err()
+            .ok_or("the call should be refused")?
+            .into_status();
+        ensure!(status.code() == Code::Internal, "{kind:?}: {status:?}");
+        ensure!(
+            status.message() == "internal server error" && status.metadata().is_empty(),
+            "{kind:?} leaks {status:?}"
+        );
+    }
+    close();
+    if let Some(endpoint) = endpoint {
+        endpoint.close(0_u32.into(), b"done");
+    }
+    server.stop(TEST_TIMEOUT).await
+}
+
+over_each_wire!(
+    multi_thread,
+    an_internal_status_of_an_authorizer_is_redacted,
+    [quic, qmux]
+);
+
+/// Starts a call of `kind` without a deadline that waits in the authorizer forever, ends it as
+/// `ending` says, and checks that the server drops the authorizer's future, which knows why by then.
+async fn authorizer_wait_ends(wire: Wire, kind: RpcKind, ending: Ending) -> TestResult {
+    let entered = Arc::new(Notify::new());
+    let (dropped, mut drops) = mpsc::unbounded_channel();
+    let authorizer = PendingAuthorizer {
+        entered: Arc::clone(&entered),
+        dropped,
+    };
+    let server = spawn_server_with(ServerOptions::new(), |server| {
+        server.set_authorizer(authorizer);
+    })
+    .await?;
+    let (endpoint, transport, close) = connect(wire, &server).await?;
+    let call = tokio::spawn(call_of_kind(transport, kind));
+    tokio::time::timeout(TEST_TIMEOUT, entered.notified())
+        .await
+        .map_err(|_| "the call never reached the authorizer")?;
+
+    let expected: &[CancellationSource] = match ending {
+        Ending::ClientCancels => &[CancellationSource::PeerReset],
+        // QMux resets its streams before it closes.
+        Ending::ConnectionCloses => &[
+            CancellationSource::ConnectionLost,
+            CancellationSource::PeerReset,
+        ],
+        Ending::ServerShutsDown => &[CancellationSource::ServerShutdown],
+    };
+    let ended = async |drops: &mut mpsc::UnboundedReceiver<_>| -> TestResult {
+        let source = tokio::time::timeout(TEST_TIMEOUT, drops.recv())
+            .await
+            .map_err(|_| format!("{ending:?}: the server kept waiting on the authorizer"))?
+            .flatten();
+        ensure!(
+            source.is_some_and(|source| expected.contains(&source)),
+            "{ending:?}: the authorizer was dropped with {source:?}"
+        );
+        Ok(())
+    };
+    match ending {
+        Ending::ClientCancels | Ending::ConnectionCloses => {
+            if matches!(ending, Ending::ClientCancels) {
+                call.abort();
+            } else {
+                close();
+            }
+            ended(&mut drops).await?;
+            if let Some(endpoint) = endpoint {
+                endpoint.close(0_u32.into(), b"done");
+            }
+            server.stop(TEST_TIMEOUT).await
+        }
+        Ending::ServerShutsDown => {
+            server.stop(TEST_TIMEOUT).await?;
+            ended(&mut drops).await?;
+            let status = within!(TEST_TIMEOUT, call)??
+                .err()
+                .ok_or("a call the server shut down on should fail")?
+                .into_status();
+            ensure!(
+                matches!(status.code(), Code::Cancelled | Code::Unavailable),
+                "status {status:?}"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// [`authorizer_wait_ends`] for each kind of call.
+async fn authorizer_waits_end(wire: Wire, ending: Ending) -> TestResult {
+    for kind in KINDS {
+        authorizer_wait_ends(wire, kind, ending)
+            .await
+            .map_err(|error| format!("{kind:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+over_each_wire!(
+    multi_thread,
+    an_authorizer_wait_ends_when_the_client_cancels,
+    [quic, qmux],
+    |wire| authorizer_waits_end(wire, Ending::ClientCancels)
+);
+over_each_wire!(
+    multi_thread,
+    an_authorizer_wait_ends_when_the_connection_closes,
+    [quic, qmux],
+    |wire| authorizer_waits_end(wire, Ending::ConnectionCloses)
+);
+over_each_wire!(
+    multi_thread,
+    an_authorizer_wait_ends_when_the_server_shuts_down,
+    [quic, qmux],
+    |wire| authorizer_waits_end(wire, Ending::ServerShutsDown)
 );
 
 /// Starts a call of the flood route that nothing reads, so that the server's writes run out of

@@ -79,8 +79,8 @@ function logCause(cause, context) {
 function makeServer(services, calls, options) {
   const server = createServer({
     ...options,
-    // What fails outside the handlers, whose failures `calls` reports: interceptors, `fetch`, and
-    // responses that do not encode.
+    // What fails outside the handlers, whose failures `calls` reports: the authorizer, interceptors,
+    // `fetch`, and responses that do not encode.
     onError: (error, context) => calls.report(Cause.die(error), context),
   });
   for (const { descriptor, handlers, options: serviceOptions } of services) {

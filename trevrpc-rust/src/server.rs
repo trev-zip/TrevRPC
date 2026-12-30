@@ -974,10 +974,7 @@ impl RequestContext {
     /// Returns the first cancellation source, if cancellation was observed.
     #[must_use]
     pub fn cancellation_source(&self) -> Option<CancellationSource> {
-        if self.cancellation.source().is_none() && self.deadline_expired() {
-            self.cancellation.cancel(CancellationSource::Deadline);
-        }
-        self.cancellation.source()
+        cancellation_source(&self.cancellation, self.deadline)
     }
 
     /// Returns how the call's requests failed, if that ended the call: the client reset them, its
@@ -1830,9 +1827,42 @@ pub struct AuthorizationRequest<'a> {
     /// unless the options say otherwise treats unknown methods like every other method and does
     /// not tell callers which exist.
     pub method_options: Option<&'static [u8]>,
+    /// When the call's timeout passes, if it has one; see [`RequestContext::deadline`]. The server
+    /// drops an authorizer that still runs then.
+    pub deadline: Option<Instant>,
+    /// Says why the call ended, for an authorizer that hands its work to something that goes on after
+    /// the server dropped its future: once the client cancelled the call, its connection was lost or
+    /// the server shuts down, which the token says before the future is dropped.
+    /// [`Self::cancellation_source`] says it for the deadline too.
+    pub cancellation: &'a CancellationToken,
+}
+
+impl AuthorizationRequest<'_> {
+    /// Returns why the call ended, if it did while the authorizer ran; see
+    /// [`RequestContext::cancellation_source`].
+    #[must_use]
+    pub fn cancellation_source(&self) -> Option<CancellationSource> {
+        cancellation_source(self.cancellation, self.deadline)
+    }
+}
+
+/// Why a call ended that `cancellation` cancels, which this does itself once `deadline` passed.
+fn cancellation_source(
+    cancellation: &CancellationToken,
+    deadline: Option<Instant>,
+) -> Option<CancellationSource> {
+    let expired = || deadline.is_some_and(|deadline| deadline <= Instant::now());
+    if cancellation.source().is_none() && expired() {
+        cancellation.cancel(CancellationSource::Deadline);
+    }
+    cancellation.source()
 }
 
 /// Authorizes calls before route lookup.
+///
+/// The server drops the future of an authorizer whose call ends while it waits: at the call's
+/// deadline, when the client cancels the call or its connection closes, and when the server shuts
+/// down.
 ///
 /// A call the server refuses for optimistic stream compression is replayed by the client and
 /// authorized again, so an authorizer must not have side effects that a second authorization of
@@ -2827,6 +2857,8 @@ impl Server {
                 transport: origin.transport,
                 early_data: origin.early_data,
                 method_options: self.route_method_options(&request.method),
+                deadline,
+                cancellation,
             };
             let authorized = authorizer.authorize_with_extensions(&authorization, &mut extensions);
             match with_deadline(authorized, deadline).await {
@@ -5596,6 +5628,8 @@ mod tests {
             transport: None,
             early_data: false,
             method_options: None,
+            deadline: None,
+            cancellation: &CancellationToken::new(),
         };
 
         let chain = super::AuthorizerChain::new()

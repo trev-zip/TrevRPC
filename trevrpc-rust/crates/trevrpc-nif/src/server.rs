@@ -14,10 +14,10 @@ use trevrpc::server::{
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{CompressMessages, CompressStream, Delivery, MethodDelivery, RpcKind};
 
-use trevrpc_binding::{Listen, Stop, TcpPort, listen, route};
+use trevrpc_binding::{Listen, Stop, TcpPort, authorize, listen, route};
 
 use crate::call::{Dispatchers, dispatch};
-use crate::hooks::{ErlangAuthorizer, Finishes, Telemetry, admission};
+use crate::hooks::{Finishes, Telemetry, admission, ask};
 use crate::http::Fallback;
 use crate::runtime;
 use crate::term::{
@@ -323,8 +323,12 @@ fn server_start<'a>(
     }
     let mut server = Server::new();
     server.set_options(settings);
+    let stop = Stop::default();
     if option(options, atoms::authorizer())?.unwrap_or(false) {
-        server.set_authorizer(ErlangAuthorizer(Arc::clone(&dispatchers)));
+        let dispatchers = Arc::clone(&dispatchers);
+        authorize(&mut server, stop.stopping(), move |request| {
+            ask(&dispatchers, request)
+        });
     }
     if option(options, atoms::interceptors())?.unwrap_or(false) {
         server.add_interceptor(Finishes(Arc::clone(&dispatchers)));
@@ -332,7 +336,6 @@ fn server_start<'a>(
     if !telemetry.is_empty() {
         server.set_metrics(Telemetry(telemetry));
     }
-    let stop = Stop::default();
     for (index, route) in (1..).zip(routes) {
         register(&mut server, &dispatchers, &stop, index, route)?;
     }

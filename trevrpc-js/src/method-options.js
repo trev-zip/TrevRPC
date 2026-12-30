@@ -60,6 +60,11 @@ function kind(name, rpcKind, streamsRequest, streamsResponse) {
   return Object.freeze({ name, rpcKind, streamsRequest, streamsResponse });
 }
 
+/** The name of a kind of call by its `RpcKind`. */
+export function kindName(rpcKind) {
+  return Object.values(Kinds).find((shape) => shape.rpcKind === rpcKind)?.name;
+}
+
 /** The path of a method on the wire, `/<service>/<method>`. */
 export function methodPath(service, method) {
   return `/${service.typeName}/${method.name}`;

@@ -2,81 +2,48 @@
 //! interceptors, and telemetry.
 
 use std::sync::{Arc, Mutex};
-use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use rustler::env::SavedTerm;
 use rustler::{Atom, Encoder, Env, LocalPid, NifResult, OwnedEnv, ResourceArc, Term};
 use trevrpc::Status;
 use trevrpc::server::{
-    AuthorizationRequest, Authorizer, Finish, Interceptor, Metrics, RequestContext, RpcFinished,
-    RpcStarted,
+    AuthorizationRequest, Finish, Interceptor, Metrics, RequestContext, RpcFinished, RpcStarted,
 };
+use trevrpc_binding::{Asked, Cancelled};
 
-use crate::call::{Dispatchers, ServerCall};
+use crate::call::{Dispatchers, ServerCall, stop};
 use crate::clock;
 use crate::term::{
     atoms, binary, decode_status, encode_addr, encode_metadata, encode_status, encode_transport,
     is, lock, optional_term, send,
 };
 
-/// Has a process authorize each call, which then runs its handler, so that what the authorizer found
+/// The process that authorizes a call, and then waits to handle it, so that what the authorizer found
 /// stays in Erlang.
-pub struct ErlangAuthorizer(pub Arc<Dispatchers>);
-
-/// A call that a process authorizes, or authorized and waits to handle.
-struct Pending {
-    state: Mutex<PendingState>,
+pub struct Authorizing {
+    /// The process, once it registered.
+    process: Mutex<Option<LocalPid>>,
+    /// The dispatcher that stops it.
     dispatcher: Option<LocalPid>,
 }
 
-#[derive(Default)]
-struct PendingState {
-    process: Option<LocalPid>,
-    answer: Option<Result<(), Status>>,
-    waker: Option<Waker>,
-    /// Whether nobody waits for the answer any more, or the process got its call.
-    closed: bool,
-}
-
-impl Pending {
-    fn answer(&self, answer: Result<(), Status>) {
-        let mut state = lock(&self.state);
-        if state.answer.is_none() {
-            state.answer = Some(answer);
-        }
-        let waker = state.waker.take();
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+impl Authorizing {
+    pub fn process(&self) -> Option<LocalPid> {
+        *lock(&self.process)
     }
 }
 
-/// The runtime's side of an authorization. Dropping it stops the process, unless it got its call.
-pub struct Authorized(Arc<Pending>);
-
-impl Authorized {
-    /// The process that authorized the call, which gets it.
-    pub fn take(&self) -> Option<LocalPid> {
-        let mut state = lock(&self.0.state);
-        if std::mem::replace(&mut state.closed, true) {
-            return None;
-        }
-        state.process
-    }
-}
-
-impl Drop for Authorized {
-    fn drop(&mut self) {
-        if let (Some(process), Some(dispatcher)) = (self.take(), &self.0.dispatcher) {
-            send(*dispatcher, |env| (atoms::cancel(), process).encode(env));
+impl Asked for Authorizing {
+    fn gone(&self, cancelled: Option<Cancelled>) {
+        if let (Some(process), Some(dispatcher)) = (self.process(), self.dispatcher) {
+            stop(dispatcher, process, cancelled.as_ref());
         }
     }
 }
 
 /// What the authorizing process holds.
-pub struct Authorization(Arc<Pending>);
+pub struct Authorization(Arc<trevrpc_binding::Authorization<Authorizing>>);
 
 #[rustler::resource_impl]
 impl rustler::Resource for Authorization {}
@@ -102,67 +69,51 @@ pub fn encode_left(env: Env<'_>, left: Option<Duration>) -> Term<'_> {
     )
 }
 
-#[trevrpc::async_trait]
-impl Authorizer for ErlangAuthorizer {
-    async fn authorize(&self, request: &AuthorizationRequest<'_>) -> Result<(), Status> {
-        self.authorize_with_extensions(request, &mut http::Extensions::new())
-            .await
-    }
-
-    async fn authorize_with_extensions(
-        &self,
-        request: &AuthorizationRequest<'_>,
-        extensions: &mut http::Extensions,
-    ) -> Result<(), Status> {
-        let dispatcher = self.0.next();
-        let pending = Arc::new(Pending {
-            state: Mutex::default(),
-            dispatcher,
-        });
-        let authorized = Authorized(Arc::clone(&pending));
-        let Some(pid) = self.0.idle().or(dispatcher) else {
-            return Err(Status::unavailable("server is shutting down"));
-        };
-        let rpc = request.request;
-        send(pid, |env| {
-            let left = (rpc.timeout_nanos != 0).then(|| Duration::from_nanos(rpc.timeout_nanos));
-            let kind: u8 = u8::try_from(i32::from(rpc.rpc_kind())).unwrap_or_default();
-            let info = (
-                binary(env, rpc.method.as_bytes()),
-                kind,
-                encode_metadata(env, &rpc.metadata),
-                optional_term(env, request.remote_addr, encode_addr),
-                encode_transport(request.transport),
-                request.early_data,
-                encode_left(env, left),
-            );
-            let authorization = ResourceArc::new(Authorization(Arc::clone(&pending)));
-            (atoms::authorize(), authorization, info).encode(env)
-        });
-        std::future::poll_fn(|cx| {
-            let mut state = lock(&pending.state);
-            if let Some(answer) = &state.answer {
-                return Poll::Ready(answer.clone());
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await?;
-        // Kept with the call, and shared by the clones of its context.
-        extensions.insert(Arc::new(authorized));
-        Ok(())
-    }
+/// Has a process authorize a call.
+pub fn ask(
+    dispatchers: &Dispatchers,
+    request: &AuthorizationRequest<'_>,
+) -> Result<Arc<trevrpc_binding::Authorization<Authorizing>>, Status> {
+    let dispatcher = dispatchers.next();
+    let Some(pid) = dispatchers.idle().or(dispatcher) else {
+        return Err(Status::unavailable("server is shutting down"));
+    };
+    let asked = trevrpc_binding::Authorization::new(Authorizing {
+        process: Mutex::new(None),
+        dispatcher,
+    });
+    let rpc = request.request;
+    send(pid, |env| {
+        let left = request
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let kind: u8 = u8::try_from(i32::from(rpc.rpc_kind())).unwrap_or_default();
+        let info = (
+            binary(env, rpc.method.as_bytes()),
+            kind,
+            encode_metadata(env, &rpc.metadata),
+            optional_term(env, request.remote_addr, encode_addr),
+            encode_transport(request.transport),
+            request.early_data,
+            encode_left(env, left),
+        );
+        let authorization = ResourceArc::new(Authorization(Arc::clone(&asked)));
+        (atoms::authorize(), authorization, info).encode(env)
+    });
+    Ok(asked)
 }
 
 /// Makes the calling process the one that authorizes a call, unless the call ended already.
 #[rustler::nif]
 fn authorization_start(env: Env<'_>, authorization: ResourceArc<Authorization>) -> Atom {
-    let mut state = lock(&authorization.0.state);
-    if state.closed {
+    let authorization = &authorization.0;
+    let mut process = lock(&authorization.asked().process);
+    // Once it is closed, `gone` looks here for whom to stop, which it finds or has done already.
+    if authorization.is_closed() {
         return atoms::cancelled();
     }
-    state.process = Some(env.pid());
-    drop(state);
+    *process = Some(env.pid());
+    drop(process);
     atoms::ok()
 }
 
