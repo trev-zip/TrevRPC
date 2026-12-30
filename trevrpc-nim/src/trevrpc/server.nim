@@ -141,6 +141,10 @@ proc newServer*(options: ServerOptions): Server =
   ## A server that listens once it is started, on the event loop of the thread that starts it.
   Server(options: options, run: Run(changed: newAsyncEvent()))
 
+proc validatesRequests*(server: Server): bool =
+  ## Private.
+  server.options.validateRequests
+
 proc handle*[F](
     server: Server,
     rpcMethod: RpcMethod,

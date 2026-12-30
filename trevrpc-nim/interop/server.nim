@@ -14,9 +14,6 @@ type
 
   Streamed = RequestStream[EchoRequest] | MessageStream[EchoRequest, EchoResponse]
 
-const unsupported = ["validation"]
-  ## What the readiness line leaves out: there is no protovalidate for Nim yet.
-
 proc answerHeader(call: ServerCall, trailers: Metadata = @[]) =
   ## Answers `interop-header` with a header and a trailer, next to `trailers`.
   var trailers = trailers
@@ -206,6 +203,15 @@ proc editions(
   for index in countdown(request.points.high, 0):
     result.points.add request.points[index]
 
+proc validatedUnary[T](call: ServerCall, request: T): Future[EchoResponse] {.async.} =
+  ## What breaks the rules of ValidatedEcho and ValidationBench does not get here.
+  EchoResponse(message: request.message)
+
+proc validatedClientStream[T](call: RequestStream[T]): Future[EchoResponse] {.async.} =
+  while (let request = await call.receive(); request.isSome):
+    result.message.add request.get.message
+    inc result.index
+
 proc addServices(server: Server) =
   server.handle(EchoUnary, unary)
   server.handle(EchoClientStream, clientStream)
@@ -223,13 +229,22 @@ proc addServices(server: Server) =
       ClientStreaming,
       protoName(EchoRequest),
       protoName(EchoResponse),
-    )
+    ),
+    rules: EchoClientStream.rules,
   )
   server.handle(refusing, concatenate)
   server.handle(UnreliableEchoBidi, unreliable)
   server.handle(DroppableEchoBidi, droppable)
   server.handle(EarlyDataEchoUnary, earlyData)
   server.handle(EditionsEchoUnary, editions)
+  server.handle(ValidatedEchoUnary, validatedUnary)
+  server.handle(ValidatedEchoClientStream, validatedClientStream)
+  server.handle(ValidationBenchUnary, validatedUnary)
+  server.handle(ValidationBenchClientStream, validatedClientStream)
+  server.handle(ValidationBenchStandardUnary, validatedUnary)
+  server.handle(ValidationBenchStandardClientStream, validatedClientStream)
+  server.handle(ValidationBenchCelUnary, validatedUnary)
+  server.handle(ValidationBenchCelClientStream, validatedClientStream)
   server.addLiveBench()
 
 proc readToEnd(signal: ThreadSignalPtr) {.thread.} =
@@ -253,6 +268,7 @@ proc serve*(options: ServeOptions, scenarios: seq[string]) {.async.} =
       allowAnyOrigin: true,
       earlyData: true,
       dictionaries: interopDictionaries(options.dictionary),
+      validateRequests: true,
     )
   )
   server.addServices()
@@ -272,8 +288,7 @@ proc serve*(options: ServeOptions, scenarios: seq[string]) {.async.} =
   }
   ready["scenarios"] = newJArray()
   for name in scenarios:
-    if name notin unsupported:
-      ready["scenarios"].add %name
+    ready["scenarios"].add %name
   echo $ready
   flushFile(stdout)
 

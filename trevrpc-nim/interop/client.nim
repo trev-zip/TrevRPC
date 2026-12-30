@@ -504,6 +504,29 @@ proc validation(clients: Clients) {.async.} =
   expectViolation("string.min_len", "message"):
     discard await call.receive()
 
+  # Once more on a channel that checks requests itself.
+  let channel = await clients.connect(
+    clients.options.address,
+    proc(options: var ChannelOptions) =
+      options.validateRequests = true,
+  )
+  let checked = ValidatedEchoClient(channel: channel)
+  (await checked.unary(ValidatedRequest(message: "hello"))).message.expectEcho(
+    "hello", 0
+  )
+  expectViolation("string.min_len", "message"):
+    discard await checked.unary(ValidatedRequest())
+  expectViolation("message.not_forbidden", ""):
+    discard await checked.unary(ValidatedRequest(message: "forbidden"))
+  let going = checked.clientStream()
+  expect(await going.send(ValidatedRequest(message: "a")), true, "sent")
+  expectViolation("string.min_len", "message"):
+    discard await going.send(ValidatedRequest())
+  # The call goes on without it.
+  going.finish()
+  (await going.receive()).get.expectEcho("a", 1)
+  await channel.close()
+
 proc transport(clients: Clients) {.async.} =
   let
     options = CallOptions(metadata: @[entry("interop-transport", "1")])

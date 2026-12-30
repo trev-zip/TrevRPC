@@ -28,6 +28,10 @@ const CASES: &[Case] = &[
     // Every shape of method, message types of other files, and names that Nim or the library has. A
     // file without services gets no module.
     Case::ok("shapes", "shapes", &[]),
+    // With the rules of requests, which protovalidate-nim's modules have.
+    Case::ok("rules", "shapes", &["rules"]),
+    // With those that leave rules that make no sense to the requests, which other modules have.
+    Case::ok("rules-deferred", "shapes", &["rules_deferred"]),
     // Every (trevrpc.method) option, and messages with a redacted field, which aren't compressed.
     Case::ok("options", "options", &[]),
     // Editions 2023 and 2024, with `import option`, and proto2 groups.
@@ -36,7 +40,7 @@ const CASES: &[Case] = &[
         "error-parameter",
         "shapes",
         &["x=y"],
-        "protoc-gen-trevrpc-nim takes no parameters, got \"x=y\"",
+        "protoc-gen-trevrpc-nim takes rules or rules_deferred, got \"x=y\"",
     ),
     Case::fails(
         "error-compression",

@@ -1,2 +1,2 @@
-trevrpc: trevrpc-nim: protoc-gen-trevrpc-nim takes no parameters, got "x=y"
+trevrpc: trevrpc-nim: protoc-gen-trevrpc-nim takes rules or rules_deferred, got "x=y"
 nothing was written

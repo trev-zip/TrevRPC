@@ -613,7 +613,7 @@ channel, err := trevrpc.Dial(ctx, addr, trevrpc.DialOptions{
 
 - A request that breaks its rules fails with the status the server would send, `InvalidArgument` with the `buf.validate.Violations` detail, and the server never sees it. That covers the request of a unary or server-streaming call, and each message of a client-streaming or bidirectional call: its `Send` returns the status without sending the message, and the call stays open for the next one.
 - The rules of each request type compile once per channel, and a type without rules costs a map lookup. A rule that cannot compile fails the requests of that type with `Internal`, and one that only fails to evaluate for some values fails just those requests. Without a validator, calls pay nothing.
-- Checking on the client saves a round trip, but servers should still check requests: other clients can skip it. The [Rust](Rust-Guide.md#request-validation), [JavaScript](JavaScript-Guide.md#request-validation), [Python](Python-Guide.md#request-validation) and [Kotlin](Kotlin-Guide.md#request-validation) clients can check requests too.
+- Checking on the client saves a round trip, but servers should still check requests: other clients can skip it. The [Rust](Rust-Guide.md#request-validation), [JavaScript](JavaScript-Guide.md#request-validation), [Python](Python-Guide.md#request-validation), [Kotlin](Kotlin-Guide.md#request-validation) and [Nim](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim#request-validation) clients can check requests too.
 
 ### Checking a message in tests
 

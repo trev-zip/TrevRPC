@@ -272,6 +272,37 @@ server.handleHttp do(request: HttpRequest) {.async.}:
 
 An `RpcError` has the `status` that a call failed with. `status.findDetails(BadRequest)` gives its details that are messages of a type, which a server adds with `newDetail`. `status.retryDelay` says how long the server asks to wait before another try, which it does with `newRetryInfo`.
 
+## Request validation
+
+`importProtoWithRules` imports a proto as `importProto` does, with the [`buf.validate`](https://protovalidate.com) rules of its messages, which [protovalidate-nim](https://trev.zip/llc/protovalidate-nim) turns into code while Nim compiles. A server with `validateRequests` checks every request against them before the method's handler gets it:
+
+```nim
+import trevrpc, trevrpc/protovalidate
+
+importProtoWithRules "../proto/accounts.proto"
+
+let server = newServer(ServerOptions(validateRequests: true, certificate: certificate, privateKey: key))
+```
+
+- A request that breaks its rules fails as `InvalidArgument`, with a `buf.validate.Violations` as a detail that lists up to 100 violations. The message names the first and counts the others. A request in a stream fails the `receive` that would have returned it. A rule that fails itself, such as by dividing by zero, fails the call as `Internal`.
+- `buf/validate/validate.proto` is there for protos to import. Rules that make no sense, such as an expression that names a field that isn't there, are errors of the compiler, unless `-d:protovalidateDeferErrors` leaves them to the requests.
+- The rules of messages from other protos count too, without importing these with their rules.
+- Messages without any rules are not looked at. But a method that was imported with `importProto` alone is refused by `handle`, since nobody knows its rules. Requests of handlers that take encoded messages aren't checked.
+- `requestRules` makes rules out of a proc, for a method that is to have others: `var create = AccountsCreate; create.rules = requestRules(checkAccount)`. `requestRules` of `nil` says that there are none.
+- `checkRequest(request)` raises what such a server would fail the call with, such as in the tests of a schema.
+
+A channel with `validateRequests` in its `ChannelOptions` checks requests before it sends them, which saves a round trip. A call, or a `send`, whose request breaks a rule fails with the same status, and a stream then goes on without that request. So does every call of a method that was imported with `importProto` alone, as `Internal`. A server should check them all the same, since other clients may not.
+
+With [generated files](#generated-files), `protoc-gen-nim-rules` of protovalidate-nim writes the rules, and `rules` is an option of `protoc-gen-trevrpc-nim`, whose services are then in `accounts_trevrpc_rules.nim`. `trevrpc generate` doesn't run the former, so this needs `protoc`:
+
+```sh
+validate="$(nimble path protovalidate_nim)/protovalidate_nim/protos"
+protoc --nim_out=src/gen --trevrpc-nim_out=rules:src/gen -Iproto -I"$validate" accounts.proto buf/validate/validate.proto
+protoc --nim-rules_out=src/gen -Iproto -I"$validate" accounts.proto google/protobuf/empty.proto
+```
+
+The second one has to be given every proto whose messages are in requests, also inside of others, and the well-known types among them, whose messages the first one must not write. In place of `-d:protovalidateDeferErrors`, it takes `--nim-rules_out=defer_errors:src/gen`, for which the option of the first one is `rules_deferred`.
+
 ## Bearer tokens
 
 `bearerMetadata` makes the `authorization` metadata of a token, for the calls of a channel, or for one with `CallOptions`. It fails as `InvalidArgument` for a token that no server would accept:
@@ -337,13 +368,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+OpenTelemetry and a server whose handlers run on several threads, for which the C ABI is ready. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
-The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
+The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/validation.nim` the checks of requests, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

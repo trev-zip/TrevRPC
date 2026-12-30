@@ -35,12 +35,17 @@ block:
   doAssert settings.serverName == "localhost"
   doAssert settings.address == settings.tcpAddress.host & ":" & $settings.tcpAddress.port
   doAssert parse({"tcp-addr": "[::1]:443"}).tcpAddress == ("[::1]", 443'u16)
+  let checked = parse(
+    {"scenario": "validation-unary", "validation": "cel", "client-validation": "on"}
+  )
+  doAssert (checked.validation, checked.clientValidation) == (Validation.Cel, true)
   doAssert parse({"compression": "stream-zstd"}).compression == Compression.StreamZstd
 
 refuses {"scenario": "Unary"}, "--scenario must be one of"
-refuses {"scenario": "validation-unary"}, "no request validation"
-refuses {"validation": "cel"}, "no request validation"
-refuses {"client-validation": "on"}, "no request validation"
+refuses {"validation": "cel"}, "validation scenarios only"
+refuses {"client-validation": "on"}, "validation scenarios only"
+refuses {"scenario": "validation-unary", "validation": "all"},
+  "--validation must be one of"
 refuses {"transport": "tcp", "scenario": "first-call"}, "--transport quic only"
 refuses {"compression": "stream", "scenario": "server-stream"}, "does not run"
 refuses {"compression": "dictionary"}, "go together"

@@ -223,7 +223,7 @@ mod tests {
             assert!(!requires(source, TREVRPC), "{source}");
         }
         assert!(requires(
-            "requires \"https://trev.zip/llc/protobuf-nim >= 0.2.2 & < 0.3.0\"",
+            "requires \"https://trev.zip/llc/protobuf-nim >= 0.3.0 & < 0.4.0\"",
             PROTOBUF_NIM
         ));
     }

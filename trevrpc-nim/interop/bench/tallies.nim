@@ -284,6 +284,9 @@ proc summarize*(run: Run, transport: string, bulkMessages: int): JsonNode =
     result["keyframes_lost"] = %workers.total(keyframesLost)
     if keyframes.len > 0:
       result["keyframe_us"] = percentiles(keyframes)
+  if settings.scenario in validationScenarios:
+    result["validation"] = %($settings.validation)
+    result["client_validation"] = %(if settings.clientValidation: "on" else: "off")
   if scenario in pacedScenarios + liveScenarios:
     result["rate"] = %settings.rate
   if scenario in bulkScenarios:

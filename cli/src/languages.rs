@@ -764,7 +764,8 @@ pub const LANGUAGES: [Language; 10] = [
         opt_flag: "nim-opt",
         help: "Nim: messages with protoc-gen-nim and services with protoc-gen-trevrpc-nim, as \
                importProto makes them while Nim compiles",
-        opt_help: "Nim option, which goes to protoc-gen-nim: protoc-gen-trevrpc-nim takes none",
+        opt_help: "Nim option, which goes to protoc-gen-nim: those of protoc-gen-trevrpc-nim need \
+                   protoc-gen-nim-rules, which trevrpc does not run",
         runtime: Runtime::Nimble(nimble::TREVRPC.name),
         generators: &[NIM, TREVRPC_NIM],
         enabling: &[],
@@ -1365,7 +1366,7 @@ mod tests {
         );
     }
 
-    /// protoc-gen-trevrpc-nim refuses every option.
+    /// Those of protoc-gen-trevrpc-nim are for modules that `trevrpc` does not generate.
     #[test]
     fn nim_options_go_to_the_messages_generator_only() {
         assert_eq!(

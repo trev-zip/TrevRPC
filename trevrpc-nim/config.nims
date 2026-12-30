@@ -30,13 +30,22 @@ proc generate(directory: string) =
   let
     messages = directory / "protoc-gen-nim"
     services = directory / "protoc-gen-trevrpc-nim"
+    rules = directory / "protoc-gen-nim-rules"
     output = directory / "modules"
     protos = thisDir() / "tests/proto"
+    checked = thisDir() / "tests/rules"
   compile "tests/messages_plugin.nim", messages
   compile "src/protoc_gen_trevrpc_nim.nim", services
+  compile "tests/rules_plugin.nim", rules
   mkDir output
-  var command = "protoc"
-  for argument in @[
+
+  proc protoc(arguments: seq[string]) =
+    var command = "protoc"
+    for argument in arguments:
+      command.add " " & quoteShell(argument)
+    exec command
+
+  protoc @[
     "--plugin=" & messages.toExe,
     "--plugin=" & services.toExe,
     "--nim_out=" & output,
@@ -44,9 +53,26 @@ proc generate(directory: string) =
     "-I" & protos,
     "-I" & thisDir() / "../proto",
     "trevrpc/options.proto",
-  ] & listFiles(protos):
-    command.add " " & quoteShell(argument)
-  exec command
+  ] & listFiles(protos)
+
+  # Of messages with rules, and of those that their services have besides.
+  let (validate, _) = gorgeEx(quoteShell(rules.toExe) & " --protos")
+  protoc @[
+    "--plugin=" & messages.toExe,
+    "--plugin=" & services.toExe,
+    "--nim_out=" & output,
+    "--trevrpc-nim_out=rules:" & output,
+    "-I" & checked,
+    "-I" & validate,
+    "buf/validate/validate.proto",
+  ] & listFiles(checked)
+  protoc @[
+    "--plugin=" & rules.toExe,
+    "--nim-rules_out=" & output,
+    "-I" & checked,
+    "-I" & validate,
+    "google/protobuf/empty.proto",
+  ] & listFiles(checked)
 
 task test, "compile the tests, as debug and as release builds, and run them":
   let dir = thisDir() / "build"
@@ -61,6 +87,7 @@ task test, "compile the tests, as debug and as release builds, and run them":
       ("ratelimit", 0),
       ("authorizers", 0),
       ("metrics", 0),
+      ("validation", 0),
     ]:
       let program = dir / mode / name
       compile "tests" / name & ".nim", program, "-d:" & mode
@@ -69,11 +96,12 @@ task test, "compile the tests, as debug and as release builds, and run them":
 
   # Once more with modules that are files.
   generate dir / "generated"
-  let program = dir / "generated/services"
-  compile "tests/services.nim",
-    program, "-d:generated --path:" & quoteShell(dir / "generated/modules")
-  echo "generated services"
-  check program
+  for name in ["services", "validation"]:
+    let program = dir / "generated" / name
+    compile "tests" / name & ".nim",
+      program, "-d:generated --path:" & quoteShell(dir / "generated/modules")
+    echo "generated ", name
+    check program
 
 # begin Nimble config (version 2)
 --noNimblePath

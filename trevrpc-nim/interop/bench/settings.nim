@@ -41,6 +41,15 @@ type
     StreamZstd = "stream-zstd" ## Stream compression without field compression.
     StreamDictionary = "stream-dictionary"
 
+  Validation* {.pure.} = enum ## The rules of the requests of the validation scenarios.
+    None = "none"
+    Standard = "standard"
+    Cel = "cel"
+
+  Switch {.pure.} = enum
+    Off = "off"
+    On = "on"
+
   MetadataScope* {.pure.} = enum
     Call = "call"
     Connection = "connection"
@@ -55,6 +64,8 @@ type
     metadataScope*: MetadataScope
     payload*: PayloadKind
     compression*: Compression
+    validation*: Validation
+    clientValidation*: bool ## Whether the client checks the requests too.
     slowUs*, timelineMs*: int ## 0 for none.
     minQuicConnections*, maxQuicConnections*: int ## 0 for the default.
 
@@ -126,8 +137,9 @@ proc number(flags: Flags, name: string, default: float): float =
 proc check(settings: Settings) =
   ## Refuses settings that make no cell.
   let scenario = settings.scenario
-  if scenario in validationScenarios:
-    refuse("trevrpc-nim has no request validation yet, so it does not run " & $scenario)
+  if scenario notin validationScenarios and
+      (settings.validation != Validation.None or settings.clientValidation):
+    refuse("--validation and --client-validation run the validation scenarios only")
   if settings.compression != Compression.None and scenario notin compressedScenarios:
     refuse("--compression " & $settings.compression & " does not run " & $scenario)
   if (settings.compression in dictionaryCompressions) != (settings.dictionary.len > 0):
@@ -216,9 +228,8 @@ proc readSettings*(flags: Flags): Settings =
       refuse("--transport must be quic or tcp")
   discard flags.required("scenario")
   result.scenario = flags.choice("scenario", Scenario.Unary)
-  if flags.getOrDefault("validation", "none") != "none" or
-      flags.getOrDefault("client-validation", "off") != "off":
-    refuse("trevrpc-nim has no request validation yet")
+  result.validation = flags.choice("validation", Validation.None)
+  result.clientValidation = flags.choice("client-validation", Switch.Off) == Switch.On
   result.check()
 
 proc videoGroup*(settings: Settings): int =

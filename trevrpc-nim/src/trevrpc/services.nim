@@ -106,11 +106,12 @@ const libraryTypes = [
   "Dictionary", "DictionaryViews", "ErrorHandler", "HttpHeaders", "HttpRequest",
   "HttpResponse", "HttpVersion", "MessageOptions", "MessageStream", "Metadata",
   "MethodKind", "MethodOptions", "Priority", "ProtobufError", "RateLimit",
-  "RateLimitOptions", "RatePolicy", "RequestCall", "RequestStream", "RequestsReceived",
-  "Response", "ResponseCall", "ResponseStream", "RpcChannel", "RpcError", "RpcMethod",
-  "SendResult", "Server", "ServerCall", "ServerOptions", "ServerStreamingMethod",
-  "Session", "Status", "StatusCode", "StatusDetail", "StreamingCall", "TimedMessage",
-  "Transport", "UnaryMethod", "UnaryResponse", "UnknownFields", "Wire",
+  "RateLimitOptions", "RatePolicy", "RequestCall", "RequestRules", "RequestStream",
+  "RequestsReceived", "Response", "ResponseCall", "ResponseStream", "RpcChannel",
+  "RpcError", "RpcMethod", "SendResult", "Server", "ServerCall", "ServerOptions",
+  "ServerStreamingMethod", "Session", "Status", "StatusCode", "StatusDetail",
+  "StreamingCall", "TimedMessage", "Transport", "UnaryMethod", "UnaryResponse",
+  "UnknownFields", "Wire",
 ] ## What a program that imports `trevrpc` has already.
 
 proc splitReference(generator: Generator, fullName: string): (string, string) =
@@ -146,7 +147,11 @@ proc takenNames(generator: Generator, file: ProtoFile, types: seq[string]): Scop
   for name in names:
     discard result.take(name)
 
-proc generateServices(generator: Generator, file: ProtoFile): string {.nimcall.} =
+proc generateServices(
+    generator: Generator, file: ProtoFile, rulesSuffix: string
+): string =
+  ## With a `rulesSuffix`, methods have the rules of their requests, which protovalidate-nim's companion
+  ## of that suffix checks.
   if file.services.len == 0:
     return
   var types: seq[string]
@@ -168,6 +173,15 @@ proc generateServices(generator: Generator, file: ProtoFile): string {.nimcall.}
       result.add "export " & module & ".protoName, " & module & ".mergeFields, " & module &
         ".fieldsLen, " & module & ".writeFields,\n  " & module & ".missingRequired, " &
         module & ".`==`, " & module & ".`$`\n"
+  if rulesSuffix.len > 0:
+    result.add "import trevrpc/protovalidate as trevrpc_protovalidate\n"
+    var checked: seq[string]
+    for service in file.services:
+      for rpc in service.methods:
+        let name = generator.fileOf(rpc.input).name
+        if name notin checked:
+          checked.add name
+          result.add generator.importCompanion(file, name, rulesSuffix)
   var scope = generator.takenNames(file, types)
   for service in file.services:
     var clientProcs: string
@@ -192,11 +206,18 @@ proc generateServices(generator: Generator, file: ProtoFile): string {.nimcall.}
           "]"
         name = scope.take(typeName(service.name) & typeName(rpc.name), "Method")
         comment = commentLines(rpc.comment, "  ")
+        rules =
+          if rulesSuffix.len > 0:
+            ",\n  rules: trevrpc_protovalidate.rulesOf(" & generator.reference(
+              rpc.input
+            ) & ")"
+          else:
+            ""
       result.add "\nlet " & quoted(name) & "* = trevrpc_typed." & typed & messages &
         "(\n  raw: trevrpc_options.newMethod(\n    \"/" & service.fullName & "/" &
         rpc.name & "\",\n    trevrpc_options." & kind & ",\n    \"" & rpc.input &
         "\",\n    \"" & rpc.output & "\",\n    trevrpc_options." &
-        settingsCode(generator, rpc, fullName) & ",\n  )\n)\n"
+        settingsCode(generator, rpc, fullName) & ",\n  )" & rules & "\n)\n"
       result.add if comment.len > 0:
         comment
       else:
@@ -225,4 +246,15 @@ proc generateServices(generator: Generator, file: ProtoFile): string {.nimcall.}
     result.add "  channel*: trevrpc_client.RpcChannel\n"
     result.add clientProcs
 
-const servicesCompanion* = Companion(suffix: "trevrpc", generate: generateServices)
+proc servicesCompanion*(rulesSuffix = ""): Companion =
+  ## The modules of services. `rulesSuffix` is that of protovalidate-nim's companion, if methods are to
+  ## have the rules of their requests.
+  Companion(
+    suffix:
+      if rulesSuffix.len > 0:
+        "trevrpc_" & rulesSuffix
+      else:
+        "trevrpc",
+    generate: proc(generator: Generator, file: ProtoFile): string =
+      generateServices(generator, file, rulesSuffix),
+  )

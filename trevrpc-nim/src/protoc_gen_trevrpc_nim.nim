@@ -3,7 +3,13 @@
 ##
 ##   protoc --nim_out=gen --trevrpc-nim_out=gen -Iproto proto/greet.proto
 ##
-## They import the modules of the messages, which protobuf-nim's protoc-gen-nim writes.
+## They import the modules of the messages, which protobuf-nim's protoc-gen-nim writes. With the option
+## `rules`, methods have the rules of their requests, as `importProtoWithRules` gives them, and the modules
+## import those that protovalidate-nim's protoc-gen-nim-rules writes:
+##
+##   protoc --nim_out=gen --nim-rules_out=gen --trevrpc-nim_out=rules:gen -Iproto proto/greet.proto
+##
+## `rules_deferred` is for those that it writes with `defer_errors`.
 
 import std/[options, os, strutils]
 import protobuf_nim/[codegen, descriptors]
@@ -17,20 +23,29 @@ const
   editions = 2
 
 proc generate(request: Request): seq[CodeGeneratorResponse_File] =
-  if request.parameter.len > 0:
-    raise newException(
-      DescriptorError,
-      "protoc-gen-trevrpc-nim takes no parameters, got " & request.parameter.escape,
-    )
+  var rulesSuffix: string
+  for option in request.parameter.split(','):
+    case option
+    of "":
+      discard
+    of "rules", "rules_deferred":
+      # What the names of protovalidate-nim's modules end with, the latter with its `defer_errors`.
+      rulesSuffix = option
+    else:
+      raise newException(
+        DescriptorError,
+        "protoc-gen-trevrpc-nim takes rules or rules_deferred, got " & option.escape,
+      )
+  let services = servicesCompanion(rulesSuffix)
   let generator = initGenerator(request.files)
   for file in request.files:
     if file.name notin request.generate:
       continue
-    let content = servicesCompanion.generate(generator, file)
+    let content = services.generate(generator, file)
     # A file without services has none.
     if content.len > 0:
       result.add CodeGeneratorResponse_File(
-        name: some(modulePath(file.name, servicesCompanion.suffix) & ".nim"),
+        name: some(modulePath(file.name, services.suffix) & ".nim"),
         content: some(content),
       )
 

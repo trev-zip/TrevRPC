@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package accounts.v1;
+
+import "buf/validate/validate.proto";
+import "google/protobuf/empty.proto";
+import "people.proto";
+
+service Accounts {
+  rpc Create(Account) returns (Account);
+  rpc CreateAll(stream Account) returns (Account);
+  rpc Watch(Account) returns (stream Account);
+  rpc Edit(stream Account) returns (stream Account);
+  // Its request has rules only in another file.
+  rpc Greet(people.v1.Person) returns (google.protobuf.Empty);
+  // Its request has none.
+  rpc Clear(google.protobuf.Empty) returns (google.protobuf.Empty);
+}
+
+message Account {
+  string name = 1 [(buf.validate.field).string.min_len = 1];
+  repeated string tags = 2 [(buf.validate.field).repeated.items.string.max_len = 3];
+  // Without any, the rule fails, as it divides by zero.
+  optional int32 parts = 3 [(buf.validate.field).cel = {
+    id: "parts.of_12"
+    message: "must divide 12"
+    expression: "12 % this == 0"
+  }];
+}

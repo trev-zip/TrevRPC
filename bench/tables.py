@@ -130,15 +130,14 @@ CLIENT_VALIDATION_CLIENTS = (
     "python",
     "swift",
     "node",
+    "nim",
     "android",
     "chromium",
     "firefox",
 )
 
-# The scenarios that call ValidationBench, whose requests have rules, and the runtimes without
-# request validation, neither whose client nor whose server runs them.
+# The scenarios that call ValidationBench, whose requests have rules.
 VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
-WITHOUT_VALIDATION = ("nim",)
 
 # The scenarios that run the structured payload: the four Echo calls, whose requests and responses
 # carry its records.
@@ -190,8 +189,7 @@ def runs(cell: Cell) -> bool:
 
 def refused(cell: Cell) -> bool:
     """The cells a client or a server refuses, which no table runs: only the clients of
-    CLIENT_VALIDATION_CLIENTS check requests themselves, the runtimes of WITHOUT_VALIDATION run no
-    validation scenarios, the baseline clients are those of
+    CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
     BASELINE_CLIENTS and the baseline servers those of BASELINE_SERVERS, each compressing only
     with its modes, only the clients of FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of
     FIRST_CALL_CLIENTS run the first-call scenarios, and the Node.js client the resumed ones with at
@@ -200,10 +198,6 @@ def refused(cell: Cell) -> bool:
     STRUCTURED_SCENARIOS, and the Android client runs only ANDROID_SCENARIOS, over one connection,
     with the repeat or structured payload and without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
-        return True
-    if cell.scenario in VALIDATION_SCENARIOS and (
-        cell.client in WITHOUT_VALIDATION or cell.server in WITHOUT_VALIDATION
-    ):
         return True
     if baseline(cell.client) is not None and (
         cell.client not in BASELINE_CLIENTS

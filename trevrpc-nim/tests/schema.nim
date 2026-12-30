@@ -68,7 +68,7 @@ proc generated(
       )
     ],
   )
-  servicesCompanion.generate(initGenerator(@[file]), file)
+  servicesCompanion().generate(initGenerator(@[file]), file)
 
 proc settings(code: string): string =
   ## What the method's options are in the code.

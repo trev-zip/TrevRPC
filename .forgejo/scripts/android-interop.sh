@@ -13,8 +13,8 @@ set -euo pipefail
 #
 # --server-runtime names the server's runtime, which interop/harness.py
 # exempts from scenarios it cannot run yet: Erlang's server leaves editions out
-# of its scenarios, and Nim's validation, and the test skips them. Every other
-# skip fails the run, as no --may-skip is given.
+# of its scenarios, and the test skips it. Every other skip fails the run, as
+# no --may-skip is given.
 
 output=${OUTPUT:?OUTPUT must name the directory for the results}
 work_dir=${WORK_DIR:?WORK_DIR must name a scratch directory for the AVD}

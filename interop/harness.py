@@ -558,13 +558,6 @@ SCENARIO_EXEMPTIONS = (
         "EditionsEcho: its server leaves the scenario out of its readiness line and its client "
         "skips it (#1111)",
     ),
-    ScenarioExemption(
-        "nim",
-        "validation",
-        "there is no protovalidate for Nim, so its server cannot check requests and leaves the "
-        "scenario out of its readiness line",
-        role="server",
-    ),
 )
 
 

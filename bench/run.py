@@ -110,8 +110,7 @@ BULK_SCENARIOS = ("paced-bulk", "paced-background")
 # connection, and the servers allow 64 concurrent streams by default.
 BULK_WORKERS = 63
 # The scenarios that call ValidationBench, once per rule set in --validations. Only the TrevRPC
-# clients run them, natively and in the browser, but those of tables.WITHOUT_VALIDATION, whose
-# servers do not run them either.
+# clients run them, natively and in the browser.
 VALIDATION_SCENARIOS = tables.VALIDATION_SCENARIOS
 # The scenarios that open a new connection for every call and time its handshakes (see README.md's
 # First calls). They run over native QUIC and the baselines' transports, with one channel per worker

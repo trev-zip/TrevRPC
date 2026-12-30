@@ -28,6 +28,7 @@ proc channelOptions(settings: Settings): ChannelOptions {.raises: [IOError].} =
     dictionaries: interopDictionaries(settings.dictionary),
     noFieldCompression: settings.compression == Compression.StreamZstd,
     earlyData: settings.scenario == Scenario.FirstCallEarly,
+    validateRequests: settings.clientValidation,
     minQuicConnections: uint32(settings.minQuicConnections),
     maxQuicConnections: uint32(settings.maxQuicConnections),
   )

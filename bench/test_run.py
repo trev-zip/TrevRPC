@@ -1783,22 +1783,6 @@ class AndroidClientTest(unittest.TestCase):
         self.assertTrue(tables.refused(replace(cell, client="other")))
         self.assertFalse(tables.refused(replace(cell, client="other", client_validation="off")))
 
-    def test_a_runtime_without_validation_runs_it_on_neither_side(self) -> None:
-        def cells(client: str, server: str, transport: str = "quic") -> list[str]:
-            args = run.parse_args(
-                ["--server", "nim=nim", "--client", "nim=nim", "--concurrency", "1",
-                 "--scenarios", "unary,validation-unary,validation-client-stream",
-                 "--validations", "none,standard,cel"]
-            )  # fmt: skip
-            matrix = run.build_matrix(args)
-            return [cell.scenario for cell in matrix.cells(client, server, transport, None)]
-
-        for client, server in (("nim", "nim"), ("nim", "go"), ("go", "nim")):
-            with self.subTest(client=client, server=server):
-                self.assertEqual(["unary"], cells(client, server))
-        self.assertEqual(["unary"], cells("chromium", "nim", "webtransport"))
-        self.assertEqual(7, len(cells("go", "go")))
-
     def test_tables_run_the_nim_client_against_its_own_server(self) -> None:
         def cells(table: str, server: str) -> int:
             args = run.parse_args(
@@ -1814,7 +1798,7 @@ class AndroidClientTest(unittest.TestCase):
         self.assertEqual(24, cells("comparison", "nim"))
         self.assertEqual(0, cells("comparison", "go"))
         self.assertEqual(6, cells("first-call", "nim"))
-        self.assertEqual(0, cells("validation", "nim"))
+        self.assertEqual(48, cells("validation", "nim"))
         self.assertGreater(cells("pairs", "go"), 0)
 
     def test_tables_run_no_android_cell_with_the_records_payload(self) -> None:

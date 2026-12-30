@@ -47,9 +47,8 @@ jobs:
 
       # Every browser lane: WebTransport, WebSocket, the fallback to WebSocket and the app lanes.
       # The servers are named for their runtimes, which interop/harness.py exempts from scenarios
-      # they cannot run yet: Erlang skips editions, which it cannot generate code for, and Nim
-      # validation, which it has no protovalidate for. Every other skip fails the run, as no
-      # --may-skip is given.
+      # they cannot run yet: Erlang skips editions, which it cannot generate code for. Every other
+      # skip fails the run, as no --may-skip is given.
       - name: Run Safari interop
         env:
           OUTPUT: ${{ runner.temp }}/${{ env.CELL }}

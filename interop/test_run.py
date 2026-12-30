@@ -317,12 +317,6 @@ class RunCellTest(unittest.TestCase):
                     self.unexpected(runtimes, "editions"),
                 )
 
-    def test_a_nim_server_may_skip_validation_and_a_nim_client_may_not(self) -> None:
-        self.assertIsNone(self.unexpected(("go", "nim"), "validation"))
-        self.assertIsNone(self.unexpected(("nim", "nim"), "validation"))
-        self.assertIsNotNone(self.unexpected(("nim", "go"), "validation"))
-        self.assertIsNotNone(self.unexpected(("go", "nim"), "editions"))
-
     def test_a_skipped_cell_is_not_exempt_for_erlang(self) -> None:
         cell = run.Cell("go-qmux-to-erlang", [], ("go", "erlang"))
         outcome = run.Skipped("go-qmux-to-erlang", "no qmux")

@@ -4,8 +4,8 @@ import std/[compilesettings, macros, os, strutils]
 import protobuf_nim/importing
 import ./services
 
-const bundled = currentSourcePath().parentDir.replace('\\', '/') & "/protos"
-  ## Has `trevrpc/options.proto`, a copy of the one in proto/, for protos to import.
+const bundled* = currentSourcePath().parentDir.replace('\\', '/') & "/protos"
+  ## Private. Has `trevrpc/options.proto`, a copy of the one in proto/, for protos to import.
 
 macro importServicesFor*(
     path: static string, roots: static openArray[string], importer: static string
@@ -14,7 +14,7 @@ macro importServicesFor*(
   let project = querySetting(projectPath)
   result = newTree(nnkImportStmt)
   for module in modulesOf(
-    path, importer.parentDir, project, roots, [servicesCompanion], [bundled]
+    path, importer.parentDir, project, roots, [servicesCompanion()], [bundled]
   ):
     result.add newLit(module)
 

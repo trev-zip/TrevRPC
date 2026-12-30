@@ -10,18 +10,30 @@ import ./calls, ./client, ./ffi, ./options, ./server, ./status
 {.push raises: [], gcsafe.}
 
 type
+  RequestCheck[Req] = proc(request: Req) {.nimcall, gcsafe, raises: [RpcError].}
+    ## No closure, as methods belong to no thread.
+
+  RequestRules*[Req] = object
+    ## What checks the requests of a method, for servers and channels with `validateRequests`.
+    known: bool ## Whether somebody said what they are, if only that there are none.
+    check: RequestCheck[Req] ## Nil if there is nothing to check.
+
   UnaryMethod*[Req, Res] = object ## One message each way.
     raw*: RpcMethod
+    rules*: RequestRules[Req]
 
   ClientStreamingMethod*[Req, Res] = object ## Messages to the server, and one back.
     raw*: RpcMethod
+    rules*: RequestRules[Req]
 
   ServerStreamingMethod*[Req, Res] = object
     ## One message to the server, and messages back.
     raw*: RpcMethod
+    rules*: RequestRules[Req]
 
   BidirectionalMethod*[Req, Res] = object ## Messages both ways, at the same time.
     raw*: RpcMethod
+    rules*: RequestRules[Req]
 
   UnaryResponse*[Res] = object ## What a unary call returned.
     message*: Res
@@ -33,6 +45,7 @@ type
   RequestCall*[Req, Res] = object
     ## A client- or bidirectional-streaming call, which `send`s and `receive`s.
     raw*: StreamingCall
+    check: RequestCheck[Req]
 
   ResponseStream*[Res] = object
     ## The call of a server-streaming method as its handler has it, which `send`s.
@@ -41,10 +54,12 @@ type
   RequestStream*[Req] = object
     ## The call of a client-streaming method as its handler has it, which `receive`s.
     raw*: ServerCall
+    check: RequestCheck[Req]
 
   MessageStream*[Req, Res] = object
     ## The call of a bidirectional method as its handler has it, which `receive`s and `send`s.
     raw*: ServerCall
+    check: RequestCheck[Req]
 
 proc path*(
     rpcMethod:
@@ -52,6 +67,46 @@ proc path*(
 ): string =
   ## As in `/package.Service/Method`.
   rpcMethod.raw.path
+
+proc requestRules*[Req](
+    check: proc(request: Req) {.nimcall, gcsafe, raises: [RpcError].}
+): RequestRules[Req] =
+  ## Rules that `check` enforces: it raises what a request that breaks them fails with. Nil if there are
+  ## none. It can't be a closure, since methods belong to no thread. `importProtoWithRules` sets those of
+  ## the schema, and a method can have others:
+  ##
+  ## ```nim
+  ## var greet = GreeterGreet
+  ## greet.rules = requestRules(proc(request: GreetRequest) =
+  ##   if request.name.len == 0:
+  ##     raise newRpcError(InvalidArgument, "who are you?")
+  ## )
+  ## ```
+  RequestRules[Req](known: true, check: check)
+
+const unknownRules =
+  ": its rules are not known, which importProtoWithRules or requestRules says"
+
+proc enforce[Req](check: RequestCheck[Req], request: Req) {.raises: [RpcError].} =
+  if not check.isNil:
+    check(request)
+
+proc clientCheck[Req](
+    channel: RpcChannel, rpcMethod: RpcMethod, rules: RequestRules[Req]
+): RequestCheck[Req] {.raises: [RpcError].} =
+  if channel.validatesRequests:
+    if not rules.known:
+      raise newRpcError(
+        Internal, "cannot validate requests of " & rpcMethod.path & unknownRules
+      )
+    result = rules.check
+
+proc serverCheck[Req](
+    server: Server, rpcMethod: RpcMethod, rules: RequestRules[Req]
+): RequestCheck[Req] =
+  if server.validatesRequests:
+    doAssert rules.known, "cannot validate requests of " & rpcMethod.path & unknownRules
+    result = rules.check
 
 # These are always called as `encodeMessage(message)`: after a dot, a field of the message with the
 # name of the proc would be meant instead.
@@ -95,6 +150,7 @@ proc call*[Req, Res](
 ): Future[UnaryResponse[Res]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## Makes a unary call. Cancelling the future cancels the call.
   try:
+    enforce(channel.clientCheck(rpcMethod.raw, rpcMethod.rules), request)
     answerMessage[Res](
       channel.startUnary(rpcMethod.raw, encodeMessage(request), options)
     )
@@ -108,6 +164,7 @@ proc call*[Req, Res](
     options = CallOptions(),
 ): ResponseCall[Res] {.raises: [RpcError].} =
   ## Starts a server-streaming call.
+  enforce(channel.clientCheck(rpcMethod.raw, rpcMethod.rules), request)
   ResponseCall[Res](raw: channel.stream(rpcMethod.raw, encodeMessage(request), options))
 
 proc call*[Req, Res](
@@ -116,7 +173,10 @@ proc call*[Req, Res](
     options = CallOptions(),
 ): RequestCall[Req, Res] {.raises: [RpcError].} =
   ## Starts a call that streams its requests.
-  RequestCall[Req, Res](raw: channel.stream(rpcMethod.raw, options = options))
+  let check = channel.clientCheck(rpcMethod.raw, rpcMethod.rules)
+  RequestCall[Req, Res](
+    raw: channel.stream(rpcMethod.raw, options = options), check: check
+  )
 
 # What the calls of clients and servers do.
 
@@ -126,9 +186,10 @@ proc sendLater(
   await call.sendWaiting(message, options)
 
 proc sendMessage[T](
-    call: Call, message: T, options: MessageOptions
+    call: Call, message: T, options: MessageOptions, check: RequestCheck[T] = nil
 ): Future[bool] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   try:
+    enforce(check, message)
     let encoded = encodeMessage(message)
     let sent = call.sendNow(encoded, options)
     if sent == Full:
@@ -139,9 +200,9 @@ proc sendMessage[T](
     result = failed[bool](error)
 
 proc receiveMessage[C, T](
-    call: C
+    call: C, check: RequestCheck[T] = nil
 ): Future[Option[T]] {.async: (raises: [CancelledError, RpcError]).} =
-  ## As `receive` of an encoded message, but decodes it where the library has it.
+  ## As `receive` of an encoded message, but decodes it where the library has it, and checks it.
   while not call.take():
     if not await call.arrived():
       return none(T)
@@ -149,6 +210,7 @@ proc receiveMessage[C, T](
   let message = call.next
   try:
     result = some(decodeMessage[T](message.body.content, failure))
+    enforce(check, result.unsafeGet)
   except RpcError as error:
     call.stopReading(error.status)
     when C is StreamingCall:
@@ -160,8 +222,9 @@ proc send*[Req, Res](
     call: RequestCall[Req, Res], message: Req, options = MessageOptions()
 ): Future[bool] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## Sends a request once the call has room. Returns false when the call takes no more; `receive` then
-  ## says why.
-  sendMessage(call.raw, message, options)
+  ## says why. Fails for a request that breaks the method's rules, if the channel checks them, which
+  ## does not end the call.
+  sendMessage(call.raw, message, options, call.check)
 
 proc send*[Res](
     call: ResponseStream[Res], message: Res, options = MessageOptions()
@@ -192,13 +255,13 @@ proc receive*[Req](
     call: RequestStream[Req]
 ): Future[Option[Req]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next request, or none after the last one.
-  receiveMessage[ServerCall, Req](call.raw)
+  receiveMessage[ServerCall, Req](call.raw, call.check)
 
 proc receive*[Req, Res](
     call: MessageStream[Req, Res]
 ): Future[Option[Req]] {.async: (raises: [CancelledError, RpcError], raw: true).} =
   ## The next request, or none after the last one.
-  receiveMessage[ServerCall, Req](call.raw)
+  receiveMessage[ServerCall, Req](call.raw, call.check)
 
 proc finish*[Req, Res](call: RequestCall[Req, Res]) =
   ## Ends the requests, after those that were sent.
@@ -217,9 +280,11 @@ proc handle*[Req, Res, F](
 ) =
   ## Has `handler`, an async proc, answer the calls of a method with the response that it returns. How
   ## it fails is as for a handler of encoded messages.
+  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
   server.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
-    let response: Res =
-      await handler(call, decodeMessage[Req](call.request, InvalidArgument))
+    let request = decodeMessage[Req](call.request, InvalidArgument)
+    enforce(check, request)
+    let response: Res = await handler(call, request)
     return encodeMessage(response)
 
 proc handle*[Req, Res, F](
@@ -228,10 +293,11 @@ proc handle*[Req, Res, F](
     handler: proc(call: ResponseStream[Res], request: Req): F {.gcsafe, raises: [].},
 ) =
   ## As above, for a handler that `send`s the responses.
+  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
   server.handle(rpcMethod.raw) do(call: ServerCall) {.async.}:
-    await handler(
-      ResponseStream[Res](raw: call), decodeMessage[Req](call.request, InvalidArgument)
-    )
+    let request = decodeMessage[Req](call.request, InvalidArgument)
+    enforce(check, request)
+    await handler(ResponseStream[Res](raw: call), request)
 
 proc handle*[Req, Res, F](
     server: Server,
@@ -239,8 +305,9 @@ proc handle*[Req, Res, F](
     handler: proc(call: RequestStream[Req]): F {.gcsafe, raises: [].},
 ) =
   ## As above, for a handler that `receive`s the requests and returns the response.
+  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
   server.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
-    let response: Res = await handler(RequestStream[Req](raw: call))
+    let response: Res = await handler(RequestStream[Req](raw: call, check: check))
     return encodeMessage(response)
 
 proc handle*[Req, Res, F](
@@ -249,5 +316,6 @@ proc handle*[Req, Res, F](
     handler: proc(call: MessageStream[Req, Res]): F {.gcsafe, raises: [].},
 ) =
   ## As above, for a handler that `receive`s the requests and `send`s the responses.
+  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
   server.handle(rpcMethod.raw) do(call: ServerCall) {.async.}:
-    await handler(MessageStream[Req, Res](raw: call))
+    await handler(MessageStream[Req, Res](raw: call, check: check))

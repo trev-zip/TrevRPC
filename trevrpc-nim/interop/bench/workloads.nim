@@ -59,19 +59,36 @@ template operate(run: Run, worker: Worker, body: untyped) =
       run.fail(worker, failure)
       await sleepAsync(errorBackoff)
 
+template wrapped[Req](request: EchoRequest, _: typedesc[Req]): Req =
+  ## The request that a method takes: that of ValidationBench has the message of the other, among values
+  ## that keep every rule.
+  when Req is EchoRequest:
+    request
+  else:
+    Req(
+      requestId: "0b6e8f3c-2d4a-4e7b-9c1f-5a8d7e6b3c20",
+      email: "alice@example.com",
+      region: "eu-west-1",
+      quantity: 3,
+      tags: @["checkout", "mobile", "beta"],
+      startMs: 1_790_000_000_000,
+      endMs: 1_790_000_060_000,
+      message: request.message,
+    )
+
 # Calls one after another.
 
-proc unary(run: Run, worker: Worker, channel: RpcChannel, payload: Payload) {.async.} =
-  let
-    options = run.callOptions
-    echo =
-      if run.settings.compression in streamCompressions:
-        CompressedEchoUnary
-      else:
-        EchoUnary
+proc unary[Req](
+    run: Run,
+    worker: Worker,
+    channel: RpcChannel,
+    payload: Payload,
+    echo: UnaryMethod[Req, EchoResponse],
+) {.async.} =
+  let options = run.callOptions
   run.operate(worker):
     let request = payload.next()
-    let response = await channel.call(echo, request, options)
+    let response = await channel.call(echo, request.wrapped(Req), options)
     request.check(response.message)
 
 proc serverStream(
@@ -92,16 +109,14 @@ proc serverStream(
     if worker.moved.len != run.settings.messages:
       fail("received " & $worker.moved.len & " responses")
 
-proc clientStream(
-    run: Run, worker: Worker, channel: RpcChannel, payload: Payload
+proc clientStream[Req](
+    run: Run,
+    worker: Worker,
+    channel: RpcChannel,
+    payload: Payload,
+    echo: ClientStreamingMethod[Req, EchoResponse],
 ) {.async.} =
-  let
-    options = run.callOptions
-    echo =
-      if run.settings.compression in streamCompressions:
-        CompressedEchoClientStream
-      else:
-        EchoClientStream
+  let options = run.callOptions
   run.operate(worker):
     let call = channel.call(echo, options)
     defer:
@@ -111,7 +126,7 @@ proc clientStream(
       let request = payload.next()
       bytes += request.message.len
       records += request.records.len
-      if not await call.send(request):
+      if not await call.send(request.wrapped(Req)):
         # The response, or the failure, is there already.
         break
       worker.move()
@@ -501,11 +516,21 @@ proc work*(
   ## calls `connect` channels of their own, and have no `channel`.
   case run.settings.scenario
   of Scenario.Unary:
-    run.unary(worker, channel, payload)
+    let echo =
+      if run.settings.compression in streamCompressions:
+        CompressedEchoUnary
+      else:
+        EchoUnary
+    run.unary(worker, channel, payload, echo)
   of Scenario.ServerStream:
     run.serverStream(worker, channel, payload)
   of Scenario.ClientStream:
-    run.clientStream(worker, channel, payload)
+    let echo =
+      if run.settings.compression in streamCompressions:
+        CompressedEchoClientStream
+      else:
+        EchoClientStream
+    run.clientStream(worker, channel, payload, echo)
   of Scenario.Bidi:
     run.bidi(worker, channel, payload)
   of Scenario.UnreliableServerStream:
@@ -520,5 +545,19 @@ proc work*(
     run.live(worker, channel)
   of firstCallScenarios:
     run.firstCall(worker, connect, payload)
-  of validationScenarios:
-    raiseAssert "the settings refuse these"
+  of Scenario.ValidationUnary:
+    case run.settings.validation
+    of Validation.None:
+      run.unary(worker, channel, payload, ValidationBenchUnary)
+    of Validation.Standard:
+      run.unary(worker, channel, payload, ValidationBenchStandardUnary)
+    of Validation.Cel:
+      run.unary(worker, channel, payload, ValidationBenchCelUnary)
+  of Scenario.ValidationClientStream:
+    case run.settings.validation
+    of Validation.None:
+      run.clientStream(worker, channel, payload, ValidationBenchClientStream)
+    of Validation.Standard:
+      run.clientStream(worker, channel, payload, ValidationBenchStandardClientStream)
+    of Validation.Cel:
+      run.clientStream(worker, channel, payload, ValidationBenchCelClientStream)

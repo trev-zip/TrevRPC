@@ -61,6 +61,8 @@ type
       ## What the first connection resumes: that of an earlier channel to the same server name, which
       ## trusted the same certificates.
     metadata*: Metadata ## Joins every call's own.
+    validateRequests*: bool
+      ## Whether to check requests against the rules of their method before they are sent.
 
   ServerOptions* = object
     ## Zero, or empty, is the default of each. `InfiniteDuration` and `noLimit` are none.
@@ -105,6 +107,10 @@ type
     noFieldCompression*: bool
     dictionaries*: seq[Dictionary]
     streamCompressionMemory*: int
+    validateRequests*: bool
+      ## Whether to check requests against the rules of their method before its handler gets them. Such a
+      ## method must have been imported with `importProtoWithRules`, or have others. Requests of
+      ## handlers that take encoded messages are not checked.
 
   Priority* = object ## The rank of a call among those of its connection.
     urgency*: uint8 ## From 0, the most urgent, to 7. Larger ones count as 7.

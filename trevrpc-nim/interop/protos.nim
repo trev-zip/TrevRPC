@@ -1,26 +1,33 @@
 ## The interop services (interop/proto), and what the server and the client have in common.
 
-import trevrpc
+import trevrpc, trevrpc/protovalidate
 
 # Some of the protos have services and no messages.
 {.warning[UnusedImport]: off.}
 
 const roots = ["../../interop/proto", "../../proto"]
 
-importProto("interop.proto", roots)
-importProto("unreliable.proto", roots)
-importProto("compressed.proto", roots)
-importProto("early_data.proto", roots)
-importProto("editions.proto", roots)
-importProto("live_bench.proto", roots)
-importProto("validated.proto", roots)
+# The server validates requests, so it has to know of all of them what their rules are, or that they have
+# none.
+importProtoWithRules("interop.proto", roots)
+importProtoWithRules("unreliable.proto", roots)
+importProtoWithRules("compressed.proto", roots)
+importProtoWithRules("early_data.proto", roots)
+importProtoWithRules("editions.proto", roots)
+importProtoWithRules("live_bench.proto", roots)
+importProtoWithRules("validated.proto", roots)
+importProtoWithRules("validation_bench.proto", roots)
 importProto("buf/validate/validate.proto", roots)
 
 export
-  interop_pb, interop_trevrpc, unreliable_trevrpc, compressed_pb, compressed_trevrpc
+  interop_pb, interop_trevrpc_rules, unreliable_trevrpc_rules, compressed_pb,
+  compressed_trevrpc_rules
 export
-  early_data_trevrpc, editions_pb, editions_trevrpc, validated_pb, validated_trevrpc
-export live_bench_pb, live_bench_trevrpc, validate_pb
+  early_data_trevrpc_rules, editions_pb, editions_trevrpc_rules, validated_pb,
+  validated_trevrpc_rules
+export
+  live_bench_pb, live_bench_trevrpc_rules, validation_bench_pb,
+  validation_bench_trevrpc_rules, validate_pb
 
 proc interopDictionaries*(path: string): seq[Dictionary] {.raises: [IOError].} =
   ## The dictionary at `path` for the messages of Echo, or none without a path.

@@ -178,18 +178,17 @@ each cell once per rule set:
 - `--client-validations LIST` (default `off`) also runs each cell with `on`, for the clients that
   check requests themselves, as an application with client-side validation does. Each request is
   then checked twice, by the client before it sends it and by the server, so the difference from
-  `off` is what checking on the client costs. Every TrevRPC client but Nim's checks them with its runtime's
+  `off` is what checking on the client costs. Every TrevRPC client checks them with its runtime's
   request validation, as an application does: the Go client with `protovalidatetrevrpc` as its
   `DialOptions.Validator`, the Rust client with `trevrpc-protovalidate`'s request check, the
   Erlang client with `trevrpc_protovalidate` as its channel's `validator`, the Python client with
   `trevrpc.protovalidate.RequestValidator`, the Swift client with `TrevRPCProtoValidate`'s
   `ProtoValidateValidator` as its `ChannelOptions.validator`, the browser and Node.js clients with
-  `@trevrpc/protovalidate`, and the Android client with
+  `@trevrpc/protovalidate`, the Nim client with `trevrpc/protovalidate` and `validateRequests`, and
+  the Android client with
   [`zip.trev.trevrpc:protovalidate-javalite`](../trevrpc-kotlin/protovalidate-javalite), whose
   rules `protoc-gen-protovalidate-javalite` compiled with the client. The summary marks those
   cells `+client` in the `rules` column, as in `cel+client`.
-- The Nim runtime has no request validation yet, so its server does not serve `ValidationBench`, its
-  client refuses these scenarios with exit status 2, and `run.py` skips them for either.
 
 ## Live frames
 
@@ -815,7 +814,7 @@ result line. Its lanes, as the `transport` column names them:
 ## Server
 
 Servers are the interop executables' `server` subcommand (see
-[`interop/README.md`](../interop/README.md)) serving `trevrpc.interop.v1.Echo`, `trevrpc.interop.v1.UnreliableEcho`, `trevrpc.interop.v1.CompressedEcho`, `trevrpc.interop.v1.ValidationBench` (but Nim's, see [Validation](#validation)) and `trevrpc.interop.v1.LiveBench`,
+[`interop/README.md`](../interop/README.md)) serving `trevrpc.interop.v1.Echo`, `trevrpc.interop.v1.UnreliableEcho`, `trevrpc.interop.v1.CompressedEcho`, `trevrpc.interop.v1.ValidationBench` and `trevrpc.interop.v1.LiveBench`,
 started with `--dictionary` and the [trained dictionary](#compression).
 The [baselines](baseline/README.md) with a server, Go's, Rust's, Erlang's and Node.js's, follow the same
 contract: each serves the same `Echo` service over gRPC and, except Erlang's, over the Connect
@@ -873,8 +872,8 @@ for the whole run.
 - The Nim client, `trevrpc-interop-nim bench` from `trevrpc-nim`, runs every worker on one chronos
   event loop, which encodes, decodes and handles every message, and its connections on the runtime's
   own threads, two unless `TREVRPC_WORKER_THREADS` says otherwise. The Nim server runs its handlers on
-  one event loop likewise, so its cells measure what one Nim thread serves. The
-  client runs every scenario but the validation ones, and every compression mode.
+  one event loop likewise, so its cells measure what one Nim thread serves. The client runs every
+  scenario and compression mode.
 - The Android client, `trevrpc-bench-android` from `trevrpc-kotlin`, runs the
   cell on a phone or emulator that adb reaches. It needs a server whose
   certificate the device trusts, so it runs against `--remote` servers (see
@@ -955,7 +954,7 @@ for the whole run.
   non-zero for a value other than `none` with any other scenario.
 - `--client-validation` (default `off`) makes the validation scenarios check each request against
   the rules of its rule set before sending it, as an application with client-side validation
-  does. Every TrevRPC client but Nim's takes it; `run.py` passes it only with `on`, so a client without it
+  does. Every TrevRPC client takes it; `run.py` passes it only with `on`, so a client without it
   runs every other cell. A client exits non-zero for `on` with any other scenario.
 - `--slow-us` (default 0) turns on the `slow` count: with a positive value, the
   result counts how many of the operations the window counts took longer than

@@ -20,6 +20,7 @@ type
     current: ChannelState
     ended: Option[Status]
     changed: AsyncEvent
+    validatesRequests*: bool ## Private.
 
   ChannelState* = object ## Whether a channel has a connection.
     connected*: bool
@@ -143,7 +144,11 @@ proc startConnect(
     metadata: metadata.first,
     metadata_len: csize_t(metadata.len),
   )
-  result = RpcChannel(client: client, changed: newAsyncEvent())
+  result = RpcChannel(
+    client: client,
+    changed: newAsyncEvent(),
+    validatesRequests: options.validateRequests,
+  )
   trevrpc_channel_connect(client.raw, addr native, addr result.handle).check(
     ChannelClosed
   )

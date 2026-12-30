@@ -246,7 +246,7 @@ The files each language generates are the ones buf's `include_imports` would nee
 
 JavaScript and TypeScript come from `protoc-gen-trevrpc-js`, which generates what `protoc-gen-es` does, into the same `_pb` files, with a codec for each message that the services carry, so their clients and servers use it. `codecs = false`, or `--js-opt codecs=false`, runs `protoc-gen-es` instead, without the codecs. Either takes every JavaScript option.
 
-A Nim project can do without generated files: `importProto`, of [`trevrpc-nim`](../trevrpc-nim/README.md#services), makes the same modules while Nim compiles, with `protoc`. Generated, `greet/v1/greet.proto` has `greet/v1/greet_pb.nim`, with its messages, and `greet/v1/greet_trevrpc.nim`, with its services. Neither generator takes options.
+A Nim project can do without generated files: `importProto`, of [`trevrpc-nim`](../trevrpc-nim/README.md#services), makes the same modules while Nim compiles, with `protoc`. Generated, `greet/v1/greet.proto` has `greet/v1/greet_pb.nim`, with its messages, and `greet/v1/greet_trevrpc.nim`, with its services. `trevrpc` passes `--nim-opt` to `protoc-gen-nim` only, and doesn't run `protoc-gen-nim-rules`. Services that [check their requests](../trevrpc-nim/README.md#request-validation) need an option of `protoc-gen-trevrpc-nim` and that generator, so make these with `protoc`, or with `importProtoWithRules`.
 
 ### Options
 
