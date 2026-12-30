@@ -250,6 +250,7 @@ in
       ./rebar.lock
       ./interop/rebar.lock
       ./opentelemetry/manifest.toml
+      ../interop/examples/gleam/manifest.toml
       ./protovalidate/gleam.toml
       ./protovalidate/manifest.toml
       ./protovalidate/rebar.config

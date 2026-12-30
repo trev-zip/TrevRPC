@@ -1,0 +1,30 @@
+#:schema ../../cli/trevrpc.schema.json
+# The bindings of the website's examples in the languages that generate them ahead. Only where the
+# code goes: the programs have to work with what their protos, as the page shows them, give.
+inputs = ["proto"]
+
+[go]
+out = "gen/go"
+module = "example.com/gen" # the directory above, in the options of the protos
+
+[js]
+out = "gen/typescript"
+opt = ["target=ts"]
+
+[python]
+out = "gen/python"
+
+[kotlin]
+out = "gen/kotlin"
+
+[swift]
+out = "gen/swift"
+
+[erlang]
+out = "gen/erlang"
+
+[elixir]
+out = "gen/elixir"
+
+[gleam]
+out = "gen/gleam"

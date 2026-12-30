@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "module": "nodenext",
+    "noUncheckedIndexedAccess": true,
+    "outDir": "out",
+    "skipLibCheck": true,
+    "strict": true,
+    "target": "esnext",
+    "types": []
+  },
+  "include": ["*.ts", "gen"]
+}

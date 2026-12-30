@@ -713,6 +713,25 @@
                 ;
             };
 
+            # nix run .#trevrpc-interop-examples: the website's example programs, against each other.
+            trevrpc-interop-examples = pkgs.callPackage ./interop/examples {
+              inherit erlang;
+              inherit (final)
+                trevrpc-cli
+                trevrpc-erlang
+                trevrpc-erlang-native
+                trevrpc-ffi
+                trevrpc-go
+                trevrpc-js
+                trevrpc-js-native
+                trevrpc-kotlin
+                trevrpc-kotlin-native
+                trevrpc-py
+                trevrpc-rust
+                trevrpc-swift
+                ;
+            };
+
             # bench
             # nix run .#trevrpc-bench: the load benchmarks; see bench/README.md.
             trevrpc-bench = pkgs.callPackage ./bench {
@@ -850,6 +869,9 @@
             bench = callChecks ./bench;
             interop = pkgs.callPackage ./interop/check.nix {
               inherit (packages) trevrpc-interop;
+            };
+            interop-examples = pkgs.callPackage ./interop/examples/check.nix {
+              inherit (packages) trevrpc-interop-examples;
             };
 
             protobuf-lint = {

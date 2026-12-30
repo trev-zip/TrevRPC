@@ -106,6 +106,33 @@ anything ends with a summary of the skipped cells and of the passing cells that
 skipped scenarios, and says which runtimes those skips were allowed for, and which exempt skips
 there were, instead of that every cell passed.
 
+## Website examples
+
+The [website](../web) shows a server and a client of a few small services in every language.
+[`examples`](examples) builds these programs from
+[`web/sections/languages/examples`](../web/sections/languages/examples), a language in each Nix file,
+and `run_examples.py` runs them. `nix flake check` does both on Linux, as the check `interop-examples`:
+
+```sh
+nix build -L .#checks.x86_64-linux.interop-examples
+nix run .#trevrpc-interop-examples -- --help
+```
+
+- **They are what the page shows.** `trevrpc generate` makes their bindings from the protos on the
+  page, without options that change them. [`examples/sources.nix`](examples/sources.nix) only has the
+  clients call `localhost`, and has the Rust and Nim ones, which trust Mozilla's roots alone, trust the
+  test's CA too. The Kotlin ones run on a JVM, and the TypeScript ones in Node.js.
+- **Every client calls every server**, and has to exit well after printing what its example prints.
+- **Every client is watched** by Go servers with [`examples/go/watch.go`](examples/go/watch.go) in them.
+  The countdown's sends each message only once the client printed the one before, so a client that
+  prints them all at the end fails. They hold the end of a stream back for a second, by which a client
+  that doesn't wait for it has exited or ended its call, and fails, and then say how they saw the call
+  end. A client that takes longer than that to drop its call passes, but none that waits fails.
+
+A new language or example has to be added there: a program on the page that `sources.nix` doesn't know
+fails the evaluation of the flake, and one that a build lost fails the run. All of them listen on port
+50051, as on the page, so `nix run` needs that port free.
+
 ## Cells
 
 `run.py` runs one cell per client, server, and transport (`X` is a native client: Go, Rust,

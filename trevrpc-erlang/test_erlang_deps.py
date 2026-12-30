@@ -157,7 +157,7 @@ class Runtime:
             self.package(name, PACKAGE_PACKAGES)
         # The packages on the runtime that only Gleam builds have a manifest.toml alone.
         for name in set(erlang_deps.GLEAM_ON_RUNTIME) - set(erlang_deps.PACKAGES_ON_RUNTIME):
-            (root / name).mkdir()
+            (root / name).mkdir(parents=True, exist_ok=True)
             (root / name / "manifest.toml").write_text(manifest_toml(PACKAGE_PACKAGES))
 
     def package(self, name: str, packages: list[dict[str, Any]]) -> Path:
@@ -179,7 +179,9 @@ class TestCase(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.tmp = Path(directory.name)
+        # The runtime's directory, beside which are packages on it, as in the repository.
+        self.tmp = Path(directory.name) / "trevrpc-erlang"
+        self.tmp.mkdir()
         # No test may reach the network unless it stubs inner_checksum itself.
         patcher = mock.patch.object(erlang_deps, "inner_checksum", side_effect=AssertionError)
         self.inner_checksum = patcher.start()

@@ -109,11 +109,12 @@ in than its own start.
 The languages section shows a program for each side of each of its examples, in every language, from
 [`sections/languages/examples`](sections/languages/examples). Each is loaded when it is chosen, so
 that the page doesn't start with them all. They import packages and generated code that the site
-doesn't have, so its type check and oxlint leave them out, and nothing here compiles them: when a
-runtime's API changes, change them too, and run them. Visitors copy them, so they work with code
-generated from the protos as shown, without other options, print what a stream brings as it arrives,
-and read each call to its end. A new language or example goes into
-[`examples.ts`](sections/languages/examples.ts) too, whose test checks that no program is missing.
+doesn't have, so its type check and oxlint leave them out: the `interop-examples` check compiles
+them and runs them against each other ([Website examples](../interop/README.md#website-examples)).
+Visitors copy them, so they have to work with code generated from the protos as shown, without other
+options, print what a stream brings as it arrives, and read each call to its end. A new language or
+example goes into that check and into [`examples.ts`](sections/languages/examples.ts), whose test
+checks that no program is missing.
 
 These programs are formatted to 60 columns, which fit side by side, and the protos to 48, which its
 test checks. The formatters that take a width have it in `examples` (`rustfmt.toml`, `ruff.toml`,

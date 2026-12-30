@@ -245,7 +245,8 @@
         "trevrpc-erlang/gleam.toml",
         "trevrpc-erlang/opentelemetry/gleam.toml",
         "trevrpc-erlang/protovalidate/gleam.toml",
-        "trevrpc-erlang/protoc-gen-trevrpc-erlang/gleam.toml"
+        "trevrpc-erlang/protoc-gen-trevrpc-erlang/gleam.toml",
+        "interop/examples/gleam/gleam.toml"
       ],
       "postUpgradeTasks": {
         "commands": ["nix run .#sync-erlang-deps -- {{{depName}}}@{{{newVersion}}}"],
@@ -254,6 +255,7 @@
           "trevrpc-erlang/opentelemetry/manifest.toml",
           "trevrpc-erlang/protovalidate/manifest.toml",
           "trevrpc-erlang/protoc-gen-trevrpc-erlang/manifest.toml",
+          "interop/examples/gleam/manifest.toml",
           "trevrpc-erlang/rebar.config",
           "trevrpc-erlang/rebar.lock",
           "trevrpc-erlang/interop/rebar.lock",

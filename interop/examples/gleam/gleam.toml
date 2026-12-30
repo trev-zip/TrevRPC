@@ -1,0 +1,9 @@
+# A package of the website's Gleam examples, which gleam.nix builds with their sources and bindings.
+name = "website_examples"
+version = "0.0.0"
+target = "erlang"
+
+[dependencies]
+gleam_erlang = ">= 1.0.0 and < 2.0.0"
+gleam_stdlib = ">= 0.44.0 and < 2.0.0"
+trevrpc = { path = "../../../trevrpc-erlang" }

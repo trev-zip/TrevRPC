@@ -1,0 +1,17 @@
+# A crate of the website's Rust examples, which rust.nix puts in the workspace of trevrpc-rust.
+[package]
+name = "website-examples"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Whatever versions the workspace locks, so that there are none to update here.
+[dependencies]
+futures-util = "*"
+prost = "*"
+rustls = { version = "*", default-features = false }
+tokio = { version = "*", features = ["macros", "rt-multi-thread", "time"] }
+trevrpc = { path = "../.." }
+
+[build-dependencies]
+trevrpc-build = { path = "../trevrpc-build" }

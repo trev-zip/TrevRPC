@@ -32,9 +32,10 @@ executable use, so they take their Hex dependencies from the Gleam files:
   Gleam package builds, whose entries for those dependencies are the ones in
   protoc-gen-trevrpc-erlang's manifest.toml.
 
-The packages that take the runtime from a path, protovalidate/ and
-opentelemetry/, lock its Hex dependencies again in their own manifest.toml,
-which must lock each at the runtime's version.
+The packages that take the runtime from a path, protovalidate/, opentelemetry/
+and the website's examples in ../interop/examples/gleam, lock its Hex
+dependencies again in their own manifest.toml, which must lock each at the
+runtime's version.
 
 `sync` rewrites the rebar3 files, downloading the tarballs of the packages
 rebar.lock does not lock yet at their versions. `check` fails, without the
@@ -93,8 +94,8 @@ PACKAGES_ON_RUNTIME = ("protovalidate",)
 
 # The Gleam packages that take the runtime from a path, and so lock its Hex
 # dependencies in their own manifest.toml: those rebar3 builds too, and the
-# one only Gleam builds.
-GLEAM_ON_RUNTIME = (*PACKAGES_ON_RUNTIME, "opentelemetry")
+# ones only Gleam builds.
+GLEAM_ON_RUNTIME = (*PACKAGES_ON_RUNTIME, "opentelemetry", "../interop/examples/gleam")
 
 # The build tools of the Hex packages that deps.nix's buildRebar3 builds:
 # rebar3's own, and Gleam's, which ship the Erlang Gleam compiled them to.
