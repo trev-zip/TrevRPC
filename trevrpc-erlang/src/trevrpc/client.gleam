@@ -29,7 +29,8 @@ pub type Options {
     /// one more ends the call with `ResourceExhausted`.
     max_response_stream_body_size: Option(Int),
     /// Milliseconds the call may wait for its next response frame before it
-    /// ends with `Unavailable`.
+    /// ends with `Unavailable`. They count only while the process waits for
+    /// the call, not while it handles a message.
     stream_idle_timeout: Option(Int),
     /// The call's priority against the other calls on its connection, over
     /// the method's default; see `schema.Priority`.

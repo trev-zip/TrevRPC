@@ -12,6 +12,7 @@
 -define(BIDI, <<"/test.Echo/Bidi">>).
 -define(SLEEP, <<"/test.Echo/Sleep">>).
 -define(PARK, <<"/test.Echo/Park">>).
+-define(FALL_QUIET, <<"/test.Echo/FallQuiet">>).
 -define(CRASH, <<"/test.Echo/Crash">>).
 -define(TICK, <<"/test.Echo/Tick">>).
 -define(PLAIN, <<"/test.Compressed/Plain">>).
@@ -37,6 +38,7 @@ routes() ->
         ?BIDI => #{kind => bidirectional_streaming, handler => fun bidi/1},
         ?SLEEP => #{kind => unary, handler => fun(_Request, _Call) -> timer:sleep(infinity) end},
         ?PARK => #{kind => bidirectional_streaming, handler => fun park/1},
+        ?FALL_QUIET => #{kind => server_streaming, handler => fun fall_quiet/2},
         ?CRASH => #{kind => unary, handler => fun(_Request, _Call) -> erlang:error(boom) end},
         ?TICK => #{kind => server_streaming, handler => fun tick/2},
         ?PLAIN => #{kind => unary, handler => fun counted_unary/2, compression => message},
@@ -181,6 +183,12 @@ bidi(Call) ->
         {error, Status} ->
             {error, Status}
     end.
+
+%% Sends headers and as many messages as the request says, and parks.
+fall_quiet(Request, Call) ->
+    ok = trevrpc_call:send_headers(Call, #{<<"x-quiet">> => <<"soon">>}),
+    [ok = trevrpc_call:send(Call, <<"m">>) || _ <- lists:seq(1, binary_to_integer(Request))],
+    park(Call).
 
 park(_Call) ->
     trevrpc_e2e_parked ! {parked, self()},
@@ -817,7 +825,8 @@ stream_limits(Transport) ->
                     {"a write waiting for flow control is not idle", fun blocked_write_test/1},
                     {"response message limit", fun response_messages_test/1},
                     {"response body limit", fun response_body_test/1},
-                    {"client stream idle timeout", fun client_idle_test/1}
+                    {"client stream idle timeout", fun client_idle_test/1},
+                    {"a slow process is no idle server", fun slow_process_test/1}
                 ]
             ]
         end}.
@@ -971,6 +980,66 @@ client_idle_test(#{credentials := Credentials}) ->
         ?assertEqual(timeout, trevrpc_client:recv(Echo, 2500)),
         ok = trevrpc_client:close_send(Echo),
         ?assertEqual([{eof, #{}}], recv_all(Echo))
+    after
+        unregister(trevrpc_e2e_parked),
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The client's idle timeout counts only while the process waits: the calls
+%% outlast a pause longer than it, whatever they did before, and end once the
+%% process waits for a server that stays quiet. `recv/2` with 0 finds a call
+%% that ended without waiting for it. Only answers that take 3 s, or two waits
+%% that end 1.5 s late between them, would fail it on a busy machine.
+slow_process_test(#{credentials := Credentials}) ->
+    Server = start_server(Credentials, #{}),
+    Channel = connect(Credentials, Server),
+    register(trevrpc_e2e_parked, self()),
+    Parked = fun() ->
+        receive
+            {parked, _} -> ok
+        after 5000 -> error(not_parked)
+        end
+    end,
+    try
+        Opts = #{stream_idle_timeout => 3000},
+        %% Nobody waited for anything of this one, not even the headers.
+        {ok, Unread} = trevrpc_client:bidi(Channel, ?PARK, Opts),
+        ok = Parked(),
+        %% One whose waits were given up, which add up.
+        {ok, GivenUp} = trevrpc_client:bidi(Channel, ?PARK, Opts),
+        ok = Parked(),
+        ?assertEqual(timeout, trevrpc_client:recv(GivenUp, 750)),
+        ?assertEqual(timeout, trevrpc_client:recv_timed(GivenUp, 750)),
+        %% Ones whose waits brought a message.
+        {ok, Echo} = trevrpc_client:bidi(Channel, ?BIDI, Opts),
+        Echoes = fun(Message) ->
+            ok = trevrpc_client:send(Echo, Message),
+            ?assertEqual({ok, Message}, trevrpc_client:recv(Echo))
+        end,
+        ok = Echoes(<<"a">>),
+        ok = Echoes(<<"b">>),
+        {ok, Quiet} = trevrpc_client:server_stream(
+            Channel, ?FALL_QUIET, <<"3">>, Opts#{message_timing => true}
+        ),
+        ?assertEqual({ok, #{<<"x-quiet">> => <<"soon">>}}, trevrpc_client:headers(Quiet)),
+        [?assertMatch({ok, <<"m">>, #{}}, trevrpc_client:recv_timed(Quiet)) || _ <- [1, 2, 3]],
+        ok = Parked(),
+        {ok, Sent} = trevrpc_client:client_stream(Channel, ?CLIENT_STREAM, Opts),
+        ok = trevrpc_client:send(Sent, <<"a">>),
+
+        timer:sleep(4000),
+        [
+            ?assertEqual({Name, timeout}, {Name, trevrpc_client:recv(Call, 0)})
+         || {Name, Call} <- [
+                {unread, Unread}, {given_up, GivenUp}, {echo, Echo}, {quiet, Quiet}, {sent, Sent}
+            ]
+        ],
+        ok = Echoes(<<"c">>),
+        ?assertEqual({ok, <<"a:1">>}, trevrpc_client:close_and_recv(Sent)),
+        %% Shorter than the timeout, so it ends only with the waits before.
+        ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(GivenUp, 2900)),
+        ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(Quiet, 20000))
     after
         unregister(trevrpc_e2e_parked),
         trevrpc_channel:close(Channel),

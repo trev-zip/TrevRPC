@@ -22,7 +22,7 @@ use trevrpc::{
     CompressMessages, CompressStream, Delivery, Error, MessageOptions, Metadata, MethodDelivery,
     Priority, Status, SupersedeFilter,
 };
-use trevrpc_binding::Wire;
+use trevrpc_binding::{Attention, Wire};
 
 use crate::Bridge;
 use crate::backup::NativeBackupPaths;
@@ -31,7 +31,7 @@ use crate::convert::{
     timeout_option, whole,
 };
 use crate::events::{Event, Queue};
-use crate::flow::{Attention, Credit, poll_stream};
+use crate::flow::{Credit, poll_stream};
 use crate::runtime::{lock, runtime};
 use crate::tls::{Trust, Verify};
 

@@ -97,7 +97,11 @@ long and quiet streams work: `max_response_messages` and
 many messages or (decompressed) bytes with `resource_exhausted`, and
 `stream_idle_timeout` (milliseconds) one that waits that long for its
 next response frame with `unavailable`, as the Rust client's call
-options do. A call that ends for them cancels its stream.
+options do. A call that ends for them cancels its stream. The idle time
+counts only while the process waits, in `recv/1,2`, `recv_timed/1,2`,
+`close_and_recv/1` or `headers/1`, so that the time it takes to handle a
+message does not. The waits of `recv/2` and `recv_timed/2` that time out
+add up until something arrives; one of 0 milliseconds is none.
 
 `message_timing => true` makes a server-streaming or bidirectional call
 record when each response message arrived, which `recv_timed/1,2` returns
@@ -198,7 +202,10 @@ nothing and stamps nothing: `recv_timed/1,2` returns `none` for every message.
     %% The response headers, once known: a HEADERS frame, or empty once a
     %% message or a clean end came first.
     headers :: trevrpc_metadata:metadata() | undefined,
-    send_closed = false :: boolean()
+    send_closed = false :: boolean(),
+    %% How many parts of the response arrived, the headers and each message, of
+    %% a call with an idle timeout.
+    taken :: non_neg_integer() | undefined
 }).
 
 -type terminal() :: {eof, trevrpc_metadata:metadata()} | {error, trevrpc_status:status()}.
@@ -260,7 +267,14 @@ start(Channel, Method, Kind, Opts, First) ->
             Resource, Method, trevrpc_method:kind(Kind), Message, Encoded
         ),
         Call = Prepared#client_call{resource = Handle, id = Id},
-        put_progress(Call, #progress{send_closed = Kind =:= server_streaming}),
+        put_progress(Call, #progress{
+            send_closed = Kind =:= server_streaming,
+            taken =
+                case Opts of
+                    #{stream_idle_timeout := Idle} when Idle =/= infinity -> 0;
+                    #{} -> undefined
+                end
+        }),
         ok ?= opened(Call),
         {ok, Call}
     end.
@@ -553,7 +567,8 @@ recv(Call) ->
 -doc """
 Reads the next response message as `recv/1` does, waiting
 for it at most `Timeout` milliseconds: `timeout` means none arrived in
-time, and the call goes on. The call's deadline still ends it.
+time, and the call goes on. The call's deadline still ends it, as does its
+`stream_idle_timeout`, towards which these waits add up.
 """.
 -spec recv(call(), timeout()) -> {ok, term()} | terminal() | timeout.
 recv(Call, Timeout) ->
@@ -623,15 +638,39 @@ next(Call, Timeout) ->
             End
     end.
 
-%% Takes what arrives next.
-read(#client_call{resource = Resource, id = Id} = Call, Progress, Timeout) ->
+%% Waits for what arrives next, and takes it. The runtime reads ahead of the
+%% process, so of a call with an idle timeout, which counts only while the
+%% process waits, it has to know when that is: from when nothing is there until
+%% the next part of the response goes to the process, or the process gives up.
+read(Call, #progress{taken = undefined} = Progress, Timeout) ->
+    take(Call, Progress, Timeout);
+read(#client_call{resource = Resource} = Call, #progress{taken = Taken} = Progress, Timeout) ->
+    case take(Call, Progress, 0) of
+        timeout when Timeout =/= 0 ->
+            ok = trevrpc_nif:stream_await(Resource, Taken + 1),
+            case take(Call, Progress, Timeout) of
+                ok ->
+                    ok;
+                timeout ->
+                    ok = trevrpc_nif:stream_unawait(Resource),
+                    timeout
+            end;
+        Result ->
+            Result
+    end.
+
+%% Takes what arrives within `Timeout`.
+take(#client_call{resource = Resource, id = Id} = Call, Progress, Timeout) ->
     receive
         {trevrpc, Id, headers, Headers} ->
-            put_progress(Call, Progress#progress{headers = Headers});
+            Taken = taken(Progress, [Headers]),
+            put_progress(Call, Progress#progress{headers = Headers, taken = Taken});
         {trevrpc, Id, error, Status} ->
             put_progress(Call, Progress#progress{'end' = {error, trevrpc_nif:status(Status)}});
         {trevrpc, Id, Messages, End} ->
-            Arrived = Progress#progress{messages = arrived(Messages)},
+            Arrived = Progress#progress{
+                messages = arrived(Messages), taken = taken(Progress, Messages)
+            },
             put_progress(
                 Call,
                 case End of
@@ -651,6 +690,10 @@ read(#client_call{resource = Resource, id = Id} = Call, Progress, Timeout) ->
     after Timeout ->
         timeout
     end.
+
+%% How many parts of the response arrived, with `Parts`.
+taken(#progress{taken = undefined}, _Parts) -> undefined;
+taken(#progress{taken = Taken}, Parts) -> Taken + length(Parts).
 
 %% Only a call that records when its messages arrive gets them with that.
 arrived([Entry | _] = Entries) when is_tuple(Entry) -> trevrpc_arrival:times(Entries);

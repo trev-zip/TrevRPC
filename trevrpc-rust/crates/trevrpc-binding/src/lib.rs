@@ -6,6 +6,7 @@
 
 mod admission;
 mod ahead;
+mod attention;
 mod authorize;
 mod channel;
 mod http;
@@ -18,6 +19,8 @@ mod question;
 mod report;
 mod server;
 mod stream;
+#[cfg(test)]
+mod testing;
 mod tls;
 mod unary;
 mod waiters;
@@ -27,6 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use admission::{Admission, admission};
 pub use ahead::{Message, Ready, Taken};
+pub use attention::Attention;
 pub use authorize::{Authorization, authorize, authorized};
 pub use channel::{Closed, Connect, bounded, connected};
 pub use http::{
@@ -145,24 +149,6 @@ pub fn with_signals_blocked<T>(start: impl FnOnce() -> T) -> T {
         Restored(before)
     };
     start()
-}
-
-#[cfg(test)]
-mod testing {
-    use std::sync::OnceLock;
-
-    use tokio::runtime::{Builder, Runtime};
-
-    pub fn runtime() -> &'static Runtime {
-        static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-        RUNTIME.get_or_init(|| {
-            Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("a runtime")
-        })
-    }
 }
 
 #[cfg(all(test, unix))]

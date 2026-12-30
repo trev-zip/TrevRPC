@@ -5,6 +5,7 @@ What the runtimes of the Python client ([`trevrpc-pyo3`](../trevrpc-pyo3)), the 
 For the clients, of which those of Node.js and Erlang have their own code still:
 
 - **Streaming calls:** a task that reads the responses ahead, and the state that the other language's threads take them from and hand their requests to.
+- **Whether the application waits** for a response, on which the idle timeout of a call depends, for the clients of Node.js and Erlang, which send it what they read ahead.
 - **Method descriptors,** and how a call is made with one.
 - **Channels:** one that connects when it is first needed (Kotlin and Swift), connecting with one TLS configuration for QUIC and for TCP, and how calls end when their channel closes.
 - **Following a device** from one network to another, and keeping backup paths over its other networks (Kotlin and Swift, and Node.js for the latter).

@@ -25,7 +25,7 @@ use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{
     MessageOptions, MessageTiming, Metadata, Priority, ResponseEnvelope, Status, SupersedeFilter,
 };
-use trevrpc_binding::Wire;
+use trevrpc_binding::{Attention, Wire};
 
 use crate::server::{compress, compress_stream, delivery, modes};
 use crate::term::{
@@ -389,14 +389,12 @@ impl Receiver {
         drop(live);
     }
 
-    /// Reports the response headers, if there are any.
+    /// Reports the response headers.
     fn headers(&self, headers: &Metadata) {
-        if !headers.is_empty() {
-            self.send(|env| {
-                let headers = encode_metadata(env, headers);
-                (atoms::trevrpc(), self.id, atoms::headers(), headers).encode(env)
-            });
-        }
+        self.send(|env| {
+            let headers = encode_metadata(env, headers);
+            (atoms::trevrpc(), self.id, atoms::headers(), headers).encode(env)
+        });
     }
 
     /// Reports the end of a unary call.
@@ -451,6 +449,9 @@ struct Call {
     receiver: Receiver,
     /// The batches of responses the runtime may send.
     credit: Semaphore,
+    /// For a streaming call with an idle timeout, whether the process waits for the response. Its
+    /// parts are the headers, unless they are empty, and each message.
+    attention: Option<Attention>,
     upload: Mutex<Upload>,
     /// A unary call before it was first woken.
     parked: Mutex<Parked>,
@@ -515,7 +516,7 @@ impl Upload {
 }
 
 impl Call {
-    fn new(pid: LocalPid) -> Arc<Self> {
+    fn new(pid: LocalPid, attention: Option<Attention>) -> Arc<Self> {
         Arc::new(Self {
             receiver: Receiver {
                 id: next_id(),
@@ -523,6 +524,7 @@ impl Call {
                 live: Mutex::new(true),
             },
             credit: Semaphore::new(BATCHES),
+            attention,
             upload: Mutex::default(),
             parked: Mutex::default(),
             tasks: Mutex::default(),
@@ -623,6 +625,27 @@ impl Call {
             .send(|env| self.receiver.failure(env, &status));
     }
 
+    /// Makes the priority changes of a server-streaming call, and tells `response` whether the process
+    /// waits for it.
+    fn before_poll(
+        &self,
+        response: &mut ResponseStream<Bytes, Raw>,
+        priorities: Option<&mut mpsc::UnboundedReceiver<Priority>>,
+        cx: &mut Context<'_>,
+    ) {
+        reprioritize(response, priorities, cx);
+        if let Some(attention) = &self.attention {
+            attention.attend(response, cx);
+        }
+    }
+
+    /// The headers or another message go to the process.
+    fn delivered(&self) {
+        if let Some(attention) = &self.attention {
+            attention.delivered();
+        }
+    }
+
     /// Sends the process the response, in batches of what has arrived, and makes the priority
     /// changes of a server-streaming call. Only one message is right for a call that is `single`.
     async fn receive(
@@ -632,13 +655,16 @@ impl Call {
         mut priorities: Option<mpsc::UnboundedReceiver<Priority>>,
     ) {
         let headers = std::future::poll_fn(|cx| {
-            reprioritize(&mut response, priorities.as_mut(), cx);
+            self.before_poll(&mut response, priorities.as_mut(), cx);
             // Waiting keeps nothing between polls but in the response itself.
             let headers = std::pin::pin!(response.headers());
             headers.poll(cx).map(Result::<&Metadata, _>::cloned)
         });
         // The stream returns an error too.
-        if let Ok(headers) = headers.await {
+        if let Ok(headers) = headers.await
+            && !headers.is_empty()
+        {
+            self.delivered();
             self.receiver.headers(&headers);
         }
         let mut batch = Vec::new();
@@ -653,6 +679,7 @@ impl Call {
                 credit.forget();
             }
             let mut messages = Messages {
+                call: self,
                 response: &mut response,
                 priorities: priorities.as_mut(),
             };
@@ -702,6 +729,7 @@ type Message = (Bytes, Option<MessageTiming>);
 
 /// The response messages of a call, which makes the call's priority changes while it waits.
 struct Messages<'a> {
+    call: &'a Call,
     response: &'a mut ResponseStream<Bytes, Raw>,
     priorities: Option<&'a mut mpsc::UnboundedReceiver<Priority>>,
 }
@@ -711,10 +739,15 @@ impl Stream for Messages<'_> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let messages = &mut *self;
-        reprioritize(messages.response, messages.priorities.as_deref_mut(), cx);
+        let priorities = messages.priorities.as_deref_mut();
+        messages.call.before_poll(messages.response, priorities, cx);
         // Receiving keeps nothing between polls but in the response itself.
-        let mut next = std::pin::pin!(self.response.recv_timed());
-        next.as_mut().poll(cx).map(Result::transpose)
+        let next = std::pin::pin!(messages.response.recv_timed());
+        let next = next.poll(cx).map(Result::transpose);
+        if matches!(next, Poll::Ready(Some(Ok(_)))) {
+            messages.call.delivered();
+        }
+        next
     }
 }
 
@@ -767,7 +800,7 @@ fn start_unary<'a>(
         types,
         modes,
     } = call_options(options)?;
-    let call = Call::new(env.pid());
+    let call = Call::new(env.pid(), None);
     let channel = channel.0.clone();
     let response = Box::pin(async move {
         let call = unary::<_, _, Bytes, _>(&channel, &method, &request, options, Raw);
@@ -803,7 +836,8 @@ fn start_stream<'a>(
         types,
         modes,
     } = call_options(options)?;
-    let call = Call::new(env.pid());
+    let attention = options.stream_idle_timeout().map(|_| Attention::default());
+    let call = Call::new(env.pid(), attention);
     let task = Arc::clone(&call);
     let channel = channel.0.clone();
     match kind {
@@ -939,6 +973,25 @@ fn stream_finish(call: ResourceArc<ClientCall>) -> Atom {
 #[rustler::nif]
 fn stream_ack(call: ResourceArc<ClientCall>) -> Atom {
     call.call.credit.add_permits(1);
+    atoms::ok()
+}
+
+/// Says that the process waits for the response up to `part`, counted from one: the headers it is
+/// sent, if any, and each message. For a call with an idle timeout, which counts only then.
+#[rustler::nif]
+fn stream_await(call: ResourceArc<ClientCall>, part: u64) -> Atom {
+    if let Some(attention) = &call.call.attention {
+        attention.wants(part);
+    }
+    atoms::ok()
+}
+
+/// Says that the process gave up waiting for the response.
+#[rustler::nif]
+fn stream_unawait(call: ResourceArc<ClientCall>) -> Atom {
+    if let Some(attention) = &call.call.attention {
+        attention.gives_up();
+    }
     atoms::ok()
 }
 

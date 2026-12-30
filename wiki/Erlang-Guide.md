@@ -544,10 +544,10 @@ Servers keep at most 4 sets per native QUIC connection, QMux session and WebTran
 | `priority`                                               | The call's [priority](#call-priority) against the other calls on its connection                                                                          |
 | `priority_updates`                                       | `true` lets a server-streaming call change its priority while it runs, holding its request stream open ([Call priority](#call-priority)). Off by default |
 | `max_response_messages`, `max_response_stream_body_size` | The most response messages, and (decompressed) bytes, the call takes; past them it fails with `resource_exhausted`. None by default                      |
-| `stream_idle_timeout`                                    | How long the call waits for its next response frame before it fails with `unavailable`; the waits of `recv/2` add up. None by default                    |
+| `stream_idle_timeout`                                    | How long the process waits for a response frame until the call fails with `unavailable`; the waits of `recv/2` add up. None by default                   |
 | `message_timing`                                         | `true` records when each response message of a server-streaming or bidirectional call arrives, for `recv_timed/1,2`. Off by default                      |
 
-Generated client functions fill in the codec and the schema's options; options passed to them win. The response limits match the Rust client's call options ([Client Defaults](Operations-Limits-and-Security.md#client-defaults)), and a call that passes one cancels its stream.
+Generated client functions fill in the codec and the schema's options; options passed to them win. The response limits match the Rust client's call options ([Client Defaults](Operations-Limits-and-Security.md#client-defaults)), and a call that passes one cancels its stream. `stream_idle_timeout` counts only while the process waits, in `recv/1,2`, `recv_timed/1,2`, `close_and_recv/1` or `headers/1`, so the time it takes to handle a message, or to send one, does not use it up. A wait of `recv/2` that times out leaves the next one what is left, and one of 0 milliseconds is no wait.
 
 ### Message arrival timing
 

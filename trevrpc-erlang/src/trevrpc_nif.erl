@@ -55,6 +55,8 @@
     stream_send_large/3,
     stream_finish/1,
     stream_ack/1,
+    stream_await/2,
+    stream_unawait/1,
     stream_supersede/2,
     stream_set_priority/2,
     cancel_call/1,
@@ -104,6 +106,8 @@
     stream_send/3,
     stream_finish/1,
     stream_ack/1,
+    stream_await/2,
+    stream_unawait/1,
     stream_supersede/2,
     stream_set_priority/2,
     cancel_call/1,
@@ -319,6 +323,10 @@ stream_send_large(_Call, _Message, _Tag) -> erlang:nif_error(not_loaded).
 stream_finish(_Call) -> erlang:nif_error(not_loaded).
 -spec stream_ack(resource()) -> ok.
 stream_ack(_Call) -> erlang:nif_error(not_loaded).
+-spec stream_await(resource(), pos_integer()) -> ok.
+stream_await(_Call, _Part) -> erlang:nif_error(not_loaded).
+-spec stream_unawait(resource()) -> ok.
+stream_unawait(_Call) -> erlang:nif_error(not_loaded).
 -spec stream_supersede(resource(), [trevrpc_message_options:filter()]) -> ok.
 stream_supersede(_Call, _Filters) -> erlang:nif_error(not_loaded).
 -spec stream_set_priority(resource(), non_neg_integer()) -> ok.

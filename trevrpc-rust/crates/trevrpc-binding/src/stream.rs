@@ -763,15 +763,15 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use futures_util::{FutureExt as _, StreamExt as _, stream};
+    use futures_util::FutureExt as _;
     use tokio::sync::oneshot;
-    use trevrpc::client::{CallOptions, RpcTransport, StreamingRpcTransport, server_streaming};
+    use trevrpc::client::{CallOptions, server_streaming};
     use trevrpc::codec::{Raw, RawMessage};
-    use trevrpc::{BoxStream, Code, ResponseEnvelope, ResponseFrame, RpcKind, RpcRequest, Status};
+    use trevrpc::{Code, ResponseFrame, RpcKind, Status};
 
     use super::{Event, Reading, Sending, Stream, Taking};
     use crate::ahead::{BATCH, MESSAGES};
-    use crate::testing::runtime;
+    use crate::testing::{Frames, IDLE, message, runtime};
     use crate::{Closed, Taken, Wake, lock};
 
     /// Tells a test that a waiter was woken.
@@ -918,34 +918,6 @@ mod tests {
         }
     }
 
-    /// Answers a call with the frames that the test sends.
-    struct Frames(std::sync::Mutex<Option<BoxStream<ResponseFrame>>>);
-
-    #[trevrpc::async_trait]
-    impl RpcTransport for Frames {
-        async fn call(
-            &self,
-            _request: RpcRequest,
-            _body: Vec<u8>,
-        ) -> trevrpc::Result<ResponseEnvelope<Bytes>> {
-            Err(Status::unimplemented("streaming only").into())
-        }
-    }
-
-    #[trevrpc::async_trait]
-    impl StreamingRpcTransport for Frames {
-        async fn streaming_call(
-            &self,
-            _request: RpcRequest,
-            _body: BoxStream<Vec<u8>>,
-        ) -> trevrpc::Result<BoxStream<ResponseFrame>> {
-            let frames = lock(&self.0).take();
-            frames.ok_or_else(|| Status::unavailable("one call only").into())
-        }
-    }
-
-    const IDLE: Duration = Duration::from_secs(1);
-
     /// A call with an idle timeout, on the test's own paused runtime, that gets the frames that the
     /// test sends.
     struct Quiet {
@@ -955,14 +927,10 @@ mod tests {
 
     impl Quiet {
         fn start() -> Self {
-            let (frames, received) = tokio::sync::mpsc::unbounded_channel();
-            let received = stream::unfold(received, |mut received| async move {
-                received.recv().await.map(|frame| (Ok(frame), received))
-            });
+            let (frames, transport) = Frames::new();
             let options = CallOptions::new().with_stream_idle_timeout(Some(IDLE));
             let kind = RpcKind::ServerStreaming;
             let handle = tokio::runtime::Handle::current();
-            let transport = Frames(std::sync::Mutex::new(Some(received.boxed())));
             let call = Stream::start(
                 Signals,
                 &handle,
@@ -1015,10 +983,6 @@ mod tests {
     async fn ended(woken: oneshot::Receiver<()>) {
         let woken = tokio::time::timeout(IDLE.saturating_mul(100), woken).await;
         woken.expect("the call timed out").expect("the call ended");
-    }
-
-    fn message() -> ResponseFrame {
-        ResponseFrame::message(Bytes::from_static(b"message"))
     }
 
     /// Although the task reads ahead, the idle timeout counts only while someone waits: a server that
