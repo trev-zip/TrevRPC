@@ -3,7 +3,7 @@
 import
   trevrpc/[
     bearer, calls, certificates, client, details, events, http, importing, options,
-    server, sessions, status, typed,
+    ratelimit, server, sessions, status, typed,
   ]
 import protobuf_nim/runtime
 
@@ -16,6 +16,9 @@ export
   certificates.DevelopmentCertificate, certificates.hashes,
   certificates.newDevelopmentCertificate, certificates.pem
 export events.ConnectionStats
+export
+  ratelimit.RateLimit, ratelimit.RateLimitOptions, ratelimit.RatePolicy,
+  ratelimit.newRateLimit
 export
   http.HttpHeaders, http.HttpRequest, http.HttpResponse, http.HttpVersion, http.header,
   http.newHttpResponse, http.respond, http.responded, http.send, http.trySend

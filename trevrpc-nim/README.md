@@ -168,6 +168,25 @@ server.addInterceptor do(call: ServerCall) {.async.}:
 - The `CallFinish` that one may return is called once, when the call is over and its handler is done, the last interceptor's first. Its `status` is what the client got, or why the call ended before: the client cancelled it (`Cancelled`) or is gone (`Unavailable`), its deadline passed (`DeadlineExceeded`), or the server stops (`Unavailable`). `info` and `stats` of the call are gone by then, so ask for them in the interceptor.
 - They leave the messages of a call to its handler, and see no calls of methods that the server does not have, which fail as `Unimplemented` whoever asks.
 
+### Rate limiting
+
+`newRateLimit` makes an interceptor that limits how often each client calls each method, as the servers in other languages have ([Rate Limiting](https://trev.zip/llc/TrevRPC/wiki/Operations-Limits-and-Security#rate-limiting)):
+
+```nim
+server.addInterceptor newRateLimit(
+  RateLimitOptions(
+    policies: @{GreeterGreet.path: RatePolicy(requests: 5, window: 1.minutes)},
+    default: some(RatePolicy(requests: 100, window: 1.seconds)),
+  )
+)
+```
+
+- A client may make `requests` calls at once, and gets one back every `window / requests`. Without a `default`, other methods are unlimited. A path can also be a string, such as `"/greet.v1.Greeter/Greet"`.
+- The calls beyond that fail as `ResourceExhausted`, with the time until the next one may come, which `status.retryDelay` reads.
+- A client is its IPv4 address, or the first 64 bits of its IPv6 one (`ipv6Prefix`). Name the load balancers in front of the server in `trustedUdpProxies` and `trustedTcpProxies`, or all of their clients count as one. `key`, a proc that takes the `ServerCall`, names clients in another way, such as by the user that an earlier interceptor found: `call.value(User).get.name`. What it raises fails the call.
+- It keeps 10,000 buckets (`maxBuckets`), one for each client and method, and replaces the least recently used one.
+- A rate limit belongs to the thread that made it, as a server does. Servers of that thread can share one, and then count together. Those of other threads need their own, which count on their own.
+
 ### HTTP requests
 
 `handleHttp` answers the HTTP requests that are no calls, over HTTP/3, HTTP/2 and HTTP/1.1, so that a web page or a health check shares the ports of the server with its calls (see [HTTP Fallback](https://trev.zip/llc/TrevRPC/wiki/HTTP-Fallback)). Its handler is an async proc too, which returns a response:
@@ -269,13 +288,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-An authorizer, which runs before it is known whether a method exists, metrics, a rate limit, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+An authorizer, which runs before it is known whether a method exists, metrics, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, and `tests/bearer.nim` bearer tokens. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

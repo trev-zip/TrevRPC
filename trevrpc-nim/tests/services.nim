@@ -105,6 +105,11 @@ proc main() {.async.} =
     trevrpc.Priority(urgency: 1, incremental: true)
   )
   doAssert NotesSync.raw.kind == BidirectionalStreaming
+  # Which names them where the library takes paths.
+  doAssert [NotesGet.path, NotesAdd.path, NotesList.path, NotesSync.path] == [
+    "/notes.v1.Notes/Get", "/notes.v1.Notes/Add", "/notes.v1.Notes/List",
+    "/notes.v1.Notes/Sync",
+  ]
 
   # Names that the library has too.
   let names = NamesClient(channel: channel)

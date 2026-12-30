@@ -58,6 +58,7 @@ task test, "compile the tests, as debug and as release builds, and run them":
       ("services", 0),
       ("schema", 0),
       ("bearer", 0),
+      ("ratelimit", 0),
     ]:
       let program = dir / mode / name
       compile "tests" / name & ".nim", program, "-d:" & mode

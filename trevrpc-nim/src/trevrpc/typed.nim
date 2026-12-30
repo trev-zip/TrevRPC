@@ -46,6 +46,13 @@ type
     ## The call of a bidirectional method as its handler has it, which `receive`s and `send`s.
     raw*: ServerCall
 
+proc path*(
+    rpcMethod:
+      UnaryMethod | ClientStreamingMethod | ServerStreamingMethod | BidirectionalMethod
+): string =
+  ## As in `/package.Service/Method`.
+  rpcMethod.raw.path
+
 # These are always called as `encodeMessage(message)`: after a dot, a field of the message with the
 # name of the proc would be meant instead.
 
