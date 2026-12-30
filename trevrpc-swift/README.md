@@ -328,10 +328,10 @@ resolves for every app that depends on trevrpc-swift but builds only for those t
 
 ## Status
 
-The client does what the Rust client does, and the interop matrix checks it against every server: all four RPC kinds,
-deadlines, cancellation, headers and trailers, status details, connection metadata, priorities and priority updates,
-datagram messages and message streams, compression, 0-RTT early data, connection stats and message arrival timing.
-Some of what that means here:
+The client makes calls as the Rust client does, and the interop matrix checks it against every server: all four RPC
+kinds, deadlines, cancellation, headers and trailers, status details, connection metadata, priorities and priority
+updates, datagram messages and message streams, compression, 0-RTT early data, connection stats and message arrival
+timing. Some of what that means here:
 
 - A call reads at most 128 messages or 1 MiB ahead of its caller, and then flow control holds the server back. A send
   waits while the call has no room for more, and meanwhile the client reads up to 4,096 more responses or 16 MiB, to
@@ -350,11 +350,22 @@ Some of what that means here:
   [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#client), but reports no wire bytes per
   message.
 
-Not there yet:
+The client is early because it still lacks:
 
-- Tests on tvOS and visionOS, which the `ios` workflow only builds for, and with Swift's static Linux SDK, on which the
-  client has passed the interop matrix by hand on x86-64.
-- A transport over Network.framework, which iOS apps should prefer for its handling of network changes.
+- A first release. TrevRPC 1.14 came before this package, so the steps under [Installing](#installing) only work from the
+  release after it.
+- Handling of network changes. The channel doesn't follow a device from Wi-Fi to mobile data, or keep a backup path over
+  mobile data, as the Kotlin client [can](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide#changing-networks).
+- Tests on a real device. The `ios` workflow runs the client in the iOS Simulator, which shares the Mac's network, so
+  mobile data, switching networks and suspension in the background are untested.
+
+Smaller gaps:
+
+- The `ios` workflow only builds for tvOS and visionOS, and runs nothing there. With Swift's static Linux SDK, the client
+  has passed the interop matrix by hand, on x86-64 only.
+- There is no Swift guide in the wiki, only this README.
+- The Swift figures in the wiki's [benchmarks](https://trev.zip/llc/TrevRPC/wiki/Benchmarks) are from before the client ran
+  on the Rust one, and are to be measured again.
 
 ## Developing
 
