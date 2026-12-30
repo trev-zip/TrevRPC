@@ -1,13 +1,18 @@
-## Serves a service that is imported from a proto, and calls it.
+## Serves a service that is imported from a proto, and calls it. With `generated`, its modules are those
+## that the plugins of protoc wrote.
 
 import std/tables
 import chronos
 import trevrpc
 import ./others
 
-importProto("proto/notes.proto", roots = ["proto", "../../proto"])
-importProto "google/protobuf/empty.proto"
-importProto("proto/names.proto", roots = ["proto", "../../proto"])
+when defined(generated):
+  import protobuf_nim/google/protobuf/empty_pb
+  import names_pb, names_trevrpc, notes_pb, notes_trevrpc
+else:
+  importProto("proto/notes.proto", roots = ["proto", "../../proto"])
+  importProto "google/protobuf/empty.proto"
+  importProto("proto/names.proto", roots = ["proto", "../../proto"])
 
 const fields = Fields(
   encode: @[1'u8],

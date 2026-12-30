@@ -349,6 +349,40 @@
       },
       "type": "object"
     },
+    "nim": {
+      "additionalProperties": false,
+      "description": "Nim: messages with protoc-gen-nim and services with protoc-gen-trevrpc-nim, as importProto makes them while Nim compiles",
+      "properties": {
+        "nim": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-nim, one of the language's generators: options of its own and its executable"
+        },
+        "opt": {
+          "description": "--nim-opt: the language's options that no key of its own gives, as KEY[=VALUE], passed to its generators",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "description": "--nim: the directory the language's files are generated into, relative to trevrpc.toml",
+          "type": "string"
+        },
+        "trevrpc-nim": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/generator"
+            }
+          ],
+          "description": "protoc-gen-trevrpc-nim, one of the language's generators: options of its own and its executable"
+        }
+      },
+      "type": "object"
+    },
     "python": {
       "additionalProperties": false,
       "description": "Python: messages with protoc-gen-py and a client with protoc-gen-trevrpc-py",
@@ -609,6 +643,9 @@
     },
     "kotlin": {
       "$ref": "#/definitions/kotlin"
+    },
+    "nim": {
+      "$ref": "#/definitions/nim"
     },
     "plugin": {
       "description": "--plugin: generators of no language, each run on the inputs into its own directory",

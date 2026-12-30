@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+// No package, and messages with the names that the library and the service have.
+message Response {}
+
+message BareGet {}
+
+message BareClient {}
+
+message type {}
+
+service Bare {
+  rpc Get(Response) returns (BareGet);
+  rpc Client(stream BareClient) returns (stream type);
+}

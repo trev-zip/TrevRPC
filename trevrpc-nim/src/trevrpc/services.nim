@@ -1,4 +1,5 @@
-## Generates the methods and clients of a proto's services, while Nim compiles.
+## Generates the methods and clients of a proto's services: while Nim compiles, for `importProto`, and as
+## files, for `protoc-gen-trevrpc-nim`.
 
 import std/[options, sets, strutils]
 import protobuf_nim/[codegen, descriptors, names]

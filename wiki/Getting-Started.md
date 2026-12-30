@@ -34,7 +34,7 @@ message HelloReply {
 
 ## 2. Generate Bindings
 
-Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python, Swift and JavaScript have a TrevRPC `protoc` plugin. JavaScript's generates the messages and service descriptors of protobuf-es, with faster message codecs; those that protobuf-es's own plugin generates work too. With Vite, TypeScript can also [import `.proto` files](JavaScript-Guide.md#import-proto-files) without generating any. Servers need the Go, Rust, Erlang, Gleam, Elixir or, in [Node.js](JavaScript-Guide.md#server), JavaScript plugin; clients can use any of them.
+Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python, Swift, Nim and JavaScript have a TrevRPC `protoc` plugin. JavaScript's generates the messages and service descriptors of protobuf-es, with faster message codecs; those that protobuf-es's own plugin generates work too. With Vite, TypeScript can also [import `.proto` files](JavaScript-Guide.md#import-proto-files) without generating any. Servers need the Go, Rust, Erlang, Gleam, Elixir, Nim or, in [Node.js](JavaScript-Guide.md#server), JavaScript plugin; clients can use any of them.
 
 | Plugin                      | Generates                                                                                                                             | Message types come from                                  |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
@@ -47,6 +47,7 @@ Go, Rust, Erlang, Gleam, Elixir, Kotlin, Python, Swift and JavaScript have a Tre
 | `protoc-gen-trevrpc-erlang` | Message modules, a behaviour, `routes/1`, client functions                                                                            | The same plugin, through gpb                             |
 | `protoc-gen-trevrpc-gleam`  | Gleam message types, `Handlers`, `routes`, client functions                                                                           | The same plugin, through gpb                             |
 | `protoc-gen-trevrpc-elixir` | gpb message modules, an Elixir behaviour, `routes/1`, client functions                                                                | The same plugin, through gpb                             |
+| `protoc-gen-trevrpc-nim`    | Methods, for handlers and calls, and a typed client per service                                                                       | `protoc-gen-nim` (protobuf-nim)                          |
 
 Runtimes are published to each language's registry. Each runtime guide's Packages section lists every package it publishes, including add-ons such as OpenTelemetry and request validation:
 
@@ -73,6 +74,8 @@ gleam add --dev protoc_gen_trevrpc_gleam   # in a Gleam project: gleam run -m pr
 ```
 
 Swift has no package manager that installs a tool: a Swift package or Xcode project applies trevrpc-swift's `TrevRPCGenerator` build plugin to its target, which builds protoc and both Swift plugins from source and generates the target's protos as it builds (see [Generating a client](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift#generating-a-client)).
+
+Nim needs no plugin for `importProto`, which makes the same code while Nim compiles. For files, Nimble builds both plugins with the `trevrpc` package that a project depends on (see [Services](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim#services)).
 
 The Kotlin executable is under `trevrpc-kotlin/protoc-gen-trevrpc-kotlin/build/install/protoc-gen-trevrpc-kotlin/bin/`. Maven Central also has it as an executable JAR, `zip.trev.trevrpc:protoc-gen-trevrpc-kotlin:<version>:jdk21`, which runs with `java -jar` on JDK 21+ behind a small wrapper script. Each runtime's Nix package (`nix shell git+https://trev.zip/llc/TrevRPC.git#trevrpc-<runtime>`) provides its plugins too. [`trevrpc generate`](https://trev.zip/llc/TrevRPC/src/branch/main/cli) (`@trevrpc/cli` on npm, `trevrpc-cli` on PyPI) needs no protoc or buf, and installs the plugins it doesn't find: with each language's package manager, by downloading the Kotlin JARs from Maven Central, which it runs with `java -jar` (it runs protoc's Java generator itself, so Kotlin needs no protoc), with Mix and Gleam for the Erlang, Elixir and Gleam plugins, and for Swift's, by building it from the newest release of trevrpc-swift with `swift build`.
 

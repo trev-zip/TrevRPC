@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package greeter.v1;
+
+import "bare.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+import "greeter/v1/types.proto";
+import "other/other.proto";
+
+// A detached comment, which the module leaves out.
+
+// Every shape of method, with message types from this package, nested ones,
+// those of other packages, and the well-known types.
+//
+//   An indented line, and a blank one above it.
+//
+service Greeter {
+  // Says hello.
+  rpc SayHello(HelloRequest) returns (HelloReply);
+  rpc say_hello_again(HelloRequest.Inner) returns (google.protobuf.Empty); // A trailing comment.
+  rpc ServerStream(other.Thing) returns (stream HelloReply);
+  /* A block comment
+   * over two lines. */
+  rpc ClientStream(stream HelloRequest) returns (.BareGet);
+  // A leading comment wins over a trailing one.
+  rpc Bidi(stream google.protobuf.Timestamp) returns (stream Reply); // Trailing.
+}
+
+message Reply {}
+
+service empty_service {}
+
+// Method names that are Nim keywords, that the client's field has, or that are the same in Nim.
+service Keywords {
+  rpc proc(HelloRequest) returns (HelloReply);
+  rpc Type(HelloRequest) returns (HelloReply);
+  rpc Channel(HelloRequest) returns (HelloReply);
+  rpc GetThing(HelloRequest) returns (HelloReply);
+  rpc get_thing(HelloRequest) returns (HelloReply);
+  rpc HTTPServer(HelloRequest) returns (HelloReply);
+  rpc url2id(HelloRequest) returns (HelloReply);
+}

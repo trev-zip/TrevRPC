@@ -48,7 +48,7 @@ or without a pin, than each other, are warned of: trevrpc validate lists them.
 Generators that are not built in are found by --plugin-path, then as tools that the go.mod of the \
 output's module pins, which run with go tool, then in node_modules/.bin and \
 .venv/bin of the current directory or a directory above it up to the root of its Git repository, \
-then on PATH. A generator that isn't found is installed with its package manager, the Kotlin \
+then on PATH. Those of a Gleam or Nim project's dependencies come first for it. A generator that isn't found is installed with its package manager, the Kotlin \
 generators by downloading their JARs and the Swift generator by building it with swift build, \
 after asking on a terminal, or without asking with --install. Every generator \
 runs before anything is written, and the files are written to \
@@ -69,7 +69,7 @@ TrevRPC's generator that it would run, as its --version prints it, or else as it
 metadata gives it, and the version of the TrevRPC runtime that the project the code is generated \
 into depends on, from its lockfile, or else its manifest: go.mod, Cargo.lock, node_modules or \
 package-lock.json, uv.lock or .venv, a Gradle lockfile, version catalog or build script, \
-Package.resolved, and Gleam's manifest.toml, mix.lock or rebar.lock.
+Package.resolved, Gleam's manifest.toml, mix.lock or rebar.lock, and nimble.lock or nimble.paths.
 
 It fails when any is at another version than the one pinned by version in trevrpc.toml or \
 --trevrpc-version, or, without a pin, than most of them, when a runtime is at a version no release \
@@ -79,7 +79,7 @@ that aren't installed, and runtimes that aren't found, are listed but don't fail
 It also lists the generators whose code runtimes other than TrevRPC's read, with the runtimes the \
 projects depend on, and fails when one is older than the code, as protobuf-java older than the \
 code of protoc's Java generator, or at another release, as protovalidate-javalite's runtime and \
-protoc-gen-protovalidate-javalite.";
+protoc-gen-protovalidate-javalite, or protobuf-nim and protoc-gen-nim.";
 
 const WATCH_LONG_ABOUT: &str =
     "Generate code from protobuf files, then again each time they change.
@@ -111,7 +111,7 @@ spell their packages, and those under vendor or third_party are includes.
 The languages are those whose TrevRPC generators buf.gen.yaml runs, whose TrevRPC generators \
 wrote code that is there, or whose projects depend on their TrevRPC runtime, by their manifests: \
 go.mod, Cargo.toml, package.json, pyproject.toml, build.gradle(.kts), Package.swift, \
-rebar.config, gleam.toml and mix.exs. When there are none, every language with a project, or with \
+rebar.config, gleam.toml, mix.exs and .nimble files. When there are none, every language with a project, or with \
 code its messages' generator wrote, is. Each generates into the directory of the code already \
 generated, or else where its project keeps sources, such as gen beside go.mod or src/gen beside \
 Cargo.toml.
@@ -287,8 +287,8 @@ fn generate_args(command: Command) -> Command {
                 .action(ArgAction::SetTrue)
                 .help(
                     "Install the generators that aren't found without asking, with go get -tool \
-                 or go install, the project's npm, pnpm, yarn or bun, uv or pipx, mix or \
-                 gleam, by downloading the Kotlin JARs, or by building the Swift generator \
+                 or go install, the project's npm, pnpm, yarn or bun, uv or pipx, mix, \
+                 gleam or nimble, by downloading the Kotlin JARs, or by building the Swift generator \
                  with swift build. Without it, trevrpc asks first on a terminal, and doesn't \
                      install otherwise",
                 ),

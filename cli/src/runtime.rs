@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::gotool;
+use crate::nimble;
 use crate::project;
 use crate::version::Version;
 
@@ -32,6 +33,8 @@ pub enum Runtime {
     Swift(&'static str),
     /// A Hex package, which `rebar.lock`, `mix.lock` or Gleam's `manifest.toml` locks.
     Hex(&'static str),
+    /// A Nimble package, which `nimble.lock` locks, or whose directory `nimble.paths` names.
+    Nimble(&'static str),
 }
 
 /// The runtime, other than `TrevRPC`'s, that reads the code of a generator, which works only with
@@ -47,7 +50,8 @@ pub struct Companion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     /// The runtime's release alone, as protovalidate-javalite's runtime reads only the rules its
-    /// own release compiled: the generator is installed and found at the runtime's version.
+    /// own release compiled, and protobuf-nim's modules use what their own release has for them: the
+    /// generator is installed and found at the runtime's version.
     Same,
     /// The runtime's release and those after it, as protobuf-java refuses code newer than itself.
     NotNewer,
@@ -79,6 +83,9 @@ pub const PROTOVALIDATE_JAVALITE: Runtime = Runtime::Maven {
     group: "zip.trev.llc",
     artifact: "protovalidate-javalite-runtime",
 };
+
+/// protobuf-nim's, which the modules of `protoc-gen-nim` use the internals of.
+pub const PROTOBUF_NIM: Runtime = Runtime::Nimble(nimble::PROTOBUF_NIM.name);
 
 impl Companion {
     /// The versions of the first of its runtimes the project of `out`, or else of `current`,
@@ -144,7 +151,8 @@ impl Runtime {
             | Self::Npm(name)
             | Self::Python(name)
             | Self::Swift(name)
-            | Self::Hex(name) => name.to_owned(),
+            | Self::Hex(name)
+            | Self::Nimble(name) => name.to_owned(),
             Self::Maven { group, artifact } => format!("{group}:{artifact}"),
         }
     }
@@ -184,6 +192,7 @@ impl Runtime {
                 ("mix.lock", mix_lock),
                 ("rebar.lock", rebar_lock),
             ],
+            Self::Nimble(_) => &[("nimble.lock", nimble_lock), (nimble::PATHS, nimble_paths)],
         };
         let name = self.name();
         for (file, reader) in readers {
@@ -512,6 +521,30 @@ fn rebar_lock(name: &str, path: &Path) -> Vec<Locked> {
     releases(versions)
 }
 
+/// The version `nimble.lock` locks.
+fn nimble_lock(name: &str, path: &Path) -> Vec<Locked> {
+    let Some(json) =
+        read(path).and_then(|source| serde_json::from_str::<serde_json::Value>(&source).ok())
+    else {
+        return Vec::new();
+    };
+    let version = json
+        .get("packages")
+        .and_then(|packages| packages.get(name)?.get("version")?.as_str());
+    releases(version)
+}
+
+/// The version of the package's directory that `nimble.paths` names.
+fn nimble_paths(name: &str, path: &Path) -> Vec<Locked> {
+    let paths = nimble::paths(path);
+    releases(
+        paths
+            .iter()
+            .filter_map(|path| nimble::installed(path, name))
+            .map(|(_, version)| version),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +750,32 @@ mod tests {
             ),
             one("1.13.0", "rebar.lock")
         );
+    }
+
+    #[test]
+    fn nim_reads_nimble_lock_then_nimble_paths() {
+        let nim = Runtime::Nimble("trevrpc");
+        let sum = "c54adaf32e4c5bc602f8794261eec8a5905f8c11";
+        // Nimble names a package twice when its sources are in a directory of their own.
+        let paths = format!(
+            "--noNimblePath\n--path:\"/home/me/.nimble/pkgs2/stew-0.7.1-{sum}\"\n\
+             --path:\"/app/nimbledeps/pkgs2/trevrpc-1.14.0-{sum}\"\n\
+             --path:\"/app/nimbledeps/pkgs2/trevrpc-1.14.0-{sum}/src\"\n"
+        );
+        let paths = ("nimble.paths", paths.as_str());
+        assert_eq!(
+            found(nim, &[paths], "src/gen"),
+            one("1.14.0", "nimble.paths")
+        );
+        let lock = (
+            "nimble.lock",
+            r#"{"version":2,"packages":{"trevrpc":{"version":"1.14.1"}},"tasks":{}}"#,
+        );
+        assert_eq!(
+            found(nim, &[paths, lock], "src/gen"),
+            one("1.14.1", "nimble.lock")
+        );
+        assert_eq!(found(Runtime::Nimble("other"), &[paths, lock], "gen"), []);
     }
 
     /// A prerelease or a Go pseudo-version, which no release is at, is kept as written.

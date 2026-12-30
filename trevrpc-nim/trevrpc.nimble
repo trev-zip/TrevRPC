@@ -5,4 +5,8 @@ license = "MIT"
 srcDir = "src"
 
 requires "nim >= 2.2.0", "chronos >= 4.6.0"
-requires "https://trev.zip/llc/protobuf-nim >= 0.2.1 & < 0.3.0"
+requires "https://trev.zip/llc/protobuf-nim >= 0.2.2 & < 0.3.0"
+
+# The plugin of protoc, which Nimble builds with the library, and what makes that a library still.
+namedBin["protoc_gen_trevrpc_nim"] = "protoc-gen-trevrpc-nim"
+installExt = @["nim", "proto"]

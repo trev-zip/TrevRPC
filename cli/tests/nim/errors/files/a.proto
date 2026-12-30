@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package errs.a;
+
+import "trevrpc/options.proto";
+
+message M {}
+
+// The files are checked in order, so this one fails first.
+service A {
+  rpc Urgency(M) returns (M) {
+    option (trevrpc.method) = {
+      priority: {urgency: 10}
+    };
+  }
+}

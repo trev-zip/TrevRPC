@@ -6,6 +6,7 @@ use crate::fileoptions::FileOption;
 use crate::gleamtool;
 use crate::install::{Install, Package};
 use crate::jar::Jar;
+use crate::nimble;
 use crate::plugin::{self, Runner};
 use crate::runtime::{self, Companion, Rule, Runtime};
 use crate::scope::Scope;
@@ -244,6 +245,27 @@ const TREVRPC_GLEAM: Plugin = trevrpc(
         package: "protoc_gen_trevrpc_gleam",
         module: "protoc_gen_trevrpc_gleam/run",
     })),
+);
+
+// Nim: a module of messages imports those of every file its own imports, trevrpc/options_pb included,
+// but the well-known types', which protobuf-nim has. It uses the internals of protobuf-nim, so the
+// generator is the one of the protobuf-nim the project depends on. Nimble builds both generators with
+// the packages of the runtimes.
+const NIM: Plugin = Plugin {
+    companion: Some(Companion {
+        runtimes: &[runtime::PROTOBUF_NIM],
+        rule: Rule::Same,
+    }),
+    ..external(
+        "nim",
+        Scope::Imports,
+        Install::Package(Package::Nimble(nimble::PROTOBUF_NIM)),
+    )
+};
+const TREVRPC_NIM: Plugin = trevrpc(
+    "trevrpc-nim",
+    Scope::Own,
+    Install::Package(Package::Nimble(nimble::TREVRPC)),
 );
 
 /// The generators of a language, each with its options.
@@ -598,7 +620,7 @@ impl Language {
     }
 }
 
-pub const LANGUAGES: [Language; 9] = [
+pub const LANGUAGES: [Language; 10] = [
     Language {
         name: "go",
         alias: None,
@@ -735,6 +757,20 @@ pub const LANGUAGES: [Language; 9] = [
         file_options: &[],
         keys: ELIXIR_KEYS,
         plan: |options| Ok(plan_elixir(options)),
+    },
+    Language {
+        name: "nim",
+        alias: None,
+        opt_flag: "nim-opt",
+        help: "Nim: messages with protoc-gen-nim and services with protoc-gen-trevrpc-nim, as \
+               importProto makes them while Nim compiles",
+        opt_help: "Nim option, which goes to protoc-gen-nim: protoc-gen-trevrpc-nim takes none",
+        runtime: Runtime::Nimble(nimble::TREVRPC.name),
+        generators: &[NIM, TREVRPC_NIM],
+        enabling: &[],
+        file_options: &[],
+        keys: &[],
+        plan: |options| Ok(plan_nim(options)),
     },
 ];
 
@@ -920,6 +956,10 @@ fn plan_gleam(options: &[String]) -> Plan {
 
 fn plan_elixir(options: &[String]) -> Plan {
     vec![(TREVRPC_ELIXIR, options.to_vec())]
+}
+
+fn plan_nim(options: &[String]) -> Plan {
+    vec![(NIM, options.to_vec()), (TREVRPC_NIM, Vec::new())]
 }
 
 #[cfg(test)]
@@ -1322,6 +1362,15 @@ mod tests {
         assert_eq!(
             plan("elixir", &["module_prefix=MyApp.Rpc"]),
             [("trevrpc-elixir", strings(&["module_prefix=MyApp.Rpc"]))]
+        );
+    }
+
+    /// protoc-gen-trevrpc-nim refuses every option.
+    #[test]
+    fn nim_options_go_to_the_messages_generator_only() {
+        assert_eq!(
+            plan("nim", &["x=y"]),
+            [("nim", strings(&["x=y"])), ("trevrpc-nim", Vec::new())]
         );
     }
 }

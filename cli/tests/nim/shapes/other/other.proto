@@ -1,0 +1,6 @@
+syntax = "proto3";
+
+package other;
+
+// Has no service, and so no module.
+message Thing {}

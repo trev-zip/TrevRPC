@@ -515,8 +515,8 @@ fn runtime_entries(
 
 /// What is found of the generator `invocation` runs, at the version its code is for: for protoc's
 /// Java generator built in, the protobuf-java its code is for; for one that protoc runs, which
-/// trevrpc can't tell, none; and for one downloaded into the cache, the version it was downloaded
-/// at, but not one on `PATH`, which isn't asked.
+/// trevrpc can't tell, none; and for one downloaded into the cache or installed by Nimble, the version
+/// of its directory there, but not one on `PATH`, which isn't asked.
 fn code_state(invocation: &Invocation, locator: &Locator) -> Result<State, String> {
     match invocation.runner {
         Runner::Protoc => {
@@ -548,10 +548,12 @@ fn code_state(invocation: &Invocation, locator: &Locator) -> Result<State, Strin
                 return Ok(State::Missing);
             };
             let from = executable.describe();
-            Ok(match plugin::cached_version(&executable) {
-                Some(version) => State::At { version, from },
-                None => State::Unknown { from },
-            })
+            Ok(
+                match plugin::directory_version(&executable, invocation.install) {
+                    Some(version) => State::At { version, from },
+                    None => State::Unknown { from },
+                },
+            )
         }
     }
 }

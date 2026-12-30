@@ -85,15 +85,15 @@
       }
     },
     "protobuf_nim": {
-      "version": "0.2.1",
-      "vcsRevision": "b5a286cbda6331bbed4b0710388a022829b2087e",
+      "version": "0.2.2",
+      "vcsRevision": "d545bcc4433a44b37891a4974d2df3ec35d5207e",
       "url": "https://trev.zip/llc/protobuf-nim",
       "downloadMethod": "git",
       "dependencies": [
         "nim"
       ],
       "checksums": {
-        "sha1": "b12c95ff604eccfb14acb7bb57f3401d58c54a65"
+        "sha1": "bf1d9bd1a72051d7a40e9db283a81960750209d0"
       }
     }
   },

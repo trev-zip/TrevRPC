@@ -15,21 +15,57 @@ switch("path", thisDir() / "src")
 if ffi.len > 0:
   switch("define", "trevrpcFfi=" & ffi)
 
+proc compile(source, program: string, options = "") =
+  exec "nim c --hints:off " & options & " --nimcache:" & quoteShell(program & "-cache") &
+    " -o:" & quoteShell(program) & " " & quoteShell(thisDir() / source)
+
+proc check(program: string, finished = 0) =
+  ## Runs a test, next to the server for the client's, which must have seen this many calls finish
+  ## their requests at least.
+  # The other tests do not call that server. They only get the time limit, and must print no errors.
+  exec quoteShell(testClient) & " --finished=" & $finished & " " & quoteShell(program)
+
+proc generate(directory: string) =
+  ## Writes the modules of the tests' protos with the plugins of protoc.
+  let
+    messages = directory / "protoc-gen-nim"
+    services = directory / "protoc-gen-trevrpc-nim"
+    output = directory / "modules"
+    protos = thisDir() / "tests/proto"
+  compile "tests/messages_plugin.nim", messages
+  compile "src/protoc_gen_trevrpc_nim.nim", services
+  mkDir output
+  var command = "protoc"
+  for argument in @[
+    "--plugin=" & messages.toExe,
+    "--plugin=" & services.toExe,
+    "--nim_out=" & output,
+    "--trevrpc-nim_out=" & output,
+    "-I" & protos,
+    "-I" & thisDir() / "../proto",
+    "trevrpc/options.proto",
+  ] & listFiles(protos):
+    command.add " " & quoteShell(argument)
+  exec command
+
 task test, "compile the tests, as debug and as release builds, and run them":
   let dir = thisDir() / "build"
   for mode in ["debug", "release"]:
-    # With how many calls the server must have seen finish their requests at least.
     for (name, finished) in [
       ("client", 6), ("server", 0), ("services", 0), ("schema", 0), ("bearer", 0)
     ]:
       let program = dir / mode / name
-      exec "nim c --hints:off -d:" & mode & " --nimcache:" &
-        quoteShell(program & "-cache") & " -o:" & quoteShell(program) & " " &
-        quoteShell(thisDir() / "tests" / name & ".nim")
+      compile "tests" / name & ".nim", program, "-d:" & mode
       echo mode, " ", name
-      # The others do not call that server. They only get the time limit, and must print no errors.
-      exec quoteShell(testClient) & " --finished=" & $finished & " " &
-        quoteShell(program)
+      check program, finished
+
+  # Once more with modules that are files.
+  generate dir / "generated"
+  let program = dir / "generated/services"
+  compile "tests/services.nim",
+    program, "-d:generated --path:" & quoteShell(dir / "generated/modules")
+  echo "generated services"
+  check program
 
 # begin Nimble config (version 2)
 --noNimblePath

@@ -25,7 +25,7 @@ direnv allow
 | `trevrpc-erlang/` | Erlang runtime with its Gleam binding (`src/trevrpc/`) and its [packages](trevrpc-erlang#packages): `opentelemetry/`, `autocert/`, `protovalidate/`, `protoc-gen-trevrpc-erlang/`, `protoc-gen-trevrpc-gleam/`, `protoc-gen-trevrpc-elixir/`; the interop executable (`interop/`)                                                                                                                                                                                                                                                     |
 | `trevrpc-py/`     | Python client and its [packages](trevrpc-py#installing): `protoc-gen-trevrpc-py/`; the interop client (`interop/`)                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `trevrpc-swift/`  | Swift client for iOS, also built and tested on Linux, on `trevrpc-rust/crates/trevrpc-swift` as a static library, and its [products](trevrpc-swift#products), with the plugin `protoc-gen-trevrpc-swift`; the interop client (`interop/`)                                                                                                                                                                                                                                                                                             |
-| `trevrpc-nim/`    | early Nim client and server on `trevrpc-rust/crates/trevrpc-ffi`, the Rust ones behind a C ABI (see its [README](trevrpc-nim/README.md))                                                                                                                                                                                                                                                                                                                                                                                              |
+| `trevrpc-nim/`    | early Nim client and server on `trevrpc-rust/crates/trevrpc-ffi`, the Rust ones behind a C ABI, with the plugin `protoc-gen-trevrpc-nim` (see its [README](trevrpc-nim/README.md))                                                                                                                                                                                                                                                                                                                                                    |
 | `cli/`            | `trevrpc`, the code generator: compiles protos without protoc and runs every language's generators, the Rust ones built in and TrevRPC's `protoc-gen-trevrpc-*` plugins as protoc runs them                                                                                                                                                                                                                                                                                                                                           |
 | `interop/`        | cross-runtime test suite                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `bench/`          | load benchmarks and the grpc-go and connect-go baselines                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -215,7 +215,7 @@ cargo build --manifest-path ../trevrpc-rust/Cargo.toml -p trevrpc-ffi --features
 nimble setup
 nim test
 nph --check src tests interop config.nims trevrpc.nimble
-for source in src/trevrpc.nim tests/bearer.nim tests/client.nim tests/server.nim; do
+for source in src/trevrpc.nim src/protoc_gen_trevrpc_nim.nim tests/bearer.nim tests/client.nim tests/server.nim; do
   nim check --hints:off --styleCheck:usages --styleCheck:error "$source"
 done
 ```
@@ -228,7 +228,7 @@ nix run .#trevrpc-interop
 
 The code generator in `cli/` links libprotoc through the `libprotoc` crate in `cli/libprotoc/`, whose build finds it with pkg-config (both are in the dev shell), and carries the well-known types of that same protobuf, so updating nixpkgs' protobuf updates both.
 
-The CLI runs TrevRPC's Go, JavaScript, Kotlin, Python, Swift, Erlang, Gleam and Elixir plugins as protoc runs them
+The CLI runs TrevRPC's Go, JavaScript, Kotlin, Python, Swift, Erlang, Gleam, Elixir and Nim plugins as protoc runs them
 (only the Rust generators are built in), and tests each on the protos of `cli/tests/<language>`: a change to a plugin's
 output needs its changed output written into `cli/tests/<language>/expected`, but for the modules gpb writes for the
 Erlang family, which are kept as their first attribute alone. The `trevrpc-cli-test` check runs each plugin's test; to
@@ -241,9 +241,9 @@ plugin=$(nix build --no-link --print-out-paths .#trevrpc-py.protocGen)/bin/proto
 ```
 
 The other plugins are `.#trevrpc-go`, `.#trevrpc-js.protocGen`, `.#trevrpc-kotlin`, `.#trevrpc-swift`,
-`.#trevrpc-erlang.protocGen`, `.#trevrpc-erlang.protocGenGleam` and `.#trevrpc-erlang.protocGenElixir`, with
+`.#trevrpc-erlang.protocGen`, `.#trevrpc-erlang.protocGenGleam`, `.#trevrpc-erlang.protocGenElixir` and `.#trevrpc-nim.protocGen`, with
 `TREVRPC_GO_PLUGIN`, `TREVRPC_JS_PLUGIN`, `TREVRPC_KOTLIN_PLUGIN`, `TREVRPC_SWIFT_PLUGIN`, `TREVRPC_ERLANG_PLUGIN`,
-`TREVRPC_GLEAM_PLUGIN` and `TREVRPC_ELIXIR_PLUGIN`.
+`TREVRPC_GLEAM_PLUGIN`, `TREVRPC_ELIXIR_PLUGIN` and `TREVRPC_NIM_PLUGIN`.
 
 ### build
 

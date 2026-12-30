@@ -17,7 +17,8 @@ use crate::cargo::{self, Crate};
 use crate::gleamtool;
 use crate::gotool;
 use crate::jar::{self, Jar};
-use crate::plugin::{Invocation, Locator, Runner};
+use crate::nimble;
+use crate::plugin::{self, Invocation, Locator, Runner};
 use crate::process;
 use crate::project;
 use crate::swiftpm;
@@ -36,6 +37,8 @@ pub enum Package {
     Mix(&'static str),
     /// A module of a Hex package, which a Gleam project depends on and runs with `gleam run -m`.
     Gleam(gleamtool::Tool),
+    /// A Nimble package that builds the generator, which `nimble install` links to in Nimble's `bin`.
+    Nimble(nimble::Package),
 }
 
 impl Package {
@@ -58,6 +61,7 @@ impl Package {
                 format!("`uv tool install {spec}` or `pip install {spec}`")
             }
             Self::Mix(_) => format!("`mix escript.install hex {}`", self.spec(version)),
+            Self::Nimble(_) => format!("`nimble install --global {}`", self.spec(version)),
             Self::Gleam(_) => {
                 return format!(
                     "run again with --install in a Gleam project to add it as a dev dependency, \
@@ -79,6 +83,7 @@ impl Package {
             // mix escript.install hex PACKAGE VERSION
             Self::Mix(package) => (package, " "),
             Self::Gleam(tool) => (tool.package, "@"),
+            Self::Nimble(package) => (package.repository, "@"),
         };
         match version {
             Some(version) => format!("{name}{separator}{version}"),
@@ -167,7 +172,9 @@ impl Installer {
     ///   tool install` or `pipx install`;
     /// - a Hex package with an escript, with `mix escript.install`, into Mix's escripts directory;
     /// - a Gleam project's tool, with `gleam add --dev` into the Gleam project the files are
-    ///   generated into, or else that of `current`.
+    ///   generated into, or else that of `current`;
+    /// - a Nimble package, with `nimble install --global`, which links to its programs in Nimble's
+    ///   `bin`.
     ///
     /// `program` finds a package manager.
     pub fn new(
@@ -210,6 +217,13 @@ impl Installer {
                     Some(project),
                 ))
             }
+            // Without --global, Nimble installs what the project of the current directory needs, which
+            // may be another version, and links to none that is installed already.
+            Package::Nimble(_) => Ok(Self::command(
+                find("nimble")?,
+                &["install", "--global", "--accept", &spec],
+                None,
+            )),
         }
     }
 
@@ -440,7 +454,8 @@ fn strings(args: &[&str]) -> Vec<String> {
 enum Reason {
     /// It wasn't found.
     Missing,
-    /// It was found at another version than the pinned one, or at one that can't be told.
+    /// It was found at another version than the pinned one, or than the release of the runtime that
+    /// its code is for, or at one that can't be told.
     Version {
         found: Option<Version>,
         pinned: Version,
@@ -454,6 +469,20 @@ impl Reason {
             || "'s version can't be told".to_owned(),
             |found| format!(" is {found}"),
         )
+    }
+
+    /// Asks whether to install `protoc-gen-<name>`, one of `TrevRPC`'s or not, with `action`.
+    fn question(&self, name: &str, trevrpc: bool, action: &Action) -> String {
+        let Self::Version { found, pinned } = self else {
+            return format!("protoc-gen-{name} was not found. Install it {action}?");
+        };
+        let why = if trevrpc {
+            format!("TrevRPC {pinned} is pinned")
+        } else {
+            format!("the project's runtime for its code is {pinned}")
+        };
+        let found = Self::found(found.as_ref());
+        format!("protoc-gen-{name}{found}, but {why}. Install {pinned} {action}?")
     }
 }
 
@@ -489,9 +518,20 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
             // TrevRPC's, isn't asked for it.
             (Some(_), None) => continue,
             // Another that follows its runtime's release is found as that release's JAR in the
-            // cache, or else is the one the user put on PATH or named, which can't be asked its
-            // version: either will do.
-            (Some(_), Some(_)) if !invocation.trevrpc => continue,
+            // cache, or among Nimble's packages, where the one installed last may be another
+            // release's, or else is the one the user put on PATH or named, which can't be asked its
+            // version, and will do.
+            (Some(executable), Some(release)) if !invocation.trevrpc => {
+                match plugin::directory_version(&executable, Some(install)) {
+                    Some(found) if found != *release && !locator.is_named(name) => {
+                        Reason::Version {
+                            found: Some(found),
+                            pinned: release.clone(),
+                        }
+                    }
+                    _ => continue,
+                }
+            }
             // With one, a generator at another version, or at one that can't be told, is installed
             // at it.
             (Some(executable), Some(pinned)) => {
@@ -512,14 +552,7 @@ pub fn missing(invocations: &[Invocation], locator: &Locator, mode: Mode) -> Res
             Err(error) => return Err(format!("can't install protoc-gen-{name}: {error}")),
         };
         if ask {
-            let question = match &reason {
-                Reason::Missing => format!("protoc-gen-{name} was not found. Install it {action}?"),
-                Reason::Version { found, pinned } => format!(
-                    "protoc-gen-{name}{}, but TrevRPC {pinned} is pinned. Install {pinned} \
-                     {action}?",
-                    Reason::found(found.as_ref())
-                ),
-            };
+            let question = reason.question(name, invocation.trevrpc, &action);
             if !confirm(&question, &mut io::stdin().lock(), &mut io::stderr())? {
                 continue;
             }
@@ -818,7 +851,7 @@ mod tests {
             .file("uv.lock", "")
             .file("gleam.toml", "name = \"app\"\n");
         let root = Some(project.root.clone());
-        let all = ["go", "npm", "uv", "pipx", "mix", "gleam"];
+        let all = ["go", "npm", "uv", "pipx", "mix", "gleam", "nimble"];
         let at = |package| project.install_at(package, Some("1.14.1"), "gen", "", &all);
         assert_eq!(
             at(GO),
@@ -867,6 +900,22 @@ mod tests {
                 "gleam",
                 &["add", "--dev", "protoc_gen_x@1.14.1"],
                 root
+            ))
+        );
+        assert_eq!(
+            at(Package::Nimble(nimble::Package {
+                name: "x",
+                repository: "https://example.com/x",
+            })),
+            Ok(install(
+                "nimble",
+                &[
+                    "install",
+                    "--global",
+                    "--accept",
+                    "https://example.com/x@1.14.1"
+                ],
+                None
             ))
         );
         // Outside a project: installed for the user, pipx forced to replace another version.

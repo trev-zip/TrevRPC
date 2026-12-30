@@ -3,7 +3,10 @@
 import chronos
 import trevrpc
 
-importProto("proto/other.proto", roots = ["proto"])
+when defined(generated):
+  import other_pb, other_trevrpc
+else:
+  importProto("proto/other.proto", roots = ["proto"])
 
 proc serveOthers*(server: Server) =
   server.handle(OthersGet) do(call: ServerCall, request: Id) -> Future[OthersGet.Res] {.

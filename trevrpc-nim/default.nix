@@ -2,11 +2,12 @@
 # of trevrpc-ffi over loopback QUIC and QMux over TLS.
 {
   lib,
+  callPackage,
   protobuf,
   trev,
   trevrpc-ffi,
 }:
-trev.libs.mkNimPackage {
+trev.libs.mkNimPackage (final: {
   pname = "trevrpc-nim";
   version = "1.14.1";
 
@@ -39,9 +40,18 @@ trev.libs.mkNimPackage {
   '';
   __darwinAllowLocalNetworking = true;
 
+  postInstall = ''
+    mkdir -p "$out/bin"
+    ln -s ${final.passthru.protocGen}/bin/* "$out/bin/"
+  '';
+
+  # The plugins of protoc, which this package provides as the other runtimes' packages provide theirs.
+  passthru.protocGen = callPackage ./protoc-gen.nix { inherit (final) version; };
+
   meta = {
-    description = "A client and server for TrevRPC, a protobuf RPC framework over QUIC";
+    mainProgram = "protoc-gen-trevrpc-nim";
+    description = "A client, server and code generator for TrevRPC, a protobuf RPC framework over QUIC";
     homepage = "https://trev.zip/llc/TrevRPC";
     license = lib.licenses.mit;
   };
-}
+})

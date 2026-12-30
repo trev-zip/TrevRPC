@@ -910,7 +910,7 @@ fn a_missing_plugin_says_how_to_install_it_and_nothing_is_written() {
 
 #[test]
 fn a_missing_trevrpc_plugin_says_how_to_install_it() {
-    let languages: [(&str, &[&str], &str); 8] = [
+    let languages: [(&str, &[&str], &str); 9] = [
         (
             "go",
             &[],
@@ -965,6 +965,12 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
             "run again with --install in a Gleam project to add it as a dev dependency, or add \
              it with `gleam add --dev protoc_gen_trevrpc_gleam`",
         ),
+        (
+            "nim",
+            &[],
+            "run again with --install to install it, or install it with `nimble install --global \
+             https://trev.zip/llc/trevrpc-nim`",
+        ),
     ];
     for (language, options, install) in languages {
         let temp = tempfile::tempdir().unwrap();
@@ -973,6 +979,8 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
             .env("PATH", "")
             // No escripts that mix escript.install put in the user's ~/.mix.
             .env("MIX_HOME", temp.path().join("mix"))
+            // Nor programs of the user's Nimble packages.
+            .env("NIMBLE_DIR", temp.path().join("nimble"))
             .arg("generate")
             .arg(format!("--{language}"))
             .arg("out")
@@ -1836,6 +1844,197 @@ fn the_gleam_generator_is_installed_only_into_a_gleam_project() {
         "{stderr}"
     );
     assert_eq!(beam.runs(), "");
+}
+
+/// A Git repository with a Nim project, whose files protoc-gen-nim and protoc-gen-trevrpc-nim
+/// generate, with a `nimble` that records how it was run in `runs` as all of `PATH`, but for what it
+/// runs: `nimble install` puts a generator that answers with nothing, and `--version` with its
+/// version, in the directory of its package in `NIMBLE_DIR`, and links to it in `bin` there.
+#[cfg(unix)]
+struct Nim {
+    temp: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Nim {
+    const CHECKSUM: &str = "c54adaf32e4c5bc602f8794261eec8a5905f8c11";
+
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        copy_interop_protos(&repo.join("proto"));
+        let bin = temp.path().join("bin");
+        link_tools(&bin, &["cat", "mkdir", "chmod", "ln"]);
+        write_executable(
+            &bin.join("nimble"),
+            &format!(
+                "#!/bin/sh\necho \"nimble $*\" >> \"{}\"\n\
+                 url=${{4%@*}}\nversion=9.9.9\ncase $4 in *@*) version=${{4##*@}} ;; esac\n\
+                 case $url in\n\
+                 */trevrpc-nim) package=trevrpc; name=protoc-gen-trevrpc-nim ;;\n\
+                 */protobuf-nim) package=protobuf_nim; name=protoc-gen-nim ;;\nesac\n\
+                 dir=$NIMBLE_DIR/pkgs2/$package-$version-{}\n\
+                 mkdir -p \"$dir\" \"$NIMBLE_DIR/bin\"\n\
+                 printf '#!/bin/sh\\n[ \"$1\" = --version ] && echo \"%s %s\" && exit 0\\n\
+                 cat > /dev/null\\nprintf \"\\\\020\\\\001\"\\n' $name $version > \"$dir/$name\"\n\
+                 chmod +x \"$dir/$name\"\nln -sf \"$dir/$name\" \"$NIMBLE_DIR/bin/$name\"\n",
+                temp.path().join("runs").display(),
+                Self::CHECKSUM,
+            ),
+        );
+        Self { temp }
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.temp.path().join("repo")
+    }
+
+    /// The program that Nimble installed with `package`.
+    fn program(&self, package: &str, version: &str, name: &str) -> PathBuf {
+        self.temp.path().join(format!(
+            "nimble/pkgs2/{package}-{version}-{}/{name}",
+            Self::CHECKSUM
+        ))
+    }
+
+    /// `trevrpc` `command` of the Nim code, with `args`.
+    fn trevrpc(&self, command: &str, args: &[&str]) -> Output {
+        trevrpc()
+            .current_dir(self.repo())
+            .env("PATH", self.temp.path().join("bin"))
+            .env("NIMBLE_DIR", self.temp.path().join("nimble"))
+            .args([command, "--nim", "src/gen"])
+            .args(args)
+            .args((command == "generate").then_some("proto"))
+            .output()
+            .unwrap()
+    }
+
+    fn runs(&self) -> String {
+        fs::read_to_string(self.temp.path().join("runs")).unwrap_or_default()
+    }
+}
+
+/// protoc-gen-trevrpc-nim is installed at the pinned version, and protoc-gen-nim at that of the
+/// protobuf-nim the project depends on, or each at the latest.
+#[cfg(unix)]
+#[test]
+fn install_installs_the_nim_generators_with_nimble() {
+    let nim = Nim::new();
+    let output = nim.trevrpc("generate", &["--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        nim.runs(),
+        "nimble install --global --accept https://trev.zip/llc/protobuf-nim\n\
+         nimble install --global --accept https://trev.zip/llc/trevrpc-nim\n"
+    );
+
+    let nim = Nim::new();
+    fs::write(
+        nim.repo().join("nimble.lock"),
+        r#"{"version":2,"packages":{"trevrpc":{"version":"1.14.1"},"protobuf_nim":{"version":"0.2.1"}}}"#,
+    )
+    .unwrap();
+    let output = nim.trevrpc("generate", &["--trevrpc-version", "1.14.1", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(
+        nim.runs(),
+        "nimble install --global --accept https://trev.zip/llc/protobuf-nim@0.2.1\n\
+         nimble install --global --accept https://trev.zip/llc/trevrpc-nim@1.14.1\n"
+    );
+    // Installed, they are found the next time.
+    let output = nim.trevrpc("generate", &["--trevrpc-version", "1.14.1", "--install"]);
+    assert!(output.status.success());
+    assert_eq!(nim.runs().lines().count(), 2);
+
+    // The one that Nimble's bin links to goes with another release once the project moves on.
+    fs::write(
+        nim.repo().join("nimble.lock"),
+        r#"{"version":2,"packages":{"trevrpc":{"version":"1.14.1"},"protobuf_nim":{"version":"0.2.2"}}}"#,
+    )
+    .unwrap();
+    let output = nim.trevrpc("generate", &["--trevrpc-version", "1.14.1", "--install"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("installing protoc-gen-nim 0.2.2, in place of 0.2.1"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(
+        nim.runs().lines().skip(2).collect::<Vec<_>>(),
+        ["nimble install --global --accept https://trev.zip/llc/protobuf-nim@0.2.2"]
+    );
+    // One that the user names stays.
+    fs::write(
+        nim.repo().join("nimble.lock"),
+        r#"{"version":2,"packages":{"trevrpc":{"version":"1.14.1"},"protobuf_nim":{"version":"0.2.3"}}}"#,
+    )
+    .unwrap();
+    let named = nim.program("protobuf_nim", "0.2.1", "protoc-gen-nim");
+    let named = format!("nim={}", named.display());
+    let args = ["--trevrpc-version", "1.14.1", "--install", "--plugin-path"];
+    let output = nim.trevrpc("generate", &[&args[..], &[&named]].concat());
+    assert!(output.status.success());
+    assert_eq!(nim.runs().lines().count(), 3);
+}
+
+/// The generators of the versions that `nimble.paths` names run, rather than those installed last,
+/// whose versions `trevrpc validate` tells from the code's.
+#[cfg(unix)]
+#[test]
+fn a_nim_project_runs_the_generators_of_its_dependencies() {
+    let nim = Nim::new();
+    for args in [&["--trevrpc-version", "1.14.1"][..], &[]] {
+        let _ = fs::remove_dir_all(nim.temp.path().join("nimble/bin"));
+        let output = nim.trevrpc("generate", &[args, &["--install"]].concat());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let write = |file: &str, source: &str| fs::write(nim.repo().join(file), source).unwrap();
+    write(
+        "nimble.lock",
+        r#"{"packages":{"trevrpc":{"version":"1.14.1"},"protobuf_nim":{"version":"0.2.1"}}}"#,
+    );
+    let output = nim.trevrpc("validate", &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{stdout}");
+    for line in [
+        "nim  protoc-gen-trevrpc-nim  9.9.9     ok",
+        "nim  trevrpc                 1.14.1    expected 9.9.9",
+        "nim  protoc-gen-nim  9.9.9     ok",
+        "nim  protobuf_nim    0.2.1     expected 9.9.9",
+    ] {
+        assert!(stdout.contains(line), "{line} in {stdout}");
+    }
+
+    // As `nimble setup` writes it.
+    let program = nim.program("trevrpc", "1.14.1", "protoc-gen-trevrpc-nim");
+    let messages = nim.program("protobuf_nim", "0.2.1", "protoc-gen-nim");
+    fs::create_dir_all(messages.parent().unwrap()).unwrap();
+    write_executable(&messages, NOTHING_GENERATOR);
+    write(
+        "nimble.paths",
+        &format!(
+            "--noNimblePath\n--path:\"{}\"\n--path:\"{}\"\n",
+            program.parent().unwrap().display(),
+            messages.parent().unwrap().display()
+        ),
+    );
+    let output = nim.trevrpc("validate", &["--trevrpc-version", "1.14.1"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    for (version, path) in [("1.14.1", &program), ("0.2.1", &messages)] {
+        let line = format!("{version:8}  ok  {}\n", path.display());
+        assert!(stdout.contains(&line), "{line} in {stdout}");
+    }
 }
 
 /// A Maven repository with the Kotlin generator's version metadata, a JAR of `RELEASE`, and its
@@ -3085,6 +3284,8 @@ fn each_language_generates_the_files_its_runtime_needs() {
             "trevrpc-erlang",
             "trevrpc-gleam",
             "trevrpc-elixir",
+            "nim",
+            "trevrpc-nim",
         ],
     );
     let out = temp.path().join("gen");
@@ -3095,7 +3296,9 @@ fn each_language_generates_the_files_its_runtime_needs() {
         .env("TREVRPC_TEST_REQUESTS", &requests)
         .arg("generate")
         .args(["--js-opt", "target=ts"]);
-    for language in ["go", "js", "python", "swift", "erlang", "gleam", "elixir"] {
+    for language in [
+        "go", "js", "python", "swift", "erlang", "gleam", "elixir", "nim",
+    ] {
         command.arg(format!("--{language}")).arg(out.join(language));
     }
     run(command.arg("-I").arg(&vendor).arg(&app));
@@ -3123,13 +3326,16 @@ fn each_language_generates_the_files_its_runtime_needs() {
         "trevrpc-swift",
         "trevrpc-erlang",
         "trevrpc-elixir",
+        "trevrpc-nim",
     ] {
         assert_eq!(files(plugin), own, "{plugin}");
     }
     for plugin in ["py", "swift"] {
         assert_eq!(files(plugin), used, "{plugin}");
     }
-    assert_eq!(files("trevrpc-js"), imports);
+    for plugin in ["trevrpc-js", "nim"] {
+        assert_eq!(files(plugin), imports, "{plugin}");
+    }
     assert_eq!(
         request("trevrpc-js").parameter.as_deref(),
         Some("target=ts")

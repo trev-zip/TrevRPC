@@ -52,6 +52,11 @@ let
       variable = "TREVRPC_SWIFT_PLUGIN";
       executable = "${packages.trevrpc-swift}/bin/protoc-gen-trevrpc-swift";
     }
+    {
+      test = "nim_generator";
+      variable = "TREVRPC_NIM_PLUGIN";
+      executable = lib.getExe packages.trevrpc-nim.protocGen;
+    }
   ];
 
   # The npm and PyPI packages with the executable of this platform. The release packages those of

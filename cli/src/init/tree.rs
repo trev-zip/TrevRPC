@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::git::Git;
 
 /// The directories a walk passes over, whose files are dependencies or build output.
-const SKIPPED: [&str; 10] = [
+const SKIPPED: [&str; 12] = [
     "node_modules",
     "target",
     "_build",
@@ -22,6 +22,8 @@ const SKIPPED: [&str; 10] = [
     "DerivedData",
     "__pycache__",
     "venv",
+    "nimbledeps",
+    "nimcache",
 ];
 
 /// How much of a file [`Tree::head`] reads: enough for the header of a generated file.

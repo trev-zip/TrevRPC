@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use super::tree::Tree;
 use crate::gotool;
 use crate::languages::LANGUAGES;
+use crate::nimble;
 use crate::runtime::{Runtime, normalize_python};
 
 /// A project of a language.
@@ -30,11 +31,12 @@ impl Project {
 /// `None` when it isn't a project of the language at all, such as a Cargo workspace's root.
 struct Manifest {
     language: &'static str,
+    /// The names, or the extension that any name can have, as `*.nimble`.
     files: &'static [&'static str],
     read: fn(&Tree, &Path, &str, Runtime) -> Option<bool>,
 }
 
-const MANIFESTS: [Manifest; 9] = [
+const MANIFESTS: [Manifest; 10] = [
     Manifest {
         language: "go",
         files: &["go.mod"],
@@ -88,7 +90,22 @@ const MANIFESTS: [Manifest; 9] = [
         files: &["mix.exs"],
         read: |_, _, source, runtime| Some(has_token(source, &runtime.name(), ":")),
     },
+    Manifest {
+        language: "nim",
+        files: &["*.nimble"],
+        read: |_, _, source, _| Some(nimble::requires(source, nimble::TREVRPC)),
+    },
 ];
+
+impl Manifest {
+    /// Whether a file named `name` is one.
+    fn is_named(&self, name: &str) -> bool {
+        self.files.iter().any(|file| match file.strip_prefix('*') {
+            Some(extension) => name.ends_with(extension),
+            None => *file == name,
+        })
+    }
+}
 
 /// The projects of `tree`, in the order of its files.
 pub fn find(tree: &Tree) -> Vec<Project> {
@@ -98,7 +115,7 @@ pub fn find(tree: &Tree) -> Vec<Project> {
             continue;
         };
         for manifest in &MANIFESTS {
-            if !manifest.files.contains(&name) {
+            if !manifest.is_named(name) {
                 continue;
             }
             // A Gradle project has one build script, in Kotlin or Groovy.
@@ -128,7 +145,7 @@ pub fn find(tree: &Tree) -> Vec<Project> {
 /// conventions.
 pub fn convention(tree: &Tree, language: &str, dir: &Path) -> PathBuf {
     match language {
-        "rust" | "js" => dir.join("src/gen"),
+        "rust" | "js" | "nim" => dir.join("src/gen"),
         // Gradle compiles the Java messages and the Kotlin client from src/main/java alike.
         "kotlin" => dir.join("src/main/java"),
         // In the first target's sources, which SwiftPM compiles without being told.
@@ -355,6 +372,10 @@ mod tests {
                 "ios/Package.swift",
                 ".package(url: \"https://github.com/trev-zip/trevrpc-swift\", from: \"1.14.1\")\n",
             ),
+            (
+                "nim/app.nimble",
+                "requires \"nim >= 2.2.0\", \"https://trev.zip/llc/trevrpc-nim >= 1.14.1\"\n",
+            ),
         ];
         let temp = tempfile::tempdir().unwrap();
         for (file, source) in files {
@@ -385,6 +406,7 @@ mod tests {
                 ("go", "other/go.mod", false),
                 ("js", "web/package.json", true),
                 ("kotlin", "android/app/build.gradle.kts", true),
+                ("nim", "nim/app.nimble", true),
                 ("python", "py/pyproject.toml", true),
                 ("rust", "rs/Cargo.toml", true),
                 ("swift", "ios/Package.swift", true),
@@ -401,5 +423,6 @@ mod tests {
         assert_eq!(convention("swift", "ios"), Path::new("ios/Sources/App/gen"));
         assert_eq!(convention("swift", "mac"), Path::new("mac/Sources/gen"));
         assert_eq!(convention("gleam", "gl"), Path::new("gl/src"));
+        assert_eq!(convention("nim", "nim"), Path::new("nim/src/gen"));
     }
 }

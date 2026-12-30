@@ -25,6 +25,7 @@ use crate::gotool;
 use crate::install::{Install, Package};
 use crate::jar;
 use crate::languages::Writes;
+use crate::nimble;
 use crate::output::{GeneratedFile, relative_path};
 use crate::process;
 use crate::project;
@@ -174,7 +175,7 @@ pub struct Invocation {
 /// Finds the executables of generators: those `--plugin-path` names, then those the `go.mod` of
 /// the output's module pins as tools, then those of the project, in `node_modules/.bin` and
 /// `.venv/bin`, as npx and uv run find them, then those on `PATH`, then the escripts `mix
-/// escript.install` installed.
+/// escript.install` installed, then the programs that Nimble did.
 pub struct Locator {
     overrides: BTreeMap<String, PathBuf>,
     current: Option<PathBuf>,
@@ -238,6 +239,7 @@ impl Locator {
             dirs.extend(std::env::split_paths(&path));
         }
         dirs.extend(mix_escripts());
+        dirs.extend(nimble::bin());
         Self {
             overrides,
             current,
@@ -276,7 +278,8 @@ impl Locator {
     /// How to run the generator `name` for output into `out`: the one `--plugin-path` names; for one
     /// that runs as a module of a Gleam project's dependency, with `gleam run -m` in the Gleam
     /// project the files are generated into, or else that of the current directory, when it
-    /// depends on its package; as [`Self::plugin`] finds it; or else, for one that `install`
+    /// depends on its package; for one that comes with a Nimble package, the one that such a project
+    /// depends on, unless `version` is another; as [`Self::plugin`] finds it; or else, for one that `install`
     /// downloads as a JAR, the one of `version` in the cache, or else the newest, with java, for
     /// one that it builds with `SwiftPM`, the build of `version` in the cache, or else the newest,
     /// and for one that it builds with Cargo, the build of `version` in the cache.
@@ -305,6 +308,18 @@ impl Locator {
                 // gleam run passes on what rebar3 prints while it builds a dependency.
                 response_file: true,
             }));
+        }
+        if let (false, Some(Install::Package(Package::Nimble(package)))) =
+            (self.overrides.contains_key(name), install)
+        {
+            let executable = format!("protoc-gen-{name}");
+            let found = [Some(out), self.current.as_deref()]
+                .into_iter()
+                .flatten()
+                .find_map(|dir| nimble::find(dir, package, &executable, version));
+            if let Some(program) = found {
+                return Ok(Some(Executable::at(program)));
+            }
         }
         if let Some(executable) = self.plugin(name, out)? {
             return Ok(Some(executable));
@@ -410,6 +425,11 @@ impl Locator {
         })
     }
 
+    /// Whether `--plugin-path` names the generator `name`, which then runs whatever its version.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.overrides.contains_key(name)
+    }
+
     /// Whether an executable replaces the built-in generator `name` for output into `out`: one
     /// that `--plugin-path` names, or a `protoc-gen-<name>` that a `go.mod` pins, so that a Go
     /// module keeps the generator it pins.
@@ -449,9 +469,19 @@ impl Locator {
     }
 }
 
+/// The version of a generator that isn't one of `TrevRPC`'s, whose code another runtime reads: that of
+/// the directory of the version it is in, in the cache or among Nimble's packages. One elsewhere, as
+/// on `PATH`, isn't asked.
+pub fn directory_version(executable: &Executable, install: Option<Install>) -> Option<Version> {
+    cached_version(executable).or_else(|| match install? {
+        Install::Package(Package::Nimble(_)) => metadata_version(executable, install),
+        _ => None,
+    })
+}
+
 /// The version of a generator that trevrpc downloaded or built into the cache: that of the
 /// directory of the version it is in.
-pub fn cached_version(executable: &Executable) -> Option<Version> {
+fn cached_version(executable: &Executable) -> Option<Version> {
     let root = cache::root()?;
     // A JAR runs with java, whose argument it is.
     let path = match executable.args.as_slice() {
@@ -513,8 +543,8 @@ fn asked_version_within(name: &str, executable: &Executable, timeout: Duration) 
 
 /// The version of a generator from its package's metadata, for one from before `--version`: the
 /// version `go.mod` requires of a Go tool's module, the `package.json` of an npm package, the
-/// `.dist-info` of a Python package in its virtual environment, or the `manifest.toml` of the Gleam
-/// project that runs it. Mix's escripts have none.
+/// `.dist-info` of a Python package in its virtual environment, the `manifest.toml` of the Gleam
+/// project that runs it, or the directory of a Nimble package. Mix's escripts have none.
 fn metadata_version(executable: &Executable, install: Option<Install>) -> Option<Version> {
     let only = |versions: Vec<String>| match versions.as_slice() {
         [version] => Version::parse(version).ok(),
@@ -560,6 +590,12 @@ fn metadata_version(executable: &Executable, install: Option<Install>) -> Option
                     .map(|found| found.version.to_string())
                     .collect(),
             )
+        }
+        Install::Package(Package::Nimble(package)) => {
+            // Nimble's bin links to the program in its package's directory.
+            let path = fs::canonicalize(&executable.program).ok()?;
+            let (_, version) = nimble::installed(&path, package.name)?;
+            Version::parse(version).ok()
         }
         _ => None,
     }
@@ -1102,6 +1138,22 @@ mod tests {
         assert_eq!(
             metadata_version(&at(venv.join("bin/protoc-gen-x")), python),
             Version::parse("1.4.0").ok()
+        );
+        // Nimble links to the program in the directory it installed its package into.
+        let package = temp
+            .path()
+            .join("pkgs2/protobuf_nim-0.2.1-c54adaf32e4c5bc602f8794261eec8a5905f8c11");
+        script(&package.join("protoc-gen-x"), "");
+        fs::create_dir(temp.path().join("bin")).unwrap();
+        std::os::unix::fs::symlink(
+            package.join("protoc-gen-x"),
+            temp.path().join("bin/protoc-gen-x"),
+        )
+        .unwrap();
+        let nim = Some(Install::Package(Package::Nimble(nimble::PROTOBUF_NIM)));
+        assert_eq!(
+            metadata_version(&at(temp.path().join("bin/protoc-gen-x")), nim),
+            Version::parse("0.2.1").ok()
         );
         // Mix's escripts have none.
         assert_eq!(

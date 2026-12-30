@@ -1,6 +1,6 @@
 # trevrpc-nim
 
-A TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust), through the C ABI of [`trevrpc-ffi`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-ffi). It is early: any release may change its API. Protos are imported as they are, without generating files first, with [`protobuf-nim`](https://trev.zip/llc/protobuf-nim) for their messages.
+A TrevRPC client and server for Nim, on [chronos](https://github.com/status-im/nim-chronos) and [`trevrpc-rust`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust), through the C ABI of [`trevrpc-ffi`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-rust/crates/trevrpc-ffi). It is early: any release may change its API. Protos are imported as they are, without generating files first, or [generated](#generated-files), with [`protobuf-nim`](https://trev.zip/llc/protobuf-nim) for their messages.
 
 ## Installing
 
@@ -45,6 +45,29 @@ message GreetReply {
 `importProto "greet.proto"` runs `protoc`, which must be on `PATH` or be named with `-d:protoc=`, while Nim compiles. It gives the messages and, for each service, its methods, such as `GreeterGreet`, and a client, `GreeterClient`. Where a message, an enum or a type of this library has that name, they are called `GreeterGreetMethod` and `GreeterClientService`. To name a type that a method has from another proto, import that proto too.
 
 The options of methods, [`trevrpc/options.proto`](src/trevrpc/protos/trevrpc/options.proto), are followed: compression, priority, delivery and early data. That file comes with the package, for every proto to import. As in every language, the `compression` option leaves out messages with a field marked `debug_redact`, but the dictionaries of a channel or server still apply to them. Options that a method cannot have are an error, here of the compiler.
+
+### Generated files
+
+The same modules can be files, to read, check in or review, or to compile without `protoc`. [`trevrpc generate`](https://trev.zip/llc/TrevRPC/src/branch/main/cli) writes them, which needs no `protoc` either:
+
+```sh
+trevrpc generate --nim src/gen proto
+```
+
+It runs two plugins of protoc: `protoc-gen-nim`, of `protobuf-nim`, writes the messages of `greet.proto` as `greet_pb.nim`, and `protoc-gen-trevrpc-nim` its services as `greet_trevrpc.nim`. Import both where `importProto` was:
+
+```nim
+import chronos, trevrpc
+import ./gen/[greet_pb, greet_trevrpc]
+```
+
+Nimble builds each plugin with its package, so a project that depends on this one has them, and links to them in `~/.nimble/bin`. protoc runs them from there too, if that is on `PATH`. It needs to be given the files that the protos import as well, such as `trevrpc/options.proto`:
+
+```sh
+protoc --nim_out=src/gen --trevrpc-nim_out=src/gen -Iproto -Ipath/to/TrevRPC/proto greet.proto trevrpc/options.proto
+```
+
+The modules are for the versions of the two packages that the plugins are from: generate them again after an update. A program has either these or `importProto` for a proto, whose types aren't the same.
 
 ## Client
 
@@ -214,13 +237,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-An authorizer, which runs before it is known whether a method exists, metrics, a rate limit, a server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, validation, and answering HTTP requests that are no calls, as a server of web pages does. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+An authorizer, which runs before it is known whether a method exists, metrics, a rate limit, a server whose handlers run on several threads, for which the C ABI is ready, validation, and answering HTTP requests that are no calls, as a server of web pages does. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, `tests/schema.nim` tests the options of methods, and `tests/bearer.nim` bearer tokens. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, and `tests/bearer.nim` bearer tokens. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

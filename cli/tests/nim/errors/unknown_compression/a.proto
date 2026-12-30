@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package errs;
+
+import "trevrpc/options.proto";
+
+message M {}
+
+service Unknown {
+  rpc Stream(stream M) returns (M) {
+    option (trevrpc.method) = {compression: 5};
+  }
+}

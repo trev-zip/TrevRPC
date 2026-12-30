@@ -23,6 +23,7 @@ mod init;
 mod install;
 mod jar;
 mod languages;
+mod nimble;
 mod output;
 mod plugin;
 mod process;

@@ -1,0 +1,2 @@
+trevrpc: trevrpc-nim: errs.S.Bad: a request_delivery other than DELIVERY_UNSPECIFIED requires a client-streaming or bidirectional method
+nothing was written
