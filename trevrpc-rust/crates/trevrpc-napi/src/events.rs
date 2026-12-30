@@ -16,7 +16,7 @@ use trevrpc::{
     Code, MessageTiming, Metadata, RpcHeaders, RpcKind, RpcStatus, Status, TransportKind,
 };
 pub use trevrpc_binding::Cancelled;
-use trevrpc_binding::Report;
+use trevrpc_binding::{LogEvent, Report};
 
 use crate::runtime::lock;
 
@@ -24,6 +24,9 @@ use crate::runtime::lock;
 /// of a buffer is cheaper than a buffer, but keeps all of it alive.
 const SHARED_BODY: usize = 16 * 1024;
 const CHUNK: usize = 64 * 1024;
+
+/// How many log events wait for JavaScript at most. The runtime can log faster than it takes them.
+const MOST_LOGS: usize = 1024;
 
 /// Something that happened, for JavaScript. `id` is the operation or call it happened to: JavaScript
 /// numbers its own from one up, and calls to its servers are numbered from minus one down.
@@ -85,6 +88,8 @@ pub enum Event {
     Request { id: i64, server: i64, head: Vec<u8> },
     /// A call of the server `id` started or ended, for its metrics.
     Report { id: i64, report: Box<Report> },
+    /// The runtime logged something, which is about no operation or call.
+    Log(LogEvent),
 }
 
 /// Wakes JavaScript. It does not keep the event loop running: bridge.js does, while it waits for
@@ -92,24 +97,51 @@ pub enum Event {
 pub type Wake = ThreadsafeFunction<(), (), (), napi::Status, false, true>;
 
 pub struct Queue {
-    events: Mutex<Vec<Event>>,
+    waiting: Mutex<Waiting>,
     wake: Wake,
 }
 
+#[derive(Default)]
+struct Waiting {
+    events: Vec<Event>,
+    /// How many of them are log events, and how many more there were.
+    logs: usize,
+    lost_logs: usize,
+}
+
 impl Queue {
-    pub const fn new(wake: Wake) -> Self {
+    pub fn new(wake: Wake) -> Self {
         Self {
-            events: Mutex::new(Vec::new()),
+            waiting: Mutex::default(),
             wake,
         }
     }
 
     pub fn push(&self, event: Event) {
         let first = {
-            let mut events = lock(&self.events);
-            events.push(event);
-            events.len() == 1
+            let mut waiting = lock(&self.waiting);
+            waiting.events.push(event);
+            waiting.events.len() == 1
         };
+        self.wake_if(first);
+    }
+
+    /// Queues a log event, unless too many wait, which is then logged instead.
+    pub fn push_log(&self, event: LogEvent) {
+        let first = {
+            let mut waiting = lock(&self.waiting);
+            if waiting.logs >= MOST_LOGS {
+                waiting.lost_logs = waiting.lost_logs.saturating_add(1);
+                return;
+            }
+            waiting.logs = waiting.logs.saturating_add(1);
+            waiting.events.push(Event::Log(event));
+            waiting.events.len() == 1
+        };
+        self.wake_if(first);
+    }
+
+    fn wake_if(&self, first: bool) {
         if first {
             // It fails only once the environment is gone.
             self.wake.call((), ThreadsafeFunctionCallMode::NonBlocking);
@@ -117,10 +149,21 @@ impl Queue {
     }
 
     pub fn take(&self) -> Batch {
-        let events = std::mem::take(&mut *lock(&self.events));
+        let Waiting {
+            events, lost_logs, ..
+        } = std::mem::take(&mut *lock(&self.waiting));
         let mut batch = Batch::default();
         for event in events {
             batch.add(event);
+        }
+        if lost_logs > 0 {
+            batch.add(Event::Log(LogEvent {
+                level: 2,
+                target: "trevrpc_napi::events",
+                message: "log events were left out, as too many waited for the event loop"
+                    .to_owned(),
+                fields: vec![("count", lost_logs.to_string())],
+            }));
         }
         batch
     }
@@ -411,6 +454,17 @@ impl Batch {
             Event::Report { id, report } => {
                 self.event(if report.end.is_some() { 15 } else { 14 }, id);
                 self.report(&report);
+            }
+            Event::Log(event) => {
+                self.event(16, 0);
+                self.words.push(f64::from(event.level));
+                self.bytes(event.target.as_bytes());
+                self.bytes(event.message.as_bytes());
+                self.words.push(size(event.fields.len()));
+                for (name, value) in event.fields {
+                    self.bytes(name.as_bytes());
+                    self.bytes(value.as_bytes());
+                }
             }
         }
     }

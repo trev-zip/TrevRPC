@@ -21,4 +21,6 @@ For the servers of Node.js, Erlang and the C ABI:
 - **HTTP requests that are no calls:** the same two sides as for calls, with the head of a response and the parts of its body, and the request's body in parts.
 - **The certificate a server presents,** which can be replaced while it runs.
 
+For the log of the other language, in Erlang and Node.js so far: **what the runtime reports** as `tracing` events, such as connections that a server turns away, up to a level that can change, below which they cost next to nothing.
+
 A binding says how to wake whoever waits, with the `Wake` trait: Python resolves futures through its event loop's queue, Kotlin calls back into the JVM, Swift resumes continuations, and the C ABI queues events. No lock of this crate is held while it does. The rest of a binding turns values into the other language's.

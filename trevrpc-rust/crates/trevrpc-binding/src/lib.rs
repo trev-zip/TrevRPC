@@ -9,6 +9,7 @@ mod authorize;
 mod channel;
 mod http;
 mod lazy;
+mod log;
 mod method;
 mod networks;
 mod report;
@@ -28,6 +29,7 @@ pub use http::{
     Headed, HttpBody, HttpDispatched, HttpExchange, authority as http_authority, http_fallback,
 };
 pub use lazy::LazyChannel;
+pub use log::{LogEvent, forward_log, set_log_level};
 pub use method::Method;
 pub use networks::BackupNetworks;
 pub use report::{End, Report, Reported, ReportedCalls, report_calls};

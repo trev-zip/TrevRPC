@@ -6,10 +6,11 @@ import { createRequire } from "node:module";
 
 import { cancelled, failedPrecondition, invalidArgument } from "../status.js";
 import { hold, release } from "./keep-alive.js";
+import { applyRuntimeLog, configureRuntimeLog, runtimeLogged } from "./runtime-log.js";
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 6;
+const Abi = 7;
 
 const utf8 = new TextDecoder();
 
@@ -37,6 +38,20 @@ let bridge;
  */
 export function nativeBridge() {
   return (bridge ??= new Bridge(loadAddon()));
+}
+
+/**
+ * Sets what of the runtime's log this thread hears, and how; see server.d.ts. It loads the addon, as
+ * the thread gets the events from now on, even if only others have servers and channels.
+ */
+export function setRuntimeLog(options) {
+  configureRuntimeLog(options);
+  if (bridge === undefined) {
+    // It applies the options as it is made.
+    nativeBridge();
+  } else {
+    applyRuntimeLog(bridge.native);
+  }
 }
 
 function loadAddon() {
@@ -86,6 +101,7 @@ class Bridge {
   constructor(addon) {
     this.addon = addon;
     this.native = new addon.Bridge(() => this.#deliver());
+    applyRuntimeLog(this.native);
   }
 
   /** Registers what hears about a new operation or call, and returns its ID. */
@@ -161,8 +177,9 @@ class Bridge {
       try {
         this.#event(kind, id, batch);
       } catch (error) {
-        // Targets report failures to whoever waits for them, so this is a bug. The event was read
-        // in full before its target heard of it, so the ones behind it are still delivered.
+        // Targets report failures to whoever waits for them, so this is a bug, or what the
+        // application's log function threw. The event was read in full before anyone heard of it, so
+        // the ones behind it are still delivered.
         reportUncaught(error);
       }
     }
@@ -274,6 +291,18 @@ class Bridge {
         call.code = batch.number();
         call.message = batch.string();
         target?.callFinished(call);
+        break;
+      }
+      case 16: {
+        const level = batch.number();
+        const target = batch.string();
+        const message = batch.string();
+        const fields = {};
+        for (let count = batch.number(); count > 0; count -= 1) {
+          const name = batch.string();
+          fields[name] = batch.string();
+        }
+        runtimeLogged(level, { target, message, fields });
         break;
       }
       default:

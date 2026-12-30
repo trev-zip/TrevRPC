@@ -24,6 +24,7 @@ http-body = "1"
 quinn = { package = "trev-quinn", version = "0.1.4", default-features = false }
 tokio = { version = "1.48.0", features = ["net", "rt-multi-thread", "sync", "time"] }
 tower-service = "0.3"
+tracing = "0.1.44"
 # By path alone: this crate is only ever built from the workspace. Without the Mozilla roots, since
 # each client brings its own trust.
 trevrpc = { path = "../..", default-features = false, features = ["rind"] }

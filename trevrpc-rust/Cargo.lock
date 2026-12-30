@@ -3028,6 +3028,7 @@ dependencies = [
  "libc",
  "tokio",
  "tower-service",
+ "tracing",
  "trev-quinn",
  "trevrpc",
 ]
@@ -3127,7 +3128,6 @@ dependencies = [
  "http",
  "rustler",
  "tokio",
- "tracing",
  "trev-quinn",
  "trevrpc",
  "trevrpc-binding",

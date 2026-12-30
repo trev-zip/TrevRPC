@@ -549,5 +549,46 @@ export class Server {
   readonly closed: Promise<void>;
 }
 
+/** How bad something is that the runtime logs. */
+export type RuntimeLogLevel = "error" | "warn" | "info" | "debug";
+
+/** Something that the runtime logs. */
+export interface RuntimeLogEvent {
+  readonly level: RuntimeLogLevel;
+  /** Where in the runtime it happened, such as `trevrpc::connections`. */
+  readonly target: string;
+  readonly message: string;
+  /**
+   * What the message is about, such as the `peer` and the `error`, as text. Clients choose some of it,
+   * such as the method they called, so escape what could add lines to a log.
+   */
+  readonly fields: Readonly<Record<string, string>>;
+}
+
+/** Options of `setRuntimeLog()`. */
+export interface RuntimeLogOptions {
+  /** The least bad events that are logged; `"warn"` by default. `"none"` logs nothing. */
+  level?: RuntimeLogLevel | "none";
+  /**
+   * Is called with each event, on the event loop, soon after it happened; writes it to the `console` by
+   * default. What it throws is an uncaught exception.
+   */
+  log?: (event: RuntimeLogEvent) => void;
+}
+
+/**
+ * Sets how TrevRPC's runtime logs what no call can report, in place of what was set before: a missing
+ * or invalid PROXY header from a trusted proxy, connections that could not be accepted, a shutdown
+ * that took too long, calls that failed with an internal error, and as `"debug"` each QUIC or TLS
+ * handshake that failed and each connection that opens and closes. Warnings and errors go to the `console`
+ * without this.
+ *
+ * It is a setting of the process, for its clients too, as they all share the runtime. Of several
+ * threads that use TrevRPC, the last one that called this gets the events, or else the first one.
+ * If more than a thousand events wait for the event loop, the runtime leaves out the others and logs
+ * how many. Throws for invalid options.
+ */
+export function setRuntimeLog(options?: RuntimeLogOptions): void;
+
 /** Returns a server without services that does not listen yet. Throws for invalid options. */
 export function createServer(options: ServerOptions): Server;

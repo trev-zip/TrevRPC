@@ -6,9 +6,11 @@ import {
   chainAuthorizers,
   createRateLimit,
   createServer,
+  setRuntimeLog,
   type AuthorizationContext,
   type FinishedCall,
   type RatePolicy,
+  type RuntimeLogEvent,
   type Server,
   type ServerAuthorizer,
   type ServerContext,
@@ -42,6 +44,18 @@ const metrics: ServerMetrics = {
 createServer({ developmentCertificate: true, metrics });
 // @ts-expect-error not a callback of metrics
 createServer({ developmentCertificate: true, metrics: { callEnded() {} } });
+
+setRuntimeLog();
+setRuntimeLog({ level: "none" });
+setRuntimeLog({
+  level: "debug",
+  log(event) {
+    event satisfies RuntimeLogEvent;
+    console[event.level](event.message, event.fields["peer"] satisfies string | undefined);
+  },
+});
+// @ts-expect-error not a level
+setRuntimeLog({ level: "trace" });
 
 const authorize: ServerAuthorizer = async (context) => {
   context.descriptor satisfies DescMethod | undefined;

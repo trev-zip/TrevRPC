@@ -795,6 +795,31 @@ const channel = await connect(url, { interceptors: [createClientPropagation()] }
 
 They use the global providers and propagator, which an SDK such as [`@opentelemetry/sdk-node`](https://www.npmjs.com/package/@opentelemetry/sdk-node) sets, unless the `meterProvider`, `tracerProvider` or `propagator` option gives another.
 
+### What the runtime logs
+
+Some trouble is no call's, and so no handler or `onError` hears of it, such as clients that cannot connect. The Rust runtime logs it, and warnings and errors go to the `console`:
+
+- a PROXY header that is missing or invalid from a [trusted proxy](Operations-Limits-and-Security.md), whose TCP connection or UDP datagrams the server drops;
+- a TCP connection that could not be accepted, a shutdown that ran into `shutdownTimeoutMs`, or a development certificate that could not be renewed;
+- UDP receive buffers that are small enough to lose packets, once per process, for clients too: raise `net.core.rmem_max` on Linux;
+- a call that failed as `Internal`, with the message that its client is not told. The console leaves out those of handlers that threw another error than a `TrevRpcError`, of which `onError` heard.
+
+`setRuntimeLog()` from `trevrpc/server` sets the level, and where the events go:
+
+```ts
+import { setRuntimeLog } from "trevrpc/server";
+
+setRuntimeLog({
+  level: "debug", // "none", "error", "warn" (the default), "info" or "debug"
+  log: ({ level, target, message, fields }) => logger[level]({ target, ...fields }, message),
+});
+```
+
+- **`"info"`** adds every call that starts and ends. **`"debug"`** adds QUIC and TLS handshakes that failed, and each connection that opens and closes, with the target `trevrpc::connections`. Events below the level cost next to nothing.
+- **It is a setting of the process**, for clients too, as everything in it shares the runtime. Of several threads, the last one that called it gets the events, even if it has no server or channel of its own, or else the first one that used TrevRPC; when that ends, another one does.
+- **`fields`** are text, such as the `peer` and the `error`. Clients choose some of it, so escape what could add lines to a log, as the console's lines do.
+- If more than 1024 events wait for a busy event loop, the runtime leaves out the others and logs how many.
+
 ### Rate limiting
 
 `createRateLimit()` from `trevrpc/server` returns a server interceptor that limits calls with a token bucket for each method and client; [Operations, Limits, and Security](Operations-Limits-and-Security.md#rate-limiting) explains what it limits and why it is an interceptor. A policy `{ requests, windowMs }` is a bucket of `requests` tokens that refills at `requests` per window:

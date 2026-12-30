@@ -228,22 +228,23 @@ impl Server {
                         let log = ConnectionLog::opened("quic", incoming.remote_address());
                         let early_data = server.options().early_data();
                         // A handshake abandoned at shutdown closes its connection when dropped.
-                        let Some(Ok((connection, mut handshake))) =
-                            unless_shutting_down(&mut shutdown, accept(incoming, early_data)).await
-                        else {
-                            return;
-                        };
+                        let accepted = accept(incoming, early_data);
+                        let (connection, mut handshake) =
+                            match unless_shutting_down(&mut shutdown, accepted).await {
+                                Some(Ok(accepted)) => accepted,
+                                Some(Err(error)) => return log.handshake_failed(&error),
+                                None => return,
+                            };
                         let protocol = negotiated_protocol(&connection);
                         // Only native calls run from early data. The client behind a trusted
                         // proxy is looked up once the handshake completes.
                         if let Some(gate) = handshake.as_ref()
                             && (protocol.as_deref() != Some(crate::ALPN) || clients.is_some())
                         {
-                            if !matches!(
-                                unless_shutting_down(&mut shutdown, gate.completed()).await,
-                                Some(Ok(()))
-                            ) {
-                                return;
+                            match unless_shutting_down(&mut shutdown, gate.completed()).await {
+                                Some(Ok(())) => {}
+                                Some(Err(_)) => return log.connection_failed(&connection),
+                                None => return,
                             }
                             handshake = None;
                         }
@@ -252,14 +253,30 @@ impl Server {
                         log.negotiated(connection.client_addr(), protocol.as_deref());
                         match protocol.as_deref() {
                             Some(crate::ALPN) => {
-                                native::handle_connection(
+                                let quic = (*connection).clone();
+                                let gate = handshake.clone();
+                                let calls = native::handle_connection(
                                     server,
                                     connection,
                                     request_limit,
                                     shutdown,
                                     handshake,
-                                )
-                                .await;
+                                );
+                                // Calls are served from early data while the handshake runs, which
+                                // can still fail.
+                                let failure = async {
+                                    if let Some(gate) = gate
+                                        && gate.completed().await.is_err()
+                                    {
+                                        log.connection_failed(&quic);
+                                    }
+                                    std::future::pending::<()>().await;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    () = failure => {}
+                                    () = calls => {}
+                                }
                             }
                             Some(crate::HTTP3_ALPN) if server.options().serves_http() =>
                             {
@@ -524,6 +541,18 @@ impl ConnectionLog {
             alpn = ?String::from_utf8_lossy(alpn.unwrap_or_default()),
             "connection negotiated"
         );
+    }
+
+    /// Logs why the handshake of a QUIC connection failed.
+    fn handshake_failed(&self, error: &quinn::ConnectionError) {
+        tracing::debug!(%error, peer = %self.peer, "QUIC handshake failed");
+    }
+
+    /// Logs that `connection` failed before its handshake completed.
+    fn connection_failed(&self, connection: &quinn::Connection) {
+        if let Some(error) = connection.close_reason() {
+            self.handshake_failed(&error);
+        }
     }
 }
 

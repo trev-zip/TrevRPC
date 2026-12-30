@@ -35,6 +35,7 @@ import { marshalStatus } from "./wire.js";
 export { bearerToken } from "../bearer.js";
 export { Code, TrevRpcError, codeName } from "../status.js";
 export { bearerAuthorizer, chainAuthorizers, metadataAuthorizer } from "./authorizer.js";
+export { setRuntimeLog } from "./bridge.js";
 export { createRateLimit } from "./rate-limit.js";
 
 /** The names of the addon's limits and timeouts, which pass through; see `NativeServerOptions`. */

@@ -212,7 +212,7 @@ buildNpmPackage (final: {
         const server = await import("trevrpc/server");
         assert.deepEqual(Object.keys(server).sort(), [
           "Code", "Server", "TrevRpcError", "bearerAuthorizer", "bearerToken", "chainAuthorizers",
-          "codeName", "createRateLimit", "createServer", "metadataAuthorizer",
+          "codeName", "createRateLimit", "createServer", "metadataAuthorizer", "setRuntimeLog",
         ]);
         const codec = await import("trevrpc/codec");
         assert.deepEqual(Object.keys(codec).sort(), [

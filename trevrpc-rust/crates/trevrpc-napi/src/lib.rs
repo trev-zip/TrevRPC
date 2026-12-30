@@ -25,6 +25,7 @@ mod convert;
 mod events;
 mod flow;
 mod http;
+mod log;
 mod runtime;
 mod server;
 mod tls;
@@ -45,7 +46,7 @@ use crate::server::ServerCall;
 /// The version of what bridge.js and the addon expect of each other. It goes up with every change to
 /// it, so that a pair of different releases fails when it loads.
 #[napi]
-pub const ABI: u32 = 6;
+pub const ABI: u32 = 7;
 
 /// What a server's handler asks about its call.
 #[napi(object, object_from_js = false)]
@@ -80,6 +81,7 @@ pub struct Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        log::leave(&self.queue);
         // The environment is gone, and its handlers with it: whoever waits for them is told so.
         for (_, running) in lock(&self.streams).drain() {
             let (Running::Unary(task) | Running::Stream(_, task)) = running;
@@ -141,6 +143,13 @@ impl Bridge {
         env: &'env Env,
     ) -> Result<(Float64ArraySlice<'env>, Vec<ArrayBuffer<'env>>)> {
         self.queue.take().into_js(env)
+    }
+
+    /// Has the log events of the runtime up to `level`, from 0 for none to 4 for debug events, come to
+    /// this environment, rather than to another one if it `asked` for them.
+    #[napi]
+    pub fn log(&self, level: u8, asked: bool) {
+        log::listen(&self.queue, level, asked);
     }
 
     /// The time on the clock of message timings, in milliseconds.

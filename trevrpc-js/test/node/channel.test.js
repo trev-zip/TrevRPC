@@ -42,8 +42,11 @@ async function run(script, env = {}, flags = [], onOutput = () => {}) {
     output += data;
     onOutput();
   });
-  child.stderr.on("data", (data) => (output += data));
+  let errors = "";
+  child.stderr.setEncoding("utf8").on("data", (data) => (errors += data));
   const [code, signal] = await once(child, "close");
+  // Of a system that grants small socket buffers, the runtime warns.
+  output += errors.replace(/^\[trevrpc\] the UDP receive buffer .*\n/m, "");
   return { code: code ?? signal, output };
 }
 
