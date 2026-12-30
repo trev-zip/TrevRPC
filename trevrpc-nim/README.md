@@ -157,14 +157,33 @@ await ended # Raises why, if the server ended by itself.
 
 `waitSignal` keeps the signal from the thread that calls it, and from those that this thread starts afterwards. So call it before the program starts threads of its own, which would take the signal otherwise, and end the process. The library's threads never do.
 
-### Interceptors
+### Authorizers
 
-An interceptor is an async proc that runs before the handler of every call, for what each call needs, such as checking a token or a log line:
+An authorizer is an async proc that decides on every call before the server looks up its method, so that callers it refuses cannot tell which methods there are:
 
 ```nim
 type User = object
   name: string
 
+server.addAuthorizer do(request: AuthorizationRequest) {.async.}:
+  if request.path == GreeterGreet.path:
+    return # For everybody.
+  request.setValue(User(name: await authenticate(bearerToken(request.metadata))))
+```
+
+- It accepts a call by returning, and refuses it by raising, as a handler fails one: with the status of an `RpcError`, and as `Internal` with anything else, which goes to `onAuthorizerError`, or to the standard error output without one.
+- Several run in the order in which they were added, and all of them must accept a call. None runs after the first that refuses it.
+- An `AuthorizationRequest` has the `path` of the method, the `kind` that the client called it as, its `metadata` and `info`. What one sets with `setValue`, later ones, the interceptors and the handler get with `value`.
+- It can wait. It is cancelled when the call ends before, and `stop` waits for it.
+- It must have no side effects, such as counting calls: a client sends a call again whose stream compression the server does not take, and that is authorized again. An interceptor sees it once.
+
+`bearerAuthorizer("expected-token")` accepts the calls that carry this token, which it compares in constant time.
+
+### Interceptors
+
+An interceptor is an async proc that runs before the handler of every call, for what each call needs, such as a log line or a user's settings:
+
+```nim
 server.addInterceptor do(call: ServerCall) -> Future[CallFinish] {.async.}:
   let
     path = call.rpcMethod.path
@@ -173,13 +192,13 @@ server.addInterceptor do(call: ServerCall) -> Future[CallFinish] {.async.}:
     echo path, " ", status.code, " ", Moment.now() - started
 
 server.addInterceptor do(call: ServerCall) {.async.}:
-  call.setValue(User(name: await authenticate(call.metadata)))
+  call.setValue(await loadSettings(call.value(User)))
 ```
 
 - They run in the order in which they were added. One that raises fails the call, as a handler does, and neither the later ones nor the handler run.
-- `setValue` passes something on, of which a call has one of each type: here `call.value(User)` is a `some` in later interceptors and the handler.
+- `setValue` passes something on, of which a call has one of each type: here `call.value(Settings)` is a `some` in later interceptors and the handler. `call.value(User)` is what an authorizer set, if one did.
 - The `CallFinish` that one may return is called once, when the call is over and its handler is done, the last interceptor's first. Its `status` is what the client got, or why the call ended before: the client cancelled it (`Cancelled`) or is gone (`Unavailable`), its deadline passed (`DeadlineExceeded`), or the server stops (`Unavailable`). `info` and `stats` of the call are gone by then, so ask for them in the interceptor.
-- They leave the messages of a call to its handler, and see no calls of methods that the server does not have, which fail as `Unimplemented` whoever asks.
+- They leave the messages of a call to its handler, and see no calls of methods that the server does not have, which fail as `Unimplemented` whoever asks. An [authorizer](#authorizers) does.
 
 ### Rate limiting
 
@@ -196,7 +215,7 @@ server.addInterceptor newRateLimit(
 
 - A client may make `requests` calls at once, and gets one back every `window / requests`. Without a `default`, other methods are unlimited. A path can also be a string, such as `"/greet.v1.Greeter/Greet"`.
 - The calls beyond that fail as `ResourceExhausted`, with the time until the next one may come, which `status.retryDelay` reads.
-- A client is its IPv4 address, or the first 64 bits of its IPv6 one (`ipv6Prefix`). Name the load balancers in front of the server in `trustedUdpProxies` and `trustedTcpProxies`, or all of their clients count as one. `key`, a proc that takes the `ServerCall`, names clients in another way, such as by the user that an earlier interceptor found: `call.value(User).get.name`. What it raises fails the call.
+- A client is its IPv4 address, or the first 64 bits of its IPv6 one (`ipv6Prefix`). Name the load balancers in front of the server in `trustedUdpProxies` and `trustedTcpProxies`, or all of their clients count as one. `key`, a proc that takes the `ServerCall`, names clients in another way, such as by the user that an authorizer or an earlier interceptor found: `call.value(User).get.name`. What it raises fails the call.
 - It keeps 10,000 buckets (`maxBuckets`), one for each client and method, and replaces the least recently used one.
 - A rate limit belongs to the thread that made it, as a server does. Servers of that thread can share one, and then count together. Those of other threads need their own, which count on their own.
 
@@ -247,7 +266,7 @@ let channel = await client.connect(
 channel.setMetadata(bearerMetadata(refreshed)) # For the calls from now on.
 ```
 
-In a handler, `bearerToken(call.metadata)`, or `bearerToken(call.raw.metadata)` in a streaming one, gives the token, which the server then has to check. Without a well-formed one the call fails as `Unauthenticated`.
+In a handler, `bearerToken(call.metadata)`, or `bearerToken(call.raw.metadata)` in a streaming one, gives the token, which the server then has to check, as it does in an [authorizer](#authorizers) with `bearerToken(request.metadata)`. Without a well-formed one the call fails as `Unauthenticated`.
 
 ## Early data
 
@@ -301,13 +320,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-An authorizer, which runs before it is known whether a method exists, metrics, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+Metrics, a server whose handlers run on several threads, for which the C ABI is ready, and validation. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

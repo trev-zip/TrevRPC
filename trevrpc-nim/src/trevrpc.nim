@@ -2,13 +2,13 @@
 
 import
   trevrpc/[
-    bearer, calls, certificates, client, details, events, http, importing, options,
-    ratelimit, server, sessions, status, typed,
+    authorizers, bearer, calls, certificates, client, details, events, http, importing,
+    options, ratelimit, server, sessions, status, typed,
   ]
 import protobuf_nim/runtime
 
 export client except UnaryCall, answer, startUnary
-export bearer, details, options, sessions.Session, status
+export authorizers, bearer, details, options, sessions.Session, status
 export
   calls.Call, calls.SendResult, calls.TimedMessage, calls.receive, calls.receiveTimed,
   calls.send, calls.setPriority, calls.supersede, calls.trySend
@@ -23,8 +23,9 @@ export
   http.HttpHeaders, http.HttpRequest, http.HttpResponse, http.HttpVersion, http.header,
   http.newHttpResponse, http.respond, http.responded, http.send, http.trySend
 export
-  server.CallFinish, server.CallInfo, server.ErrorHandler, server.Server,
-  server.ServerCall, server.addInterceptor, server.handle, server.handleHttp,
+  server.AuthorizationRequest, server.AuthorizerErrorHandler, server.CallFinish,
+  server.CallInfo, server.ErrorHandler, server.Server, server.ServerCall,
+  server.addAuthorizer, server.addInterceptor, server.handle, server.handleHttp,
   server.setValue, server.value, server.RequestsReceived, server.info, server.join,
   server.newServer, server.port, server.requestsReceived, server.sendHeaders,
   server.setCertificate, server.setTrailers, server.start, server.stats, server.stop,

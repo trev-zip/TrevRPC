@@ -13,10 +13,12 @@ use tokio::task::JoinHandle;
 use trevrpc::server::{DevelopmentCertificate, RequestContext, Server, ServerOptions};
 use trevrpc::{Delivery, MessageOptions, Metadata, Priority, RpcKind, Status};
 use trevrpc_binding::{
-    Cancelled, Dispatched, Event as Wait, Handler, Identity, Incoming, Limit, Listen, Message,
-    Method, Ready, Requests, Responded, ServerCall, Stop, Taken, listen, lock,
+    Authorization, Cancelled, Dispatched, Event as Wait, Handler, Identity, Incoming, Limit,
+    Listen, Message, Method, Ready, Requests, Responded, ServerCall, Stop, Taken, authorize,
+    authorized, listen, lock,
 };
 
+use crate::authorizing::{Question, ask};
 use crate::events::{EventQueue, Item, Waiter};
 use crate::http::{HttpHead, Origin, fallback};
 use crate::queue::{Call, End, Event, Queue, Shared};
@@ -60,7 +62,41 @@ pub struct ServeOptions {
     pub routes: Vec<Route>,
     /// The queues that take the calls, in turns, besides none for the server's own.
     pub queues: Vec<Arc<Shared>>,
+    /// Whether the application authorizes calls.
+    pub authorize: bool,
     pub user_data: u64,
+}
+
+/// The queues that take calls, each its turn.
+pub struct Turns {
+    queues: Box<[Arc<Shared>]>,
+    turn: AtomicUsize,
+}
+
+impl Turns {
+    pub fn new(queues: Vec<Arc<Shared>>) -> Arc<Self> {
+        Arc::new(Self {
+            queues: queues.into(),
+            turn: AtomicUsize::new(0),
+        })
+    }
+
+    /// The queues, starting with the one whose turn it is.
+    pub fn next(&self) -> impl Iterator<Item = &Arc<Shared>> {
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+        let first = turn.checked_rem(self.queues.len()).unwrap_or_default();
+        let (before, after) = self.queues.split_at(first);
+        after.iter().chain(before)
+    }
+
+    /// Has the next queue that is still there `receive` what arrived, or goes on with that if none is.
+    pub fn take<T, D>(
+        &self,
+        arrived: T,
+        receive: impl Fn(T, &Arc<Shared>) -> ControlFlow<D, T>,
+    ) -> ControlFlow<D, T> {
+        self.next().try_fold(arrived, receive)
+    }
 }
 
 /// The ports of a server that listens.
@@ -175,7 +211,7 @@ impl Queue {
     ) -> Result<T, TrevrpcResult> {
         match self.call(call)? {
             Call::Incoming(call) => body(&call),
-            Call::Unary(_) | Call::Streaming(_) | Call::Http(_) => {
+            Call::Unary(_) | Call::Streaming(_) | Call::Http(_) | Call::Asking(_) => {
                 Err(TrevrpcResult::InvalidArgument)
             }
         }
@@ -196,13 +232,18 @@ impl Queue {
 
     /// Ends a call to a server, or the response of an HTTP request, of which nothing more is heard,
     /// unless it ended before: then its last event says how. `end` is what it ends with, and the
-    /// metadata that follows a success.
+    /// metadata that follows a success. A call that was to be authorized is refused so, and has no
+    /// success.
     pub fn answer(
         &self,
         id: u64,
         end: Result<(Vec<u8>, Metadata), Status>,
     ) -> Result<(), TrevrpcResult> {
         match self.call(id)? {
+            Call::Asking(_) => {
+                let refusal = end.err().ok_or(TrevrpcResult::InvalidArgument)?;
+                self.decide(id, Err(refusal))
+            }
             Call::Http(request) => {
                 let end = match end {
                     Ok((last, trailers)) if trailers.is_empty() => Ok(last),
@@ -253,13 +294,10 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
             presented,
             listen: at,
         } = options.settings?;
-        let turns = Arc::new(Turns {
-            queues: if options.queues.is_empty() {
-                vec![Arc::clone(&end.shared)]
-            } else {
-                options.queues
-            },
-            next: AtomicUsize::new(0),
+        let turns = Turns::new(if options.queues.is_empty() {
+            vec![Arc::clone(&end.shared)]
+        } else {
+            options.queues
         });
         if http_requests {
             let origin = Origin {
@@ -272,6 +310,9 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
         }
         let mut server = Server::new();
         server.set_options(settings);
+        if options.authorize {
+            authorize_calls(&mut server, options.user_data, &turns, &stop.cancels);
+        }
         register(&mut server, options.routes, &turns, &stop.cancels)?;
         let (quic, tcp) = (presented.config(), presented.config());
         let listening = listen(server, quic, tcp, at, stop.requested).await?;
@@ -286,27 +327,20 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
     end.status = served.err();
 }
 
-/// The queues of a server, which take turns.
-pub struct Turns {
-    queues: Vec<Arc<Shared>>,
-    next: AtomicUsize,
+/// Has the application authorize the calls of `server`.
+pub fn authorize_calls(
+    server: &mut Server,
+    user_data: u64,
+    turns: &Arc<Turns>,
+    stopping: &Arc<AtomicBool>,
+) {
+    let turns = Arc::clone(turns);
+    authorize(server, Arc::clone(stopping), move |request| {
+        ask(&turns, user_data, request)
+    });
 }
 
-impl Turns {
-    /// Has the next queue that is still there `receive` what arrived, or goes on with that if none is.
-    pub fn take<T, D>(
-        &self,
-        arrived: T,
-        receive: impl Fn(T, &Arc<Shared>) -> ControlFlow<D, T>,
-    ) -> ControlFlow<D, T> {
-        let turn = self.next.fetch_add(1, Ordering::Relaxed);
-        let first = turn.checked_rem(self.queues.len()).unwrap_or_default();
-        let (before, after) = self.queues.split_at(first);
-        after.iter().chain(before).try_fold(arrived, receive)
-    }
-}
-
-fn register(
+pub fn register(
     server: &mut Server,
     routes: Vec<Route>,
     turns: &Arc<Turns>,
@@ -328,16 +362,24 @@ fn register(
     Ok(())
 }
 
-/// Hands a call to a queue.
+/// Hands a call to the queue that authorized it, which has what the application found, or else to the
+/// next one that is still there.
 fn dispatch(
     turns: &Turns,
     route: &Route,
     stopping: &Arc<AtomicBool>,
     incoming: Incoming,
 ) -> Dispatched<Reports> {
-    let context = match turns.take(incoming, |incoming, queue| {
-        queue.receive(route, stopping, incoming)
-    }) {
+    let received = match authorized::<Question>(&incoming.context) {
+        Some(question) => match question.asked().place() {
+            Some((id, queue)) => queue.receive(route, stopping, incoming, Some((id, question))),
+            None => ControlFlow::Continue(incoming),
+        },
+        None => turns.take(incoming, |incoming, queue| {
+            queue.receive(route, stopping, incoming, None)
+        }),
+    };
+    let context = match received {
         ControlFlow::Break(dispatched) => return dispatched,
         ControlFlow::Continue(incoming) => incoming.context,
     };
@@ -347,17 +389,30 @@ fn dispatch(
 }
 
 /// How calls end that nobody answers any more.
-fn gone() -> Status {
+pub fn gone() -> Status {
     Status::unavailable("the server is gone")
 }
 
+/// How calls end that were not answered before.
+pub fn why(cancelled: Cancelled) -> Status {
+    match cancelled {
+        Cancelled::Client => Status::cancelled("the client cancelled the call"),
+        Cancelled::Deadline => Status::deadline_exceeded("the deadline passed"),
+        Cancelled::ConnectionLost => Status::unavailable("the connection was lost"),
+        Cancelled::Shutdown => Status::unavailable("the server stops"),
+        Cancelled::Refused(status) => status,
+    }
+}
+
 impl Shared {
-    /// Queues a call for the application, or returns it when the queue is gone.
+    /// Queues a call for the application, or returns it when the queue is gone. `authorized` is the
+    /// handle of one that the application authorized, which it keeps, and what it was asked.
     fn receive(
         self: &Arc<Self>,
         route: &Route,
         stopping: &Arc<AtomicBool>,
         incoming: Incoming,
+        authorized: Option<(u64, Arc<Authorization<Question>>)>,
     ) -> ControlFlow<Dispatched<Reports>, Incoming> {
         let method = &route.method;
         let limit = if method.delivery().responses == Delivery::Reliable {
@@ -370,7 +425,10 @@ impl Shared {
             if handles.closed {
                 return ControlFlow::Continue(incoming);
             }
-            let id = handles.next();
+            let (id, question) = match authorized {
+                Some((id, question)) => (id, Some(question)),
+                None => (handles.next(), None),
+            };
             let Incoming {
                 context,
                 body,
@@ -384,6 +442,7 @@ impl Shared {
             let answering = Answering {
                 call: Arc::clone(&call),
                 method: Arc::clone(method),
+                question,
                 unannounced: Mutex::new(Some(body.unwrap_or_default())),
             };
             let answering = Arc::new(answering);
@@ -413,18 +472,26 @@ impl Shared {
         // Held until it is decided who releases the call: this, or the call's end.
         let mut handles = lock(&self.handles);
         let (over, announced) = match handles.calls.get(&id)? {
-            Call::Incoming(call) => (
-                call.is_closed(),
-                call.announce()
-                    .map(|body| Announced::Call(Arc::clone(call), body)),
-            ),
+            Call::Incoming(call) => {
+                // Asked once, as the runtime ends calls without this lock.
+                let over = call.is_closed();
+                if over && call.question.is_some() {
+                    // Its end is on the way, which the application waits for.
+                    return None;
+                }
+                let body = call.announce();
+                (
+                    over,
+                    body.map(|body| Announced::Call(Arc::clone(call), body)),
+                )
+            }
             Call::Http(request) => (
                 request.is_over(),
                 request
                     .announce()
                     .map(|head| Announced::Http(request.reports().user_data, head)),
             ),
-            Call::Unary(_) | Call::Streaming(_) => return None,
+            Call::Unary(_) | Call::Streaming(_) | Call::Asking(_) => return None,
         };
         if over {
             // Nobody heard of it, so nobody needs to hear that it ended.
@@ -437,6 +504,9 @@ impl Shared {
     /// Releases a call that ended before the application was told of it, with all it has, and returns
     /// whether it was one. Its place in the queue stays, which is only its number: a queue that nobody
     /// polls for a while must not keep what clients sent and gave up, which no limit counts.
+    ///
+    /// The application waits for one that it authorized, and has to hear that it ended. So that is no
+    /// more than the question again, whose end is told.
     fn release_unannounced(&self, id: u64) -> bool {
         let released = {
             let mut handles = lock(&self.handles);
@@ -445,15 +515,20 @@ impl Shared {
                 Some(Call::Http(request)) => request.is_unannounced(),
                 // Released by `announce`.
                 None => return true,
-                Some(Call::Unary(_) | Call::Streaming(_)) => false,
+                Some(Call::Unary(_) | Call::Streaming(_) | Call::Asking(_)) => false,
             };
-            if unannounced {
-                handles.calls.remove(&id)
-            } else {
-                None
+            if !unannounced {
+                return false;
             }
+            let released = handles.calls.remove(&id);
+            if let Some(Call::Incoming(call)) = &released
+                && let Some(question) = &call.question
+            {
+                handles.calls.insert(id, Call::Asking(Arc::clone(question)));
+            }
+            released
         };
-        released.is_some()
+        !matches!(released, Some(Call::Incoming(call)) if call.question.is_some())
     }
 }
 
@@ -579,14 +654,7 @@ impl Handler for Reports {
         if shared.is_none_or(|shared| shared.release_unannounced(self.id)) {
             return;
         }
-        let status = match cancelled {
-            Cancelled::Client => Status::cancelled("the client cancelled the call"),
-            Cancelled::Deadline => Status::deadline_exceeded("the deadline passed"),
-            Cancelled::ConnectionLost => Status::unavailable("the connection was lost"),
-            Cancelled::Shutdown => Status::unavailable("the server stops"),
-            Cancelled::Refused(status) => status,
-        };
-        let call = self.id;
+        let (call, status) = (self.id, why(cancelled));
         self.events.push(Item::Cancelled { call, status });
     }
 }
@@ -595,6 +663,8 @@ impl Handler for Reports {
 pub struct Answering {
     call: Arc<ServerCall<Reports>>,
     method: Arc<Method>,
+    /// What the application was asked before, of a call that it authorized.
+    question: Option<Arc<Authorization<Question>>>,
     /// The request message, or an empty one if the call has none or streams them, until the
     /// application is told of the call.
     unannounced: Mutex<Option<Bytes>>,
@@ -709,7 +779,9 @@ mod tests {
             requests: None,
         };
         let ControlFlow::Break(dispatched) =
-            queue.shared.receive(&route, &Arc::default(), incoming)
+            queue
+                .shared
+                .receive(&route, &Arc::default(), incoming, None)
         else {
             panic!("the queue should take the call");
         };

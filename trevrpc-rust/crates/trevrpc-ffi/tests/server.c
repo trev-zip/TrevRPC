@@ -583,6 +583,153 @@ static void test_stop(Test *test, TrevrpcServerOptions options) {
     ended(test, handle, 0, "yes");
 }
 
+/* Calls a method on a server that authorizes, and takes the question. */
+static uint64_t ask(Test *test, uint64_t channel, const char *path, TrevrpcMethodKind kind,
+                    const TrevrpcCallOptions *options, uint64_t *asked) {
+    TrevrpcMethodOptions options_of_method = {0};
+    options_of_method.path = text(path);
+    options_of_method.kind = kind;
+    TrevrpcMethod *method;
+    CHECK(trevrpc_method_new(&options_of_method, &method) == TREVRPC_RESULT_OK);
+    uint64_t handle;
+    CHECK(trevrpc_call_start(test->client, channel, method, text(""), options, &handle) ==
+          TREVRPC_RESULT_OK);
+    trevrpc_method_free(method);
+    TrevrpcEvent event = next(test->queues[0]);
+    CHECK(event.kind == TREVRPC_EVENT_KIND_CALL_AUTHORIZE);
+    CHECK(event.user_data == 7 && event.code == 0 && is(event.text, path));
+    size_t metadata = options ? options->metadata_len : 0;
+    CHECK(event.headers_len == metadata);
+    if (metadata) CHECK(is(event.headers[0].key, "token") && is(event.headers[0].value, "abc"));
+    *asked = event.handle;
+    trevrpc_event_release(&event);
+    TrevrpcCallInfo info;
+    CHECK(trevrpc_call_info(test->queues[0], *asked, &info) == TREVRPC_RESULT_OK);
+    CHECK(info.kind == (uint32_t)kind && info.transport == TREVRPC_TRANSPORT_QUIC);
+    CHECK(info.address_len == 4 && memcmp(info.address, "\x7f\0\0\1", 4) == 0 && info.port);
+    CHECK(!info.early_data && !info.has_priority);
+    if (options)
+        CHECK(info.time_left > 0 && info.time_left <= options->timeout_ms * 1000000ull);
+    else
+        CHECK(info.time_left == TREVRPC_UNKNOWN);
+    return handle;
+}
+
+/* Nothing arrived that nobody asked about. */
+static void quiet(TrevrpcQueue *queue) {
+    TrevrpcEvent event;
+    size_t count;
+    CHECK(trevrpc_queue_poll(queue, &event, 1, 0, &count) == TREVRPC_RESULT_OK && count == 0);
+}
+
+/* The application authorizes calls before the server looks up their method. */
+static void test_authorize(Test *test) {
+    static const char MISSING[] = "/test.v1.Test/Missing";
+    TrevrpcQueue *queue = test->queues[0];
+    TrevrpcServerOptions options = {0};
+    options.routes = test->routes;
+    options.routes_len = ROUTES;
+    options.authorize = 1;
+    uint64_t server = start(test, options);
+    TrevrpcEvent event = next_kind(queue, TREVRPC_EVENT_KIND_SERVER_LISTENING, server);
+    uint32_t port;
+    CHECK(trevrpc_server_ports(queue, server, &port, NULL) == TREVRPC_RESULT_OK);
+    uint64_t channel = try_connect(test, port, bytes(test->roots, test->roots_len));
+    CHECK(channel);
+
+    /* One that is accepted has its handle already. */
+    TrevrpcMetadata token = {text("token"), text("abc")};
+    TrevrpcCallOptions call_options = {0};
+    call_options.metadata = &token;
+    call_options.metadata_len = 1;
+    call_options.timeout_ms = 60000;
+    uint64_t asked, handle = ask(test, channel, PATHS[UNARY - 1], TREVRPC_METHOD_KIND_UNARY,
+                                 &call_options, &asked);
+    TrevrpcMessages messages;
+    TrevrpcStats stats;
+    CHECK(trevrpc_call_receive(queue, asked, &messages) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_send(queue, asked, text("x"), NULL) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_send_headers(queue, asked, NULL, 0) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_finish(queue, asked) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_cancel(queue, asked) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_supersede(queue, asked, 1, 0) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_stats(queue, asked, &stats) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    /* Only this accepts it. */
+    CHECK(trevrpc_call_end(queue, asked, NULL) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_accept(test->client, handle) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_accept(queue, asked) == TREVRPC_RESULT_OK);
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_RECEIVED, asked);
+    CHECK(event.user_data == UNARY && event.headers_len == 1);
+    trevrpc_event_release(&event);
+    CHECK(trevrpc_call_accept(queue, asked) == TREVRPC_RESULT_FINISHED);
+    CHECK(succeed(queue, asked, "yes") == TREVRPC_RESULT_OK);
+    CHECK(trevrpc_call_accept(queue, asked) == TREVRPC_RESULT_ENDED);
+    ended(test, handle, 0, "yes");
+
+    /* Whoever is refused cannot tell which methods there are. */
+    TrevrpcMetadata trailer = {text("why"), text("because")};
+    TrevrpcCallEnd refusal = {0};
+    refusal.code = UNAUTHENTICATED;
+    refusal.text = text("who are you?");
+    refusal.trailers = &trailer;
+    refusal.trailers_len = 1;
+    const char *paths[] = {PATHS[UNARY - 1], MISSING, PATHS[CHAT - 1], MISSING};
+    for (int index = 0; index < 4; index++) {
+        TrevrpcMethodKind kind = index < 2 ? TREVRPC_METHOD_KIND_UNARY
+                                           : TREVRPC_METHOD_KIND_BIDIRECTIONAL_STREAMING;
+        handle = ask(test, channel, paths[index], kind, NULL, &asked);
+        CHECK(trevrpc_call_end(queue, asked, &refusal) == TREVRPC_RESULT_OK);
+        CHECK(trevrpc_call_accept(queue, asked) == TREVRPC_RESULT_ENDED);
+        event = next_kind(test->client, TREVRPC_EVENT_KIND_CALL_ENDED, handle);
+        CHECK(event.code == UNAUTHENTICATED && is(event.text, "who are you?"));
+        CHECK(event.trailers_len == 1 && is(event.trailers[0].value, "because"));
+        trevrpc_event_release(&event);
+    }
+    quiet(queue);
+
+    /* One that is accepted and has no method ends. */
+    handle = ask(test, channel, MISSING, TREVRPC_METHOD_KIND_UNARY, NULL, &asked);
+    CHECK(trevrpc_call_accept(queue, asked) == TREVRPC_RESULT_OK);
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_ENDED, asked);
+    CHECK(event.code == CANCELLED && event.user_data == 7);
+    trevrpc_event_release(&event);
+    ended(test, handle, UNIMPLEMENTED, "");
+
+    /* One that ends before the decision says why. */
+    handle = ask(test, channel, PATHS[CHAT - 1], TREVRPC_METHOD_KIND_BIDIRECTIONAL_STREAMING,
+                 NULL, &asked);
+    CHECK(trevrpc_call_cancel(test->client, handle) == TREVRPC_RESULT_OK);
+    ended(test, handle, CANCELLED, "");
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_ENDED, asked);
+    CHECK(event.code == CANCELLED && event.user_data == 7);
+    trevrpc_event_release(&event);
+    CHECK(trevrpc_call_accept(queue, asked) == TREVRPC_RESULT_ENDED);
+
+    /* Long enough for the server to have it before. */
+    call_options.timeout_ms = 2000;
+    handle = ask(test, channel, MISSING, TREVRPC_METHOD_KIND_UNARY, &call_options, &asked);
+    ended(test, handle, DEADLINE_EXCEEDED, "");
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_ENDED, asked);
+    CHECK(event.code == DEADLINE_EXCEEDED || event.code == CANCELLED);
+    trevrpc_event_release(&event);
+
+    handle = ask(test, channel, PATHS[UNARY - 1], TREVRPC_METHOD_KIND_UNARY, NULL, &asked);
+    CHECK(trevrpc_server_stop(queue, server) == TREVRPC_RESULT_OK);
+    event = next_kind(queue, TREVRPC_EVENT_KIND_CALL_ENDED, asked);
+    CHECK(event.code == UNAVAILABLE);
+    trevrpc_event_release(&event);
+    CHECK(stopped(queue, server, "") == 0);
+    /* The end of the call and of its channel, in any order with the loss of the connection. */
+    CHECK(trevrpc_channel_close(test->client, channel) == TREVRPC_RESULT_OK);
+    bool call_over = false, closed = false;
+    while (!call_over || !closed) {
+        event = next(test->client);
+        call_over |= event.kind == TREVRPC_EVENT_KIND_CALL_ENDED && event.handle == handle;
+        closed |= event.kind == TREVRPC_EVENT_KIND_CHANNEL_CLOSED && event.handle == channel;
+        trevrpc_event_release(&event);
+    }
+}
+
 int main(int argc, char **argv) {
     static Test test;
     CHECK(argc == 5);
@@ -624,6 +771,7 @@ int main(int argc, char **argv) {
     test_cancelled(&test);
     test_queues(&test);
     test_stop(&test, options);
+    test_authorize(&test);
 
     /* With a call that nobody answered, and one that nobody took. */
     TrevrpcQueue *queue;

@@ -36,7 +36,7 @@ typedef enum TrevrpcResult {
   // The channel has not connected yet, or the server does not listen yet.
   TREVRPC_RESULT_NOT_CONNECTED = 4,
   // The call takes no more messages: it has only one, or they were finished. Or its headers, or the
-  // head of an HTTP response, were sent already.
+  // head of an HTTP response, were sent already, or it was accepted already.
   TREVRPC_RESULT_FINISHED = 5,
   // A bug in the library.
   TREVRPC_RESULT_INTERNAL = 6,
@@ -64,7 +64,9 @@ typedef enum TrevrpcEventKind {
   // A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
   // cancelled it (1) or is gone (14), its deadline passed (4), the server stops (14), or the
   // library refused a request, with the code that it answered with, such as 8 for one that is too
-  // large and 3 for one that is not valid.
+  // large and 3 for one that is not valid. One that `trevrpc_call_accept` accepted gets it, with the
+  // code CANCELLED (1), when it ends without `CALL_RECEIVED`: the server does not have its method
+  // or has `max_calls` already, or the client has to send the call again, which then is another one.
   TREVRPC_EVENT_KIND_CALL_ENDED = 5,
   // The server sent `headers`, on a streaming call. It comes before the call's first message, and
   // only when there are any.
@@ -99,6 +101,15 @@ typedef enum TrevrpcEventKind {
   // `trevrpc_call_end`. A `CALL_ENDED` event says that it ended before that, as its client gave it
   // up or is gone (1), or the server stops (14).
   TREVRPC_EVENT_KIND_HTTP_REQUEST = 13,
+  // A call arrived at a server with `authorize`: `handle` is the call, `user_data` the server's,
+  // `text` the path of the method, which the server may not have, and `headers` the metadata.
+  // `trevrpc_call_info` says the rest. Accept it with `trevrpc_call_accept`, or refuse it with
+  // `trevrpc_call_end`, after which nothing more is heard of it.
+  //
+  // `CALL_RECEIVED` follows with the same handle, in the same queue, if it was accepted and the
+  // server has the method. Otherwise, and when the call ends before it is decided on, `CALL_ENDED`
+  // does.
+  TREVRPC_EVENT_KIND_CALL_AUTHORIZE = 14,
 } TrevrpcEventKind;
 
 // The congestion controller of QUIC connections, which decides how fast this side sends. The peer
@@ -224,14 +235,15 @@ typedef struct TrevrpcEvent {
   // The channel, server or call, or the HTTP request.
   uint64_t handle;
   // The `user_data` of the channel's, server's or call's options, or of the route of a call to a
-  // server, or of the server of an HTTP request.
+  // server, or of the server of an HTTP request. A call that is to be authorized has the server's,
+  // also when it ends.
   uint64_t user_data;
-  // The status message, in UTF-8.
+  // The status message, in UTF-8, or the path of the method of `CALL_AUTHORIZE`.
   struct TrevrpcBytes text;
   // The response of a unary call that succeeded, or the request of `CALL_RECEIVED`.
   struct TrevrpcBytes message;
   // The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
-  // `CALL_RECEIVED`, or the headers of `HTTP_REQUEST`.
+  // `CALL_RECEIVED` and `CALL_AUTHORIZE`, or the headers of `HTTP_REQUEST`.
   const struct TrevrpcMetadata *headers;
   size_t headers_len;
   // The metadata of the status.
@@ -524,6 +536,11 @@ typedef struct TrevrpcServerOptions {
   size_t dictionaries_len;
   // The most bytes that calls whose streams are compressed keep for that, or 0 for the default.
   size_t stream_compression_memory;
+  // Nonzero for the application to authorize every call before the server looks up its method, so
+  // that callers it refuses cannot tell which methods there are. A `CALL_AUTHORIZE` event asks it
+  // to, in the queue that the call then goes on in. A client may send a call again whose
+  // compression the server does not take, which is authorized again.
+  uint32_t authorize;
   // Returned in the server's events.
   uint64_t user_data;
 } TrevrpcServerOptions;
@@ -546,6 +563,8 @@ typedef struct TrevrpcCallInfo {
   uint32_t incremental;
   // The nanoseconds until the call's deadline, or `TREVRPC_UNKNOWN` if it has none.
   uint64_t time_left;
+  // The `TrevrpcMethodKind` that the client called the method as.
+  uint32_t kind;
 } TrevrpcCallInfo;
 
 // How many requests of a call to a server that streams them arrived in which way so far. One may count
@@ -970,7 +989,7 @@ enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *que
 enum TrevrpcResult trevrpc_server_stop(const struct TrevrpcQueue *queue,
                                        uint64_t server);
 
-// Writes what is known of a call to a server to `info`.
+// Writes what is known of a call to a server, or of one that is to be authorized, to `info`.
 //
 // # Safety
 //
@@ -1028,6 +1047,17 @@ enum TrevrpcResult trevrpc_http_respond(const struct TrevrpcQueue *queue,
                                         const struct TrevrpcMetadata *headers,
                                         size_t len);
 
+// Lets a call go on that a `CALL_AUTHORIZE` event asks to authorize. `CALL_RECEIVED` follows if the
+// server has its method, and `CALL_ENDED` otherwise. Leave the call alone until then. Returns `ENDED`
+// when the call ended before, which its `CALL_ENDED` event says too, and `FINISHED` when it was
+// accepted already.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_accept(const struct TrevrpcQueue *queue,
+                                       uint64_t call);
+
 // Ends a call to a server, after the responses it took, and releases its handle: no event of the call
 // follows. Returns `ENDED` when the call ended before. Its `CALL_ENDED` event, which says how, then
 // still follows unless it came already, and releases the handle. `end` may be null for a success
@@ -1036,6 +1066,9 @@ enum TrevrpcResult trevrpc_http_respond(const struct TrevrpcQueue *queue,
 // It ends the response of an HTTP request in the same way, with `message` as the last part of the body,
 // for which there is always room. With a `code` that is not 0, or without a head, the client gets
 // status 500, or, after the head, sees that the body was cut off.
+//
+// This also refuses a call that a `CALL_AUTHORIZE` event asks to authorize. A success is an
+// `INVALID_ARGUMENT` then: `trevrpc_call_accept` lets it go on.
 //
 // # Safety
 //
@@ -1130,7 +1163,7 @@ enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *que
 enum TrevrpcResult trevrpc_server_stop(const struct TrevrpcQueue *queue,
                                        uint64_t server);
 
-// Writes what is known of a call to a server to `info`.
+// Writes what is known of a call to a server, or of one that is to be authorized, to `info`.
 //
 // # Safety
 //
@@ -1188,6 +1221,17 @@ enum TrevrpcResult trevrpc_http_respond(const struct TrevrpcQueue *queue,
                                         const struct TrevrpcMetadata *headers,
                                         size_t len);
 
+// Lets a call go on that a `CALL_AUTHORIZE` event asks to authorize. `CALL_RECEIVED` follows if the
+// server has its method, and `CALL_ENDED` otherwise. Leave the call alone until then. Returns `ENDED`
+// when the call ended before, which its `CALL_ENDED` event says too, and `FINISHED` when it was
+// accepted already.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_accept(const struct TrevrpcQueue *queue,
+                                       uint64_t call);
+
 // Ends a call to a server, after the responses it took, and releases its handle: no event of the call
 // follows. Returns `ENDED` when the call ended before. Its `CALL_ENDED` event, which says how, then
 // still follows unless it came already, and releases the handle. `end` may be null for a success
@@ -1196,6 +1240,9 @@ enum TrevrpcResult trevrpc_http_respond(const struct TrevrpcQueue *queue,
 // It ends the response of an HTTP request in the same way, with `message` as the last part of the body,
 // for which there is always room. With a `code` that is not 0, or without a head, the client gets
 // status 500, or, after the head, sees that the body was cut off.
+//
+// This also refuses a call that a `CALL_AUTHORIZE` event asks to authorize. A success is an
+// `INVALID_ARGUMENT` then: `trevrpc_call_accept` lets it go on.
 //
 // # Safety
 //

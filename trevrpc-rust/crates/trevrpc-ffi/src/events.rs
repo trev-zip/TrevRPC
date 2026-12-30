@@ -35,6 +35,8 @@ pub enum Item {
     },
     /// Something that a call waited for happened.
     Call(Waiter),
+    /// A call to a server is to be authorized.
+    Authorize(u64),
     /// A call to a server arrived.
     Incoming(u64),
     /// A call to a server ended before it was answered.

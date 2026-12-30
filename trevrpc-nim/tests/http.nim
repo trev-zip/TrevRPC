@@ -3,6 +3,7 @@
 import std/[os, sequtils, strutils]
 import chronos, chronos/asyncproc
 import trevrpc
+import ./support
 
 let Echo = newMethod("/test.v1.Test/Echo", Unary)
 
@@ -29,11 +30,6 @@ type
   Curl = object
     server: Server
     roots: string ## The file with the certificate.
-
-proc text(bytes: seq[byte]): string =
-  result = newString(bytes.len)
-  if bytes.len > 0:
-    copyMem(addr result[0], unsafeAddr bytes[0], bytes.len)
 
 proc until(condition: proc(): bool {.gcsafe, raises: [].}) {.async.} =
   let started = Moment.now

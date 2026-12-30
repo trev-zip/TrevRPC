@@ -769,11 +769,12 @@ namespace TrevRpc.Native
         public ulong handle;
         /// <summary>
         ///  The `user_data` of the channel's, server's or call's options, or of the route of a call to a
-        ///  server, or of the server of an HTTP request.
+        ///  server, or of the server of an HTTP request. A call that is to be authorized has the server's,
+        ///  also when it ends.
         /// </summary>
         public ulong user_data;
         /// <summary>
-        ///  The status message, in UTF-8.
+        ///  The status message, in UTF-8, or the path of the method of `CALL_AUTHORIZE`.
         /// </summary>
         public TrevrpcBytes text;
         /// <summary>
@@ -782,7 +783,7 @@ namespace TrevRpc.Native
         public TrevrpcBytes message;
         /// <summary>
         ///  The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
-        ///  `CALL_RECEIVED`, or the headers of `HTTP_REQUEST`.
+        ///  `CALL_RECEIVED` and `CALL_AUTHORIZE`, or the headers of `HTTP_REQUEST`.
         /// </summary>
         public TrevrpcMetadata* headers;
         public nuint headers_len;
@@ -869,7 +870,7 @@ namespace TrevRpc.Native
         NotConnected = 4,
         /// <summary>
         ///  The call takes no more messages: it has only one, or they were finished. Or its headers, or the
-        ///  head of an HTTP response, were sent already.
+        ///  head of an HTTP response, were sent already, or it was accepted already.
         /// </summary>
         Finished = 5,
         /// <summary>
@@ -912,7 +913,9 @@ namespace TrevRpc.Native
         ///  A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
         ///  cancelled it (1) or is gone (14), its deadline passed (4), the server stops (14), or the
         ///  library refused a request, with the code that it answered with, such as 8 for one that is too
-        ///  large and 3 for one that is not valid.
+        ///  large and 3 for one that is not valid. One that `trevrpc_call_accept` accepted gets it, with the
+        ///  code CANCELLED (1), when it ends without `CALL_RECEIVED`: the server does not have its method
+        ///  or has `max_calls` already, or the client has to send the call again, which then is another one.
         /// </summary>
         CallEnded = 5,
         /// <summary>
@@ -964,6 +967,17 @@ namespace TrevRpc.Native
         ///  up or is gone (1), or the server stops (14).
         /// </summary>
         HttpRequest = 13,
+        /// <summary>
+        ///  A call arrived at a server with `authorize`: `handle` is the call, `user_data` the server's,
+        ///  `text` the path of the method, which the server may not have, and `headers` the metadata.
+        ///  `trevrpc_call_info` says the rest. Accept it with `trevrpc_call_accept`, or refuse it with
+        ///  `trevrpc_call_end`, after which nothing more is heard of it.
+        ///
+        ///  `CALL_RECEIVED` follows with the same handle, in the same queue, if it was accepted and the
+        ///  server has the method. Otherwise, and when the call ends before it is decided on, `CALL_ENDED`
+        ///  does.
+        /// </summary>
+        CallAuthorize = 14,
     }
 
 

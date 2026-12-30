@@ -6,6 +6,7 @@
 import std/[importutils, os]
 import chronos, chronos/threadsync
 import trevrpc, trevrpc/events
+import ./support
 
 privateAccess(EventQueue)
 
@@ -21,16 +22,6 @@ proc message(index: int, size = 4): seq[byte] =
   result = newSeq[byte](max(size, 4))
   for shift in 0 .. 3:
     result[shift] = byte((index shr (8 * shift)) and 0xff)
-
-template expectError(expected: StatusCode, body: untyped): Status =
-  var status: Status
-  try:
-    discard body
-    doAssert false, "it should fail as " & $expected
-  except RpcError as error:
-    doAssert error.status.code == expected, error.msg
-    status = error.status
-  status
 
 proc testUnary(channel: RpcChannel) {.async.} =
   let response = await channel.unary(Echo, message(1))

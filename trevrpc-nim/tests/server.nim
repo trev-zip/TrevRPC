@@ -4,6 +4,7 @@ import std/[os, strutils]
 from std/posix import SIGTERM, getpid, kill
 import chronos
 import trevrpc, trevrpc/calls
+import ./support
 
 let
   Echo = newMethod("/test.v1.Test/Echo", Unary)
@@ -30,24 +31,6 @@ type Seen = ref object
   failed: int ## Handlers that heard from `receive` or `send` that their call is over.
   waiting: int ## Handlers that wait for nothing to come.
   errors: seq[string]
-
-proc bytes(text: string): seq[byte] =
-  @(text.toOpenArrayByte(0, text.high))
-
-proc text(bytes: seq[byte]): string =
-  result = newString(bytes.len)
-  for index, value in bytes:
-    result[index] = char(value)
-
-template expectError(expected: StatusCode, body: untyped): Status =
-  var status: Status
-  try:
-    discard body
-    doAssert false, "it should fail as " & $expected
-  except RpcError as error:
-    doAssert error.status.code == expected, error.msg
-    status = error.status
-  status
 
 proc wait(seen: Seen) {.async: (raises: [CancelledError]).} =
   ## Until the handler is cancelled.
@@ -277,22 +260,6 @@ proc testCancelled(channel: RpcChannel, seen: Seen) {.async.} =
       seen.cancelled + seen.failed == before + 5
   )
   doAssert (await channel.unary(Echo, bytes("still"))).body == bytes("still")
-
-proc connect(
-    client: Client,
-    server: Server,
-    certificate: DevelopmentCertificate,
-    transport = Quic,
-): Future[RpcChannel] {.async.} =
-  let port = if transport == Qmux: server.tcpPort else: server.port
-  return await client.connect(
-    "https://127.0.0.1:" & $port,
-    ChannelOptions(
-      rootCertificates: certificate.pem,
-      onlyRootCertificates: true,
-      transport: transport,
-    ),
-  )
 
 proc testReadiness(certificate: DevelopmentCertificate) {.async.} =
   ## Whoever waits for a channel hears that it lost its connection, has another, and is closed.

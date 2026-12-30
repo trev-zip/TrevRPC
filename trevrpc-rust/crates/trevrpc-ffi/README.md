@@ -27,8 +27,9 @@ What it shares with the runtimes of the other languages is in [`trevrpc-binding`
 - **Calls take turns among queues.** A server is given one queue for each thread that handles calls, or handles them all on its own. The functions of a call take the queue that it arrived in.
 - **Limits of concurrent calls** count calls and not their handlers: a handler that goes on after its call ended no longer counts.
 - **Certificates** are PEM, and `trevrpc_server_set_certificate` replaces one while the server runs. `trevrpc_development_certificate_new` makes one for local development.
+- **Authorization** is up to the application with `authorize`, before the server looks up the method of a call, so that callers it refuses cannot tell which methods there are. A `CALL_AUTHORIZE` event has the path and the metadata, and `trevrpc_call_info` the rest. `trevrpc_call_accept` lets the call go on, and `trevrpc_call_end` refuses it, after which nothing more is heard of it. The call keeps its handle and its queue, so what the application found can wait there: after it was accepted, either `CALL_RECEIVED` follows, or `CALL_ENDED` if the server does not have the method or the call is over. One that nobody decides on ends with its deadline, its client, the server or the queue, and says so with `CALL_ENDED` too.
 
-There are no hooks yet for authorization, interceptors or metrics. A binding can check the metadata of a call before it runs the handler.
+There are no hooks yet for metrics. A binding can run interceptors itself, before the handler.
 
 ### HTTP requests
 

@@ -19,6 +19,17 @@ type
     finishes: seq[CallFinish]
     handled: bool ## Whether its handler is done.
 
+  AuthorizationRequest* = ref object
+    ## A call as its authorizers have it, before the server looks up its method.
+    path*: string
+      ## Of the method, as in `/package.Service/Method`. The server may not have it.
+    kind*: MethodKind ## That the client called it as.
+    metadata*: Metadata ## What the client sent with the call.
+    server: Server
+    handle: uint64
+    values: seq[RootRef] ## As those of the `ServerCall`, which gets them.
+    over: bool ## Whether the call ended, was refused or has its handler.
+
   Value[T] = ref object of RootObj
     value: T
 
@@ -48,6 +59,10 @@ type
     gcsafe, raises: []
   .}
 
+  Authorizer = proc(
+    request: AuthorizationRequest
+  ): Future[void].Raising([CatchableError]) {.gcsafe, raises: [].}
+
   Interceptor = proc(call: ServerCall): Future[CallFinish].Raising([CatchableError]) {.
     gcsafe, raises: []
   .}
@@ -63,6 +78,10 @@ type
   ErrorHandler* = proc(call: Call, error: ref CatchableError) {.gcsafe, raises: [].}
     ## `call` is a `ServerCall`, or an `HttpRequest` whose handler failed.
 
+  AuthorizerErrorHandler* = proc(
+    request: AuthorizationRequest, error: ref CatchableError
+  ) {.gcsafe, raises: [].}
+
   Run = ref object
     ## A server from a start to its end. Whoever waits for something of it keeps this, as the server may
     ## have been started again when they go on.
@@ -73,9 +92,12 @@ type
   Server* = ref object of CallQueue ## Takes calls. Register its handlers before `start`.
     options: ServerOptions
     routes: seq[Route]
+    authorizers: seq[Authorizer]
     interceptors: seq[Interceptor]
     httpHandler: HttpHandler ## Nil if the server takes no HTTP requests.
-    running: Table[uint64, Future[void].Raising([])] ## The handlers.
+    asked: Table[uint64, AuthorizationRequest]
+      ## The calls that are being authorized, or were accepted and have no handler yet.
+    running: Table[uint64, Future[void].Raising([])] ## The authorizers and handlers.
     id: uint64
     run: Run ## The last one, or the one that the next start begins.
     stopping: Future[void].Raising([]) ## Nil unless the server is being stopped.
@@ -85,6 +107,7 @@ type
       ## Hears what a handler or an interceptor raised that was no `RpcError`, and whatever the handler
       ## of HTTP requests raised, of which the client only hears that the handler failed. By default it
       ## goes to the standard error output.
+    onAuthorizerError*: AuthorizerErrorHandler ## The same for the authorizers.
 
 const CallOver = "the call is over"
 
@@ -117,6 +140,32 @@ proc handle*[F](
       await handler(call)
 
   server.routes.add Route(rpcMethod: rpcMethod, handler: respond)
+
+proc addAuthorizer*[F](
+    server: Server,
+    authorizer: proc(request: AuthorizationRequest): F {.gcsafe, raises: [].},
+) =
+  ## Has `authorizer`, an async proc, decide on every call before the server looks up its method, so
+  ## that callers it refuses cannot tell which methods there are. It accepts a call by returning, and
+  ## refuses it by raising, as a handler fails one. All of them must accept a call, in the order in
+  ## which they were added, and none runs after the first that refuses it. What one finds, it passes on
+  ## with `setValue`, to later ones, the interceptors and the handler.
+  ##
+  ## It can wait, and is cancelled when the call ends before. It must have no side effects: a client may
+  ## send a call again whose compression the server does not take, which is authorized again.
+  doAssert server.raw.isNil, "the server was started already"
+  when compiles(
+    block:
+      let answer = waitFor authorizer(default(AuthorizationRequest))
+  ):
+    {.error: "an authorizer returns nothing, and raises to refuse a call".}
+  else:
+    proc authorize(
+        request: AuthorizationRequest
+    ) {.async: (raises: [CatchableError]).} =
+      await authorizer(request)
+
+    server.authorizers.add authorize
 
 proc addInterceptor*[F](
     server: Server, interceptor: proc(call: ServerCall): F {.gcsafe, raises: [].}
@@ -169,17 +218,17 @@ proc handleHttp*[F](
 
 # Calls.
 
-proc setValue*[T](call: ServerCall, value: T) =
-  ## Passes something on to later interceptors and the handler, such as the user that a token is of. A
-  ## call has one value of each type, which this replaces.
+proc setValue*[T](call: ServerCall | AuthorizationRequest, value: T) =
+  ## Passes something on to later authorizers and interceptors and the handler, such as the user that a
+  ## token is of. A call has one value of each type, which this replaces.
   for kept in call.values:
     if kept of Value[T]:
       Value[T](kept).value = value
       return
   call.values.add Value[T](value: value)
 
-proc value*[T](call: ServerCall, _: typedesc[T]): Option[T] =
-  ## The value of this type that an interceptor set, if one did.
+proc value*[T](call: ServerCall | AuthorizationRequest, _: typedesc[T]): Option[T] =
+  ## The value of this type that an authorizer or interceptor set, if one did.
   for kept in call.values:
     if kept of Value[T]:
       return some(Value[T](kept).value)
@@ -191,24 +240,35 @@ proc conclude(call: ServerCall) =
   while call.finishes.len > 0:
     call.finishes.pop()(call.ended.get)
 
-proc report(server: Server, call: Call, error: ref CatchableError) =
-  if not server.onError.isNil:
-    server.onError(call, error)
-    return
+proc print(failed: string, error: ref CatchableError) =
   try:
-    stderr.writeLine "a TrevRPC handler failed: ", error.msg, " [", error.name, "]"
+    stderr.writeLine "a TrevRPC ", failed, " failed: ", error.msg, " [", error.name, "]"
   except IOError:
     discard
 
-proc finish(server: Server, call: ServerCall, status: Status, response: seq[byte]) =
-  ## Ends the call as its handler did, unless it ended before.
-  server.running.del(call.handle)
-  call.handled = true
-  if call.ended.isSome:
-    call.conclude()
-    return
-  var status = status
-  status.metadata.add call.trailers
+proc report(server: Server, call: Call, error: ref CatchableError) =
+  if server.onError.isNil:
+    print("handler", error)
+  else:
+    server.onError(call, error)
+
+proc report(server: Server, request: AuthorizationRequest, error: ref CatchableError) =
+  if server.onAuthorizerError.isNil:
+    print("authorizer", error)
+  else:
+    server.onAuthorizerError(request, error)
+
+proc failure(error: ref RpcError): Status =
+  ## What a call ends with that this was raised for, which is no success whatever it says.
+  result = error.status
+  if result.code == Ok:
+    result.code = Unknown
+
+proc endCall(
+    server: Server, handle: uint64, status: var Status, response: seq[byte], by: string
+): bool =
+  ## Ends a call, or refuses one that is to be authorized. False if it ended before, which its last
+  ## event says.
   let trailers = status.metadata.view
   var details = newSeqOfCap[FfiMetadata](status.details.len)
   for index in 0 ..< status.details.len:
@@ -224,13 +284,23 @@ proc finish(server: Server, call: ServerCall, status: Status, response: seq[byte
     details: details.first,
     details_len: csize_t(details.len),
   )
-  var ended = trevrpc_call_end(server.raw, call.handle, addr native)
+  var ended = trevrpc_call_end(server.raw, handle, addr native)
   if ended == resInvalidArgument:
-    status = Status(code: Internal, message: "the handler set invalid metadata")
+    status = Status(code: Internal, message: "the " & by & " set invalid metadata")
     native = FfiCallEnd(code: uint32(status.code.ord), text: status.message.view)
-    ended = trevrpc_call_end(server.raw, call.handle, addr native)
-  if ended == resEnded:
-    # Its last event is on the way, which says how.
+    ended = trevrpc_call_end(server.raw, handle, addr native)
+  ended != resEnded
+
+proc finish(server: Server, call: ServerCall, status: Status, response: seq[byte]) =
+  ## Ends the call as its handler did, unless it ended before.
+  server.running.del(call.handle)
+  call.handled = true
+  if call.ended.isSome:
+    call.conclude()
+    return
+  var status = status
+  status.metadata.add call.trailers
+  if not server.endCall(call.handle, status, response, by = "handler"):
     return
   server.calls.del(call.handle)
   call.over(status)
@@ -255,9 +325,7 @@ proc answer(
   except CancelledError:
     status = Status(code: Cancelled, message: "the handler was cancelled")
   except RpcError as error:
-    status = error.status
-    if status.code == Ok:
-      status.code = Unknown
+    status = error.failure
   except CatchableError as error:
     server.report(call, error)
     status = Status(code: Internal, message: "the handler failed")
@@ -274,6 +342,10 @@ proc received(server: Server, event: Event) =
     )
   call.init(server)
   call.handle = handle
+  var request: AuthorizationRequest
+  if server.asked.pop(handle, request):
+    call.values = move request.values
+    request.over = true
   if route.rpcMethod.kind in {Unary, ServerStreaming}:
     call.lastReceived(Status())
   server.calls[handle] = call
@@ -313,6 +385,58 @@ proc requested(server: Server, event: Event) =
   if not handling.finished:
     server.running[request.handle] = handling
 
+proc decide(server: Server, request: AuthorizationRequest, status: Status) =
+  ## Lets the call go on, or refuses it, unless it ended before.
+  server.running.del(request.handle)
+  if request.over:
+    return
+  if status.code == Ok:
+    # If it ended before, its last event says so.
+    let accepted = trevrpc_call_accept(server.raw, request.handle)
+    doAssert accepted in {resOk, resEnded}, "trevrpc_call_accept: " & $accepted
+    return
+  var status = status
+  if server.endCall(request.handle, status, @[], by = "authorizer"):
+    server.asked.del(request.handle)
+    request.over = true
+
+proc authorize(server: Server, request: AuthorizationRequest) {.async: (raises: []).} =
+  var status = Status()
+  try:
+    for authorizer in server.authorizers:
+      await authorizer(request)
+      # One that was cancelled may still return.
+      if request.over:
+        break
+  except CancelledError:
+    status = Status(code: Cancelled, message: "the authorizer was cancelled")
+  except RpcError as error:
+    status = error.failure
+  except CatchableError as error:
+    server.report(request, error)
+    status = Status(code: Internal, message: "the authorizer failed")
+  server.decide(request, status)
+
+proc ask(server: Server, event: Event) =
+  let
+    handle = event.raw.handle
+    request = AuthorizationRequest(
+      path: event.raw.text.copyText,
+      metadata: event.headers,
+      server: server,
+      handle: handle,
+    )
+  var info: FfiCallInfo
+  let read = trevrpc_call_info(server.raw, handle, addr info)
+  if read == resEnded:
+    return # Its last event is among those that were taken with this one.
+  doAssert read == resOk, "trevrpc_call_info: " & $read
+  request.kind = MethodKind(info.kind)
+  server.asked[handle] = request
+  let authorizing = server.authorize(request)
+  if not authorizing.finished:
+    server.running[handle] = authorizing
+
 proc handle(queue: EventQueue, event: Event) =
   let server = Server(queue)
   case event.raw.kind
@@ -326,13 +450,21 @@ proc handle(queue: EventQueue, event: Event) =
   of evServerStopped:
     server.run.ended = some(event.status)
     server.run.changed.fire()
+  of evCallAuthorize:
+    server.ask(event)
   of evCallReceived:
     server.received(event)
   of evHttpRequest:
     server.requested(event)
   of evCallEnded:
-    var call: Call
-    if server.calls.pop(event.raw.handle, call):
+    var
+      request: AuthorizationRequest
+      call: Call
+    if server.asked.pop(event.raw.handle, request):
+      request.over = true
+      server.running.withValue(event.raw.handle, authorizing):
+        authorizing[].cancelSoon()
+    elif server.calls.pop(event.raw.handle, call):
       # Before those that wait in the call are woken, so that the handler does not see how it ended.
       server.running.withValue(event.raw.handle, handling):
         handling[].cancelSoon()
@@ -358,12 +490,9 @@ proc setTrailers*(call: ServerCall, trailers: Metadata) =
   ## Sets the metadata that the call ends with.
   call.trailers = trailers
 
-proc info*(call: ServerCall): CallInfo {.raises: [RpcError].} =
-  ## What is known of the call now.
-  if not call.isOpen:
-    raise newRpcError(Cancelled, CallOver)
+proc callInfo(server: EventQueue, handle: uint64): CallInfo {.raises: [RpcError].} =
   var info: FfiCallInfo
-  trevrpc_call_info(call.queue.raw, call.handle, addr info).check(CallOver)
+  trevrpc_call_info(server.raw, handle, addr info).check(CallOver)
   CallInfo(
     transport: Transport(info.transport),
     peer: toAddress(info.address, info.address_len, info.port),
@@ -375,6 +504,18 @@ proc info*(call: ServerCall): CallInfo {.raises: [RpcError].} =
         some(Priority(urgency: uint8(info.urgency), incremental: info.incremental != 0)),
     timeLeft: info.time_left.toDuration,
   )
+
+proc info*(call: ServerCall): CallInfo {.raises: [RpcError].} =
+  ## What is known of the call now.
+  if not call.isOpen:
+    raise newRpcError(Cancelled, CallOver)
+  call.queue.callInfo(call.handle)
+
+proc info*(request: AuthorizationRequest): CallInfo {.raises: [RpcError].} =
+  ## What is known of the call now, while it is being authorized.
+  if request.over:
+    raise newRpcError(Cancelled, CallOver)
+  request.server.callInfo(request.handle)
 
 proc stats*(call: ServerCall): ConnectionStats {.raises: [RpcError].} =
   ## What the transport knows about the call's connection now.
@@ -460,6 +601,7 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     dictionaries: views.dictionaries.first,
     dictionaries_len: csize_t(views.dictionaries.len),
     stream_compression_memory: csize_t(options.streamCompressionMemory),
+    authorize: uint32(server.authorizers.len > 0),
   )
   server.open(handle)
   # Its events are only handled once this returned to the event loop.
@@ -480,6 +622,9 @@ proc stopOnce(server: Server) {.async: (raises: []).} =
     for handling in running:
       await handling.cancelAndWait()
   await server.closeQueue()
+  for request in server.asked.values:
+    request.over = true
+  server.asked.clear()
   var left: seq[ServerCall]
   for call in server.calls.values:
     if call of ServerCall:

@@ -11,7 +11,7 @@ use trevrpc::server::{
     AddressValidation, DevelopmentCertificate, ServerOptions, WebTransportAdmission,
 };
 use trevrpc::tcp::IpPrefix;
-use trevrpc::{Code, Detail, Metadata, Priority, Status};
+use trevrpc::{Code, Detail, Metadata, Priority, RpcKind, Status};
 use trevrpc_binding::{Identity, Listen, TcpPort};
 
 use crate::serving::{Presented, Route, ServeOptions, Settings};
@@ -137,6 +137,11 @@ pub struct TrevrpcServerOptions {
     pub dictionaries_len: usize,
     /// The most bytes that calls whose streams are compressed keep for that, or 0 for the default.
     pub stream_compression_memory: usize,
+    /// Nonzero for the application to authorize every call before the server looks up its method, so
+    /// that callers it refuses cannot tell which methods there are. A `CALL_AUTHORIZE` event asks it
+    /// to, in the queue that the call then goes on in. A client may send a call again whose
+    /// compression the server does not take, which is authorized again.
+    pub authorize: u32,
     /// Returned in the server's events.
     pub user_data: u64,
 }
@@ -160,6 +165,8 @@ pub struct TrevrpcCallInfo {
     pub incremental: u32,
     /// The nanoseconds until the call's deadline, or `TREVRPC_UNKNOWN` if it has none.
     pub time_left: u64,
+    /// The `TrevrpcMethodKind` that the client called the method as.
+    pub kind: u32,
 }
 
 /// How many requests of a call to a server that streams them arrived in which way so far. One may count
@@ -212,6 +219,16 @@ fn with_bounds<T, const N: usize>(
         .fold(server, |server, (value, with)| {
             with(server, (value != TREVRPC_NONE).then(|| convert(value)))
         })
+}
+
+/// The `TrevrpcMethodKind` of a call.
+const fn kind_number(kind: RpcKind) -> u32 {
+    match kind {
+        RpcKind::Unary => 0,
+        RpcKind::ClientStreaming => 1,
+        RpcKind::ServerStreaming => 2,
+        RpcKind::BidirectionalStreaming => 3,
+    }
 }
 
 fn port(value: u32) -> Result<u16, TrevrpcResult> {
@@ -420,6 +437,7 @@ unsafe fn serve_options(options: &TrevrpcServerOptions) -> Result<ServeOptions, 
         routes: routes.collect::<Result<_, TrevrpcResult>>()?,
         queues: queues.collect::<Result<_, TrevrpcResult>>()?,
         settings: settings(server, options, strings, (udp_port, tcp), presented),
+        authorize: options.authorize != 0,
         user_data: options.user_data,
     })
 }
@@ -627,7 +645,7 @@ pub unsafe extern "C" fn trevrpc_server_stop(
     guard(|| unsafe { queue_ref(queue) }?.stop_server(server))
 }
 
-/// Writes what is known of a call to a server to `info`.
+/// Writes what is known of a call to a server, or of one that is to be authorized, to `info`.
 ///
 /// # Safety
 ///
@@ -644,24 +662,24 @@ pub unsafe extern "C" fn trevrpc_call_info(
         if info.is_null() {
             return Err(TrevrpcResult::InvalidArgument);
         }
-        let read = queue.incoming(call, |call| {
-            let context = call.context();
-            let (address, address_len, port) = address(context.remote_addr());
-            let priority = context.request_priority();
-            Ok(TrevrpcCallInfo {
-                transport: transport_number(context.transport()),
-                address,
-                address_len,
-                port,
-                early_data: context.early_data().into(),
-                has_priority: priority.is_some().into(),
-                urgency: priority.map_or(0, |priority| priority.urgency().into()),
-                incremental: priority.is_some_and(Priority::incremental).into(),
-                time_left: context
-                    .time_remaining()
-                    .map_or(TREVRPC_UNKNOWN, |left| nanoseconds(Some(left))),
-            })
-        })?;
+        let caller = queue.caller(call)?;
+        let (address, address_len, port) = address(caller.address);
+        let read = TrevrpcCallInfo {
+            transport: transport_number(caller.transport),
+            address,
+            address_len,
+            port,
+            early_data: caller.early_data.into(),
+            has_priority: caller.priority.is_some().into(),
+            urgency: caller
+                .priority
+                .map_or(0, |priority| priority.urgency().into()),
+            incremental: caller.priority.is_some_and(Priority::incremental).into(),
+            time_left: caller
+                .time_left
+                .map_or(TREVRPC_UNKNOWN, |left| nanoseconds(Some(left))),
+            kind: kind_number(caller.kind),
+        };
         // SAFETY: the caller's; it is not null.
         unsafe { info.write(read) };
         Ok(())
@@ -806,6 +824,23 @@ unsafe fn http_headers(
     Ok(headers)
 }
 
+/// Lets a call go on that a `CALL_AUTHORIZE` event asks to authorize. `CALL_RECEIVED` follows if the
+/// server has its method, and `CALL_ENDED` otherwise. Leave the call alone until then. Returns `ENDED`
+/// when the call ended before, which its `CALL_ENDED` event says too, and `FINISHED` when it was
+/// accepted already.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_call_accept(
+    queue: *const TrevrpcQueue,
+    call: u64,
+) -> TrevrpcResult {
+    // SAFETY: the caller's.
+    guard(|| unsafe { queue_ref(queue) }?.accept(call))
+}
+
 /// Ends a call to a server, after the responses it took, and releases its handle: no event of the call
 /// follows. Returns `ENDED` when the call ended before. Its `CALL_ENDED` event, which says how, then
 /// still follows unless it came already, and releases the handle. `end` may be null for a success
@@ -814,6 +849,9 @@ unsafe fn http_headers(
 /// It ends the response of an HTTP request in the same way, with `message` as the last part of the body,
 /// for which there is always room. With a `code` that is not 0, or without a head, the client gets
 /// status 500, or, after the head, sees that the body was cut off.
+///
+/// This also refuses a call that a `CALL_AUTHORIZE` event asks to authorize. A success is an
+/// `INVALID_ARGUMENT` then: `trevrpc_call_accept` lets it go on.
 ///
 /// # Safety
 ///

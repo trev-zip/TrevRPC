@@ -32,6 +32,7 @@ type
     evRequestsEnded = 11
     evChannelSession = 12
     evHttpRequest = 13
+    evCallAuthorize = 14
 
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
   FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
@@ -165,6 +166,7 @@ type
     no_field_compression*: uint32
     dictionaries*: ptr FfiDictionary
     dictionaries_len*, stream_compression_memory*: csize_t
+    authorize*: uint32
     user_data*: uint64
 
   FfiCallInfo* {.importc: "TrevrpcCallInfo", header: header.} = object
@@ -173,6 +175,7 @@ type
     address_len*, port*, early_data*: uint32
     has_priority*, urgency*, incremental*: uint32
     time_left*: uint64
+    kind*: uint32
 
   FfiCallEnd* {.importc: "TrevrpcCallEnd", header: header.} = object
     code*: uint32
@@ -323,6 +326,7 @@ proc trevrpc_http_respond*(
   len: csize_t,
 ): FfiResult
 
+proc trevrpc_call_accept*(queue: ptr FfiQueue, call: uint64): FfiResult
 proc trevrpc_call_end*(
   queue: ptr FfiQueue, call: uint64, `end`: ptr FfiCallEnd
 ): FfiResult

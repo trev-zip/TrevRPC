@@ -16,14 +16,15 @@ use trevrpc::{
     SupersedeFilter,
 };
 use trevrpc_binding::{
-    Closed, Connect, Event as Wait, Message, Method, Ready, Sent, Session, Sessions, Stream, Taken,
-    Wire, connected, lock,
+    Authorization, Closed, Connect, Event as Wait, Message, Method, Ready, Sent, Session, Sessions,
+    Stream, Taken, Wire, connected, lock,
 };
 
+use crate::authorizing::Question;
 use crate::events::{EventQueue, Item, Later, Waiter, WakeFunction};
 use crate::http::{HttpHead, HttpRequest};
 use crate::runtime::{Threads, Trust};
-use crate::serving::{Announced, Answering, ServerEntry};
+use crate::serving::{Announced, Answering, ServerEntry, gone};
 use crate::{TrevrpcEventKind, TrevrpcResult};
 
 /// How a call that the application cancels ends.
@@ -36,6 +37,8 @@ pub struct Event {
     pub user_data: u64,
     /// How a channel, server, call or its requests ended.
     pub status: Option<Status>,
+    /// The path of the method of a call to authorize.
+    pub path: String,
     /// The response of a unary call, or the request of one to a server.
     pub body: Bytes,
     pub headers: Metadata,
@@ -50,6 +53,7 @@ impl Event {
             handle,
             user_data,
             status: None,
+            path: String::new(),
             body: Bytes::new(),
             headers: Metadata::new(),
             http: None,
@@ -130,6 +134,8 @@ pub enum Call {
     Incoming(Arc<Answering>),
     /// An HTTP request that is no call, which the application answers.
     Http(Arc<HttpRequest>),
+    /// One to a server, before, which the application authorizes.
+    Asking(Arc<Authorization<Question>>),
 }
 
 #[derive(Default)]
@@ -264,6 +270,15 @@ impl Queue {
                 // It ended, and its last event was taken.
                 _ => None,
             },
+            Item::Authorize(call) => {
+                let (question, path, headers) = self.shared.announce_question(call)?;
+                let kind = TrevrpcEventKind::CallAuthorize;
+                Some(Event {
+                    path,
+                    headers,
+                    ..Event::new(kind, call, question.asked().user_data)
+                })
+            }
             Item::Incoming(call) => Some(match self.shared.announce(call)? {
                 Announced::Call(answering, body) => {
                     let user_data = answering.reports().user_data;
@@ -284,6 +299,7 @@ impl Queue {
                 let user_data = match ended? {
                     Call::Incoming(answering) => answering.reports().user_data,
                     Call::Http(request) => request.reports().user_data,
+                    Call::Asking(question) => question.asked().user_data,
                     Call::Unary(_) | Call::Streaming(_) => return None,
                 };
                 let kind = TrevrpcEventKind::CallEnded;
@@ -528,7 +544,7 @@ impl Queue {
                     .receive()
                     .map(|taken| (taken, Instant::now()));
             }
-            Call::Unary(_) => return Err(TrevrpcResult::InvalidArgument),
+            Call::Unary(_) | Call::Asking(_) => return Err(TrevrpcResult::InvalidArgument),
         };
         let messages = match call.stream.take() {
             Taken::Messages(messages) => messages,
@@ -545,6 +561,7 @@ impl Queue {
             Ok(Call::Incoming(call)) => return call.respond(body, options),
             Ok(Call::Http(request)) => return request.send(body),
             Ok(Call::Unary(_)) => return TrevrpcResult::Finished,
+            Ok(Call::Asking(_)) => return TrevrpcResult::InvalidArgument,
             Err(result) => return result,
         };
         // The stream would refuse it as long as an earlier message waits for room.
@@ -568,7 +585,9 @@ impl Queue {
     pub fn finish(&self, call: u64) -> TrevrpcResult {
         match self.call(call) {
             Ok(Call::Unary(_)) => TrevrpcResult::Finished,
-            Ok(Call::Incoming(_) | Call::Http(_)) => TrevrpcResult::InvalidArgument,
+            Ok(Call::Incoming(_) | Call::Http(_) | Call::Asking(_)) => {
+                TrevrpcResult::InvalidArgument
+            }
             Ok(Call::Streaming(call)) => {
                 if call.stream.status().is_some() || call.finished.swap(true, Ordering::SeqCst) {
                     return call.sending_ended();
@@ -606,7 +625,7 @@ impl Queue {
     ) -> TrevrpcResult {
         match self.call(call) {
             Ok(Call::Unary(_)) => TrevrpcResult::Ok,
-            Ok(Call::Http(_)) => TrevrpcResult::InvalidArgument,
+            Ok(Call::Http(_) | Call::Asking(_)) => TrevrpcResult::InvalidArgument,
             Ok(Call::Incoming(call)) => {
                 if call.is_closed() {
                     return TrevrpcResult::Ended;
@@ -629,7 +648,9 @@ impl Queue {
         match self.call(id) {
             // Its UnaryEnd reports the end.
             Ok(Call::Unary(task)) => task.abort(),
-            Ok(Call::Incoming(_) | Call::Http(_)) => return TrevrpcResult::InvalidArgument,
+            Ok(Call::Incoming(_) | Call::Http(_) | Call::Asking(_)) => {
+                return TrevrpcResult::InvalidArgument;
+            }
             Ok(Call::Streaming(call)) => {
                 call.cancelled.store(true, Ordering::SeqCst);
                 if !call.stream.cancel(CANCELLED) {
@@ -670,6 +691,8 @@ impl Drop for Queue {
                 }
                 Call::Incoming(call) => call.abandon(),
                 Call::Http(request) => request.abandon(),
+                // One that was accepted finds no queue to go on in.
+                Call::Asking(question) => question.answer(Err(gone())),
             }
         }
         for entry in channels.into_values() {

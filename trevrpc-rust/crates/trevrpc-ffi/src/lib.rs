@@ -9,6 +9,11 @@
               and the lint also takes a reference to the runtime for something with a drop"
 )]
 
+#[cfg_attr(
+    not(feature = "server"),
+    allow(dead_code, reason = "as for `serving`, below")
+)]
+mod authorizing;
 mod events;
 #[cfg_attr(
     not(feature = "server"),
@@ -76,7 +81,7 @@ pub enum TrevrpcResult {
     /// The channel has not connected yet, or the server does not listen yet.
     NotConnected = 4,
     /// The call takes no more messages: it has only one, or they were finished. Or its headers, or the
-    /// head of an HTTP response, were sent already.
+    /// head of an HTTP response, were sent already, or it was accepted already.
     Finished = 5,
     /// A bug in the library.
     Internal = 6,
@@ -106,7 +111,9 @@ pub enum TrevrpcEventKind {
     /// A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
     /// cancelled it (1) or is gone (14), its deadline passed (4), the server stops (14), or the
     /// library refused a request, with the code that it answered with, such as 8 for one that is too
-    /// large and 3 for one that is not valid.
+    /// large and 3 for one that is not valid. One that `trevrpc_call_accept` accepted gets it, with the
+    /// code CANCELLED (1), when it ends without `CALL_RECEIVED`: the server does not have its method
+    /// or has `max_calls` already, or the client has to send the call again, which then is another one.
     CallEnded = 5,
     /// The server sent `headers`, on a streaming call. It comes before the call's first message, and
     /// only when there are any.
@@ -141,6 +148,15 @@ pub enum TrevrpcEventKind {
     /// `trevrpc_call_end`. A `CALL_ENDED` event says that it ended before that, as its client gave it
     /// up or is gone (1), or the server stops (14).
     HttpRequest = 13,
+    /// A call arrived at a server with `authorize`: `handle` is the call, `user_data` the server's,
+    /// `text` the path of the method, which the server may not have, and `headers` the metadata.
+    /// `trevrpc_call_info` says the rest. Accept it with `trevrpc_call_accept`, or refuse it with
+    /// `trevrpc_call_end`, after which nothing more is heard of it.
+    ///
+    /// `CALL_RECEIVED` follows with the same handle, in the same queue, if it was accepted and the
+    /// server has the method. Otherwise, and when the call ends before it is decided on, `CALL_ENDED`
+    /// does.
+    CallAuthorize = 14,
 }
 
 /// The version of HTTP that a request came over.
@@ -531,14 +547,15 @@ pub struct TrevrpcEvent {
     /// The channel, server or call, or the HTTP request.
     pub handle: u64,
     /// The `user_data` of the channel's, server's or call's options, or of the route of a call to a
-    /// server, or of the server of an HTTP request.
+    /// server, or of the server of an HTTP request. A call that is to be authorized has the server's,
+    /// also when it ends.
     pub user_data: u64,
-    /// The status message, in UTF-8.
+    /// The status message, in UTF-8, or the path of the method of `CALL_AUTHORIZE`.
     pub text: TrevrpcBytes,
     /// The response of a unary call that succeeded, or the request of `CALL_RECEIVED`.
     pub message: TrevrpcBytes,
     /// The response headers, of `HEADERS`, and of a unary call that succeeded, or the metadata of
-    /// `CALL_RECEIVED`, or the headers of `HTTP_REQUEST`.
+    /// `CALL_RECEIVED` and `CALL_AUTHORIZE`, or the headers of `HTTP_REQUEST`.
     pub headers: *const TrevrpcMetadata,
     pub headers_len: usize,
     /// The metadata of the status.
@@ -575,6 +592,7 @@ impl From<Event> for TrevrpcEvent {
         let mut code = 0;
         let mut buffer = TrevrpcEventBuffer {
             message: event.body,
+            text: event.path,
             headers: entries(event.headers),
             ..TrevrpcEventBuffer::default()
         };
