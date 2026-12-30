@@ -2,6 +2,7 @@ package trevrpc
 
 import (
 	"context"
+	"crypto/x509"
 	"net/netip"
 	"sync/atomic"
 
@@ -70,6 +71,20 @@ type HandlerContext struct {
 	// header then names the client. IPv4 clients have IPv4 addresses on every transport. It is the
 	// zero AddrPort when the transport does not know it.
 	RemoteAddr netip.AddrPort
+	// ClientCertificates is the certificate chain that the client presented and
+	// the server verified, the client's own certificate first. It is the same
+	// over every transport, for a client that resumed a TLS session, and for a
+	// call that runs from early data. It is empty for a client without a
+	// certificate, and for one whose certificate nobody verified, which the
+	// ClientAuth of tls.RequestClientCert and tls.RequireAnyClientCert let in
+	// (but see ListenOptions.TLSConfigVerifiesClients).
+	//
+	// Only the first certificate says who the client is: the client may send
+	// any others along with it, whether or not they lead to an authority.
+	// Behind a proxy that terminates TLS, it is the proxy's certificate, if
+	// that has one, and not the client's. The calls of a connection share the
+	// chain, so it must not be changed.
+	ClientCertificates []*x509.Certificate
 	// Transport is the transport the call arrived over: TransportQUIC,
 	// TransportQMux, TransportWebTransport or TransportWebSocket. Transport.TCPFallback reports whether that is a TCP
 	// fallback for a client that could not use QUIC. It is "" for a context
@@ -160,6 +175,8 @@ func NewHandlerContext(ctx context.Context, info HandlerContext) context.Context
 		Transport:  info.Transport,
 		EarlyData:  info.EarlyData,
 
+		ClientCertificates: info.ClientCertificates,
+
 		MethodDescriptor: info.MethodDescriptor,
 	}}}
 }
@@ -174,14 +191,16 @@ func newHandlerContext(request *wireRequest) HandlerContext {
 		// Resolved from the route by serverRuntime.resolveRoute.
 		MethodDescriptor: request.methodDescriptor,
 		// Decoded for this call, connection metadata included, so not copied.
-		Metadata:      ownedMetadata(request.Metadata),
-		RemoteAddr:    request.peer.remoteAddr,
-		Transport:     request.peer.transport,
-		EarlyData:     request.earlyData,
-		stats:         request.peer.stats,
-		flow:          request.flow,
-		streams:       request.streams,
-		plainRequests: request.plainRequests,
+		Metadata:   ownedMetadata(request.Metadata),
+		RemoteAddr: request.peer.remoteAddr,
+		// The call runs, so the handshake brought them.
+		ClientCertificates: request.peer.certificates.verified(),
+		Transport:          request.peer.transport,
+		EarlyData:          request.earlyData,
+		stats:              request.peer.stats,
+		flow:               request.flow,
+		streams:            request.streams,
+		plainRequests:      request.plainRequests,
 	}
 }
 

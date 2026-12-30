@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use trevrpc::ClientCertificates;
 use trevrpc::server::{AuthorizationRequest, RequestContext};
 use trevrpc_binding::{Asked, Authorization, Cancelled, authorized};
 
@@ -23,6 +24,8 @@ pub struct Question {
     id: i64,
     queue: Arc<Queue>,
     table: Table,
+    /// The certificates of the call's client.
+    pub client_certificates: ClientCertificates,
     /// Whether JavaScript keeps something for the call's handler.
     keeps: AtomicBool,
 }
@@ -51,6 +54,7 @@ pub fn ask(calls: &Calls, request: &AuthorizationRequest<'_>) -> Arc<Authorizati
         id,
         queue: Arc::clone(&calls.queue),
         table: Arc::clone(&calls.authorizations),
+        client_certificates: request.client_certificates.clone(),
         keeps: AtomicBool::new(false),
     });
     lock(&calls.authorizations).insert(id, Arc::clone(&question));

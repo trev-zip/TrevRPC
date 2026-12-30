@@ -79,6 +79,11 @@ pub type Peer {
 @external(erlang, "trevrpc_gleam_ffi", "http_peer")
 pub fn peer(request: Request) -> Result(Peer, Nil)
 
+/// The certificate chain that the client presented and the server verified, in
+/// DER, empty for a client without one; see `handler.client_certificates`.
+@external(erlang, "trevrpc_http_request", "client_certificates")
+pub fn client_certificates(request: Request) -> List(BitArray)
+
 /// How `read_body` reads.
 pub type ReadOptions {
   ReadOptions(

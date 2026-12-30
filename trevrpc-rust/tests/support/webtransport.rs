@@ -12,6 +12,7 @@ use h3::quic::{BidiStream as _, RecvStream as _, SendStream as _};
 use h3_webtransport::client::Connected;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use quinn::crypto::rustls::QuicClientConfig;
+use quinn::rustls::ClientConfig;
 use quinn::rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -54,7 +55,12 @@ pub struct Client {
 
 impl Client {
     pub fn new(cert: &CertificateDer<'static>) -> TestResult<Self> {
-        let tls = super::client_tls(cert, &[trevrpc::HTTP3_ALPN])?;
+        Self::with_tls(super::client_tls(cert, &[])?)
+    }
+
+    /// A client endpoint with a TLS configuration of its own, whose protocols are replaced.
+    pub fn with_tls(mut tls: ClientConfig) -> TestResult<Self> {
+        tls.alpn_protocols = vec![trevrpc::HTTP3_ALPN.to_vec()];
         let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(tls)?,

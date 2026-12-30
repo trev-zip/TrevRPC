@@ -163,9 +163,17 @@ async fn connect_tls_with_sni(
     alpn: &[u8],
     sni: bool,
 ) -> TestResult<tokio_rustls::client::TlsStream<TcpStream>> {
-    let stream = TcpStream::connect(addr).await?;
     let mut tls = support::client_tls(cert, &[alpn])?;
     tls.enable_sni = sni;
+    connect_tls_with(addr, tls).await
+}
+
+/// Connects to `addr` with a TLS configuration of its own.
+pub(crate) async fn connect_tls_with(
+    addr: SocketAddr,
+    tls: quinn::rustls::ClientConfig,
+) -> TestResult<tokio_rustls::client::TlsStream<TcpStream>> {
+    let stream = TcpStream::connect(addr).await?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
     Ok(connector
         .connect(ServerName::try_from("localhost")?, stream)
@@ -372,8 +380,18 @@ pub(crate) async fn websocket_session_at(
     subprotocol: &str,
 ) -> TestResult<std::result::Result<trevrpc::qmux::Session, http::StatusCode>> {
     let tls = connect_tls_at(addr, cert, b"http/1.1").await?;
-    let request = http::Request::get(format!("wss://localhost:{}/trevrpc", addr.port()))
-        .header("Host", format!("localhost:{}", addr.port()))
+    websocket_session_on(tls, origin, subprotocol).await
+}
+
+/// Opens a session on `tls`, a connection of its own to the TCP listener.
+pub(crate) async fn websocket_session_on(
+    tls: tokio_rustls::client::TlsStream<TcpStream>,
+    origin: &str,
+    subprotocol: &str,
+) -> TestResult<std::result::Result<trevrpc::qmux::Session, http::StatusCode>> {
+    let port = tls.get_ref().0.peer_addr()?.port();
+    let request = http::Request::get(format!("wss://localhost:{port}/trevrpc"))
+        .header("Host", format!("localhost:{port}"))
         .header("Origin", origin)
         .header("Sec-WebSocket-Protocol", subprotocol)
         .header(
@@ -1264,7 +1282,7 @@ async fn http1_request(
 }
 
 /// Sends `request`, a whole HTTP/1.1 request that asks to close the connection, on `tls`.
-async fn http1_exchange(
+pub(crate) async fn http1_exchange(
     mut tls: tokio_rustls::client::TlsStream<TcpStream>,
     request: &str,
 ) -> TestResult<FallbackReply> {
@@ -1323,7 +1341,13 @@ async fn http2_sender_with_sni(
     server: &Serving,
     sni: bool,
 ) -> TestResult<h2::client::SendRequest<Bytes>> {
-    let tls = connect_tls_with_sni(server.tcp, &server.cert, b"h2", sni).await?;
+    http2_sender_on(connect_tls_with_sni(server.tcp, &server.cert, b"h2", sni).await?).await
+}
+
+/// Opens an HTTP/2 connection on `tls`.
+pub(crate) async fn http2_sender_on(
+    tls: tokio_rustls::client::TlsStream<TcpStream>,
+) -> TestResult<h2::client::SendRequest<Bytes>> {
     let (sender, connection) = h2::client::handshake(tls).await?;
     tokio::spawn(connection);
     Ok(sender)
@@ -1388,6 +1412,15 @@ async fn http3_sender_with_sni(
 ) -> TestResult<(quinn::Endpoint, Http3Sender)> {
     let mut tls = support::client_tls(&server.cert, &[trevrpc::HTTP3_ALPN])?;
     tls.enable_sni = sni;
+    http3_sender_with(server, webtransport, tls).await
+}
+
+/// Opens an HTTP/3 connection like [`http3_sender`], with a TLS configuration of its own.
+pub(crate) async fn http3_sender_with(
+    server: &Serving,
+    webtransport: bool,
+    tls: quinn::rustls::ClientConfig,
+) -> TestResult<(quinn::Endpoint, Http3Sender)> {
     let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))?;
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,

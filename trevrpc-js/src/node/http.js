@@ -3,6 +3,7 @@
 import { deferred } from "../async.js";
 import { cancelled } from "../status.js";
 import { Sent } from "./bridge.js";
+import { certificatesOf } from "./context.js";
 import { Incoming } from "./incoming.js";
 import { Turns } from "./turns.js";
 
@@ -53,7 +54,7 @@ export class HttpExchange {
   /** Answers the request with what `fetch` returns, and resolves once that is done. */
   async run(fetch) {
     try {
-      const response = await fetch(this.#request(), { protocol: this.#head.protocol });
+      const response = await fetch(this.#request(), this.#info());
       if (!(response instanceof Response)) {
         throw new TypeError("fetch must return a Response");
       }
@@ -66,6 +67,23 @@ export class HttpExchange {
       }
     }
     await this.#left;
+  }
+
+  /** What `fetch` is told besides the request. */
+  #info() {
+    const native = this.#native;
+    const id = this.#id;
+    let certificates;
+    return {
+      protocol: this.#head.protocol,
+      get clientCertificates() {
+        certificates ??= certificatesOf(native, id);
+        if (certificates === undefined) {
+          throw cancelled("the request is over");
+        }
+        return certificates;
+      },
+    };
   }
 
   #request() {

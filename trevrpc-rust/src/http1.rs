@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 
+use crate::ClientCertificates;
 use crate::connection_stats::StatsSource;
 use crate::fallback::{
     FallbackBody, ResponseBody, advertise_http3, empty_response, method_not_allowed,
@@ -24,15 +25,16 @@ use crate::misdirected::HostCheck;
 use crate::server::Server;
 use crate::websocket;
 
-/// Serves one HTTP/1.1 connection from the client at `remote_addr`, whose stats come from
-/// `stats`, until it closes or the server shuts down. A WebSocket upgrade ends the HTTP/1.1
-/// exchange, and its `QMux` session then runs here, so that it keeps holding the connection's
-/// permit.
+/// Serves one HTTP/1.1 connection from the client at `remote_addr`, which presented
+/// `client_certificates` and whose stats come from `stats`, until it closes or the server shuts
+/// down. A WebSocket upgrade ends the HTTP/1.1 exchange, and its `QMux` session then runs here, so
+/// that it keeps holding the connection's permit.
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_connection<T>(
     server: Server,
     io: T,
     remote_addr: SocketAddr,
+    client_certificates: ClientCertificates,
     stats: StatsSource,
     host_check: HostCheck,
     alt_svc: Option<HeaderValue>,
@@ -45,9 +47,11 @@ pub async fn handle_connection<T>(
     let service = {
         let server = server.clone();
         let shutdown = shutdown.clone();
+        let client_certificates = client_certificates.clone();
         service_fn(move |request| {
             let server = server.clone();
             let shutdown = shutdown.clone();
+            let client_certificates = client_certificates.clone();
             let alt_svc = alt_svc.clone();
             let upgrades = upgrades.clone();
             let misdirected = host_check.rejects(&request, remote_addr);
@@ -56,8 +60,16 @@ pub async fn handle_connection<T>(
                     return Ok(empty_response(StatusCode::MISDIRECTED_REQUEST));
                 }
                 Ok::<_, Infallible>(
-                    handle_request(&server, request, remote_addr, alt_svc, &upgrades, shutdown)
-                        .await,
+                    handle_request(
+                        &server,
+                        request,
+                        remote_addr,
+                        client_certificates,
+                        alt_svc,
+                        &upgrades,
+                        shutdown,
+                    )
+                    .await,
                 )
             }
         })
@@ -96,8 +108,16 @@ pub async fn handle_connection<T>(
         }
     }
     if let Ok(upgrade) = pending_upgrade.try_recv() {
-        websocket::serve_session(server, upgrade, remote_addr, stats, request_limit, shutdown)
-            .await;
+        websocket::serve_session(
+            server,
+            upgrade,
+            remote_addr,
+            client_certificates,
+            stats,
+            request_limit,
+            shutdown,
+        )
+        .await;
     }
 }
 
@@ -105,6 +125,7 @@ async fn handle_request(
     server: &Server,
     request: Request<Incoming>,
     remote_addr: SocketAddr,
+    client_certificates: ClientCertificates,
     alt_svc: Option<HeaderValue>,
     upgrades: &mpsc::Sender<OnUpgrade>,
     shutdown: watch::Receiver<bool>,
@@ -120,8 +141,9 @@ async fn handle_request(
         // HTTP/1.1 serves one request at a time, so it needs no stream slot.
         return match options.http_fallback() {
             Some(fallback) => {
+                let request = request.map(FallbackBody::http1);
                 fallback
-                    .call(request.map(FallbackBody::http1), remote_addr, alt_svc)
+                    .call(request, remote_addr, client_certificates, alt_svc)
                     .await
             }
             None => empty_response(StatusCode::NOT_FOUND),

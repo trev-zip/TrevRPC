@@ -6,6 +6,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 
+use crate::ClientCertificates;
 use crate::connection_stats::StatsSource;
 use crate::datagram::DatagramTransport;
 use crate::framed::{FrameRead, FrameWrite};
@@ -42,6 +43,13 @@ pub trait MuxConnection: Clone + Send + Sync + 'static {
     /// The client's address (see [`crate::server::RequestContext::remote_addr`]), or `None` when
     /// it is not known, as on the client side of a `QMux` connection.
     fn remote_addr(&self) -> Option<SocketAddr>;
+
+    /// The certificates the client presented (see
+    /// [`crate::server::RequestContext::client_certificates`]), none on the client side. They are
+    /// known once the connection accepted a stream.
+    fn client_certificates(&self) -> ClientCertificates {
+        ClientCertificates::default()
+    }
 
     /// The transport the connection's calls travel over, which
     /// [`crate::server::RequestContext::transport`] reports.

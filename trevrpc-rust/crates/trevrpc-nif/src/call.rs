@@ -22,8 +22,8 @@ use crate::hooks::{Authorizing, Registered, encode_left};
 use crate::server::RunningServer;
 use crate::term::{
     atoms, binaries, binary, decode_metadata, decode_priority, decode_status, encode_addr,
-    encode_metadata, encode_priority, encode_stats, encode_status, encode_transport, iodata, is,
-    lock, message_options, optional_term, send, supersede_filters,
+    encode_certificates, encode_metadata, encode_priority, encode_stats, encode_status,
+    encode_transport, iodata, is, lock, message_options, optional_term, send, supersede_filters,
 };
 use crate::{BATCHES, gather, next_id, runtime};
 
@@ -359,6 +359,12 @@ fn call_info(env: Env<'_>, call: ResourceArc<ServerCall>) -> Term<'_> {
         context.early_data(),
     )
         .encode(env)
+}
+
+/// The certificates of the call's client.
+#[rustler::nif]
+fn call_client_certificates(env: Env<'_>, call: ResourceArc<ServerCall>) -> Term<'_> {
+    encode_certificates(env, call.0.context().client_certificates())
 }
 
 /// The stats of the call's connection now.

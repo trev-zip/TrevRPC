@@ -11,7 +11,7 @@ import { applyRuntimeLog, configureRuntimeLog, runtimeLogged } from "./runtime-l
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 10;
+const Abi = 11;
 
 const utf8 = new TextDecoder();
 

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -17,7 +17,7 @@ use crate::mux::{CANCELLED_STREAM_CODE, MuxConnection, MuxRecvStream, MuxSendStr
 use crate::request_pump::RequestTransportEvent;
 use crate::server::canonical_addr;
 use crate::udp::{ProxiedClients, ProxiedPeer};
-use crate::{Error, Result, TransportKind};
+use crate::{ClientCertificates, Error, Result, TransportKind};
 
 /// The longest `TrevRPC` frame header: a type and a length, each a QUIC variable-length integer
 /// of at most eight bytes.
@@ -162,6 +162,8 @@ pub struct ServerConnection {
     connection: quinn::Connection,
     /// The client behind a trusted proxy, or `None` when the endpoint trusts none.
     proxied: Option<Arc<ProxiedPeer>>,
+    /// The client's certificates, once something asked for them.
+    client_certificates: Arc<OnceLock<ClientCertificates>>,
 }
 
 impl ServerConnection {
@@ -172,6 +174,7 @@ impl ServerConnection {
         Self {
             connection,
             proxied,
+            client_certificates: Arc::default(),
         }
     }
 
@@ -182,6 +185,15 @@ impl ServerConnection {
             Some(proxied) => proxied.client_addr(&self.connection),
             None => canonical_addr(self.connection.remote_address()),
         }
+    }
+
+    /// The client's certificates (see [`crate::server::RequestContext::client_certificates`]), which
+    /// the calls of the connection share. They do not change once there is a call: one that runs
+    /// before the handshake completed is of a resumed session, which came with its certificates.
+    pub fn client_certificates(&self) -> ClientCertificates {
+        self.client_certificates
+            .get_or_init(|| ClientCertificates::of_quic(&self.connection))
+            .clone()
     }
 
     /// Where the stats of the connection come from; see
@@ -218,6 +230,10 @@ impl MuxConnection for ServerConnection {
 
     fn remote_addr(&self) -> Option<SocketAddr> {
         Some(self.client_addr())
+    }
+
+    fn client_certificates(&self) -> ClientCertificates {
+        Self::client_certificates(self)
     }
 
     fn transport(&self) -> TransportKind {

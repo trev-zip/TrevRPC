@@ -8,6 +8,7 @@
 -export([write_temporary/1, read_text/1, certificate_map/0]).
 -export([quietly/1, tcp_rtts/0, monotonic_microseconds/0]).
 -export([inbox/0, send/2, receive_within/1]).
+-export([client_identity/0, certified_call/4]).
 -export([http_exchange/5, http_status_for/3, http_unfinished/2, http_upload_in_two/4]).
 
 %% Runs the tests in trevrpc_test, with eunit's timeouts scaled as gleeunit
@@ -41,6 +42,20 @@ temporary_directory() ->
     ),
     ok = filelib:ensure_path(Dir),
     Dir.
+
+%% A client's certificate and key, that certificate alone in DER, the file of the
+%% authority that issued it, and the directory that holds this.
+client_identity() ->
+    #{cert := Cert, cacerts := [CaCert]} = Client = trevrpc_test_tls:client(),
+    {CaFile, Dir} = write_temporary(
+        public_key:pem_encode([{'Certificate', CaCert, not_encrypted}])
+    ),
+    {Client, Cert, CaFile, Dir}.
+
+%% Makes a call with a client's certificate that is answered with `Message`.
+certified_call(Port, Client, Method, Message) ->
+    _ = trevrpc_test_qmux:unary(Port, {Method, Message}, Client, new),
+    nil.
 
 %% The certificate's and key's files, and the directory that holds them.
 credentials() ->

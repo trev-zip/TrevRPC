@@ -21,14 +21,16 @@ use crate::misdirected::HostCheck;
 use crate::serve::{drain_tasks, log_task_error, transport_limits, unless_shutting_down};
 use crate::server::Server;
 use crate::server_transport::try_acquire_permit;
-use crate::{Error, Result, Status};
+use crate::{ClientCertificates, Error, Result, Status};
 
-/// Serves one HTTP/2 connection from the client at `remote_addr` until it closes or the server
-/// shuts down.
+/// Serves one HTTP/2 connection from the client at `remote_addr`, which presented
+/// `client_certificates`, until it closes or the server shuts down.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_connection<T>(
     server: Server,
     io: T,
     remote_addr: SocketAddr,
+    client_certificates: ClientCertificates,
     host_check: HostCheck,
     alt_svc: Option<HeaderValue>,
     handshake_timeout: Duration,
@@ -81,11 +83,12 @@ pub async fn handle_connection<T>(
                     continue;
                 };
                 let server = server.clone();
+                let client_certificates = client_certificates.clone();
                 let alt_svc = alt_svc.clone();
                 stream_tasks.spawn(async move {
                     // Held until the response ends.
                     let _stream_permit = stream_permit;
-                    handle_request(server, remote_addr, request, respond, alt_svc).await;
+                    handle_request(server, remote_addr, client_certificates, request, respond, alt_svc).await;
                 });
             }
             changed = shutdown.changed(), if drain_deadline.is_none() => {
@@ -114,6 +117,7 @@ fn window_size(window: u64) -> u32 {
 async fn handle_request(
     server: Server,
     remote_addr: SocketAddr,
+    client_certificates: ClientCertificates,
     request: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
     alt_svc: Option<HeaderValue>,
@@ -128,8 +132,9 @@ async fn handle_request(
         // HTTP/1.1 upgrades.
         send_response(method_not_allowed(""), respond).await;
     } else if let Some(fallback) = options.http_fallback() {
+        let request = request.map(FallbackBody::http2);
         let response = tokio::select! {
-            response = fallback.call(request.map(FallbackBody::http2), remote_addr, alt_svc) => response,
+            response = fallback.call(request, remote_addr, client_certificates, alt_svc) => response,
             // The client gave the request up, or is gone, before there was a response.
             _ = poll_fn(|context| respond.poll_reset(context)) => return,
         };

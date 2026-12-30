@@ -199,6 +199,7 @@ impl SessionStream {
             order,
         } = self;
         let remote_addr = Some(connection.client_addr());
+        let client_certificates = connection.client_certificates();
         let transport = Some(TransportKind::WebTransport);
         let stats = connection.stats();
         let (send, recv) = h3::quic::BidiStream::split(stream);
@@ -217,6 +218,7 @@ impl SessionStream {
             .await
             .and_then(|mut incoming| {
                 incoming.remote_addr = remote_addr;
+                incoming.client_certificates = client_certificates;
                 incoming.transport = transport;
                 incoming.stats = Some(stats);
                 resolve_connection_metadata(&session.connection_metadata, &mut incoming)?;

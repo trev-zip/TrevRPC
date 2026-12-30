@@ -23,7 +23,7 @@ use crate::qmux_conn::{QmuxConnection, server_config};
 use crate::serve::{ConnectionLog, unless_shutting_down};
 use crate::server::{Server, canonical_addr};
 use crate::udp::dual_stack;
-use crate::{TransportKind, http1, http2, native};
+use crate::{ClientCertificates, TransportKind, http1, http2, native};
 
 /// Bounds the PROXY header and TLS handshake of a TCP connection, and the `QMux` handshake or
 /// HTTP request head that follows them.
@@ -390,7 +390,7 @@ impl Server {
 /// Serves one TCP connection from `peer` on its negotiated ALPN until it ends or the server
 /// shuts down. A `proxied` connection, from a trusted proxy, starts with a PROXY header that
 /// names the client.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) async fn handle_connection(
     server: Server,
     mut stream: TcpStream,
@@ -441,6 +441,7 @@ pub(crate) async fn handle_connection(
     };
     let protocol = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     log.negotiated(remote_addr, protocol.as_deref());
+    let client_certificates = ClientCertificates::of_tls(stream.get_ref().1);
     let options = server.options();
     match protocol.as_deref() {
         Some(crate::QMUX_ALPN) => {
@@ -453,7 +454,13 @@ pub(crate) async fn handle_connection(
             };
             native::handle_connection(
                 server,
-                QmuxConnection::new(session, Some(remote_addr), TransportKind::Qmux, Some(stats)),
+                QmuxConnection::new(
+                    session,
+                    Some(remote_addr),
+                    client_certificates,
+                    TransportKind::Qmux,
+                    Some(stats),
+                ),
                 request_limit,
                 shutdown,
                 None,
@@ -467,6 +474,7 @@ pub(crate) async fn handle_connection(
                 server,
                 stream,
                 remote_addr,
+                client_certificates,
                 host_check,
                 alt_svc,
                 HANDSHAKE_TIMEOUT,
@@ -480,6 +488,7 @@ pub(crate) async fn handle_connection(
                 server,
                 stream,
                 remote_addr,
+                client_certificates,
                 stats,
                 host_check,
                 alt_svc,

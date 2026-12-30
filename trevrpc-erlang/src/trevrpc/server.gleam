@@ -63,8 +63,10 @@ fn route(
 
 /// What an authorizer and the interceptors know of a call: its method's
 /// path (`/package.Service/Method`), split into its service and method
-/// names, its request metadata, the connection metadata merged in, and the
-/// transport it travelled over.
+/// names, its request metadata, the connection metadata merged in, the
+/// transport it travelled over, and the verified certificate chain of its
+/// client in DER, which is empty for a client without one (see
+/// `handler.client_certificates`).
 pub type CallInfo {
   CallInfo(
     method: String,
@@ -72,6 +74,7 @@ pub type CallInfo {
     method_name: String,
     metadata: Metadata,
     transport: Transport,
+    client_certificates: List(BitArray),
   )
 }
 
@@ -193,8 +196,9 @@ pub type Config {
     acme_tls_alpn: Bool,
     /// Asks every client for a certificate, for native calls, browser sessions
     /// and the requests of `http_fallback` alike. A client that resumes a TLS
-    /// session is not asked again. None are asked by default. See
-    /// `trevrpc_server`.
+    /// session is not asked again. None are asked by default. Authorizers and
+    /// interceptors find the certificate of a call's client in `CallInfo`,
+    /// handlers with `handler.client_certificates`. See `trevrpc_server`.
     client_certificates: Option(ClientCertificates),
     routes: List(Route),
     /// Whether to listen on TCP for QMux over TLS, by default on the UDP

@@ -32,6 +32,7 @@ echo(Call) ->
     deadline/1,
     context/1,
     peer/1,
+    client_certificates/1,
     transport/1,
     early_data/1,
     connection_stats/1,
@@ -126,6 +127,26 @@ connection, or `undefined` when the transport does not know it.
 """.
 -spec peer(call()) -> {inet:ip_address(), inet:port_number()} | undefined.
 peer(#call{resource = Resource}) -> element(2, trevrpc_nif:call_info(Resource)).
+
+-doc """
+The certificate chain that the client presented and the server verified,
+with the client's own certificate first, each in DER. Empty for a client
+without a certificate, which a server with `client_certificate_required =>
+false` lets in, and on a server that asks for none. It is the same over every
+transport, for a client that resumed a TLS session, and for a call that runs
+from 0-RTT early data.
+
+`public_key:pkix_decode_cert/2` reads a certificate. Only the first says who
+the client is: it may send any others along with that. Behind a proxy that
+terminates TLS, it is the proxy's certificate, if that has one, and not the
+client's.
+
+The binaries are not copied, but refer to memory that all calls of the client's
+connection share, and keep it for as long as anything refers to them; see
+`binary:copy/1`.
+""".
+-spec client_certificates(call()) -> [public_key:der_encoded()].
+client_certificates(#call{resource = Resource}) -> trevrpc_nif:call_client_certificates(Resource).
 
 -doc """
 What the call travelled over: `quic` or `qmux` for native TrevRPC,
@@ -461,7 +482,7 @@ run(Hooks, {call, _, _, _, _, _, _} = Message) ->
     handle(Hooks, Message, #{}).
 
 authorize(#{authorizer := Authorizer} = Hooks, Authorization, Reported) ->
-    {Method, Kind, Metadata, Peer, Transport, Early, Left} = Reported,
+    {Method, Kind, Metadata, {Peer, Certificates}, Transport, Early, Left} = Reported,
     {Service, Name} = trevrpc_method:names(Method),
     Info = #{
         method => Method,
@@ -470,6 +491,7 @@ authorize(#{authorizer := Authorizer} = Hooks, Authorization, Reported) ->
         kind => trevrpc_method:from_kind(Kind),
         metadata => Metadata,
         peer => Peer,
+        client_certificates => Certificates,
         transport => Transport,
         early_data => Early,
         deadline => deadline_in(Left)
@@ -528,6 +550,7 @@ intercepted(#{interceptors := Interceptors}, Call, Body) ->
         kind => Kind,
         metadata => Call#call.metadata,
         peer => Peer,
+        client_certificates => client_certificates(Call),
         transport => Transport,
         early_data => Early,
         deadline => Call#call.deadline,

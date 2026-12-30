@@ -14,7 +14,7 @@ use crate::qmux::{self, Parameters};
 use crate::request_pump::RequestTransportEvent;
 use crate::serve::{stream_credit_limit, transport_limits};
 use crate::server::ServerOptions;
-use crate::{Error, Result, TransportKind};
+use crate::{ClientCertificates, Error, Result, TransportKind};
 
 /// The largest `QMux` record a `TrevRPC` endpoint accepts.
 pub const MAX_RECORD_SIZE: u64 = 64 * 1024;
@@ -68,6 +68,8 @@ pub struct QmuxConnection {
     session: qmux::Session,
     /// The client's address, on the server side.
     remote_addr: Option<SocketAddr>,
+    /// The client's certificates, on the server side.
+    client_certificates: ClientCertificates,
     /// What carries the session: [`TransportKind::Qmux`] or [`TransportKind::WebSocket`].
     transport: TransportKind,
     /// Where the stats of the TCP connection under the session come from, when they are known.
@@ -75,18 +77,21 @@ pub struct QmuxConnection {
 }
 
 impl QmuxConnection {
-    /// Wraps `session`, whose client is at `remote_addr` when it is known, which runs over
-    /// `transport`: [`TransportKind::Qmux`] (TLS) or [`TransportKind::WebSocket`], and whose TCP
-    /// connection's stats come from `stats` when they are known.
+    /// Wraps `session`, whose client is at `remote_addr` when it is known and presented
+    /// `client_certificates`, which runs over `transport`: [`TransportKind::Qmux`] (TLS) or
+    /// [`TransportKind::WebSocket`], and whose TCP connection's stats come from `stats` when they
+    /// are known.
     pub const fn new(
         session: qmux::Session,
         remote_addr: Option<SocketAddr>,
+        client_certificates: ClientCertificates,
         transport: TransportKind,
         stats: Option<StatsSource>,
     ) -> Self {
         Self {
             session,
             remote_addr,
+            client_certificates,
             transport,
             stats,
         }
@@ -116,6 +121,10 @@ impl MuxConnection for QmuxConnection {
 
     fn remote_addr(&self) -> Option<SocketAddr> {
         self.remote_addr
+    }
+
+    fn client_certificates(&self) -> ClientCertificates {
+        self.client_certificates.clone()
     }
 
     fn transport(&self) -> TransportKind {

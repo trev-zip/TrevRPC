@@ -7,6 +7,7 @@ use futures_util::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Version};
 use rustler::{Atom, Encoder, Env, LocalPid, Monitor, NifResult, ResourceArc, Term};
 use tokio::sync::Notify;
+use trevrpc::ClientCertificates;
 use trevrpc::fallback::{FallbackBody, HttpFallback, RemoteAddr};
 use trevrpc_binding::{
     Cancelled, Handler, Headed, HttpBody, HttpDispatched, HttpExchange, Responded, http_authority,
@@ -14,7 +15,9 @@ use trevrpc_binding::{
 };
 
 use crate::call::Dispatchers;
-use crate::term::{atoms, binary, encode_addr, iodata, lock, optional_term, send};
+use crate::term::{
+    atoms, binary, encode_addr, encode_certificates, iodata, lock, optional_term, send,
+};
 use crate::{next_id, runtime};
 
 /// Hands requests to processes.
@@ -113,7 +116,8 @@ const fn protocol(version: Version) -> &'static str {
     }
 }
 
-/// `{request, Request, Id, {Method, Path, Query, Headers, Authority, Protocol, Peer}}`.
+/// `{request, Request, Id, {Method, Path, Query, Headers, Authority, Protocol, {Peer,
+/// ClientCertificates}}}`.
 fn encode_request<'a>(
     env: Env<'a>,
     exchange: &Arc<Exchange>,
@@ -130,6 +134,11 @@ fn encode_request<'a>(
         })
         .collect::<Vec<_>>();
     let peer = parts.extensions.get::<RemoteAddr>();
+    let certificates = parts.extensions.get::<ClientCertificates>();
+    let certificates = certificates.map_or_else(
+        || Term::list_new_empty(env),
+        |certificates| encode_certificates(env, certificates),
+    );
     let request = (
         binary(env, parts.method.as_str().as_bytes()),
         binary(env, parts.uri.path().as_bytes()),
@@ -137,7 +146,10 @@ fn encode_request<'a>(
         headers,
         binary(env, http_authority(parts)),
         binary(env, protocol(parts.version).as_bytes()),
-        optional_term(env, peer, |env, peer| encode_addr(env, peer.0)),
+        (
+            optional_term(env, peer, |env, peer| encode_addr(env, peer.0)),
+            certificates,
+        ),
     );
     let resource = ResourceArc::new(HttpRequest(Arc::clone(exchange)));
     (atoms::request(), resource, exchange.handler().id, request).encode(env)

@@ -33,8 +33,8 @@ use crate::wire::{
     normalize_metadata_key, split_method_path, validate_metadata, validate_method_path,
 };
 use crate::{
-    BoxStream, Code, Error, Metadata, MethodDelivery, Priority, ResponseEnvelope, ResponseFrame,
-    Result, RpcKind, RpcRequest, Status,
+    BoxStream, ClientCertificates, Code, Error, Metadata, MethodDelivery, Priority,
+    ResponseEnvelope, ResponseFrame, Result, RpcKind, RpcRequest, Status,
 };
 
 pub use crate::TransportKind;
@@ -274,6 +274,8 @@ pub(crate) struct CallInfo {
     pub(crate) dictionary_compressed: MessageCount,
     /// The client's address, `None` for a call that did not arrive over a connection.
     pub(crate) remote_addr: Option<SocketAddr>,
+    /// The client's certificates, empty for a client without one.
+    pub(crate) client_certificates: ClientCertificates,
     /// The transport the call arrived over, `None` for a call that did not arrive over one.
     pub(crate) transport: Option<TransportKind>,
     /// Where the stats of the call's connection come from, `None` without a connection or stats.
@@ -475,6 +477,7 @@ pub struct RequestContext {
     /// Counts the request messages that arrived compressed with a dictionary.
     dictionary_compressed: MessageCount,
     remote_addr: Option<SocketAddr>,
+    client_certificates: ClientCertificates,
     transport: Option<TransportKind>,
     /// Where the stats of the call's connection come from.
     stats: Option<StatsSource>,
@@ -544,6 +547,7 @@ impl RequestContext {
             plain_compressed: info.plain_compressed,
             dictionary_compressed: info.dictionary_compressed,
             remote_addr: info.remote_addr,
+            client_certificates: info.client_certificates,
             transport: info.transport,
             stats: info.stats,
             early_data: info.early_data,
@@ -562,6 +566,13 @@ impl RequestContext {
     #[must_use]
     pub const fn with_remote_addr(mut self, remote_addr: SocketAddr) -> Self {
         self.remote_addr = Some(remote_addr);
+        self
+    }
+
+    /// Sets the certificates [`RequestContext::client_certificates`] returns, for tests of handlers.
+    #[must_use]
+    pub fn with_client_certificates(mut self, certificates: impl Into<ClientCertificates>) -> Self {
+        self.client_certificates = certificates.into();
         self
     }
 
@@ -732,6 +743,18 @@ impl RequestContext {
     #[must_use]
     pub const fn remote_addr(&self) -> Option<SocketAddr> {
         self.remote_addr
+    }
+
+    /// Returns the certificate chain that the client presented and the server verified, with the
+    /// client's own certificate first; see [`ClientCertificates`]. It is the same over every
+    /// transport, for a resumed TLS session, and for a call that runs from 0-RTT early data.
+    ///
+    /// Empty for a client without a certificate, on a server whose TLS configuration does not ask for
+    /// one, and for a call that did not arrive over a connection. Behind a proxy that terminates TLS,
+    /// it is the proxy's certificate, if that has one, and not the client's.
+    #[must_use]
+    pub const fn client_certificates(&self) -> &ClientCertificates {
+        &self.client_certificates
     }
 
     /// Returns the transport the call arrived over, so that a handler, interceptor or authorizer
@@ -1862,13 +1885,16 @@ impl ServerOptions {
     }
 }
 
-/// What an [`Authorizer`] decides on: the call's REQUEST frame, the client's address and the
-/// transport.
+/// What an [`Authorizer`] decides on: the call's REQUEST frame, the client's address and
+/// certificates, and the transport.
 #[derive(Clone, Copy, Debug)]
 pub struct AuthorizationRequest<'a> {
     pub request: &'a RpcRequest,
     /// The client's address; see [`RequestContext::remote_addr`].
     pub remote_addr: Option<SocketAddr>,
+    /// The certificate chain that the client presented and the server verified, empty for a client
+    /// without one; see [`RequestContext::client_certificates`].
+    pub client_certificates: &'a ClientCertificates,
     /// The transport the call arrived over; see [`RequestContext::transport`].
     pub transport: Option<TransportKind>,
     /// Whether the call runs from 0-RTT early data, so that it may be a replay from any source
@@ -2639,8 +2665,15 @@ impl Server {
         info: CallInfo,
         completion: &mut CallCompletion,
     ) -> std::result::Result<ResponseEnvelope<Vec<u8>>, Status> {
-        let (deadline, extensions) = match self.admit(&request, info.origin(), &cancellation).await
-        {
+        let admission = self
+            .admit(
+                &request,
+                info.origin(),
+                &info.client_certificates,
+                &cancellation,
+            )
+            .await;
+        let (deadline, extensions) = match admission {
             Ok(Admitted {
                 deadline,
                 extensions,
@@ -2765,7 +2798,15 @@ impl Server {
     ) -> BoxStream<ResponseFrame> {
         let admission = match admitted {
             Some(admitted) => Ok(admitted),
-            None => self.admit(&request, info.origin(), &cancellation).await,
+            None => {
+                self.admit(
+                    &request,
+                    info.origin(),
+                    &info.client_certificates,
+                    &cancellation,
+                )
+                .await
+            }
         };
         let (deadline, extensions) = match admission {
             Ok(Admitted {
@@ -2891,11 +2932,13 @@ impl Server {
         Ok(())
     }
 
-    /// Validates `request`, which came from `origin`, and runs the authorizer.
+    /// Validates `request`, which came from `origin` and a client with `client_certificates`, and
+    /// runs the authorizer.
     pub(crate) async fn admit(
         &self,
         request: &RpcRequest,
         origin: Origin,
+        client_certificates: &ClientCertificates,
         cancellation: &CancellationToken,
     ) -> std::result::Result<Admitted, Status> {
         validate_metadata(&request.metadata)?;
@@ -2907,6 +2950,7 @@ impl Server {
             let authorization = AuthorizationRequest {
                 request,
                 remote_addr: origin.remote_addr,
+                client_certificates,
                 transport: origin.transport,
                 early_data: origin.early_data,
                 method_options: self.route_method_options(&request.method),
@@ -5678,6 +5722,7 @@ mod tests {
         let request = super::AuthorizationRequest {
             request: &request,
             remote_addr: None,
+            client_certificates: &crate::ClientCertificates::default(),
             transport: None,
             early_data: false,
             method_options: None,

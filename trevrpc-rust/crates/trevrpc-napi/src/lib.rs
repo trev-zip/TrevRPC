@@ -36,7 +36,7 @@ mod tls;
 use std::sync::Arc;
 use std::time::Instant;
 
-use napi::bindgen_prelude::{ArrayBuffer, Env, Float64ArraySlice, Function, Result};
+use napi::bindgen_prelude::{ArrayBuffer, Env, Float64ArraySlice, Function, Result, Uint8Array};
 use napi_derive::napi;
 use trevrpc::MessageOptions;
 use trevrpc_binding::Responded;
@@ -50,7 +50,7 @@ use crate::server::ServerCall;
 /// The version of what bridge.js and the addon expect of each other. It goes up with every change to
 /// it, so that a pair of different releases fails when it loads.
 #[napi]
-pub const ABI: u32 = 10;
+pub const ABI: u32 = 11;
 
 /// What a server's handler asks about its call.
 #[napi(object, object_from_js = false)]
@@ -405,6 +405,26 @@ impl Bridge {
             address: address.ip().to_string(),
             port: address.port(),
         })
+    }
+
+    /// The certificates in DER of the client of a server's call, of a call that is being authorized or
+    /// of an HTTP request, or null once that is over.
+    #[napi]
+    pub fn client_certificates(&self, id: i64) -> Option<Vec<Uint8Array>> {
+        let certificates = if let Some(call) = self.call(id) {
+            call.handler().client_certificates.clone()
+        } else if let Some(request) = self.request(id) {
+            request.handler().client_certificates.clone()
+        } else {
+            let authorizations = lock(&self.authorizations);
+            authorizations.get(&id)?.asked().client_certificates.clone()
+        };
+        Some(
+            certificates
+                .iter()
+                .map(|certificate| Uint8Array::from(certificate.to_vec()))
+                .collect(),
+        )
     }
 
     /// What the runtime knows about a server's call that is not released.

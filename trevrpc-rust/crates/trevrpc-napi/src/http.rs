@@ -43,6 +43,7 @@ fn dispatch(
         id,
         queue: Arc::clone(&queue),
         credit: Credit::default(),
+        client_certificates: parts.extensions.get().cloned().unwrap_or_default(),
     });
     lock(table).insert(id, Arc::clone(&exchange));
     queue.push(Event::Request {
@@ -91,7 +92,9 @@ fn latin1(value: &str) -> Result<Vec<u8>, BoxError> {
 
 /// Passes the request body to JavaScript.
 async fn forward_body(exchange: Arc<Exchange>, mut body: HttpBody) {
-    let Reports { id, queue, credit } = exchange.handler();
+    let Reports {
+        id, queue, credit, ..
+    } = exchange.handler();
     let end = credit
         .forward(queue, *id, |cx| {
             poll_stream(&mut body, cx).map(|next| next.map(|part| part.map(|part| (part, None))))

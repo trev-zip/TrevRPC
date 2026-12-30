@@ -75,7 +75,9 @@
         option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
 %% What a Gleam authorizer and interceptors see of a call, and how it ended.
 -type call_info() ::
-    {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata(), transport()}.
+    {call_info, binary(), binary(), binary(), trevrpc_metadata:metadata(), transport(), [
+        public_key:der_encoded()
+    ]}.
 %% The constructors of trevrpc/transport.Transport.
 -type transport() :: quic | qmux | web_transport | web_socket.
 -type finished() :: {finished, binary(), binary(), binary(), status(), non_neg_integer()}.
@@ -500,9 +502,10 @@ call_info(#{
     service := Service,
     method_name := Name,
     metadata := Metadata,
-    transport := Transport
+    transport := Transport,
+    client_certificates := Certificates
 }) ->
-    {call_info, Method, Service, Name, Metadata, transport(Transport)}.
+    {call_info, Method, Service, Name, Metadata, transport(Transport), Certificates}.
 
 %% The runtime's name of a transport as the Gleam constructor of
 %% trevrpc/transport.Transport: the only two that differ are the ones whose

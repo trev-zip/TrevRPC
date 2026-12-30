@@ -331,9 +331,9 @@ That patch covers every build in TrevRPC's workspace, CI's `ring` builds include
 
 ### Request context, authorization, metrics
 
-- `RequestContext` exposes `full_method()` (such as `/example.greeter.Greeter/SayHello`), its `service()` and `method()` parts, `kind()`, `method_options()` (below), `metadata()`, `remote_addr()` (the client's address, [see below](Operations-Limits-and-Security.md#client-addresses)), `transport()` (the `TransportKind` the call arrived over, also on `AuthorizationRequest::transport`; see [TCP Fallback](TCP-Fallback.md#which-transport-is-in-use)), `early_data()` (whether the call runs from [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt), before the handshake of its connection completed, so anyone on the path could have replayed it from any source address: true only for a route with `RouteOptions::with_early_data` on a server with `ServerOptions::with_early_data`, whose call arrived before the handshake completed, and false after it, on a server that rejected 0-RTT, and over every other transport; `RequestContext::with_early_data(bool)` sets it for tests of handlers), `connection_stats()` (a snapshot of the round-trip time, congestion window, and bytes and packets sent and lost of the call's connection, each field an `Option`; see [Connection Stats](Connection-Lifecycle.md#connection-stats)), `deadline()`, `time_remaining()`, and a `CancellationToken` (`cancellation()`; `cancelled()` and `cancelled_signal().await` check and wait for it) that fires on deadline, peer reset, connection loss, or server shutdown. `request_failure()` returns how the requests of the call failed if that ended it, which includes a request that the server refused; other errors of theirs, such as the stream idle timeout, leave the call to its handler.
-- To call a handler directly, as a unit test does, `RequestContext::new(&RpcRequest::new("/example.auth.Auth/Logout").with_metadata(metadata), deadline)` builds the context of that call, and `with_remote_addr(addr)` and `with_method_options(bytes)` give it a client address and method options. `context.response_headers()` and `context.response_metadata()` return copies of the response metadata the handler set (through the context or a clone of it) that the server has not sent yet, which is all of it on such a context.
-- `server.set_authorizer(a)` takes any `trevrpc::server::Authorizer`; `MetadataValueAuthorizer::bearer(token)` and `::new(key, value)` accept one fixed value, and `AuthorizerChain::new().with(a).with(b)` runs several in order, stopping at the first error. For tokens that vary, such as per-user sessions, `trevrpc::server::bearer_token(&request.request.metadata)` parses `authorization: Bearer <token>` (RFC 6750: a case-insensitive scheme, then one or more spaces) and returns an `Unauthenticated` status, "missing bearer token" or "malformed bearer token", otherwise. A client builds that metadata with `trevrpc::bearer_metadata(token)` (see [Connection metadata](#connection-metadata)). It runs after metadata validation and before route lookup, and receives an `AuthorizationRequest` with the REQUEST frame (`request`), the client's `remote_addr` and the method's `method_options`. It runs again when a client replays a call the server refused for [optimistic stream compression](Protocol-and-Wire-Format.md#optimistic-stream-compression), so it must have no side effects.
+- `RequestContext` exposes `full_method()` (such as `/example.greeter.Greeter/SayHello`), its `service()` and `method()` parts, `kind()`, `method_options()` (below), `metadata()`, `remote_addr()` (the client's address, [see below](Operations-Limits-and-Security.md#client-addresses)), `client_certificates()` (the client's [verified certificates](#client-certificates)), `transport()` (the `TransportKind` the call arrived over, also on `AuthorizationRequest::transport`; see [TCP Fallback](TCP-Fallback.md#which-transport-is-in-use)), `early_data()` (whether the call runs from [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt), before the handshake of its connection completed, so anyone on the path could have replayed it from any source address: true only for a route with `RouteOptions::with_early_data` on a server with `ServerOptions::with_early_data`, whose call arrived before the handshake completed, and false after it, on a server that rejected 0-RTT, and over every other transport; `RequestContext::with_early_data(bool)` sets it for tests of handlers), `connection_stats()` (a snapshot of the round-trip time, congestion window, and bytes and packets sent and lost of the call's connection, each field an `Option`; see [Connection Stats](Connection-Lifecycle.md#connection-stats)), `deadline()`, `time_remaining()`, and a `CancellationToken` (`cancellation()`; `cancelled()` and `cancelled_signal().await` check and wait for it) that fires on deadline, peer reset, connection loss, or server shutdown. `request_failure()` returns how the requests of the call failed if that ended it, which includes a request that the server refused; other errors of theirs, such as the stream idle timeout, leave the call to its handler.
+- To call a handler directly, as a unit test does, `RequestContext::new(&RpcRequest::new("/example.auth.Auth/Logout").with_metadata(metadata), deadline)` builds the context of that call, and `with_remote_addr(addr)`, `with_client_certificates(chain)` and `with_method_options(bytes)` give it a client address, client certificates and method options. `context.response_headers()` and `context.response_metadata()` return copies of the response metadata the handler set (through the context or a clone of it) that the server has not sent yet, which is all of it on such a context.
+- `server.set_authorizer(a)` takes any `trevrpc::server::Authorizer`; `MetadataValueAuthorizer::bearer(token)` and `::new(key, value)` accept one fixed value, and `AuthorizerChain::new().with(a).with(b)` runs several in order, stopping at the first error. For tokens that vary, such as per-user sessions, `trevrpc::server::bearer_token(&request.request.metadata)` parses `authorization: Bearer <token>` (RFC 6750: a case-insensitive scheme, then one or more spaces) and returns an `Unauthenticated` status, "missing bearer token" or "malformed bearer token", otherwise. A client builds that metadata with `trevrpc::bearer_metadata(token)` (see [Connection metadata](#connection-metadata)). It runs after metadata validation and before route lookup, and receives an `AuthorizationRequest` with the REQUEST frame (`request`), the client's `remote_addr` and `client_certificates`, and the method's `method_options`. It runs again when a client replays a call the server refused for [optimistic stream compression](Protocol-and-Wire-Format.md#optimistic-stream-compression), so it must have no side effects.
 - The server drops an authorizer's future when the call ends while it waits: at the call's deadline, when the client cancels it or its connection is lost, and when the server shuts down. For work that goes on elsewhere, such as in a task that the authorizer spawned, `AuthorizationRequest::cancellation` is the call's `CancellationToken`, and `deadline` its deadline.
 - An authorizer can pass on what it verified, such as the user a session lookup found, to interceptors and the handler without a second lookup: the server calls `authorize_with_extensions(&request, &mut extensions)`, which by default calls `authorize`, and the values an override puts in `extensions` become the call's `context.extensions()`. `AuthorizerChain` passes the same extensions to each authorizer. A replayed call is authorized again with empty extensions, and its handler gets those of the second authorization:
 
@@ -394,6 +394,47 @@ fn is_public(method_options: Option<&'static [u8]>) -> bool {
 
 - `server.add_interceptor(i)` adds a `trevrpc::server::Interceptor` that runs around every handler, after authorization, route lookup and stream compression negotiation, so once per handler invocation; `clear_interceptors()` removes them. `intercept(&mut context)` may put values for the handler in `context.extensions_mut()` (an `http::Extensions`, read with `context.extensions()`), may run the rest of the call in a `tracing` span with `context.set_span(span)` (later interceptors, the handler and its response stream; a span a later interceptor sets is created inside it), returns an optional `Finish` the server calls once with the call's `RpcFinished` when it ends (a streaming call when its response stream ends), or a `Status` that ends the call instead of the handler. Interceptors run in the order added and their finish functions innermost first. `RpcFinished::error` is the `Status` the call failed with, `None` when it succeeded, before redaction (see [Statuses and Errors](#statuses-and-errors)): log it, or record it on the span, from the finish function. It stays on the server and is never sent. They suit per-call tracing spans, logging, and [rate limits](#rate-limiting); they do not see messages, and the call's deadline applies to them as to the handler.
 - `server.set_metrics(m)` takes a `trevrpc::server::Metrics` with `rpc_started` and `rpc_finished`. Callbacks run inline and must not block. Their events also cover calls rejected before a handler runs, such as by the authorizer, which runs before route lookup; `registered` is false when `service` and `method` do not name a registered method, and are only what the client sent, so metrics should not use them as labels then.
+
+### Client certificates
+
+A server whose TLS configuration has a client certificate verifier [asks its clients for a certificate](Operations-Limits-and-Security.md#client-certificates) (mTLS):
+
+```rust
+let verifier = quinn::rustls::server::WebPkiClientVerifier::builder_with_provider(
+    Arc::new(authorities), // a RootCertStore
+    trevrpc::crypto::provider(),
+)
+.build()?;
+let tls = trevrpc::crypto::server_config_builder()
+    .with_client_cert_verifier(verifier)
+    .with_single_cert(certificates, key)?;
+```
+
+`AuthorizationRequest::client_certificates` and `RequestContext::client_certificates()` have the chain that it accepted, as `ClientCertificates`: a slice of `CertificateDer` with the client's own certificate first, which is empty for a client without one. Requests of the [HTTP fallback](HTTP-Fallback.md) have it in their extensions. An authorizer that lets in one client only:
+
+```rust
+use quinn::rustls::client::verify_server_name;
+use quinn::rustls::pki_types::ServerName;
+use quinn::rustls::server::ParsedCertificate;
+use trevrpc::Status;
+use trevrpc::server::{AuthorizationRequest, Authorizer};
+
+struct BillingOnly(ServerName<'static>); // ServerName::try_from("billing.internal")?
+
+#[trevrpc::async_trait]
+impl Authorizer for BillingOnly {
+    async fn authorize(&self, request: &AuthorizationRequest<'_>) -> Result<(), Status> {
+        let Some(certificate) = request.client_certificates.first() else {
+            return Err(Status::unauthenticated("a client certificate is required"));
+        };
+        ParsedCertificate::try_from(certificate)
+            .and_then(|certificate| verify_server_name(&certificate, &self.0))
+            .map_err(|_| Status::permission_denied("only billing may call this"))
+    }
+}
+```
+
+`verify_server_name` compares the DNS names and IP addresses of a certificate; a crate such as [`x509-parser`](https://crates.io/crates/x509-parser) reads the rest. See [Authorizing by certificate](Operations-Limits-and-Security.md#authorizing-by-certificate) for what else there is to know, such as what a proxy does to it.
 
 ### Observability
 

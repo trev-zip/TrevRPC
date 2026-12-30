@@ -670,7 +670,7 @@ process.once("SIGTERM", async () => {
 - **Backpressure:** the runtime asks a generator for its next response only while the client keeps up, and reads the requests of a stream only as far ahead as 128 messages or 1 MiB of what the handler took.
 - **Cancellation:** `context.signal` aborts when the client cancels the call, its deadline passes, its connection is lost, or the server stops, with a `TrevRpcError` that says which. A request that the server refuses, such as one that is too large, ends the call too, with its error. Iterating over the requests then throws the same error, after the signal aborted, and a generator runs its `finally` blocks. An error of theirs that leaves the signal alone, such as that of `streamIdleTimeoutMs`, is one that the handler can still answer. Pass the signal to whatever else the handler waits for: one that goes on regardless counts towards `maxConcurrentRequests` until it is done.
 - **Shutdown:** `close()` stops accepting calls, cancels those that run, and resolves once their handlers are done, `finally` blocks included, so close what they use after it. It also lets `fetch` finish the HTTP requests it answers. `shutdownTimeoutMs` (30 seconds, 0 for no limit) bounds all of that: a handler that ignores its signal may still run afterwards, and `onError` is told how many do. `closed` settles at the same time. Don't await either in a handler, which would wait for itself.
-- **The context** also has the call's `metadata`, `remoteAddress`, `transport`, `timeRemainingMs`, `earlyData`, `descriptor` and `connectionStats()`, sets headers and trailing metadata, and has `values`, a `Map` in which interceptors pass on what they found. `sendHeaders()` sends the headers of a stream ahead of its first response.
+- **The context** also has the call's `metadata`, `remoteAddress`, `clientCertificates` ([below](#client-certificates)), `transport`, `timeRemainingMs`, `earlyData`, `descriptor` and `connectionStats()`, sets headers and trailing metadata, and has `values`, a `Map` in which interceptors pass on what they found. `sendHeaders()` sends the headers of a stream ahead of its first response.
 - **Priority and supersession:** `context.priority` is what the client asked for, `setPriority()` changes how the responses rank, and `setMessageOptions()` and `supersedeResponses()` do for the responses of [droppable methods](#message-streams) what the options of `send()` and `supersedeRequests()` do for requests. Set the options right before yielding a message.
 - **Handlers share one thread.** One that computes for long holds up every other call of the process, though not their connections; move such work to a worker.
 
@@ -722,7 +722,7 @@ const server = createServer({
 ```
 
 - **It accepts a call by returning, and refuses it by throwing.** A `TrevRpcError` is the call's status; any other error goes to `onError`, and the client learns only that the call failed as `Internal`. It must return nothing: one that returns `true` or `false` refuses every call, and `onError` is told why.
-- **Its context** has what the handler's has of the request: `metadata`, `method`, `kind`, `transport`, `remoteAddress`, `earlyData`, `timeRemainingMs`, `signal` and `values`. The signal aborts when the call ends while the authorizer waits.
+- **Its context** has what the handler's has of the request: `metadata`, `method`, `kind`, `transport`, `remoteAddress`, `clientCertificates`, `earlyData`, `timeRemainingMs`, `signal` and `values`. The signal aborts when the call ends while the authorizer waits.
 - **`descriptor`** is the method's, to read [options](#interceptors) such as "this method is public" with `getOption()`, or `undefined` for a method that the server does not have. Refuse those like any method without the option: accepting them tells everybody that they do not exist.
 - **It can run twice for a call** that the server refused for [optimistic stream compression](Protocol-and-Wire-Format.md#optimistic-stream-compression) and the client sends again, so it must have no effects, such as counting calls. Interceptors run once.
 - **Calls that wait for it count** towards `maxConcurrentRequests`.
@@ -858,6 +858,27 @@ const server = createServer({
 ```
 
 A client without one is refused, unless `required: false` lets it in. See [Client certificates](Operations-Limits-and-Security.md#client-certificates) for what that covers and what it doesn't. A Node.js client gives its own with the `cert` and `key` of [`tls`](#nodejs). `createServer()` throws for `clientCertificates` without a `ca`, and `listen()` rejects if there is no certificate in it, or an invalid one.
+
+`clientCertificates` of the context tells the authorizer, interceptors and handlers who the client is: the verified chain in DER, with the client's own certificate first, which is empty for a client without one. `fetch` finds it in its second argument.
+
+```ts
+import { X509Certificate } from "node:crypto";
+
+const server = createServer({
+  tls,
+  clientCertificates: { ca: await readFile("clients-ca.pem") },
+  authorizer({ clientCertificates: [certificate] }) {
+    if (certificate === undefined) {
+      throw new TrevRpcError(Code.Unauthenticated, "a client certificate is required");
+    }
+    if (new X509Certificate(certificate).checkHost("billing.internal") === undefined) {
+      throw new TrevRpcError(Code.PermissionDenied, "only billing may call this");
+    }
+  },
+});
+```
+
+The certificates are copied for a call when it first reads them, so read them before it is over; after that, they throw a `TrevRpcError`. See [Authorizing by certificate](Operations-Limits-and-Security.md#authorizing-by-certificate) for the rest, such as what a proxy does to it.
 
 ### Metrics and OpenTelemetry
 

@@ -53,6 +53,7 @@ functions fail with `badarg` in any other.
     authority/1,
     protocol/1,
     peer/1,
+    client_certificates/1,
     read_body/1,
     read_body/2,
     reply/4,
@@ -73,6 +74,7 @@ functions fail with `badarg` in any other.
     authority := binary(),
     protocol := binary(),
     peer := {inet:ip_address(), inet:port_number()} | undefined,
+    client_certificates := [public_key:der_encoded()],
     %% What the functions use, and the process they may be used in.
     resource := trevrpc_nif:resource(),
     id := pos_integer(),
@@ -154,6 +156,13 @@ protocol(Req) -> get(protocol, Req).
 -doc "The client's address, when known.".
 -spec peer(req()) -> {inet:ip_address(), inet:port_number()} | undefined.
 peer(Req) -> get(peer, Req).
+
+-doc """
+The certificate chain that the client presented and the server verified, empty
+for a client without one; see `trevrpc_call:client_certificates/1`.
+""".
+-spec client_certificates(req()) -> [public_key:der_encoded()].
+client_certificates(Req) -> get(client_certificates, Req).
 
 get(Key, #{owner := Owner} = Req) when Owner =:= self() -> maps:get(Key, Req);
 get(_Key, Req) -> error(badarg, [Req]).
@@ -353,7 +362,8 @@ response_headers(Headers, Body, #{protocol := Protocol}) ->
 %% Runs `Handler` on a request in the calling process, and ends its response.
 -doc false.
 -spec run(handler(), trevrpc_nif:resource(), pos_integer(), tuple()) -> ok.
-run(Handler, Resource, Id, {Method, Path, Qs, Headers, Authority, Protocol, Peer}) ->
+run(Handler, Resource, Id, Request) ->
+    {Method, Path, Qs, Headers, Authority, Protocol, {Peer, Certificates}} = Request,
     case trevrpc_nif:http_start(Resource) of
         cancelled ->
             ok;
@@ -366,6 +376,7 @@ run(Handler, Resource, Id, {Method, Path, Qs, Headers, Authority, Protocol, Peer
                 authority => Authority,
                 protocol => Protocol,
                 peer => Peer,
+                client_certificates => Certificates,
                 resource => Resource,
                 id => Id,
                 owner => self()

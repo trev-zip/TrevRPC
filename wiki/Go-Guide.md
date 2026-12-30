@@ -133,7 +133,7 @@ return listener.Serve(ctx) // nil after ctx is cancelled and handlers drain
 - Handlers can read request details with `trevrpc.HandlerContextFromContext(ctx)` and `trevrpc.RequestMetadataFromContext(ctx)`. The metadata map is the call's own, but values that came from [connection metadata](Protocol-and-Wire-Format.md#connection-metadata) are shared with the connection's other calls, so that they are not copied for every call: replace such a value instead of changing its bytes in place, or change a copy from `Metadata.Clone()`.
 - To call a handler directly, as a unit test does, `trevrpc.NewHandlerContext(ctx, trevrpc.HandlerContext{FullMethod: "/example.auth.Auth/Logout", Metadata: trevrpc.Metadata{"authorization": []byte("Bearer abc")}})` returns a context that carries that call: `HandlerContextFromContext` and `RequestMetadataFromContext` return it, with the metadata keys normalized and the values copied, and `FullMethod` derived from `Service` and `Method` or the other way round. `SetResponseHeader` and `SetResponseMetadata` record into it, and `trevrpc.ResponseHeadersFromContext(ctx)` and `trevrpc.ResponseMetadataFromContext(ctx)` return copies of what was set. On a served call they return what the handler set too, also after it has been sent, so an interceptor's finish function can read them.
 - A handler's context ends with its call: it is canceled when the call's deadline passes, the client cancels, or the server shuts down, and otherwise when the handler is done with it: when a unary handler returns, and when a streaming call's response ends, before the server closes the handler's response stream. Work a handler leaves behind that watches `ctx` stops then. A client that abandons only its upload, by resetting its request side before its end, cancels the call too: at once if the handler is receiving a request, and otherwise within 250 ms, which is how often the server then checks.
-- An `Authorizer` receives the `HandlerContext` (`FullMethod` such as `/example.greeter.Greeter/SayHello`, its `Service` and `Method` parts, kind, the method's `MethodDescriptor`, request metadata, `RemoteAddr`, `Transport` and `EarlyData`) before route lookup; it does not see the request body. It runs again when a client replays a call the server refused for [optimistic stream compression](Protocol-and-Wire-Format.md#optimistic-stream-compression), so it must have no side effects.
+- An `Authorizer` receives the `HandlerContext` (`FullMethod` such as `/example.greeter.Greeter/SayHello`, its `Service` and `Method` parts, kind, the method's `MethodDescriptor`, request metadata, `RemoteAddr`, `ClientCertificates`, `Transport` and `EarlyData`) before route lookup; it does not see the request body. It runs again when a client replays a call the server refused for [optimistic stream compression](Protocol-and-Wire-Format.md#optimistic-stream-compression), so it must have no side effects.
 - `Authorize(ctx, info)` returns the context the call continues with, and an error when the call is not authorized. The context must be `ctx` or derive from it, as an interceptor's must (an authorizer with nothing to pass on returns `ctx`), and it is ignored when the error is not nil. An authorizer can pass on what it verified, such as the user a session lookup found, to interceptors and the handler without a second lookup. A replayed call is authorized again, and its handler gets the context of that second authorization.
 - `AuthorizerFunc` adapts a function to an `Authorizer`, and `ChainAuthorizers(a, b, ...)` runs several in order, passing each authorizer's context on to the next and returning the first error. `BearerAuthorizer(token)` accepts one fixed token; for tokens that vary, such as per-user sessions, `BearerToken(info.Metadata)` parses `authorization: Bearer <token>` (RFC 6750: a case-insensitive scheme, then one or more spaces, then a `b64token`) and returns `Unauthenticated` with "missing bearer token" or "malformed bearer token" otherwise. A client builds that metadata with `trevrpc.BearerMetadata(token)` (see [Connection metadata](#connection-metadata)).
 
@@ -198,9 +198,35 @@ server.SetAuthorizer(trevrpc.AuthorizerFunc(func(ctx context.Context, info trevr
 ```
 
 - `HandlerContext.RemoteAddr` is the client's `netip.AddrPort`: the UDP source address of a QUIC connection or the TCP peer address, unless it is a [trusted proxy](Operations-Limits-and-Security.md#client-addresses), whose PROXY header then names the client. IPv4 clients have IPv4 addresses on every transport, so the value works as a rate-limiting key.
+- `HandlerContext.ClientCertificates` is the verified certificate chain of the client, as `[]*x509.Certificate`, empty for a client without one; see [Client certificates](#client-certificates).
 - `HandlerContext.Transport` is the `trevrpc.TransportKind` the call arrived over: `TransportQUIC`, `TransportQMux`, `TransportWebTransport`, or `TransportWebSocket` (`"quic"`, `"qmux"`, `"webtransport"`, `"websocket"`). `Transport.TCPFallback()` reports whether it is one of the [TCP fallbacks](TCP-Fallback.md) (QMux over TLS or QMux over WebSocket).
 - `HandlerContext.EarlyData` reports whether the call runs from [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt), before the handshake of its connection completed, so that anyone on the path could have replayed it, from any source address: only the calls of routes with `RouteEarlyData` on a listener with `ListenOptions.EarlyData` run so, and every other call waits for the handshake.
 - `HandlerContext.ConnectionStats()` reads a snapshot of the [stats of the call's connection](Connection-Lifecycle.md#connection-stats): its round-trip time, congestion window, and bytes and packets sent and lost. Each field is a method that also reports whether the transport knows it, as in `if rtt, ok := info.ConnectionStats().SmoothedRTT(); ok { ... }`. A context that `NewHandlerContext` built reports only its `Transport`.
+
+### Client certificates
+
+With `ClientAuth` and `ClientCAs` in the `tls.Config`, a server [asks its clients for a certificate](Operations-Limits-and-Security.md#client-certificates) (mTLS), and `HandlerContext.ClientCertificates` tells an authorizer which client calls:
+
+```go
+server.SetAuthorizer(trevrpc.AuthorizerFunc(func(ctx context.Context, info trevrpc.HandlerContext) (context.Context, error) {
+	if len(info.ClientCertificates) == 0 {
+		return nil, trevrpc.Unauthenticated("a client certificate is required")
+	}
+	if info.ClientCertificates[0].VerifyHostname("billing.internal") != nil {
+		return nil, trevrpc.PermissionDenied("only billing may call this")
+	}
+	return ctx, nil
+}))
+listener, err := trevrpc.Listen(":4433", server, trevrpc.ListenOptions{TLSConfig: &tls.Config{
+	Certificates: []tls.Certificate{certificate},
+	ClientAuth:   tls.RequireAndVerifyClientCert,
+	ClientCAs:    authorities,
+}})
+```
+
+Authorize by the first certificate, which is the client's own, and don't change the chain, which the calls of the connection share. See [Authorizing by certificate](Operations-Limits-and-Security.md#authorizing-by-certificate) for the rest, such as what a proxy does to it.
+
+With `tls.RequestClientCert` and `tls.RequireAnyClientCert`, `crypto/tls` verifies no certificate, so calls see none. If the `tls.Config` verifies them itself, in `VerifyPeerCertificate` or `VerifyConnection`, as [`go-spiffe`](https://pkg.go.dev/github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig)'s does, set `ListenOptions.TLSConfigVerifiesClients`: calls then see every certificate that the handshake let through, so the callback must refuse those that it can't verify. That goes for every config that `GetConfigForClient` returns too. `Listen` can't check those, and fails only if the `tls.Config` has none of the three.
 
 ### Admission
 

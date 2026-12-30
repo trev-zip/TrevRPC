@@ -146,6 +146,11 @@ impl CountedTickets {
     pub fn count(&self) -> usize {
         self.tickets.load(Ordering::SeqCst)
     }
+
+    /// Waits for a session ticket, which follows the handshake.
+    pub async fn received(&self) -> TestResult {
+        until("a session ticket", || self.count() > 0).await
+    }
 }
 
 impl ClientSessionStore for CountedTickets {
@@ -307,8 +312,7 @@ pub async fn joined(call: JoinHandle<TestResult>) -> TestResult {
 async fn prime(server: &Serving, client: &Client) -> TestResult {
     let channel = connect(server.udp, client).await?;
     call(channel.clone(), SAFE, true).await?;
-    // The session ticket follows the handshake.
-    until("a session ticket", || client.sessions.count() > 0).await?;
+    client.sessions.received().await?;
     channel.close();
     Ok(())
 }

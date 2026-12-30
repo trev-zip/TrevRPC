@@ -27,8 +27,8 @@ use crate::server::{
     wire_status,
 };
 use crate::{
-    Code, Error, Metadata, Priority, ResponseEnvelope, ResponseFrame, Result, RpcAnswer, RpcKind,
-    RpcRequest, Status, TransportKind, varint,
+    ClientCertificates, Code, Error, Metadata, Priority, ResponseEnvelope, ResponseFrame, Result,
+    RpcAnswer, RpcKind, RpcRequest, Status, TransportKind, varint,
 };
 
 /// Sends response frames without imposing a transport framing format.
@@ -124,6 +124,8 @@ pub struct IncomingRequest {
     pub(crate) connection_metadata: u32,
     /// The client's address, which the transport sets once the REQUEST frame is read.
     pub(crate) remote_addr: Option<SocketAddr>,
+    /// The client's certificates, which the transport sets with the address.
+    pub(crate) client_certificates: ClientCertificates,
     /// The transport the request arrived over, which the transport sets with the address.
     pub(crate) transport: Option<TransportKind>,
     /// Where the stats of the request's connection come from, which the transport sets with the
@@ -283,6 +285,7 @@ where
         admitted: None,
         connection_metadata: 0,
         remote_addr: None,
+        client_certificates: ClientCertificates::default(),
         transport: None,
         stats: None,
         early_data: false,
@@ -326,6 +329,7 @@ where
         admitted: _,
         connection_metadata,
         remote_addr,
+        client_certificates,
         transport,
         stats,
         early_data,
@@ -346,7 +350,7 @@ where
             // The authorizer may wait, for as long as there is somebody to answer.
             let admitted = tokio::select! {
                 biased;
-                admitted = server.admit(&request, origin, &cancellation) => Ok(admitted),
+                admitted = server.admit(&request, origin, &client_certificates, &cancellation) => Ok(admitted),
                 stopped = recorded(send.stopped(), &cancellation, |stopped| Some(stop_source(stopped))) => {
                     Err(stop_source(&stopped))
                 }
@@ -428,6 +432,7 @@ where
                 admitted,
                 connection_metadata,
                 remote_addr,
+                client_certificates,
                 transport,
                 stats,
                 early_data,
@@ -453,6 +458,7 @@ where
             plain_compressed: budget.accept.plain_count(),
             dictionary_compressed: budget.accept.dictionary_count(),
             remote_addr,
+            client_certificates,
             transport,
             stats,
             early_data,
@@ -532,6 +538,7 @@ pub async fn reject_stream<W, R>(
         admitted: _,
         connection_metadata: _,
         remote_addr,
+        client_certificates: _,
         transport,
         stats: _,
         early_data,
@@ -978,6 +985,7 @@ async fn handle_streaming_rpc<W, R>(
         admitted,
         connection_metadata: _,
         remote_addr,
+        client_certificates,
         transport,
         stats,
         early_data,
@@ -1084,6 +1092,7 @@ async fn handle_streaming_rpc<W, R>(
                 plain_compressed,
                 dictionary_compressed,
                 remote_addr,
+                client_certificates,
                 transport,
                 stats,
                 early_data,

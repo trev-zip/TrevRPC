@@ -28,6 +28,8 @@ function cancellation(reason, refusal) {
 
 /** What is known of a call as it arrives, and how it ends. server.d.ts documents the contexts. */
 class ArrivedContext {
+  #native;
+  #id;
   #method;
   #transport;
   #earlyData;
@@ -37,9 +39,12 @@ class ArrivedContext {
   #controller;
   #cancelled;
   #values;
+  #clientCertificates;
 
   /** `values` are those of the context before this one, if the call had one. */
-  constructor(method, { metadata, timeoutMs, transport, earlyData }, values) {
+  constructor(native, method, { id, metadata, timeoutMs, transport, earlyData }, values) {
+    this.#native = native;
+    this.#id = id;
     this.#method = method;
     this.#transport = transport;
     this.#earlyData = earlyData;
@@ -80,6 +85,15 @@ class ArrivedContext {
     return this.#earlyData;
   }
 
+  get clientCertificates() {
+    this.keepClientCertificates();
+    if (this.#clientCertificates === undefined) {
+      // Not an empty list, which says that the client has none.
+      throw this.#cancelled ?? cancelled("the call is over");
+    }
+    return this.#clientCertificates;
+  }
+
   get signal() {
     if (this.#controller === undefined) {
       this.#controller = new AbortController();
@@ -107,6 +121,11 @@ class ArrivedContext {
     return this.#values !== undefined && this.#values.size > 0;
   }
 
+  /** Gets the certificates of the client from the addon, which forgets them with the call. */
+  keepClientCertificates() {
+    this.#clientCertificates ??= certificatesOf(this.#native, this.#id);
+  }
+
   /** What ended the call before its handler or authorizer did, if anything. */
   get cancelled() {
     return this.#cancelled;
@@ -127,8 +146,8 @@ class ArrivedContext {
 export class AuthorizationContext extends ArrivedContext {
   #address;
 
-  constructor(method, arrived) {
-    super(method, arrived);
+  constructor(native, method, arrived) {
+    super(native, method, arrived);
     this.#address = addressOf(arrived);
   }
 
@@ -153,7 +172,7 @@ export class CallContext extends ArrivedContext {
   #lastInfo;
 
   constructor({ native, outbox }, method, arrived, values) {
-    super(method, arrived, values);
+    super(native, method, arrived, values);
     this.#native = native;
     this.#outbox = outbox;
     this.#id = arrived.id;
@@ -268,8 +287,18 @@ export class CallContext extends ArrivedContext {
   cancel(reason, refusal) {
     // The addon forgets the call next, though its handler may go on for a while.
     this.#lastInfo = this.#info;
+    this.keepClientCertificates();
     return super.cancel(reason, refusal);
   }
+}
+
+/**
+ * The certificates of the client of the call or HTTP request `id`, in DER, or undefined once the addon
+ * forgot that.
+ */
+export function certificatesOf(native, id) {
+  const certificates = native.clientCertificates(id);
+  return certificates === null ? undefined : Object.freeze(certificates);
 }
 
 /** The address of a client as the addon gives it. */

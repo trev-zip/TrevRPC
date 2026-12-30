@@ -10,11 +10,11 @@ use bytes::Bytes;
 use rustler::types::tuple::make_tuple;
 use rustler::{
     Atom, Binary, Decoder, Encoder, Env, Error, LocalPid, MapIterator, NewBinary, NifResult,
-    OwnedEnv, Term,
+    OwnedEnv, ResourceArc, Term,
 };
 use trevrpc::{
-    Code, Compression, CongestionControl, ConnectionStats, Detail, Dictionary, MessageOptions,
-    Metadata, Priority, Status, SupersedeFilter, TransportKind,
+    ClientCertificates, Code, Compression, CongestionControl, ConnectionStats, Detail, Dictionary,
+    MessageOptions, Metadata, Priority, Status, SupersedeFilter, TransportKind,
 };
 use trevrpc_binding::ListenError;
 pub use trevrpc_binding::lock;
@@ -232,6 +232,29 @@ pub fn encode_stats<'a>(env: Env<'a>, stats: &ConnectionStats) -> Term<'a> {
         .map(|field| optional_term(env, field, |env, field| field.encode(env)))
         .to_vec();
     (encode_transport(stats.transport), fields).encode(env)
+}
+
+/// The certificates of a client, which the binaries of [`encode_certificates`] point into.
+struct Certificates(ClientCertificates);
+
+#[rustler::resource_impl]
+impl rustler::Resource for Certificates {}
+
+/// The certificates of a client in DER, as a list of binaries. They are not copied: the terms refer to
+/// the chain that the calls of the client's connection share.
+pub fn encode_certificates<'a>(env: Env<'a>, certificates: &ClientCertificates) -> Term<'a> {
+    let mut list = Term::list_new_empty(env);
+    if certificates.is_empty() {
+        return list;
+    }
+    let shared = ResourceArc::new(Certificates(certificates.clone()));
+    for index in (0..certificates.len()).rev() {
+        let binary = shared.make_binary(env, |Certificates(chain)| {
+            chain.get(index).map_or(&[], |certificate| certificate)
+        });
+        list = list.list_prepend(binary);
+    }
+    list
 }
 
 /// A value, or `undefined`.

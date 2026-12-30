@@ -15,8 +15,8 @@ use trevrpc_binding::{Asked, Cancelled};
 use crate::call::{Dispatchers, ServerCall, stop};
 use crate::clock;
 use crate::term::{
-    atoms, binary, decode_status, encode_addr, encode_metadata, encode_status, encode_transport,
-    is, lock, optional_term, send,
+    atoms, binary, decode_status, encode_addr, encode_certificates, encode_metadata, encode_status,
+    encode_transport, is, lock, optional_term, send,
 };
 
 /// The process that authorizes a call, and then waits to handle it, so that what the authorizer found
@@ -92,7 +92,10 @@ pub fn ask(
             binary(env, rpc.method.as_bytes()),
             kind,
             encode_metadata(env, &rpc.metadata),
-            optional_term(env, request.remote_addr, encode_addr),
+            (
+                optional_term(env, request.remote_addr, encode_addr),
+                encode_certificates(env, request.client_certificates),
+            ),
             encode_transport(request.transport),
             request.early_data,
             encode_left(env, left),

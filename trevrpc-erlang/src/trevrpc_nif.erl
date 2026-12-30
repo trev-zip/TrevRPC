@@ -26,6 +26,7 @@
     call_fail/2,
     call_on_finish/2,
     call_info/1,
+    call_client_certificates/1,
     call_stats/1,
     call_counts/1,
     call_priority/1,
@@ -81,6 +82,7 @@
     call_fail/2,
     call_on_finish/2,
     call_info/1,
+    call_client_certificates/1,
     call_stats/1,
     call_counts/1,
     call_priority/1,
@@ -229,6 +231,8 @@ call_on_finish(_Call, _Finish) -> erlang:nif_error(not_loaded).
 -spec call_info(resource()) ->
     {trevrpc:transport(), {inet:ip_address(), inet:port_number()} | undefined, boolean()}.
 call_info(_Call) -> erlang:nif_error(not_loaded).
+-spec call_client_certificates(resource()) -> [public_key:der_encoded()].
+call_client_certificates(_Call) -> erlang:nif_error(not_loaded).
 -spec call_stats(resource()) -> {trevrpc:transport(), [non_neg_integer() | undefined]}.
 call_stats(_Call) -> erlang:nif_error(not_loaded).
 -spec call_counts(resource()) ->

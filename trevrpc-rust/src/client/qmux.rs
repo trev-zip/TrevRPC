@@ -9,8 +9,8 @@ use crate::framing::DEFAULT_MAX_FRAME_SIZE;
 use crate::mux::MuxConnection as _;
 use crate::qmux_conn::{QmuxConnection, client_config};
 use crate::{
-    BoxStream, ConnectionStats, Error, ResponseEnvelope, ResponseFrame, Result, RpcRequest, Status,
-    TransportKind,
+    BoxStream, ClientCertificates, ConnectionStats, Error, ResponseEnvelope, ResponseFrame, Result,
+    RpcRequest, Status, TransportKind,
 };
 
 use bytes::Bytes;
@@ -134,7 +134,13 @@ impl QmuxTransport {
         .await
         .map_err(Error::transport)?;
         Ok(Self(Arc::new(NativeTransport::new(
-            QmuxConnection::new(session, None, TransportKind::Qmux, Some(stats)),
+            QmuxConnection::new(
+                session,
+                None,
+                ClientCertificates::default(),
+                TransportKind::Qmux,
+                Some(stats),
+            ),
             max_frame_size,
         ))))
     }

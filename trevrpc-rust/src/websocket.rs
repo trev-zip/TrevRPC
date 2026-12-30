@@ -19,7 +19,7 @@ use crate::fallback::{ResponseBody, empty_response};
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
 use crate::serve::unless_shutting_down;
 use crate::server::Server;
-use crate::{TransportKind, native};
+use crate::{ClientCertificates, TransportKind, native};
 
 /// The [`crate::QMUX_ALPN`] identifier as a WebSocket subprotocol.
 const SUBPROTOCOL: &str = "qmux-02.trevrpc-1";
@@ -148,11 +148,13 @@ fn admit(
 }
 
 /// Serves the `QMux` session of an upgraded WebSocket connection from the client at
-/// `remote_addr`, whose stats come from `stats`, until it ends.
+/// `remote_addr`, which presented `client_certificates` and whose stats come from `stats`, until it
+/// ends.
 pub async fn serve_session(
     server: Server,
     upgrade: OnUpgrade,
     remote_addr: SocketAddr,
+    client_certificates: ClientCertificates,
     stats: StatsSource,
     request_limit: Option<Arc<Semaphore>>,
     shutdown: watch::Receiver<bool>,
@@ -192,6 +194,7 @@ pub async fn serve_session(
         QmuxConnection::new(
             session,
             Some(remote_addr),
+            client_certificates,
             TransportKind::WebSocket,
             Some(stats),
         ),

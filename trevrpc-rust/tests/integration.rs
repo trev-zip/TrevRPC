@@ -10,6 +10,7 @@ mod support;
 mod acme;
 mod call_termination;
 mod channel;
+mod client_certificates;
 mod compression;
 mod connection_stats;
 mod datagrams;

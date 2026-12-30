@@ -37,11 +37,32 @@ A server can ask its clients for a certificate, and accept only those that your 
 - **It covers everything on the server's two ports,** as browsers and native clients share them: native calls over QUIC and TCP, browser sessions, and the requests of the [HTTP fallback](HTTP-Fallback.md). A browser without a certificate can then not even load a page from the server, and whether one presents a certificate for a WebTransport session is up to the browser. Serve browsers from another server if only native clients have certificates.
 - **A client with a certificate of another authority, or an expired one,** is refused also where a certificate isn't required.
 - **Refused clients** fail their calls with `Unavailable`, as for any connection that is lost. With TLS 1.3, the client's side of the handshake is done before the server has seen the certificate, so a channel can report that it is ready first.
-- **Handlers and authorizers don't see the certificate.** It says that the client may connect, not who it is, so [authorize](#request-metadata-authorization) calls as well if that matters.
+- **It says that the client may connect, not what it may do.** [Authorize calls by certificate](#authorizing-by-certificate), or by their [metadata](#request-metadata-authorization), if clients differ in that.
 - **Resumed sessions** began with a certificate that was verified, so no client gets around that by [resuming one](Connection-Lifecycle.md#tls-resumption-and-0-rtt), also with 0-RTT early data. Once the certificate or an intermediate one has expired, the servers don't resume the client's sessions any more, but do a full handshake: a client that has renewed its certificate connects, one that hasn't is refused, and no call runs from the early data of either. The Rust, Erlang and Node.js servers go by all the certificates that the client sent, so a client that also sends an expired one that isn't needed connects, but never resumes; Go goes by those that it verified the client with. A Rust server applies this in the configurations that `quic_config` and `tcp_tls_config` make, to a `session_storage` and a `ticketer` of your own too, with the clock of the `ServerConfig`; a configuration that you build without them gets no such check. A certificate that expires during a connection doesn't end it.
 - **Revoked certificates** aren't checked for in Erlang and Node.js. A Rust server's verifier can take revocation lists, and a Go server can check them in `VerifyConnection`.
 - **Mistakes fail the start** in Erlang and Node.js: authorities that are missing, empty or can't be read never let every client in. The authorities stay the same while the server runs, whatever becomes of its own certificate.
 - **ACME challenges** need no client certificate with TLS 1.3, which certificate authorities use.
+
+#### Authorizing by certificate
+
+Authorizers, interceptors and handlers get the certificate chain that the client of a call presented and the server verified, so that a service whose clients have certificates needs no second credential to tell them apart:
+
+| Server  | Authorizer                                  | Interceptor                             | Handler                              | [HTTP fallback](HTTP-Fallback.md)                |
+| ------- | ------------------------------------------- | --------------------------------------- | ------------------------------------ | ------------------------------------------------ |
+| Go      | `HandlerContext.ClientCertificates`         | The same                                | The same                             | `Request.TLS` of `net/http`                      |
+| Rust    | `AuthorizationRequest::client_certificates` | `RequestContext::client_certificates()` | The same                             | `ClientCertificates` in the request's extensions |
+| Erlang  | `client_certificates` in `call_info()`      | The same                                | `trevrpc_call:client_certificates/1` | `trevrpc_http_request:client_certificates/1`     |
+| Gleam   | `CallInfo.client_certificates`              | The same                                | `handler.client_certificates`        | `http_request.client_certificates`               |
+| Node.js | `context.clientCertificates`                | The same                                | The same                             | `clientCertificates` of the second argument      |
+
+- **The client's own certificate comes first,** then what it sent along with that, usually the intermediate certificates. Only the first says who the client is: a client may send any others, whether or not they lead to an authority. They are DER, but parsed in Go.
+- **It is empty for a client without a certificate,** where the server lets those in, and on a server that asks for none.
+- **It is the same over every transport,** for a client that resumed a TLS session, and for a call that runs from [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt), whose session came with the certificate. An early call may be a replay by somebody else, though, as with any credential.
+- **Only verified certificates are there.** In Go, `tls.RequestClientCert` and `tls.RequireAnyClientCert` let clients in whose certificate `crypto/tls` did not verify, and calls don't see it. A `tls.Config` that verifies them itself, in `VerifyPeerCertificate` or `VerifyConnection`, needs [`ListenOptions.TLSConfigVerifiesClients`](Go-Guide.md#client-certificates) for calls to see them. In Rust, it is what your `ClientCertVerifier` accepted.
+- **Behind a proxy that terminates TLS, the certificate is the proxy's,** if it presents one to the server, and not the client's. Have the proxy verify the clients and pass on who they are, such as in metadata that it removes from what clients send, or pass TLS through to the server.
+- **The calls of a connection share the certificates.** Only Node.js copies them, once for each call that reads them or is cancelled.
+
+The guides have an authorizer for each server: [Go](Go-Guide.md#client-certificates), [Rust](Rust-Guide.md#client-certificates), [Erlang and Gleam](Erlang-Guide.md#client-certificates) and [Node.js](JavaScript-Guide.md#client-certificates).
 
 ### Certificates from ACME
 

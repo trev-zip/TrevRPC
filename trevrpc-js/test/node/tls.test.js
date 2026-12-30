@@ -10,7 +10,7 @@ import * as tls from "node:tls";
 import { EarlyDataEcho } from "../../build/interop/gen/early_data_pb.js";
 import { Code, TrevRpcError, connect, createClient } from "../../src/node/index.js";
 import { createServer } from "../../src/node/server.js";
-import { Echo, certificate, relay, serve } from "./support.js";
+import { Echo, aborted, certificate, dial, relay, serve } from "./support.js";
 
 const failsWith = (code) => (error) => error instanceof TrevRpcError && error.code === code;
 const Challenge = "acme-tls/1";
@@ -21,6 +21,9 @@ async function authority() {
   const ca = await certificate({ name: "authority", isAuthority: true });
   return { ca: ca.cert, client: await certificate({ name: "client", issuer: ca }) };
 }
+
+/** A certificate as a server shows it. */
+const der = ({ cert }) => new Uint8Array(new X509Certificate(cert).raw);
 
 /** Serves Echo and counts the calls that arrive, those that are refused later too. */
 async function counted(t, options) {
@@ -166,11 +169,13 @@ test("a server lets clients without a certificate in if it does not require one"
 test("early data comes only from clients that had a certificate", async (t) => {
   const ours = await authority();
   const early = [];
+  const seen = [];
   let arrived = Promise.withResolvers();
   const first = await certificate();
   const service = {
-    unary: ({ message }, { earlyData }) => {
+    unary: ({ message }, { earlyData, clientCertificates }) => {
       early.push(earlyData);
+      seen.push(clientCertificates);
       arrived.resolve();
       return { message };
     },
@@ -214,8 +219,122 @@ test("early data comes only from clients that had a certificate", async (t) => {
   relayed.release();
   await resumed;
   assert.deepEqual(early, [false, true]);
+  // The session came with the certificate.
+  assert.deepEqual(seen, [[der(ours.client)], [der(ours.client)]]);
   await assert.rejects(send({}), failsWith(Code.Unavailable));
   assert.equal(early.length, 2);
+});
+
+/**
+ * Makes an HTTP request on a TLS connection of its own, which resumes `session` if there is one, and
+ * returns the session for the next.
+ */
+async function visit({ tcpPort, tls: { ca } }, identity, session) {
+  const target = { host: "127.0.0.1", port: tcpPort, servername: "localhost", ca };
+  const socket = tls.connect({ ...target, ALPNProtocols: ["http/1.1"], ...identity, session });
+  let next;
+  socket.on("session", (ticket) => {
+    next = ticket;
+  });
+  await once(socket, "secureConnect");
+  assert.equal(socket.isSessionReused(), session !== undefined);
+  socket.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  const response = Buffer.concat(await socket.toArray()).toString();
+  assert.match(response, /^HTTP\/1.1 200 /);
+  return next;
+}
+
+test("everyone who hears of a call or request sees the certificates of its client", async (t) => {
+  const ours = await authority();
+  const seen = [];
+  const sees = (who) => (context) => {
+    seen.push([who, context.clientCertificates]);
+  };
+  const served = await serve(
+    t,
+    {
+      unary({ message }, context) {
+        sees("handler")(context);
+        return { message };
+      },
+    },
+    {
+      clientCertificates: { ca: ours.ca, required: false },
+      authorizer: sees("authorizer"),
+      interceptors: [sees("interceptor")],
+      fetch(_, info) {
+        sees(info.protocol)(info);
+        return new Response("a page");
+      },
+    },
+  );
+  for (const [identity, certificates] of [
+    [ours.client, [der(ours.client)]],
+    [{}, []],
+  ]) {
+    const expect = (...whos) => {
+      assert.deepEqual(
+        seen.splice(0),
+        whos.map((who) => [who, certificates]),
+      );
+    };
+    for (const transport of ["quic", "qmux"]) {
+      // The second connection can resume the session of the first.
+      for (let connection = 0; connection < 2; connection += 1) {
+        assert.equal(await call(served, transport, identity), "m");
+        expect("authorizer", "interceptor", "handler");
+      }
+    }
+    const session = await visit(served, identity);
+    expect("HTTP/1.1");
+    await visit(served, identity, session);
+    expect("HTTP/1.1");
+  }
+});
+
+test("a context keeps the certificates of a cancelled call, and says when it cannot", async (t) => {
+  const ours = await authority();
+  const contexts = {};
+  const running = Promise.withResolvers();
+  const left = Promise.withResolvers();
+  let info;
+  const served = await serve(
+    t,
+    {
+      async unary({ message }, context) {
+        contexts[message] = context;
+        if (message === "cancelled") {
+          running.resolve();
+          await aborted(context.signal);
+          left.resolve(context.clientCertificates);
+        }
+        return { message };
+      },
+    },
+    {
+      clientCertificates: { ca: ours.ca },
+      fetch(_, itsInfo) {
+        info = itsInfo;
+        return new Response("a page");
+      },
+    },
+  );
+  const channel = await dial(t, { ...served, tls: { ...served.tls, ...ours.client } });
+  const client = createClient(Echo, channel);
+  const controller = new AbortController();
+  const pending = client.unary({ message: "cancelled" }, { signal: controller.signal });
+  await running.promise;
+  controller.abort();
+  await assert.rejects(pending);
+  // The handler asks for them only now.
+  assert.deepEqual(await left.promise, [der(ours.client)]);
+
+  await client.unary({ message: "done" });
+  await visit(served, ours.client);
+  for (const over of [contexts.done, info]) {
+    // Not an empty list, which would say that the client had none.
+    assert.throws(() => over.clientCertificates, failsWith(Code.Cancelled));
+  }
 });
 
 test("a server presents the certificate of the server name that a client asks for", async (t) => {

@@ -15,7 +15,7 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt as _, Empty};
 
 use crate::http3::H3RecvStream;
-use crate::{Error, Result};
+use crate::{ClientCertificates, Error, Result};
 
 /// The client's address, which every request that a fallback service gets has in its extensions; see
 /// [`RequestContext::remote_addr`](crate::server::RequestContext::remote_addr).
@@ -67,7 +67,8 @@ where
 /// [`crate::server::ServerOptions::with_http_fallback`].
 ///
 /// Any [`tower_service::Service`] over [`FallbackBody`] requests works, such as an `axum` router
-/// or `tower_http::services::ServeDir`.
+/// or `tower_http::services::ServeDir`. The extensions of every request have the client's address,
+/// [`RemoteAddr`], and its [`ClientCertificates`], which are empty for a client without one.
 #[derive(Clone)]
 pub struct HttpFallback(Arc<dyn Fallback>);
 
@@ -88,15 +89,19 @@ impl HttpFallback {
         Self(Arc::new(service))
     }
 
-    /// Serves `request` from the client at `remote_addr`, answering 500 when the service fails. HTTP/3 is advertised through
-    /// `alt_svc`, when given, unless the service set `Alt-Svc` itself.
+    /// Serves `request` from the client at `remote_addr`, which presented `client_certificates`,
+    /// answering 500 when the service fails. HTTP/3 is advertised through `alt_svc`, when given,
+    /// unless the service set `Alt-Svc` itself.
     pub(crate) async fn call(
         &self,
         mut request: Request<FallbackBody>,
         remote_addr: SocketAddr,
+        client_certificates: ClientCertificates,
         alt_svc: Option<HeaderValue>,
     ) -> Response<ResponseBody> {
-        request.extensions_mut().insert(RemoteAddr(remote_addr));
+        let extensions = request.extensions_mut();
+        extensions.insert(RemoteAddr(remote_addr));
+        extensions.insert(client_certificates);
         let mut response = match self.0.serve(request).await {
             Ok(response) => response,
             Err(error) => {

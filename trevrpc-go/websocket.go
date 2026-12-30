@@ -2,6 +2,7 @@ package trevrpc
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
@@ -76,7 +77,8 @@ func (l *Listener) handleWebSocket(w http.ResponseWriter, r *http.Request, h *ht
 		_ = conn.CloseNow()
 		return
 	}
-	l.serveQMuxSession(session, callPeer{remoteAddrOf(r.RemoteAddr), TransportWebSocket, httpConnStats(r)}, func(err error) {
+	certificates := l.newClientCertificates(func() tls.ConnectionState { return *r.TLS })
+	l.serveQMuxSession(session, callPeer{remoteAddrOf(r.RemoteAddr), TransportWebSocket, httpConnStats(r), certificates}, func(err error) {
 		runtime.emitDiagnostic(ServerDiagnostic{
 			Phase:      ServerDiagnosticSessionClosed,
 			Message:    err.Error(),

@@ -1,6 +1,6 @@
 %% The certificates that a server asks its clients for: whom it accepts and
-%% refuses over QUIC and TCP, whatever it presents itself, and the options that
-%% would accept nobody, or everybody by mistake.
+%% refuses over QUIC and TCP, whatever it presents itself, who learns of them,
+%% and the options that would accept nobody, or everybody by mistake.
 -module(trevrpc_client_certificate_tests).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -14,6 +14,7 @@ client_certificate_test_() ->
             {"a development certificate", fun() -> served_case(development) end},
             {"a certificate resolver", fun() -> served_case(resolver) end},
             {"authorities from a file", fun file_case/0},
+            {"hooks, handlers and the HTTP fallback see them", {timeout, 60, fun seen_case/0}},
             {"an ACME challenge needs no certificate", fun acme_case/0},
             {"invalid options", fun invalid_options_case/0}
         ]
@@ -67,6 +68,61 @@ file_case() ->
         trevrpc_test_ffi:remove(Dir)
     end.
 
+%% The certificates that everyone sees of clients with one and without one,
+%% which connect and then resume their TLS session.
+seen_case() ->
+    #{cacerts := CaCerts, cert := Cert} = Ours = trevrpc_test_tls:client(),
+    Self = self(),
+    Saw = fun(Who, Certificates) ->
+        Self ! {saw, Who, Certificates},
+        ok
+    end,
+    Opts = #{
+        client_cacerts => CaCerts,
+        client_certificate_required => false,
+        authorizer => fun(#{client_certificates := Seen}) -> Saw(authorizer, Seen) end,
+        interceptors => [fun(#{client_certificates := Seen}) -> Saw(interceptor, Seen) end],
+        routes => #{
+            ?UNARY => #{
+                kind => unary,
+                handler => fun(Request, Call) ->
+                    ok = Saw(handler, trevrpc_call:client_certificates(Call)),
+                    {ok, Request}
+                end
+            }
+        },
+        http_fallback => fun(Request) ->
+            ok = Saw(fallback, trevrpc_http_request:client_certificates(Request)),
+            trevrpc_http_request:reply(Request, 204, [], <<>>)
+        end
+    },
+    Sees = fun(Whos, Expected) ->
+        [
+            receive
+                {saw, Who, Seen} -> ?assertEqual(Expected, Seen)
+            after 10000 -> error({saw_nothing, Who})
+            end
+         || Who <- Whos
+        ]
+    end,
+    with_server(fixed, Opts, fun(#{tcp_port := TcpPort} = Server) ->
+        [
+            begin
+                Call = fun(Session) ->
+                    Next = trevrpc_test_qmux:unary(TcpPort, {?UNARY, <<"hi">>}, Client, Session),
+                    Sees([authorizer, interceptor, handler], Expected),
+                    Next
+                end,
+                _ = Call(Call(new)),
+                ?assertEqual(accepted, request(Server, Client)),
+                Sees([fallback], Expected)
+            end
+         || {Client, Expected} <- [{Ours, [Cert]}, {none, []}]
+        ],
+        ?assertEqual(accepted, quic(Server)),
+        Sees([authorizer, interceptor, handler], [])
+    end).
+
 %% The certificate authority has no certificate for the server, and has seen the
 %% challenge's by the time it is refused for that.
 acme_case() ->
@@ -85,7 +141,7 @@ acme_case() ->
     }),
     try
         {ok, TcpPort} = trevrpc_server:tcp_port(Server),
-        {ok, Socket} = connect(TcpPort, none, [<<"acme-tls/1">>]),
+        {ok, Socket} = trevrpc_test_qmux:connect(TcpPort, none, [<<"acme-tls/1">>], []),
         ?assertEqual({ok, Cert}, ssl:peercert(Socket)),
         ssl:close(Socket)
     after
@@ -129,15 +185,18 @@ invalid_options_case() ->
 with_server(Kind, Opts, Test) ->
     {Presented, CaCerts, Stop} = presented(Kind),
     {ok, Server} = trevrpc_server:start(
-        maps:merge(maps:merge(Presented, Opts), #{
-            ip => {127, 0, 0, 1},
-            routes => #{
-                ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
+        maps:merge(
+            Presented#{
+                ip => {127, 0, 0, 1},
+                routes => #{
+                    ?UNARY => #{kind => unary, handler => fun(Request, _Call) -> {ok, Request} end}
+                },
+                http_fallback => fun(Request) ->
+                    trevrpc_http_request:reply(Request, 204, [], <<>>)
+                end
             },
-            http_fallback => fun(Request) ->
-                trevrpc_http_request:reply(Request, 204, [], <<>>)
-            end
-        })
+            Opts
+        )
     ),
     try
         {ok, Port} = trevrpc_server:port(Server),
@@ -191,7 +250,7 @@ quic(#{port := Port, cacerts := CaCerts}) ->
 %% 1.3, it is connected before the server refuses it.
 request(#{tcp_port := TcpPort}, Client) ->
     maybe
-        {ok, Socket} ?= connect(TcpPort, Client, [<<"http/1.1">>]),
+        {ok, Socket} ?= trevrpc_test_qmux:connect(TcpPort, Client, [<<"http/1.1">>], []),
         _ = ssl:send(Socket, <<"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n">>),
         Answer = ssl:recv(Socket, 0, 10000),
         ssl:close(Socket),
@@ -202,23 +261,3 @@ request(#{tcp_port := TcpPort}, Client) ->
     else
         {error, {tls_alert, _}} -> refused
     end.
-
-connect(TcpPort, Client, Alpn) ->
-    Own =
-        case Client of
-            none -> [];
-            #{cert := Cert, key := Key} -> [{cert, Cert}, {key, Key}]
-        end,
-    ssl:connect(
-        {127, 0, 0, 1},
-        TcpPort,
-        [
-            binary,
-            {active, false},
-            {verify, verify_none},
-            {server_name_indication, "localhost"},
-            {alpn_advertised_protocols, Alpn}
-            | Own
-        ],
-        10000
-    ).

@@ -5,8 +5,9 @@ import (
 	"net/netip"
 )
 
-// callPeer is how a client reached the server: its address, the transport of
-// its connection or session and where that connection's stats come from.
+// callPeer is who a client is and how it reached the server: its address, the
+// transport of its connection or session, where that connection's stats come
+// from, and its certificates.
 type callPeer struct {
 	// remoteAddr is the client address, the zero AddrPort when it is not
 	// known.
@@ -16,6 +17,8 @@ type callPeer struct {
 	transport TransportKind
 	// stats reads the connection's stats, nil when the transport has none.
 	stats connectionStatsSource
+	// certificates are the client's, nil when the transport has none.
+	certificates *clientCertificates
 }
 
 // peerStream is implemented by the server streams that know their peer.

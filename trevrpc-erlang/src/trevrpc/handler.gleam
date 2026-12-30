@@ -121,6 +121,17 @@ pub fn supersede_matching(
 @external(erlang, "trevrpc_gleam_ffi", "handler_transport")
 pub fn transport(call: Call(request, response)) -> Transport
 
+/// The certificate chain that the client presented and the server verified,
+/// with the client's own certificate first, each in DER. Empty for a client
+/// without a certificate, and on a server that asks for none. It is the same
+/// over every transport, and for a client that resumed a TLS session.
+///
+/// Only the first certificate says who the client is: it may send any others
+/// along with that. Behind a proxy that terminates TLS, it is the proxy's
+/// certificate, if that has one, and not the client's.
+@external(erlang, "trevrpc_call", "client_certificates")
+pub fn client_certificates(call: Call(request, response)) -> List(BitArray)
+
 /// Whether the call runs from 0-RTT early data, before the handshake of its
 /// connection completed, so that anyone on the path could have replayed it,
 /// from any source address. Only a call of a route that takes early data runs

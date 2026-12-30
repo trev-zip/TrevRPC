@@ -28,7 +28,7 @@ use crate::serve::{drain_streams, drain_tasks, log_task_error};
 use crate::server::Server;
 use crate::server_transport::try_acquire_permit;
 use crate::webtransport::{CANCELLED_STREAM_CODE, SessionState, SessionStream, stopped};
-use crate::{Error, Result};
+use crate::{ClientCertificates, Error, Result};
 
 /// How long a server close or drain of a `WebTransport` session waits for the client: to read
 /// the capsule, and after a close to close its side of the CONNECT stream. Closing the QUIC
@@ -214,10 +214,11 @@ fn spawn_http_request(
         return;
     };
     let server = server.clone();
+    let client_certificates = connection.client_certificates();
     stream_tasks.spawn(async move {
         // Held until the response ends.
         let _stream_permit = stream_permit;
-        handle_http_request(server, request, stream, remote_addr).await;
+        handle_http_request(server, request, stream, remote_addr, client_certificates).await;
     });
 }
 
@@ -228,6 +229,7 @@ async fn handle_http_request(
     request: Request<()>,
     stream: H3RequestStream,
     remote_addr: SocketAddr,
+    client_certificates: ClientCertificates,
 ) {
     let options = server.options();
     let path = request.uri().path();
@@ -237,7 +239,7 @@ async fn handle_http_request(
         // Sessions, the only thing the path serves, open with CONNECT.
         send_response(method_not_allowed("CONNECT"), stream.split().0).await;
     } else if let Some(fallback) = options.http_fallback() {
-        serve_fallback(fallback, request, remote_addr, stream).await;
+        serve_fallback(fallback, request, remote_addr, client_certificates, stream).await;
     } else {
         reject_h3(stream, StatusCode::NOT_FOUND).await;
     }
@@ -247,12 +249,13 @@ async fn serve_fallback(
     fallback: &HttpFallback,
     request: Request<()>,
     remote_addr: SocketAddr,
+    client_certificates: ClientCertificates,
     stream: H3RequestStream,
 ) {
     let (mut send, recv) = stream.split();
     let request = request.map(|()| FallbackBody::http3(recv));
     let response = tokio::select! {
-        response = fallback.call(request, remote_addr, None) => response,
+        response = fallback.call(request, remote_addr, client_certificates, None) => response,
         // The client gave the request up, or is gone, before there was a response.
         _ = async { stopped(send.stopped().await).await } => return,
     };

@@ -21,6 +21,7 @@ mod admission;
 mod bearer;
 mod call_completion;
 pub mod client;
+mod client_certificates;
 pub mod codec;
 pub mod compression;
 mod congestion;
@@ -98,6 +99,7 @@ pub use bearer::bearer_metadata;
 /// The buffer type of request message bodies, re-exported so that hand-written routes and
 /// transports need no `bytes` dependency of their own.
 pub use bytes::Bytes;
+pub use client_certificates::ClientCertificates;
 pub use compression::{CompressMessages, CompressStream, Compression, Dictionary};
 pub use congestion::CongestionControl;
 pub use connection_stats::ConnectionStats;

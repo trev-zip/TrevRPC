@@ -52,6 +52,20 @@ export interface AuthorizationContext {
   /** The client's address, that of the PROXY header behind a trusted proxy. */
   readonly remoteAddress: { address: string; port: number } | undefined;
   /**
+   * The certificate chain that the client presented and the server verified, with the client's own
+   * certificate first, each in DER, which `new X509Certificate()` of `node:crypto` reads. Empty for a
+   * client without a certificate, and on a server that asks for none; see
+   * `ServerOptions.clientCertificates`. It is the same over every transport, for a client that resumed a
+   * TLS session, and for a call that runs from early data.
+   *
+   * Only the first certificate says who the client is: it may send any others along with that. Behind a
+   * proxy that terminates TLS, it is the proxy's certificate, if that has one, and not the client's.
+   *
+   * They are copied when first read. Reading them for the first time once the call is over, or for an
+   * authorizer once it answered, throws a TrevRpcError.
+   */
+  readonly clientCertificates: readonly Uint8Array[];
+  /**
    * Whether the call runs from 0-RTT early data, which anyone on the path may have replayed. Only
    * calls of methods with the `early_data` option can.
    */
@@ -455,6 +469,14 @@ export interface ClientCertificates {
   required?: boolean;
 }
 
+/** What the `fetch` option of a server learns of an HTTP request besides the request itself. */
+export interface HttpRequestInfo {
+  /** The version of HTTP, such as `"HTTP/3"`. */
+  readonly protocol: string;
+  /** The certificates of the client, as `AuthorizationContext.clientCertificates` has them for a call. */
+  readonly clientCertificates: readonly Uint8Array[];
+}
+
 /**
  * Options of a server, which needs `tls` or `developmentCertificate`. Native QUIC, and QMux over TLS
  * on the TCP port, are always served. A limit or timeout of 0 turns it off.
@@ -474,8 +496,9 @@ export interface ServerOptions extends ServiceOptions {
   developmentCertificate?: true | readonly string[];
   /**
    * Asks clients for a certificate, on every connection to the server's ports: native ones, browser
-   * sessions, and the HTTP requests that `fetch` answers. Without this, it asks for none. No handler
-   * learns which certificate a client has. A client that resumes a TLS session is not asked again.
+   * sessions, and the HTTP requests that `fetch` answers. Without this, it asks for none. A client that
+   * resumes a TLS session is not asked again. `AuthorizationContext.clientCertificates` tells handlers,
+   * interceptors and the authorizer who the client is.
    */
   clientCertificates?: ClientCertificates;
   /**
@@ -497,9 +520,9 @@ export interface ServerOptions extends ServiceOptions {
   path?: string;
   /**
    * Answers the HTTP requests that open no browser session, over HTTP/3, HTTP/2 and HTTP/1.1, such as those
-   * for a web app's files. `info.protocol` is the version, such as `"HTTP/3"`.
+   * for a web app's files.
    */
-  fetch?: (request: Request, info: { protocol: string }) => Awaitable<Response>;
+  fetch?: (request: Request, info: HttpRequestInfo) => Awaitable<Response>;
   /**
    * Called with each error that a handler, an interceptor, the authorizer or `fetch` threw and that
    * is no TrevRpcError, and with the context that it got unless it was `fetch`. Also called, without a

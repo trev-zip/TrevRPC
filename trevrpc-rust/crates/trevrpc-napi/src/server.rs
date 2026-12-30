@@ -23,7 +23,7 @@ use trevrpc::server::{
     WebTransportAdmission,
 };
 use trevrpc::tcp::IpPrefix;
-use trevrpc::{BoxStream, Delivery, RpcKind, Status};
+use trevrpc::{BoxStream, ClientCertificates, Delivery, RpcKind, Status};
 use trevrpc_binding::{
     Cancelled, Certificates, ClientAuth, Dispatched, Handler, Identity, Incoming, Limit, Listen,
     Presented, Reported, ReportedCalls, Stop, TcpPort, authorize, listen, report_calls, route,
@@ -533,6 +533,8 @@ pub struct Reports {
     pub id: i64,
     pub queue: Arc<Queue>,
     pub credit: Credit,
+    /// The certificates of the client, for JavaScript to ask for.
+    pub client_certificates: ClientCertificates,
 }
 
 impl Handler for Reports {
@@ -576,6 +578,7 @@ impl Calls {
             id,
             queue: Arc::clone(&self.queue),
             credit: Credit::default(),
+            client_certificates: context.client_certificates().clone(),
         };
         let call = ServerCall::new(context, reports, limit);
         lock(&self.table).insert(id, Arc::clone(&call));
@@ -591,7 +594,9 @@ impl Calls {
 /// Passes the request messages of a call to JavaScript.
 fn forward(call: Arc<ServerCall>, mut requests: BoxStream<bytes::Bytes>) -> AbortHandle {
     let task = tokio::spawn(async move {
-        let Reports { id, queue, credit } = call.handler();
+        let Reports {
+            id, queue, credit, ..
+        } = call.handler();
         let end = credit
             .forward(queue, *id, |cx| {
                 poll_stream(&mut requests, cx)

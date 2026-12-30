@@ -235,6 +235,7 @@ async fn read_request<C: MuxConnection>(
 )> {
     let max_frame_size = server.max_frame_size();
     let remote_addr = connection.remote_addr();
+    let client_certificates = connection.client_certificates();
     let transport = connection.transport();
     let stats = connection.connection_stats();
     let mut recv = NativePumpReader::new(recv, connection);
@@ -266,6 +267,7 @@ async fn read_request<C: MuxConnection>(
     };
     let incoming = incoming.and_then(|mut incoming| {
         incoming.remote_addr = remote_addr;
+        incoming.client_certificates = client_certificates;
         incoming.transport = Some(transport);
         incoming.stats = stats;
         incoming.early_data = early_data;

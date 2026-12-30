@@ -506,7 +506,11 @@ export class Server {
     const { id, path, rpcKind } = arrived;
     const method = this.#routesByPath.get(path) ?? unknownMethod(path);
     // The kind is the one that the client named, whatever that of the method is.
-    const context = new AuthorizationContext({ ...method, kind: kindName(rpcKind) }, arrived);
+    const context = new AuthorizationContext(
+      this.#bridge.native,
+      { ...method, kind: kindName(rpcKind) },
+      arrived,
+    );
     const authorization = new Authorization(this.#bridge, id, context, (error) =>
       this.#report(error, context),
     );

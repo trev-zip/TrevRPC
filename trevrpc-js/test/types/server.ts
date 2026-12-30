@@ -60,6 +60,7 @@ setRuntimeLog({ level: "trace" });
 
 const authorize: ServerAuthorizer = async (context) => {
   context.descriptor satisfies DescMethod | undefined;
+  context.clientCertificates satisfies readonly Uint8Array[];
   context.values.set("token", bearerToken(context.metadata));
   // @ts-expect-error the call has no response yet
   context.setResponseHeader("key", "value");
@@ -130,7 +131,8 @@ const server: Server = createServer({
   clientCertificates: { ca: ["PEM", new Uint8Array()], required: false },
   addressValidation: { aboveRate: 1000 },
   congestionController: "bbr3",
-  fetch: (request, { protocol }) => new Response(`${request.url} ${protocol}`),
+  fetch: (request, { protocol, clientCertificates }) =>
+    new Response(`${request.url} ${protocol} ${clientCertificates.length}`),
   onError: (error, context) => console.error(context?.method, error),
 }).addService(Echo, implementation);
 createServer({

@@ -28,7 +28,24 @@ type ListenOptions struct {
 	// TLS-ALPN-01 challenges (RFC 8737) and the certificate authority's
 	// connection is closed after the handshake. QUIC never offers it, as
 	// certificate authorities validate that challenge over TCP only.
+	//
+	// With ClientAuth of tls.VerifyClientCertIfGiven or
+	// tls.RequireAndVerifyClientCert, HandlerContext.ClientCertificates has the
+	// certificate of each call's client.
 	TLSConfig *tls.Config
+	// TLSConfigVerifiesClients says that TLSConfig verifies the certificates of
+	// clients itself, in VerifyPeerCertificate or VerifyConnection, as one does
+	// that accepts SPIFFE identities or pinned certificates. With a ClientAuth
+	// of tls.RequestClientCert or tls.RequireAnyClientCert, crypto/tls verifies
+	// none, so HandlerContext.ClientCertificates leaves them out without this.
+	// Set it only if a callback refuses every certificate that it does not
+	// verify: calls are shown any that the handshake let through. That goes for
+	// every config that GetConfigForClient returns too, which Listen can't check.
+	//
+	// crypto/tls does not call VerifyPeerCertificate for a client that resumes
+	// a session, whose certificate was verified when the session began, and
+	// calls VerifyConnection only after the calls that run from early data.
+	TLSConfigVerifiesClients bool
 	// QUICConfig optionally tunes the QUIC connections. It is cloned. Flow
 	// control windows and stream limits are capped by the Server's limits, and
 	// 0-RTT is accepted only with EarlyData.
@@ -126,9 +143,11 @@ type Listener struct {
 	trustedUDPProxies []netip.Prefix
 	// udpClients names the clients of trusted UDP proxies, or is nil when
 	// there are none.
-	udpClients       *proxiedClients
-	handshakeTimeout time.Duration
-	httpTCP          *httpTCPServer // nil unless WebTransport or HTTPFallback is enabled
+	udpClients *proxiedClients
+	// tlsConfigVerifiesClients is ListenOptions.TLSConfigVerifiesClients.
+	tlsConfigVerifiesClients bool
+	handshakeTimeout         time.Duration
+	httpTCP                  *httpTCPServer // nil unless WebTransport or HTTPFallback is enabled
 	// datagramCountWait replaces, when positive, how long a call of a later
 	// connection waits for the datagrams a DATAGRAM_COUNT announced; tests
 	// lengthen it so a loaded machine cannot outlast it.
@@ -195,16 +214,20 @@ func Listen(addr string, server *Server, options ListenOptions) (*Listener, erro
 	if options.TCPUserTimeout < 0 {
 		return nil, InvalidArgument("ListenOptions.TCPUserTimeout must not be negative")
 	}
+	if options.TLSConfigVerifiesClients && !canVerifyClients(options.TLSConfig) {
+		return nil, InvalidArgument("ListenOptions.TLSConfigVerifiesClients needs a TLSConfig with VerifyPeerCertificate, VerifyConnection or GetConfigForClient")
+	}
 	ctx, cancelCause := context.WithCancelCause(context.Background())
 	cancel := func() { cancelCause(errServerShutdown) }
 	l := &Listener{
-		server:            server,
-		runtime:           server.freeze(),
-		trustedTCPProxies: trustedTCPProxies,
-		trustedUDPProxies: trustedUDPProxies,
-		ctx:               ctx,
-		cancel:            cancel,
-		workers:           newStreamWorkers(ctx, streamWorkerIdle),
+		server:                   server,
+		runtime:                  server.freeze(),
+		trustedTCPProxies:        trustedTCPProxies,
+		trustedUDPProxies:        trustedUDPProxies,
+		tlsConfigVerifiesClients: options.TLSConfigVerifiesClients,
+		ctx:                      ctx,
+		cancel:                   cancel,
+		workers:                  newStreamWorkers(ctx, streamWorkerIdle),
 	}
 	if err := l.runtime.validatorErr; err != nil {
 		cancel()

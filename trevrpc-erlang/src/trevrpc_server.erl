@@ -72,9 +72,11 @@ With `client_cacertfile => File`, a PEM file of certificate authorities, or
 a certificate that one of them issued, and refuses clients without one, or with
 `client_certificate_required => false` only those with another. That goes for
 everything on its two ports: native calls, browser sessions and the requests of
-the HTTP fallback. A client that resumes a TLS session is not asked again. No
-handler learns which certificate a client has. Authorities that are missing or
-cannot be read fail the start.
+the HTTP fallback. A client that resumes a TLS session is not asked again.
+Authorizers and interceptors get the certificate of a call's client in
+`t:call_info/0`, handlers with `trevrpc_call:client_certificates/1`, and the
+HTTP fallback with `trevrpc_http_request:client_certificates/1`. Authorities
+that are missing or cannot be read fail the start.
 
 With `validate_all_addresses => true`, every connection attempt over
 QUIC from an address QUIC has not validated must first prove it: the
@@ -190,7 +192,9 @@ cancellation and shutdown end a handler, whether or not it cooperates.
 %% What an authorizer and the interceptors know of a call: its method path
 %% (`/package.Service/Method`), split into its service and method names,
 %% its kind, its request metadata (the connection metadata merged in), the
-%% client's address if the transport knows it, the transport it travelled
+%% client's address if the transport knows it, the verified certificate chain
+%% of the client in DER (`client_certificates`, empty for a client without one;
+%% see `trevrpc_call:client_certificates/1`), the transport it travelled
 %% over (see `t:trevrpc:transport/0`), whether it runs from 0-RTT early
 %% data (`early_data`, see `trevrpc_call:early_data/1`), and its deadline in
 %% `erlang:monotonic_time(millisecond)` units. Interceptors also get the
@@ -203,6 +207,7 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     kind := trevrpc_method:kind(),
     metadata := trevrpc_metadata:metadata(),
     peer := {inet:ip_address(), inet:port_number()} | undefined,
+    client_certificates := [public_key:der_encoded()],
     transport := trevrpc:transport(),
     early_data := boolean(),
     deadline := integer() | infinity,

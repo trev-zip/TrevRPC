@@ -105,7 +105,7 @@ Routes = #{
 ```
 
 - **Handlers.** Unary and server-streaming handlers take `(Request, Call)`, client-streaming and bidirectional ones `(Call)`. They return `{ok, Response}` (single responses), `ok` (streamed responses) or `{error, Status}`.
-- **The call.** `trevrpc_call` reads requests (`recv/1` returns `{ok, Message}`, `eof` once the client sent them all, or `{error, Status}`), sends responses (`send/2`; up to 64 messages or 256 KiB are queued without waiting for the client, and then a send waits for room), sends response headers before the first message (`send_headers/2`), sets trailing metadata for the final status (`set_trailers/2`), and gives the method, the request metadata, with the client's [connection metadata](Protocol-and-Wire-Format.md#connection-metadata) merged in, the deadline, the client's address (`peer/1`), the [transport](TCP-Fallback.md#which-transport-is-in-use) the call arrived over (`transport/1`: `quic`, `qmux`, `webtransport` or `websocket`), whether it runs from [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt) (`early_data/1`: true only for a call of a route with `early_data => true`, on a server with `early_data => true`, that arrived before the handshake of its native QUIC connection completed, so it could be a replay; false for a held call, a call after the handshake and a call on any other transport), a snapshot of the [stats of its connection](Connection-Lifecycle.md#connection-stats) (`connection_stats/1`: a map of the RTTs in microseconds, the congestion window, and the bytes and packets sent and lost, without the fields the transport does not know; a read is cheap enough for every message), and what the [authorizer and interceptors](#authorization-and-interceptors) passed on (`context/1`). `compressed_received/1`, `datagrams_received/1` and `message_streams_received/1` say how many requests arrived compressed (with a dictionary, without one, with the call's stream context, and [field by field](Compression.md#field-compression)), as datagrams or on [message streams](#message-streams), `supersede/1` abandons the responses still being written on message streams, and `request_priority/1` and `set_priority/2` read the call's [priority](#call-priority) and change its response's.
+- **The call.** `trevrpc_call` reads requests (`recv/1` returns `{ok, Message}`, `eof` once the client sent them all, or `{error, Status}`), sends responses (`send/2`; up to 64 messages or 256 KiB are queued without waiting for the client, and then a send waits for room), sends response headers before the first message (`send_headers/2`), sets trailing metadata for the final status (`set_trailers/2`), and gives the method, the request metadata, with the client's [connection metadata](Protocol-and-Wire-Format.md#connection-metadata) merged in, the deadline, the client's address (`peer/1`) and [certificates](#client-certificates) (`client_certificates/1`), the [transport](TCP-Fallback.md#which-transport-is-in-use) the call arrived over (`transport/1`: `quic`, `qmux`, `webtransport` or `websocket`), whether it runs from [0-RTT early data](Connection-Lifecycle.md#tls-resumption-and-0-rtt) (`early_data/1`: true only for a call of a route with `early_data => true`, on a server with `early_data => true`, that arrived before the handshake of its native QUIC connection completed, so it could be a replay; false for a held call, a call after the handshake and a call on any other transport), a snapshot of the [stats of its connection](Connection-Lifecycle.md#connection-stats) (`connection_stats/1`: a map of the RTTs in microseconds, the congestion window, and the bytes and packets sent and lost, without the fields the transport does not know; a read is cheap enough for every message), and what the [authorizer and interceptors](#authorization-and-interceptors) passed on (`context/1`). `compressed_received/1`, `datagrams_received/1` and `message_streams_received/1` say how many requests arrived compressed (with a dictionary, without one, with the call's stream context, and [field by field](Compression.md#field-compression)), as datagrams or on [message streams](#message-streams), `supersede/1` abandons the responses still being written on message streams, and `request_priority/1` and `set_priority/2` read the call's [priority](#call-priority) and change its response's.
 - **Processes.** Each call runs in a process of its own, which the server stops when the call's deadline passes, when the client cancels it, and on shutdown, whether or not the handler cooperates. Only that process can read and write the call.
 - **Stream idle timeout.** With `stream_idle_timeout`, as in Go and Rust, a streaming call fails with `unavailable` when one of its sides is quiet for longer. On the request side, `recv/1` waits that long for the next message, then returns `request stream idle timeout`. On the response side, a handler that sends no message for that long, whatever it waits for, is stopped like one past its deadline, and the client gets `response stream idle timeout`; the time a message spends waiting for a client that reads slowly does not count. A subscription that waits longer than the timeout between events, or a bidirectional handler that answers only once the requests ended, therefore needs a longer one, or none.
 - **Failures.** A handler that crashes, or returns an `internal` status, ends its call with `internal server error`; the cause goes to the logger (see [Statuses and Errors](#statuses-and-errors)).
@@ -176,7 +176,7 @@ end,
 }).
 ```
 
-- **What they see.** Both get the call's `method` (its path), `service` and `method_name`, `kind`, request `metadata` with the connection metadata merged in, the client's `peer` address (`undefined` where the transport does not know it), the call's `transport`, whether it runs from 0-RTT `early_data`, and its `deadline`; interceptors also get the `context` so far.
+- **What they see.** Both get the call's `method` (its path), `service` and `method_name`, `kind`, request `metadata` with the connection metadata merged in, the client's `peer` address (`undefined` where the transport does not know it) and `client_certificates` (see [Client certificates](#client-certificates)), the call's `transport`, whether it runs from 0-RTT `early_data`, and its `deadline`; interceptors also get the `context` so far.
 - **Authorizers.** `ok` or `{ok, Context}` authorizes the call, and `{error, Status}` rejects it with that status, usually `unauthenticated` or `permission_denied`. A context, such as the user a session lookup found, reaches the interceptors and the handler (`trevrpc_call:context/1`), so the handler needs no second lookup. `trevrpc_authorizer` has ready-made ones: `bearer(Token)` and `metadata_value(Key, Value)` accept one fixed value, compared in constant time, and `chain(Authorizers)` runs several in order, merging their contexts and stopping at the first error. A call the server refuses for [optimistic stream compression](Protocol-and-Wire-Format.md#optimistic-stream-compression) is refused before it is authorized, and authorized when the client replays it, but an authorizer should still have no side effects: put those in an interceptor.
 - **Interceptors.** `ok` lets the call go on, `{ok, Finish}` also registers a function the server calls once with how the call ended (`undefined` for none), and `{ok, Finish, Context}` adds to the context. `{error, Status}` ends the call with that status instead, without running the handler or later interceptors; the finish functions of the earlier ones still run.
 - **Finish functions** get the call's method, as above, its `status` and `elapsed` microseconds since its stream opened, once, however the call ended: after its STATUS went out, or when its deadline (`deadline_exceeded`), the client (`cancelled`), or the server's shutdown or the end of the connection (`unavailable`) stopped it. The status is the one the client got, except that an `internal` one keeps the message the client does not see. They run the last registered first, in one of a few processes that the server's calls share, one per scheduler: capture what they need, such as a span, rather than read the call's process dictionary. A finish function must not block, as it would hold those of other calls back: hand slow work, such as an exporter's, to a process of your own, which can bound and batch it.
@@ -332,6 +332,7 @@ end,
 | Function                                                                         | Purpose                                                                                                                 |
 | -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `method/1`, `path/1`, `qs/1`, `headers/1`, `header/2,3`, `authority/1`, `peer/1` | The request; header names are in lower case                                                                             |
+| `client_certificates/1`                                                          | The client's [certificates](#client-certificates)                                                                       |
 | `protocol/1`                                                                     | `<<"HTTP/3.0">>`, `<<"HTTP/2.0">>` or `<<"HTTP/1.1">>`                                                                  |
 | `read_body/1,2`                                                                  | The body as it arrives: `{more, Data, Req}` until `{ok, Data, Req}`; the client is held a window ahead of what was read |
 | `reply/4`                                                                        | A whole response                                                                                                        |
@@ -390,6 +391,42 @@ ok = file:write_file("trevrpc-cert.pem", trevrpc_dev_certificate:pem(Certificate
 ### Client certificates
 
 With `client_cacertfile => "clients-ca.pem"`, or `client_cacerts` with DER certificates, the server asks its clients for a certificate that one of these authorities issued (mTLS), whatever it presents itself. A client without one is refused, unless `client_certificate_required => false` lets it in. See [Client certificates](Operations-Limits-and-Security.md#client-certificates) for what that covers and what it doesn't. A mistake in these options fails the start. The Erlang client has no certificate to present: clients in other languages do.
+
+Authorizers and interceptors get the verified certificate chain of a call's client as `client_certificates`, a list of DER binaries with the client's own certificate first, which is empty for a client without one. `trevrpc_call:client_certificates/1` returns it to a handler, and `trevrpc_http_request:client_certificates/1` to the [HTTP fallback](#http-fallback). `public_key` reads it, here to let in one client only:
+
+```erlang
+Authorizer = fun
+    (#{client_certificates := [Certificate | _]}) ->
+        case public_key:pkix_verify_hostname(Certificate, [{dns_id, "billing.internal"}]) of
+            true -> ok;
+            false -> {error, trevrpc_status:new(permission_denied, <<"only billing may call this">>)}
+        end;
+    (#{client_certificates := []}) ->
+        {error, trevrpc_status:new(unauthenticated, <<"a client certificate is required">>)}
+end,
+{ok, Server} = trevrpc_server:start_link(#{
+    ..., client_cacertfile => "clients-ca.pem", authorizer => Authorizer
+}).
+```
+
+The binaries refer to memory that all calls of the client's connection share, and keep it as long as anything refers to them, so `binary:copy/1` one before you store it for long.
+
+In Gleam, `CallInfo.client_certificates` has the chain as a `List(BitArray)`, and `handler.client_certificates(call)` and `http_request.client_certificates(request)` return it:
+
+```gleam
+let authorizer = fn(info: server.CallInfo) {
+  case info.client_certificates {
+    [certificate, ..] ->
+      case list.contains(known_certificates, certificate) {
+        True -> Ok(Nil)
+        False -> Error(status.new(status.PermissionDenied, "unknown client"))
+      }
+    [] -> Error(status.new(status.Unauthenticated, "a client certificate is required"))
+  }
+}
+```
+
+See [Authorizing by certificate](Operations-Limits-and-Security.md#authorizing-by-certificate) for the rest, such as what a proxy does to it.
 
 ### Certificate resolvers and ACME
 

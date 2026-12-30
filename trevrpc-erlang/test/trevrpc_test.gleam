@@ -288,6 +288,23 @@ fn read_text(path: String) -> String
 @external(erlang, "trevrpc_test_ffi", "certificate_map")
 fn certificate_map() -> #(Dynamic, String)
 
+type Identity
+
+/// A client's certificate and key, that certificate alone in DER, the file of
+/// the authority that issued it, and the directory that holds this.
+@external(erlang, "trevrpc_test_ffi", "client_identity")
+fn client_identity() -> #(Identity, BitArray, String, String)
+
+/// Makes a call with a client's certificate that is answered with its own
+/// request.
+@external(erlang, "trevrpc_test_ffi", "certified_call")
+fn certified_call(
+  tcp_port: Int,
+  client: Identity,
+  method: String,
+  request: BitArray,
+) -> Nil
+
 @external(erlang, "trevrpc_test_ffi", "sleep")
 fn sleep(milliseconds: Int) -> Nil
 
@@ -2155,6 +2172,82 @@ pub fn client_certificates_test() {
   })
   serve(key_file, True) |> result.is_error |> should.be_true
   remove(dir)
+}
+
+/// Hooks, handlers and the HTTP fallback see the certificate of a client, and
+/// none of a client without one.
+pub fn seen_client_certificates_test() {
+  let #(cert_file, key_file, dir) = credentials()
+  let #(identity, certificate, ca_file, ca_dir) = client_identity()
+  let test_inbox = inbox()
+  let handlers =
+    greeter_trevrpc.Handlers(
+      ..handlers(),
+      say_hello: fn(request: greeter.HelloRequest, call) {
+        send(test_inbox, #("handler", handler.client_certificates(call)))
+        Ok(HelloReply(message: request.name, index: 0))
+      },
+    )
+  let config =
+    server.Config(
+      ..server.config(0, cert_file, key_file, greeter_trevrpc.routes(handlers)),
+      client_certificates: Some(server.ClientCertificates(
+        ca_file:,
+        required: False,
+      )),
+      authorizer: Some(fn(info: server.CallInfo) {
+        send(test_inbox, #("authorizer", info.client_certificates))
+        Ok(Nil)
+      }),
+      interceptors: [
+        server.interceptor(fn(info: server.CallInfo) {
+          send(test_inbox, #("interceptor", info.client_certificates))
+          Ok(None)
+        }),
+      ],
+      http_fallback: Some(fn(request) {
+        send(test_inbox, #(
+          "fallback",
+          http_request.client_certificates(request),
+        ))
+        let assert Ok(Nil) =
+          http_request.reply(request, 204, [], bytes_tree.new())
+        Nil
+      }),
+    )
+  let assert Ok(srv) = server.start(config)
+  let assert Ok(port) = server.port(srv)
+  let assert Ok(tcp_port) = server.tcp_port(srv)
+  let saw = fn(certificates) {
+    use who <- list.each(["authorizer", "interceptor", "handler"])
+    receive_within(5000) |> should.equal(Ok(#(who, certificates)))
+  }
+
+  certified_call(tcp_port, identity, "/greet.v1.Greeter/SayHello", <<
+    // Its only field, the name, is where the reply has its message.
+    10, 3, "ada":utf8,
+  >>)
+  saw([certificate])
+
+  let assert Ok(ch) =
+    channel.connect(
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        transport: channel.Quic,
+        server_name: Some("localhost"),
+        ca_file: Some(cert_file),
+      ),
+      10_000,
+    )
+  let assert Ok(_) =
+    greeter_trevrpc.say_hello(ch, hello("ada"), client.options())
+  saw([])
+  channel.close(ch)
+  let assert #(204, _, _) = http_exchange(tcp_port, "GET", "/", [], <<>>)
+  receive_within(5000) |> should.equal(Ok(#("fallback", [])))
+  server.stop(srv)
+  remove(dir)
+  remove(ca_dir)
 }
 
 pub fn certificate_resolver_errors_test() {
