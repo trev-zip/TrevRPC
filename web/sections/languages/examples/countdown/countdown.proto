@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package countdown.v1;
+
+option go_package = "example.com/gen/countdown";
+option java_multiple_files = true;
+
+service Countdown {
+  rpc Start(StartRequest) returns (stream Tick);
+}
+
+message StartRequest {
+  int32 seconds = 1;
+}
+
+message Tick {
+  int32 remaining = 1;
+}

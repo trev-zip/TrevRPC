@@ -1,0 +1,4 @@
+# The width that the website's columns fit.
+edition = "2024"
+max_width = 60
+use_small_heuristics = "Max"

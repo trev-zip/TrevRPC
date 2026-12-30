@@ -15,6 +15,7 @@ the page.
 | ------------- | ----------------------------------------------------------------------------------------------------- |
 | `top`         | one QUIC connection carrying messages both ways on several streams                                    |
 | `calls`       | unary, server-streaming, client-streaming and bidirectional calls                                     |
+| `languages`   | the server and client of an example, each in the language chosen for it                               |
 | `loss`        | the same losses over TCP, which holds up every call, and over QUIC, which holds up one stream         |
 | `fallback`    | a client racing QUIC and the TCP fallback, on an open network and behind a firewall that drops UDP    |
 | `multipath`   | a connection whose Wi-Fi fails going on over mobile data, which sends what was lost again             |
@@ -99,10 +100,26 @@ import greeter from "./greeter.proto?highlight";
 site is built, in Catppuccin Latte and Mocha to match the theme, with the colors that are too light
 to read made darker, so the page gets only the tokens and none of the highlighter. The language
 comes from the file's extension: `.proto`, `.go`, `.rs`, `.ts`, `.js`, `.kt`, `.kts`, `.py`,
-`.swift`, `.erl`, `.ex`, `.gleam`, `.toml`, and `.shell` for commands to type (`.sh` files are
-shellchecked as scripts). Add others to `languages` there. Snippets are formatted with the rest of
-the repository by `nix fmt`, but for the `.proto` ones, which put each option on its own line to fit
-a phone, where `buf format` would join them. Lines too long for the box wrap under themselves.
+`.swift`, `.erl`, `.ex`, `.exs`, `.gleam`, `.nim`, `.toml`, and `.shell` for commands to type (`.sh`
+files are shellchecked as scripts). Add others to `languages` there. Snippets are formatted with the
+rest of the repository by `nix fmt`, but for the `.proto` ones, which put each option on its own
+line to fit a phone, where `buf format` would join them. A line too long for its box wraps, further
+in than its own start.
+
+The languages section shows a program for each side of each of its examples, in every language, from
+[`sections/languages/examples`](sections/languages/examples). Each is loaded when it is chosen, so
+that the page doesn't start with them all. They import packages and generated code that the site
+doesn't have, so its type check and oxlint leave them out, and nothing here compiles them: when a
+runtime's API changes, change them too, and run them. Visitors copy them, so they work with code
+generated from the protos as shown, without other options, print what a stream brings as it arrives,
+and read each call to its end. A new language or example goes into
+[`examples.ts`](sections/languages/examples.ts) too, whose test checks that no program is missing.
+
+These programs are formatted to 60 columns, which fit side by side, and the protos to 48, which its
+test checks. The formatters that take a width have it in `examples` (`rustfmt.toml`, `ruff.toml`,
+`.editorconfig` for ktlint and `.swift-format`) or in [`.oxfmtrc.json`](.oxfmtrc.json). `nix fmt`
+leaves out the Nim ones, as nph takes no width, and Go, Erlang, Elixir and Gleam need their lines
+broken by hand.
 
 ## development
 

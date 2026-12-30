@@ -40,5 +40,5 @@
     "solid/no-browser-globals-in-server-function": "error",
     "typescript/no-deprecated": "error"
   },
-  "ignorePatterns": ["dist/**", "node_modules/**"]
+  "ignorePatterns": ["dist/**", "node_modules/**", "sections/languages/examples/**"]
 }

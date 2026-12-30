@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package weather.v1;
+
+option go_package = "example.com/gen/weather";
+option java_multiple_files = true;
+
+service Weather {
+  rpc GetForecast(GetForecastRequest)
+      returns (Forecast);
+}
+
+message GetForecastRequest {
+  string city = 1;
+}
+
+message Forecast {
+  string summary = 1;
+  int32 celsius = 2;
+}

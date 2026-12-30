@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package parrot.v1;
+
+option go_package = "example.com/gen/parrot";
+option java_multiple_files = true;
+
+service Parrot {
+  rpc Repeat(stream Phrase)
+      returns (stream Phrase);
+}
+
+message Phrase {
+  string text = 1;
+}

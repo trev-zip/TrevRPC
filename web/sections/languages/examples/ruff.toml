@@ -1,0 +1,3 @@
+extend = "../../../../pyproject.toml"
+# The width that the website's columns fit.
+line-length = 60

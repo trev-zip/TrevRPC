@@ -25,5 +25,7 @@
     "paths": {
       "$lib/*": ["./lib/*"]
     }
-  }
+  },
+  // Programs that the page shows, which import packages and generated code that it doesn't have.
+  "exclude": ["node_modules", "dist", "sections/languages/examples"]
 }

@@ -23,6 +23,7 @@ export const languages: Record<string, BundledLanguage> = {
   ".ex": "elixir",
   ".exs": "elixir",
   ".gleam": "gleam",
+  ".nim": "nim",
   ".toml": "toml",
   // Commands to type, rather than scripts: .sh files are shellchecked as scripts.
   ".shell": "shellscript",

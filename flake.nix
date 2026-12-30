@@ -899,6 +899,8 @@
                 ./pyproject.toml
                 ./bench/pyrefly.toml
                 ./trevrpc-kotlin/interop-android/pyrefly.toml
+                # The width of the website's Python examples.
+                ./web/sections/languages/examples/ruff.toml
               ];
               packages = with pkgs; [
                 ruff

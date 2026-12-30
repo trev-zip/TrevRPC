@@ -11,6 +11,7 @@ import { Droppable } from "./sections/droppable";
 import { Fallback } from "./sections/fallback";
 import { FirstCall } from "./sections/first-call";
 import { Hero } from "./sections/hero";
+import { Languages } from "./sections/languages";
 import { Loss } from "./sections/loss";
 import { Multipath } from "./sections/multipath";
 import { Priority } from "./sections/priority";
@@ -25,6 +26,7 @@ function App() {
       <main>
         <Hero />
         <Calls />
+        <Languages />
         <Loss />
         <Fallback />
         <Multipath />

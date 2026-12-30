@@ -74,6 +74,8 @@ excludes = [
 [formatter.nph]
 command = "nph"
 includes = ["*.nim", "*.nims", "*.nimble"]
+# nph joins lines up to 88 columns, and takes no other width. The website's fit its columns.
+excludes = ["web/sections/**/*.nim"]
 
 [formatter.ruff]
 command = "ruff"

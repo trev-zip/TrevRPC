@@ -29,12 +29,13 @@ html {
 }
 
 /* Highlighted code (lib/code): each token carries both themes' colors and font styles as
-   variables, which the page's theme picks from. A line that wraps goes on 4 characters in, under
-   its own start; an unbroken run of characters wraps anywhere rather than overflow the box. */
+   variables, which the page's theme picks from. A line that wraps goes on `--hang` in, which
+   lib/code sets from the line's own indentation; an unbroken run of characters wraps anywhere
+   rather than overflow the box. */
 .shiki .line {
   display: block;
-  padding-left: 4ch;
-  text-indent: -4ch;
+  padding-left: var(--hang);
+  text-indent: calc(-1 * var(--hang));
   overflow-wrap: anywhere;
 }
 
