@@ -682,7 +682,7 @@ namespace TrevRpc.Native
         /// </summary>
         public nuint wire_size;
         /// <summary>
-        ///  The bytes that had arrived after it by `last_byte_at`.
+        ///  The bytes of it that arrived after the read that brought its first one.
         /// </summary>
         public nuint later_bytes;
     }

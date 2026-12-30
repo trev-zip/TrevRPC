@@ -1,6 +1,6 @@
 # WebTransport
 
-WebTransport is the transport for browsers: `trevrpc/client`, of the npm package `trevrpc`, carries the same TrevRPC frames over the browser WebTransport API. Go, Rust, Erlang and Node.js servers accept it on the same UDP port as native QUIC. Generated services, call options, metadata, deadlines, statuses, and server limits behave the same at the TrevRPC layer.
+WebTransport is the transport for browsers: `trevrpc/client`, of the npm package `trevrpc`, carries the same TrevRPC frames over the browser WebTransport API. Go, Rust, Erlang, Node.js and Nim servers accept it on the same UDP port as native QUIC. Generated services, call options, metadata, deadlines, statuses, and server limits behave the same at the TrevRPC layer.
 
 Where WebTransport is missing or UDP is blocked, the same client falls back to QMux over WebSocket on the server's TCP listener; see [TCP Fallback](TCP-Fallback.md). Both browser transports share the server's admission policy.
 
@@ -8,15 +8,16 @@ WebTransport support is transport support only; it does not make TrevRPC compati
 
 ## Support
 
-| Side                                            | Support                                                                                                                                                    |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Browser client (JS)                             | Chromium, Firefox, and Safari with every server, over WebTransport with QMux over WebSocket as the fallback                                                |
-| Safari                                          | WebTransport and the WebSocket fallback with every server, tested by the `safari` CI workflow.                                                             |
-| Go server                                       | Opt-in: `ServerOptions.EnableWebTransport` (WebTransport over HTTP/3, and QMux over WebSocket on the TCP listener)                                         |
-| Rust server                                     | Opt-in: `ServerOptions::with_webtransport_enabled(true)`; admission is checked on every CONNECT and WebSocket upgrade                                      |
-| Erlang server                                   | Opt-in: `webtransport => true`, with `webtransport_admission`; see the [Erlang Guide](Erlang-Guide.md#browsers). Tested with Chromium, Firefox, and Safari |
-| Node.js server                                  | Opt-in: the `webTransport` option of `createServer()`; see the [JavaScript Guide](JavaScript-Guide.md#browser-sessions). It is the Rust server             |
-| Go, Rust, Erlang, Python, Kotlin, Swift clients | None; they use native QUIC                                                                                                                                 |
+| Side                                                 | Support                                                                                                                                                    |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Browser client (JS)                                  | Chromium, Firefox, and Safari with every server, over WebTransport with QMux over WebSocket as the fallback                                                |
+| Safari                                               | WebTransport and the WebSocket fallback with every server, tested by the `safari` CI workflow.                                                             |
+| Go server                                            | Opt-in: `ServerOptions.EnableWebTransport` (WebTransport over HTTP/3, and QMux over WebSocket on the TCP listener)                                         |
+| Rust server                                          | Opt-in: `ServerOptions::with_webtransport_enabled(true)`; admission is checked on every CONNECT and WebSocket upgrade                                      |
+| Erlang server                                        | Opt-in: `webtransport => true`, with `webtransport_admission`; see the [Erlang Guide](Erlang-Guide.md#browsers). Tested with Chromium, Firefox, and Safari |
+| Node.js server                                       | Opt-in: the `webTransport` option of `createServer()`; see the [JavaScript Guide](JavaScript-Guide.md#browser-sessions). It is the Rust server             |
+| Nim server                                           | Opt-in: `ServerOptions.webTransport`, with `allowedOrigins`. It is the Rust server                                                                         |
+| Go, Rust, Erlang, Python, Kotlin, Swift, Nim clients | None; they use native QUIC                                                                                                                                 |
 
 ## Wire Model
 
@@ -114,7 +115,7 @@ See the [JavaScript Guide](JavaScript-Guide.md) for options, channel states, and
 
 Browsers can trust a self-signed certificate for WebTransport by hash, through `serverCertificateHashes`. The certificate must use ECDSA and be valid for at most 14 days, so a development server has to rotate it. Production deployments use a normal certificate chain instead.
 
-The Go, Rust and Erlang servers ship a development certificate that does this: an ECDSA P-256 certificate for `localhost`, `127.0.0.1` and `::1` by default, valid for 13 days and presented for 6 before the next one replaces it. The next certificate is generated a period ahead, and the published hashes list both, so a page that fetched them before a rotation still trusts the certificate presented after it. A server with a development certificate publishes the hashes itself, at its endpoint path followed by `/certificate-hashes` (`/trevrpc/certificate-hashes` by default), as JSON:
+The servers ship a development certificate that does this: an ECDSA P-256 certificate for `localhost`, `127.0.0.1` and `::1` by default, valid for 13 days and presented for 6 before the next one replaces it. The next certificate is generated a period ahead, and the published hashes list both, so a page that fetched them before a rotation still trusts the certificate presented after it. A server with a development certificate publishes the hashes itself, at its endpoint path followed by `/certificate-hashes` (`/trevrpc/certificate-hashes` by default), as JSON:
 
 ```json
 [
@@ -163,6 +164,8 @@ Erlang, where the certificate is a process (in Gleam, `dev_certificate.start()` 
 ```
 
 The server presents the certificate over QUIC and TCP, so it takes no `cert` or `certfile`; setting both fails with `{invalid_option, development_certificate}`. See [Development certificates](Erlang-Guide.md#development-certificates) in the Erlang guide.
+
+In Node.js, it is the option [`developmentCertificate`](JavaScript-Guide.md) of `createServer()`, and in Nim `developmentCertificate: newDevelopmentCertificate()` of the [`ServerOptions`](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim#server).
 
 The browser client fetches the hashes from the server itself with `fetchServerCertificateHashes: true`, which derives the URL from the channel URL (`https://127.0.0.1:50051/trevrpc` becomes `https://127.0.0.1:50051/trevrpc/certificate-hashes`). It does so before each WebTransport attempt, so reconnects follow a rotated certificate. A 404 adds no hashes, so the same build works against a server whose certificate the browser trusts. The option is off by default, so that production builds make no extra request; enable it for development builds only:
 

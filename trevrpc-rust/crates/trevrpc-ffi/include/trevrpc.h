@@ -444,7 +444,7 @@ typedef struct TrevrpcMessage {
   uint64_t last_byte_at;
   // The bytes of the message as it was sent, compressed if it was.
   size_t wire_size;
-  // The bytes that had arrived after it by `last_byte_at`.
+  // The bytes of it that arrived after the read that brought its first one.
   size_t later_bytes;
 } TrevrpcMessage;
 

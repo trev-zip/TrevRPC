@@ -5,9 +5,9 @@ TrevRPC is early-stage and has no external users yet. This page lists the curren
 ## Scope
 
 - **Servers:** Go, Rust, Erlang, with Gleam and Elixir on top of it, and JavaScript in [Node.js](JavaScript-Guide.md#server) and an early one in [Nim](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim), both on top of Rust. The Nim server has no [client certificates](Operations-Limits-and-Security.md#client-certificates), only one certificate for all server names, and no ACME client library to go with it.
-- **Clients:** Go, Rust, Erlang, Python, Kotlin for Android, and [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) for iOS, tvOS and visionOS (native QUIC, with QMux over TLS as the TCP fallback), JavaScript in browsers (WebTransport, with QMux over WebSocket as the fallback) and in Node.js (native QUIC, with QMux over TLS). Each client speaks one primary transport and its own fallback; none speaks all of them.
+- **Clients:** Go, Rust, Erlang, Python, Kotlin for Android, [Swift](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-swift) for iOS, tvOS and visionOS, and [Nim](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim#client) (native QUIC, with QMux over TLS as the TCP fallback), JavaScript in browsers (WebTransport, with QMux over WebSocket as the fallback) and in Node.js (native QUIC, with QMux over TLS). Each client speaks one primary transport and its own fallback; none speaks all of them.
 - **Not provided:** servers in other languages, and client transports beyond those listed (for example, the native QUIC clients have no WebTransport transport).
-- **Generators:** Go, Rust, Erlang, Gleam, and Elixir have plugins that generate both servers and clients (the Erlang, Gleam, and Elixir ones generate messages through gpb as well); the Kotlin, Python, and Swift plugins generate clients only, Python's for the messages protobuf-py generates and Swift's for swift-protobuf's. JavaScript's client and server take the service descriptors protobuf-es generates; its TrevRPC plugin generates them, by running protobuf-es's generator, with message codecs that make messages encode and decode faster. The codecs cover proto3, proto2 and editions messages; messages with wrapper or `Struct` fields are left to protobuf-es.
+- **Generators:** Go, Rust, Erlang, Gleam, Elixir, and Nim have plugins that generate both servers and clients (the Erlang, Gleam, and Elixir ones generate messages through gpb as well; Nim's is for the messages of [protobuf-nim](https://trev.zip/llc/protobuf-nim), and `importProto` makes the same code while Nim compiles); the Kotlin, Python, and Swift plugins generate clients only, Python's for the messages protobuf-py generates and Swift's for swift-protobuf's. JavaScript's client and server take the service descriptors protobuf-es generates; its TrevRPC plugin generates them, by running protobuf-es's generator, with message codecs that make messages encode and decode faster. The codecs cover proto3, proto2 and editions messages; messages with wrapper or `Struct` fields are left to protobuf-es.
 
 ## Protocol Compatibility
 
@@ -18,13 +18,13 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 ## Channels and Retries
 
 - Reconnection restores availability for future calls only. Every RPC is pinned to one connection and fails if it dies; TrevRPC never retries or resumes an RPC, and replays one only when a server refused it before running any application code (see [Optimistic Stream Compression](Protocol-and-Wire-Format.md#optimistic-stream-compression)) or rejected the 0-RTT early data that carried it, or when another connection was answered before the one that carried it early. See [Connection Lifecycle](Connection-Lifecycle.md).
-- 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust, Erlang and Node.js servers and the Go, Rust, Erlang, Python, Kotlin, Swift and Node.js clients. The browser client never sends it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
+- 0-RTT early data is opt-in on native QUIC, for methods with the `early_data` method option, in the Go, Rust, Erlang, Node.js and Nim servers and the Go, Rust, Erlang, Python, Kotlin, Swift, Node.js and Nim clients. The browser client never sends it. See [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt).
 - The Python, Kotlin and Swift channels have no readiness events.
 
 ## Transport Notes
 
-- Servers serve WebTransport only when enabled (Go `EnableWebTransport`, Rust `with_webtransport_enabled`, Erlang `webtransport => true`, Node.js `webTransport`). They differ when no admission policy is configured: Go rejects every session, Rust and Erlang reject requests that carry an `Origin`, and Node.js admits pages of the server's own origin. See [WebTransport](WebTransport.md#admission).
-- The Rust and Erlang servers allow one WebTransport session per HTTP/3 connection.
+- Servers serve WebTransport only when enabled (Go `EnableWebTransport`, Rust `with_webtransport_enabled`, Erlang `webtransport => true`, Node.js and Nim `webTransport`). They differ when no admission policy is configured: Go rejects every session, Rust and Erlang reject requests that carry an `Origin`, and Node.js and Nim admit pages of the server's own origin. See [WebTransport](WebTransport.md#admission).
+- The Rust server, and those that run on it (Erlang, Node.js and Nim), allow one WebTransport session per HTTP/3 connection.
 - No client limits response streams by message count, cumulative body, or idle time by default. All but the Nim client can [set those limits per call](Operations-Limits-and-Security.md#client-defaults); the Nim client enforces only deadlines and frame size.
 - Browser certificate-hash trust requires an ECDSA certificate valid for at most 14 days, and applies to WebTransport only. The WebSocket fallback needs a certificate the browser trusts.
 
@@ -53,14 +53,14 @@ The Python client ([Python Guide](Python-Guide.md)) is a client only, for asynci
 
 ## Message Delivery
 
-[Message streams](Protocol-and-Wire-Format.md#message-streams) carry droppable directions, and the messages of unreliable directions that do not fit a datagram, between Go, Rust and Erlang (Gleam, Elixir) peers and the JavaScript, Python, Kotlin and Swift clients, on native QUIC and WebTransport. Every runtime reads `request_delivery` and `response_delivery`, and calls work between all of them, reliably and in order on the call's stream wherever message streams are not used:
+[Message streams](Protocol-and-Wire-Format.md#message-streams) carry droppable directions, and the messages of unreliable directions that do not fit a datagram, between Go, Rust, Erlang (Gleam, Elixir), Node.js and Nim peers and the browser, Python, Kotlin and Swift clients, on native QUIC and WebTransport. Every runtime reads `request_delivery` and `response_delivery`, and calls work between all of them, reliably and in order on the call's stream wherever message streams are not used:
 
 - **Order among a call's streams:** quinn and quic-go schedule the message streams of one priority in turns (quic-go sends a non-incremental call's oldest first), and a browser sends the streams of one `sendOrder` in an order of its choosing: a call's older message streams do not always go first.
 
 [Datagram messages](Protocol-and-Wire-Format.md#datagram-messages) for unreliable directions are used only on native QUIC and WebTransport. Everywhere else the same calls work, reliably, over the stream:
 
 - **Extension number:** `trevrpc.method` uses extension field `58247` from the in-house range and is not yet in protobuf's global extension registry.
-- **[Arrival timing](Connection-Lifecycle.md#message-arrival-timing):** Kotlin's response flows (and so its generated clients), and the batch receives (`recvAvailable()` and `batches()` in JavaScript) return messages without their timing; only the timed receives of call objects and streams have it.
+- **[Arrival timing](Connection-Lifecycle.md#message-arrival-timing):** Kotlin's response flows (and so its generated clients), and the batch receives (`recvAvailable()` and `batches()` in JavaScript) return messages without their timing, as does `receive` in Nim, whose timed receive returns them encoded; only the timed receives of call objects and streams have it.
 - Runtimes expose how many request messages arrived as datagrams per call. Handlers and channels can also read the [stats of their connection](Connection-Lifecycle.md#connection-stats), but browsers have no congestion window, and no runtime counts the datagrams it dropped.
 
 ## Call Priority
@@ -94,7 +94,8 @@ Response headers (sent before the first message) and trailing metadata (sent wit
 - Kotlin: the `onResponseHeaders` and `onResponseMetadata` fields of `CallOptions`, and `headers()` on `Client`'s call objects.
 - Python: the `on_response_headers` and `on_response_metadata` call options, and `headers()` and `status()` on streaming calls.
 - Swift: the `onResponseHeaders` and `onResponseMetadata` fields of `CallOptions`, and `headers()` and `status()` on streaming calls.
-- The Python, Kotlin and Swift clients report no response headers of a unary call that failed, only the metadata of its status.
+- Nim: `headers` and `trailers` of a unary call's response, `receiveHeaders()` and `trailers` on `call.raw` of a streaming call, and `sendHeaders` / `setTrailers` in handlers.
+- The Python, Kotlin, Swift and Nim clients report no response headers of a unary call that failed, only the metadata of its status.
 - Erlang: the `headers` and `trailers` of a unary call's result, `trevrpc_client:headers/1` and `{eof, Trailers}` on streams, and `trevrpc_call:send_headers/2` / `set_trailers/2` in handlers.
 
 ## Generator Limitations

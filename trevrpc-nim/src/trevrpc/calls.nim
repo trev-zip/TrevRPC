@@ -35,7 +35,8 @@ type
     body*: seq[byte]
     firstByteAt*, lastByteAt*: Option[Duration]
     wireSize*: int ## The bytes of the message as it was sent.
-    laterBytes*: int ## The bytes that had arrived after it by `lastByteAt`.
+    laterBytes*: int
+      ## The bytes of it that arrived after the read that brought its first one.
 
   SendResult* = enum
     Sent

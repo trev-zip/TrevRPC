@@ -419,7 +419,7 @@ pub struct TrevrpcMessage {
     pub last_byte_at: u64,
     /// The bytes of the message as it was sent, compressed if it was.
     pub wire_size: usize,
-    /// The bytes that had arrived after it by `last_byte_at`.
+    /// The bytes of it that arrived after the read that brought its first one.
     pub later_bytes: usize,
 }
 
