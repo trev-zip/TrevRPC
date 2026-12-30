@@ -16,6 +16,7 @@ For the servers of Node.js, Erlang and the C ABI:
 - **Listening** on UDP and TCP, also where a server that just stopped may still hold the port, and stopping so that the next one can.
 - **Calls to a server:** what a handler in the other language answers through, from any thread, and the runtime's side, which waits for that and says with the `Handler` trait when there is room for more responses and when the call is over, and why.
 - **Authorizers:** a question to the other language for each call, whose answer the runtime waits for without holding a thread, and which goes to the call's handler with what the authorizer found. The C ABI does not use it yet.
+- **Reports of a server's calls,** that each started and how it finished, for metrics in the other language: those that wait to be taken are bounded, as a server can refuse calls faster than the language hears of it. Erlang and the C ABI do not use it yet.
 - **Reading requests ahead,** as clients do responses.
 - **HTTP requests that are no calls:** the same two sides as for calls, with the head of a response and the parts of its body, and the request's body in parts.
 - **The certificate a server presents,** which can be replaced while it runs.

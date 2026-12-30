@@ -18,6 +18,7 @@ import type {
   MetadataValue,
   Priority,
   RequestValidator,
+  StatusCode,
   SupersedeFilter,
   WebTransportCertificateHash,
 } from "./index.js";
@@ -120,6 +121,13 @@ export interface ServerContext extends AuthorizationContext {
    * It does nothing where the responses travel on the call's stream.
    */
   supersedeResponses(...filters: SupersedeFilter[]): void;
+  /**
+   * Has the rest of the call run in the async context that this is called in, with what each
+   * `AsyncLocalStorage` holds there: the interceptors after this one, the handler and the generator it
+   * returns, the finish functions, and `onError` for what they throw. An interceptor calls it to give them
+   * a store, as in `storage.run(store, () => context.adoptAsyncContext())`.
+   */
+  adoptAsyncContext(): void;
 }
 
 /**
@@ -300,6 +308,72 @@ export interface RateLimitOptions {
  */
 export function createRateLimit(options: RateLimitOptions): ServerInterceptor;
 
+/** A call that a server was sent, as its metrics hear of it when it starts. */
+export interface StartedCall {
+  /** A number that the call has when it finishes too, and no other call of the process. */
+  readonly id: number;
+  /**
+   * The method's full path, such as `/example.greeter.Greeter/SayHello`, or empty for a call that named
+   * none.
+   */
+  readonly method: string;
+  /** The service's full name, such as `example.greeter.Greeter`. */
+  readonly service: string;
+  /** The method's name, such as `SayHello`. */
+  readonly name: string;
+  /**
+   * Whether the server has the method. Otherwise a client made up the names, of which these are the
+   * first 256 bytes, so do not label measurements with them.
+   */
+  readonly registered: boolean;
+  /** The kind of the call, or undefined for one whose request could not be read. */
+  readonly kind: CallKind | undefined;
+  /** The transport the call arrived over. */
+  readonly transport: ServerTransportKind;
+  /** The client's address, that of the PROXY header behind a trusted proxy. */
+  readonly remoteAddress: { address: string; port: number } | undefined;
+  /**
+   * The size of the request message in bytes, decompressed; 0 for a call that streams its requests.
+   */
+  readonly requestBytes: number;
+  /**
+   * How many calls the server did not report so far, because thousands of reports waited for the event
+   * loop.
+   */
+  readonly unreported: number;
+}
+
+/** A call that ended, as a server's metrics hear of it. */
+export interface FinishedCall extends StartedCall {
+  /** The size of the response messages in bytes, before they were compressed. */
+  readonly responseBytes: number;
+  /**
+   * How long the call took. That of a call that streams leaves out the time that the authorizer took, as
+   * such a call starts once it was authorized. A unary one starts before.
+   */
+  readonly elapsedMs: number;
+  /** How the call ended: `Code.Ok` if its whole response was sent. */
+  readonly code: StatusCode;
+  /**
+   * The message of the status that the call failed with, its first 1024 bytes at the most, or empty. That
+   * of a TrevRpcError that is `Internal` is the one it was thrown with, which the client is not told. What
+   * failed a call that threw another error only `onError` and finish functions hear.
+   */
+  readonly message: string;
+}
+
+/**
+ * Hears of every call of a server, those that it refuses before any handler or interceptor sees them
+ * included. Each callback runs on the event loop, soon after the server's threads saw the call start
+ * or end, and must not block it. What one throws goes to `onError`. With a `callStarted`, a call is
+ * reported either both times or not at all. Each callback that is left out saves an event for
+ * every call.
+ */
+export interface ServerMetrics {
+  callStarted?(call: StartedCall): void;
+  callFinished?(call: FinishedCall): void;
+}
+
 /** What applies to the methods of one service, in place of or on top of the server's. */
 export interface ServiceOptions {
   /** Interceptors that run after the server's. */
@@ -339,6 +413,8 @@ export interface ServerOptions extends ServiceOptions {
   webTransport?: boolean | { allowedOrigins?: readonly string[] | "*" };
   /** Authorizes every call before its method is looked up; without one, every call may go on. */
   authorizer?: ServerAuthorizer;
+  /** Hears of every call that starts and ends, such as `createServerMetrics()` of `@trevrpc/opentelemetry`. */
+  metrics?: ServerMetrics;
   /** The path of browser sessions, `/trevrpc` by default. */
   path?: string;
   /**
@@ -349,8 +425,8 @@ export interface ServerOptions extends ServiceOptions {
   /**
    * Called with each error that a handler, an interceptor, the authorizer or `fetch` threw and that
    * is no TrevRpcError, and with the context that it got unless it was `fetch`. Also called, without a
-   * context, if handlers still run when `shutdownTimeoutMs` has passed. Logs the error with
-   * `console.error` by default.
+   * context, with what `metrics` threw, and if handlers still run when `shutdownTimeoutMs` has passed.
+   * Logs the error with `console.error` by default.
    */
   onError?: (error: unknown, context?: AuthorizationContext) => void;
   /** Settings of compressed messages, from `createCompression()`: dictionaries and the level. */

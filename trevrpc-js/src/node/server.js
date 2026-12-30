@@ -23,7 +23,7 @@ import { requestValidation } from "../validator.js";
 import { checkAuthorized } from "./authorizer.js";
 import { Sent, checked, nativeBridge, reportUncaught } from "./bridge.js";
 import { bytesOf, nativeCompression } from "./channel.js";
-import { AuthorizationContext, CallContext } from "./context.js";
+import { AuthorizationContext, CallContext, addressOf } from "./context.js";
 import { HttpExchange } from "./http.js";
 import { Incoming } from "./incoming.js";
 import { Forever, hold, release } from "./keep-alive.js";
@@ -71,6 +71,7 @@ export class Server {
   #authorizer;
   #interceptors;
   #validator;
+  #metrics;
   #onError;
   #fetch;
   #maxFrameSize;
@@ -99,8 +100,16 @@ export class Server {
   closed = this.#closed.promise;
 
   constructor(options) {
-    const { tls, developmentCertificate, authorizer, interceptors, validator, onError, fetch } =
-      options;
+    const {
+      tls,
+      developmentCertificate,
+      authorizer,
+      interceptors,
+      validator,
+      metrics,
+      onError,
+      fetch,
+    } = options;
     if ((tls === undefined) === (developmentCertificate === undefined)) {
       throw invalidArgument("a server needs either tls or developmentCertificate");
     }
@@ -113,11 +122,13 @@ export class Server {
     if (fetch !== undefined && typeof fetch !== "function") {
       throw invalidArgument("fetch must be a function");
     }
+    checkMetrics(metrics);
     this.#bridge = nativeBridge();
     this.#options = options;
     this.#authorizer = authorizer;
     this.#interceptors = interceptorList(interceptors, "interceptors");
     this.#validator = validator;
+    this.#metrics = metrics;
     this.#fetch = fetch;
     this.#onError = onError ?? ((error) => console.error(error));
     this.#maxFrameSize = options.maxFrameSize ?? DefaultMaxFrameSize;
@@ -308,6 +319,9 @@ export class Server {
       webTransport: webTransport !== false,
       authorize: this.#authorizer !== undefined,
       fetch: this.#fetch !== undefined,
+      // Each is an event for every call, so only those that somebody hears of.
+      reportStarts: this.#metrics?.callStarted != null,
+      reportEnds: this.#metrics?.callFinished != null,
       path: options.path,
       allowedOrigins: origins === "*" ? undefined : [...origins],
       earlyData: options.earlyData === true,
@@ -446,6 +460,44 @@ export class Server {
     }
   }
 
+  /** A call started, of which `metrics` wants to hear. */
+  callStarted(report) {
+    this.#measure("callStarted", this.#reported(report));
+  }
+
+  /** A call ended, of which `metrics` wants to hear. */
+  callFinished(report) {
+    const { responseBytes, elapsedMs, code, message } = report;
+    const call = { ...this.#reported(report), responseBytes, elapsedMs, code, message };
+    this.#measure("callFinished", call);
+  }
+
+  /** What `metrics` is told of a call, whether it started or ended. */
+  #reported(report) {
+    const { id, path, registered, rpcKind, transport, requestBytes, unreported } = report;
+    const { service, name } = (registered && this.#routesByPath.get(path)) || namesOf(path);
+    return {
+      id,
+      method: path,
+      service,
+      name,
+      registered,
+      kind: kindName(rpcKind),
+      transport,
+      remoteAddress: addressOf(report),
+      requestBytes,
+      unreported,
+    };
+  }
+
+  #measure(callback, call) {
+    try {
+      this.#metrics[callback](call);
+    } catch (error) {
+      this.#report(error);
+    }
+  }
+
   /** An HTTP request that is no call arrived. */
   request(id, head) {
     const exchange = new HttpExchange(this.#bridge, id, head, (error) => this.#report(error));
@@ -478,15 +530,26 @@ function identityOf({ cert, key }) {
   return { cert: bytesOf(cert), key: bytesOf(key) };
 }
 
+/** Throws unless `metrics`, from the options of a server, is an object with the callbacks it may have. */
+function checkMetrics(metrics) {
+  if (metrics === undefined) {
+    return;
+  }
+  const callbacks = [metrics?.callStarted, metrics?.callFinished].filter((value) => value != null);
+  if (callbacks.length === 0 || callbacks.some((callback) => typeof callback !== "function")) {
+    throw invalidArgument("metrics must have a callStarted or a callFinished function");
+  }
+}
+
 /** What an authorizer is told of a method that the server does not have. */
 function unknownMethod(path) {
+  return { path, ...namesOf(path), descriptor: undefined };
+}
+
+/** The names of the service and method that a client called, both empty for a path with neither. */
+function namesOf(path) {
   const slash = path.lastIndexOf("/");
-  return {
-    path,
-    service: path.slice(1, slash),
-    name: path.slice(slash + 1),
-    descriptor: undefined,
-  };
+  return { service: path.slice(1, Math.max(slash, 1)), name: path.slice(slash + 1) };
 }
 
 /**
@@ -619,53 +682,62 @@ class ServerCall {
 
   /**
    * Runs the interceptors and the handler, with the request in `body` unless it streams them, and
-   * resolves once they are done.
+   * resolves once they are done. The server's own code runs in the async context that the call
+   * adopted, once an interceptor had it do so.
    */
   async run(body) {
     if (this.#ended) {
       return;
     }
+    const context = this.#context;
     const finishes = [];
     let error;
     try {
-      const response = await this.#handle(body, finishes);
+      if (this.#route.interceptors.length > 0) {
+        await this.#intercept(finishes);
+      }
+      const response = this.#ended ? undefined : await context.run(() => this.#handle(body));
       if (!this.#ended) {
         // Before the end, so that a finish function can still ask about the call.
-        runFinishes(finishes.splice(0), undefined);
+        context.run(runFinishes, finishes.splice(0), undefined);
         this.#succeed(response);
       }
     } catch (thrown) {
-      error = failure(thrown, this.#context, this.#onError);
+      error = context.run(failure, thrown, context, this.#onError);
     }
-    error = this.#context.cancelled ?? error;
+    error = context.cancelled ?? error;
     if (error !== undefined) {
-      runFinishes(finishes, error);
+      context.run(runFinishes, finishes, error);
       this.#fail(error);
     }
     // The client need not wait for this, but the handler is not done before.
     await this.#left;
   }
 
-  /** Runs the call but for its end, and returns the encoded response of one that has a single one. */
-  async #handle(body, finishes) {
-    const { handler, interceptors, settings } = this.#route;
+  /** Runs the interceptors until the call ends, and adds what they return to `finishes`. */
+  async #intercept(finishes) {
     const context = this.#context;
-    for (const interceptor of interceptors) {
-      const finish = await interceptor(context);
+    for (const interceptor of this.#route.interceptors) {
+      const finish = await context.run(interceptor, context);
       if (finish != null) {
         if (typeof finish !== "function") {
           throw new TypeError("a server interceptor must return a function or nothing");
         }
         finishes.push(finish);
       }
-      if (context.cancelled !== undefined) {
-        return undefined;
+      if (this.#ended) {
+        return;
       }
     }
+  }
+
+  /** Runs the handler, and returns the encoded response of a call that has a single one. */
+  async #handle(body) {
+    const { handler, settings } = this.#route;
     const request = settings.streamsRequest
       ? new RequestStream(this.#incoming)
       : this.#decode(body);
-    const result = handler(request, context);
+    const result = handler(request, this.#context);
     if (settings.streamsResponse) {
       await this.#respondEach(await result);
       return undefined;
@@ -712,7 +784,7 @@ class ServerCall {
   #leave() {
     this.#left ??= (async () => {
       try {
-        await this.#responses.return?.();
+        await this.#context.run(() => this.#responses.return?.());
       } catch {
         // The call failed already.
       }

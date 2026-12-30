@@ -11,6 +11,7 @@ mod http;
 mod lazy;
 mod method;
 mod networks;
+mod report;
 mod server;
 mod stream;
 mod tls;
@@ -29,6 +30,7 @@ pub use http::{
 pub use lazy::LazyChannel;
 pub use method::Method;
 pub use networks::BackupNetworks;
+pub use report::{End, Report, Reported, ReportedCalls, report_calls};
 pub use server::{
     Cancelled, Dispatched, Handler, Incoming, Limit, Listen, ListenError, Listening, Requests,
     Responded, ServerCall, Stop, TcpPort, listen, route,

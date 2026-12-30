@@ -22,6 +22,7 @@
   trevrpc-js,
   trevrpc-js-effect,
   trevrpc-js-native,
+  trevrpc-js-opentelemetry,
   trevrpc-js-proto-import,
   trevrpc-js-protovalidate,
   trevrpc-js-qmux,
@@ -32,6 +33,7 @@ let
     trevrpc-js
     trevrpc-js-effect
     trevrpc-js-native
+    trevrpc-js-opentelemetry
     trevrpc-js-proto-import
     trevrpc-js-protovalidate
     trevrpc-js-qmux
@@ -46,6 +48,7 @@ let
     trevrpc-js = "trevrpc";
     trevrpc-js-effect = "trevrpc-effect";
     trevrpc-js-native = "trevrpc-native";
+    trevrpc-js-opentelemetry = "trevrpc-opentelemetry";
     trevrpc-js-proto-import = "trevrpc-proto-import";
     trevrpc-js-protovalidate = "trevrpc-protovalidate";
     trevrpc-js-qmux = "trevrpc-qmux";
@@ -135,6 +138,9 @@ runCommand "trevrpc-js-release-check"
       package/src/server.js | diff -u - "$out/trevrpc-js-effect.list"
     printf '%s\n' package/LICENSE package/README.md package/package.json \
       package/src/index.d.ts package/src/index.js | diff -u - "$out/trevrpc-js-protovalidate.list"
+    printf '%s\n' package/LICENSE package/README.md package/package.json package/src/attributes.js \
+      package/src/index.d.ts package/src/index.js package/src/metrics.js package/src/tracing.js \
+      | diff -u - "$out/trevrpc-js-opentelemetry.list"
 
     # @trevrpc/native ships what loads the addon, and names the package of each platform, at its
     # own version, that has it.

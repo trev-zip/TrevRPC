@@ -7,11 +7,14 @@ import {
   createRateLimit,
   createServer,
   type AuthorizationContext,
+  type FinishedCall,
   type RatePolicy,
   type Server,
   type ServerAuthorizer,
   type ServerContext,
   type ServerInterceptor,
+  type ServerMetrics,
+  type StartedCall,
   type ServiceImplementation,
 } from "trevrpc/server";
 
@@ -24,6 +27,21 @@ const authenticate: ServerInterceptor = async (context) => {
   context.values.set("user", "u");
   return ({ code, error }) => console.log(context.method, code, error);
 };
+
+((context) => context.adoptAsyncContext()) satisfies ServerInterceptor;
+
+const metrics: ServerMetrics = {
+  callStarted(call) {
+    call satisfies StartedCall;
+    // @ts-expect-error it did not end yet
+    void call.code;
+  },
+  callFinished: ({ registered, method, code, elapsedMs }: FinishedCall) =>
+    console.log(registered ? method : "other", code === Code.Ok, elapsedMs / 1000),
+};
+createServer({ developmentCertificate: true, metrics });
+// @ts-expect-error not a callback of metrics
+createServer({ developmentCertificate: true, metrics: { callEnded() {} } });
 
 const authorize: ServerAuthorizer = async (context) => {
   context.descriptor satisfies DescMethod | undefined;

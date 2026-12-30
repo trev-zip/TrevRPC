@@ -16,6 +16,7 @@ The TrevRPC runtimes share one version, and runtimes of the same version are com
 | [`@trevrpc/protoc-gen-trevrpc-js`](https://www.npmjs.com/package/@trevrpc/protoc-gen-trevrpc-js) | `npm install --save-dev @trevrpc/protoc-gen-trevrpc-js`      | `protoc` plugin: protobuf-es's messages and services, with [message codecs](#message-codecs) that the services carry |
 | [`@trevrpc/proto-import`](https://www.npmjs.com/package/@trevrpc/proto-import)                   | `npm install --save-dev @trevrpc/proto-import`               | [Imports `.proto` files](#import-proto-files) in TypeScript and Vite without generated files                         |
 | [`@trevrpc/effect`](https://www.npmjs.com/package/@trevrpc/effect)                               | `npm install @trevrpc/effect effect`                         | [Effect](#effect) clients and [servers](#effect-servers), whose calls and handlers are effects and streams           |
+| [`@trevrpc/opentelemetry`](https://www.npmjs.com/package/@trevrpc/opentelemetry)                 | `npm install @trevrpc/opentelemetry @opentelemetry/api`      | [OpenTelemetry](#metrics-and-opentelemetry) metrics and spans of servers, and trace context of clients               |
 | [`@trevrpc/protovalidate`](https://www.npmjs.com/package/@trevrpc/protovalidate)                 | `npm install @trevrpc/protovalidate @bufbuild/protovalidate` | Checks requests against [protovalidate](#request-validation) rules before sending                                    |
 
 npm installs `@trevrpc/native` with `trevrpc`, and with it the addon for your platform (about 5 MB), which only Node.js loads. A project that is only ever a web app can leave it out with `npm install --omit=optional`; clients and servers in Node.js need it.
@@ -686,6 +687,15 @@ server.addService(Accounts, accounts, {
 
 They do not see calls of methods the server does not have, which are `Unimplemented` whoever asks. An authorizer does.
 
+An interceptor that keeps something in an [`AsyncLocalStorage`](https://nodejs.org/api/async_context.html) has the rest of the call see it with `context.adoptAsyncContext()`, called where the storage has it: the interceptors after it, the handler and its generator, the finish functions, and `onError` for what they throw.
+
+```ts
+const requestId = new AsyncLocalStorage<string>();
+
+const identify: ServerInterceptor = (context) =>
+  requestId.run(randomUUID(), () => context.adoptAsyncContext());
+```
+
 #### Authorization
 
 The `authorizer` option of `createServer()` decides about every call [before its method is looked up](Operations-Limits-and-Security.md#request-metadata-authorization), so that callers it refuses cannot tell which methods exist. `bearerAuthorizer(token)` accepts calls with one fixed token. For tokens that vary, write one that looks them up, and hand what it found to the handlers, so that a call needs one lookup, not two:
@@ -719,6 +729,7 @@ const server = createServer({
 | `webTransport`                                                                                   | Serves browsers: `true` for pages of the server's own origin, `{ allowedOrigins }` for others too, or `"*"` for all.                                                                                                                      |
 | `fetch`                                                                                          | Answers every other HTTP request ([details](HTTP-Fallback.md)), over HTTP/3, HTTP/2 and HTTP/1.1, with a `Response` for a `Request`, so that a web app and its API share a port. Frameworks with a `fetch` handler, such as Hono, fit it. |
 | `authorizer`                                                                                     | Decides [which calls may go on](#authorization).                                                                                                                                                                                          |
+| `metrics`                                                                                        | Hears of [every call that starts and ends](#metrics-and-opentelemetry).                                                                                                                                                                   |
 | `path`                                                                                           | The path of browser sessions, `/trevrpc`.                                                                                                                                                                                                 |
 | `compression`, `streamCompressionMemory`, `fieldCompression`                                     | As for [channels](#compressed-messages) in Node.js.                                                                                                                                                                                       |
 | `earlyData`                                                                                      | Accepts 0-RTT early data, for methods with the `early_data` option.                                                                                                                                                                       |
@@ -728,7 +739,61 @@ const server = createServer({
 
 `listen({ host, port, tcpPort, tcp })` resolves with the ports. `close()` cancels the calls that run, and resolves once their handlers are done and the UDP socket is closed, or a second later if the socket is still busy with connections that are closing. While it is, a server of the same process that listens on its port tries the port again for up to 5 seconds.
 
-ACME, metrics and OpenTelemetry, which the other servers have, are not there yet.
+ACME, which the other servers have, is not there yet.
+
+### Metrics and OpenTelemetry
+
+The `metrics` option of `createServer()` hears of every call, also of those that the server refuses before any handler or interceptor sees them, such as those the authorizer denies:
+
+```ts
+const server = createServer({
+  tls,
+  metrics: {
+    callStarted: ({ kind }) => running.inc({ kind }),
+    callFinished({ registered, method, kind, code, elapsedMs }) {
+      running.dec({ kind });
+      const labels = { method: registered ? method : "other", code: codeName(code) };
+      duration.observe(labels, elapsedMs / 1000);
+    },
+  },
+});
+```
+
+- Both callbacks get the call's `id`, which tells which end belongs to which start, `method`, `service`, `name`, `kind`, `transport`, `remoteAddress` and `requestBytes`. `callFinished` also gets `responseBytes`, `elapsedMs`, and the `code` and `message` of the status that the call ended with. The message of an `Internal` status is the one it was thrown with, which the client is not told. What failed a call that threw another error goes to `onError` and to the finish functions of interceptors.
+- **`registered`** is false for a method that the server does not have. Its names are then whatever the client sent, so don't label measurements with them, or clients can create series without end.
+- A unary call starts before the authorizer runs, so `elapsedMs` has the time that took. A streaming call starts once it was authorized, without that time.
+- The callbacks run on the event loop, and must not block it. If thousands of reports wait for it, the server leaves calls out, both their start and their end, and `unreported` says how many so far. `close()` resolves after the last report.
+- A callback that is not there costs nothing. Each of the others is one more event for every call.
+
+The separate package `@trevrpc/opentelemetry` instruments servers and clients with [OpenTelemetry](https://opentelemetry.io), following its semantic conventions for RPC with `rpc.system.name` `trevrpc`, as Go's [`oteltrevrpc`](Go-Guide.md#opentelemetry) and Rust's [`trevrpc-opentelemetry`](Rust-Guide.md#observability) do:
+
+```sh
+npm install @trevrpc/opentelemetry @opentelemetry/api
+```
+
+```ts
+import {
+  createClientPropagation,
+  createServerMetrics,
+  createServerTracing,
+} from "@trevrpc/opentelemetry";
+
+const server = createServer({
+  tls,
+  metrics: createServerMetrics(),
+  // First, so that its span covers the interceptors after it.
+  interceptors: [createServerTracing()],
+});
+
+// In browsers too, and in handlers that call other servers:
+const channel = await connect(url, { interceptors: [createClientPropagation()] });
+```
+
+- **`createServerMetrics()`** records `rpc.server.call.duration` and the `rpc.server.request.size` and `rpc.server.response.size` histograms of body sizes for every call, by `rpc.method` (`_OTHER` for methods that the server does not have), `rpc.response.status_code` (such as `NOT_FOUND`), and the call's transport: `network.transport` (`quic` over QUIC and WebTransport, `tcp` over the [TCP fallbacks](TCP-Fallback.md)) and `trevrpc.transport` (`quic`, `qmux`, `webtransport` or `websocket`).
+- **`createServerTracing()`** traces each call that a handler serves in a server span named after the method, with the same transport attributes. It is the active span in the handler, so the spans that the handler starts, and its calls to other servers, belong to it, and `onError` can log its trace ID. The span of a call that failed because of the server has the error that was thrown. It only continues a client's trace with `trustRemote: true`, for clients you trust; otherwise the span starts a new trace that links to the client's.
+- **`createClientPropagation()`** sends the active trace context and baggage in the metadata of each call.
+
+They use the global providers and propagator, which an SDK such as [`@opentelemetry/sdk-node`](https://www.npmjs.com/package/@opentelemetry/sdk-node) sets, unless the `meterProvider`, `tracerProvider` or `propagator` option gives another.
 
 ### Rate limiting
 

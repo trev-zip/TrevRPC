@@ -5,6 +5,7 @@
     "build/**",
     "node_modules/**",
     "effect/**",
+    "opentelemetry/**",
     "proto-import/**",
     "protovalidate/**",
     "protoc-gen-trevrpc-js/**",

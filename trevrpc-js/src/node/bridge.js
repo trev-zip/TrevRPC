@@ -9,7 +9,7 @@ import { hold, release } from "./keep-alive.js";
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 5;
+const Abi = 6;
 
 const utf8 = new TextDecoder();
 
@@ -262,6 +262,20 @@ class Bridge {
         server?.authorize(call);
         break;
       }
+      case 14: {
+        const call = batch.report();
+        target?.callStarted(call);
+        break;
+      }
+      case 15: {
+        const call = batch.report();
+        call.responseBytes = batch.number();
+        call.elapsedMs = batch.number();
+        call.code = batch.number();
+        call.message = batch.string();
+        target?.callFinished(call);
+        break;
+      }
       default:
         // An addon of another interface does not load.
         throw new Error(`unknown event ${kind}`);
@@ -310,6 +324,21 @@ class Batch {
       timeoutMs: this.number(),
       transport: TransportNames[this.number()],
       earlyData: this.number() !== 0,
+    };
+  }
+
+  /** What is reported of a call that started, or of one that ended before how it did. */
+  report() {
+    return {
+      id: this.number(),
+      unreported: this.number(),
+      rpcKind: this.number(),
+      registered: this.number() !== 0,
+      transport: TransportNames[this.number()],
+      requestBytes: this.number(),
+      path: this.string(),
+      address: this.string(),
+      port: this.number(),
     };
   }
 

@@ -1,5 +1,7 @@
 // What a server's authorizer, interceptors and handler know about their call, and do to it besides
 // answering.
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { checkMessageOptions, supersedeSelection } from "../message-options.js";
 import { normalizeMetadata } from "../metadata.js";
 import { checkPriority } from "../priority.js";
@@ -144,6 +146,8 @@ export class CallContext extends ArrivedContext {
   #trailers;
   #messageOptions;
   #address;
+  /** Runs a function in the async context that the call adopted, if it did. */
+  #run;
   /** What the addon knew about the call when it was cancelled. */
   #lastInfo;
 
@@ -216,12 +220,21 @@ export class CallContext extends ArrivedContext {
     this.#native.supersede(this.#id, filters.length === 0, beforeGroup, fromLayer);
   }
 
+  adoptAsyncContext() {
+    this.#run = AsyncLocalStorage.snapshot();
+  }
+
   /** What the addon knows about the call now, or knew at its end if that came before its handler's. */
   get #info() {
     return this.#lastInfo ?? this.#native.callInfo(this.#id) ?? undefined;
   }
 
   // For ServerCall. server.d.ts leaves these out.
+
+  /** Calls `callback` with `args` in the async context that the call adopted. */
+  run(callback, ...args) {
+    return this.#run === undefined ? callback(...args) : this.#run(callback, ...args);
+  }
 
   /** The headers to send now, encoded, or undefined for none. They are then sent. */
   takeHeaders() {
@@ -255,6 +268,7 @@ export class CallContext extends ArrivedContext {
   }
 }
 
-function addressOf(info) {
+/** The address of a client as the addon gives it. */
+export function addressOf(info) {
   return info?.address == null ? undefined : { address: info.address, port: info.port };
 }

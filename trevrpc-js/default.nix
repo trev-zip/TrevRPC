@@ -64,8 +64,8 @@ let
   # The interop descriptors are generated from the shared interop protos, which import the TrevRPC
   # schema options, and the wire and compression tests read the shared golden vectors; all of them
   # live outside this directory, as does the root oxlint config that ours extends. The Effect adapter
-  # in effect/, the protovalidate adapter in protovalidate/ and @trevrpc/proto-import in
-  # proto-import/ are packages of their own, which adapter.nix builds, and so are @trevrpc/native in
+  # in effect/, @trevrpc/opentelemetry in opentelemetry/, the protovalidate adapter in
+  # protovalidate/ and @trevrpc/proto-import in proto-import/ are packages of their own, which adapter.nix builds, and so are @trevrpc/native in
   # native/, @trevrpc/qmux in qmux/ and @trevrpc/zstd in zstd/; of the protovalidate adapter only
   # src/ is kept, which the bench page bundles. The source of protoc-gen-trevrpc-js/ is kept: the
   # build runs it to generate the codecs it tests.
@@ -83,6 +83,7 @@ let
           ./effect
           ./interop-node/default.nix
           ./native
+          ./opentelemetry
           ./proto-import
           ./protovalidate
           ./qmux

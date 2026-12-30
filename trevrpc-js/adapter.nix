@@ -88,6 +88,7 @@ buildNpmPackage (final: {
         (lib.fileset.difference ./. (
           lib.fileset.unions [
             ./effect
+            ./opentelemetry
             ./proto-import
             ./protovalidate
             ./qmux

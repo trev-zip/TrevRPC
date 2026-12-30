@@ -601,6 +601,9 @@
             trevrpc-js-effect = pkgs.callPackage ./trevrpc-js/effect {
               inherit (final) trevrpc-js;
             };
+            trevrpc-js-opentelemetry = pkgs.callPackage ./trevrpc-js/opentelemetry {
+              inherit (final) trevrpc-js;
+            };
             trevrpc-js-proto-import = pkgs.callPackage ./trevrpc-js/proto-import {
               inherit (final) trevrpc-js trevrpc-cli;
             };

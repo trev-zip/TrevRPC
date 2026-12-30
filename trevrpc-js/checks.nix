@@ -89,6 +89,30 @@ in
     '';
   };
 
+  # As effect-lint.
+  opentelemetry-lint = {
+    src = packages.trevrpc-js-opentelemetry;
+    packages = [
+      oxfmt
+      oxlint
+    ];
+    script = ''
+      oxfmt --check
+      npm run build
+      npm run lint
+      npm exec -- tsc -p tsconfig.json
+    '';
+  };
+
+  # As effect-node, for the calls of @trevrpc/opentelemetry's tests.
+  opentelemetry-node = {
+    src = packages.trevrpc-js-opentelemetry.overrideAttrs { __darwinAllowLocalNetworking = true; };
+    script = ''
+      npm run build
+      NODE_PATH=${packages.trevrpc-js-native}/lib/node_modules npm run test:node
+    '';
+  };
+
   # As effect-lint, but it generates nothing to build.
   proto-import-lint = {
     src = packages.trevrpc-js-proto-import;
@@ -164,6 +188,7 @@ in
       [
         "trevrpc-js"
         "trevrpc-js-effect"
+        "trevrpc-js-opentelemetry"
         "trevrpc-js-proto-import"
         "trevrpc-js-protovalidate"
         "trevrpc-js-qmux"
@@ -178,6 +203,7 @@ in
       trevrpc-js
       trevrpc-js-effect
       trevrpc-js-native
+      trevrpc-js-opentelemetry
       trevrpc-js-proto-import
       trevrpc-js-protovalidate
       trevrpc-js-qmux

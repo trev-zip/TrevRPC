@@ -26,8 +26,8 @@ use trevrpc::server::{
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{BoxStream, Delivery, RpcKind, Status};
 use trevrpc_binding::{
-    Cancelled, Dispatched, Handler, Identity, Incoming, Limit, Listen, Stop, TcpPort, authorize,
-    listen, route,
+    Cancelled, Dispatched, Handler, Identity, Incoming, Limit, Listen, Reported, ReportedCalls,
+    Stop, TcpPort, authorize, listen, report_calls, route,
 };
 
 use crate::Bridge;
@@ -81,6 +81,9 @@ pub struct NativeServerOptions {
     pub authorize: bool,
     /// Whether requests that are no calls go to JavaScript.
     pub fetch: bool,
+    /// Whether JavaScript hears of every call that starts, and of every one that ends.
+    pub report_starts: bool,
+    pub report_ends: bool,
     pub path: Option<String>,
     /// The origins whose pages may open browser sessions, besides the server's own, or none for
     /// every origin.
@@ -219,7 +222,11 @@ pub struct NativeServer {
     udp_proxies: Vec<IpPrefix>,
     tcp_proxies: Vec<IpPrefix>,
     stop: Stop,
+    reported: ReportedCalls,
 }
+
+/// How long a server that stopped waits for the reports of calls that it had to abort.
+const REPORTS_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[napi]
 impl NativeServer {
@@ -264,6 +271,17 @@ impl NativeServer {
                 Ok(ask(&calls, request))
             });
         }
+        let reported = Reported {
+            starts: options.report_starts,
+            ends: options.report_ends,
+        };
+        let queue = Arc::clone(&bridge.queue);
+        let reported = report_calls(&mut server, reported, move |report| {
+            queue.push(Event::Report {
+                id,
+                report: Box::new(report),
+            });
+        });
         for (index, method) in methods.into_iter().enumerate() {
             register(&mut server, &calls, index, MethodInfo::new(method)?)?;
         }
@@ -275,6 +293,7 @@ impl NativeServer {
             udp_proxies: prefixes(&options.trusted_udp_proxies)?,
             tcp_proxies: prefixes(&options.trusted_tcp_proxies)?,
             stop,
+            reported,
         })
     }
 
@@ -316,6 +335,7 @@ impl NativeServer {
             self.stop.requested(),
         );
         let queue = Arc::clone(&self.queue);
+        let mut reported = self.reported.clone();
         self.runtime.spawn(async move {
             let listening = match listening.await {
                 Ok(listening) => listening,
@@ -328,7 +348,10 @@ impl NativeServer {
                 id,
                 values: [listening.udp_port, listening.tcp_port.unwrap_or(0)],
             });
-            queue.push(match listening.serve().await {
+            let served = listening.serve().await;
+            // Nobody hears of a call after the server stopped.
+            reported.ended(REPORTS_TIMEOUT).await;
+            queue.push(match served {
                 Ok(()) => Event::Done {
                     id: stopped,
                     values: [0, 0],

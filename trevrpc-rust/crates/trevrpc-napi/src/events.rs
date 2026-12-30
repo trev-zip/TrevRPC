@@ -16,6 +16,7 @@ use trevrpc::{
     Code, MessageTiming, Metadata, RpcHeaders, RpcKind, RpcStatus, Status, TransportKind,
 };
 pub use trevrpc_binding::Cancelled;
+use trevrpc_binding::Report;
 
 use crate::runtime::lock;
 
@@ -82,6 +83,8 @@ pub enum Event {
     /// An HTTP request that is no call arrived at a server. `head` is its head, as
     /// [`crate::http`] encodes it.
     Request { id: i64, server: i64, head: Vec<u8> },
+    /// A call of the server `id` started or ended, for its metrics.
+    Report { id: i64, report: Box<Report> },
 }
 
 /// Wakes JavaScript. It does not keep the event loop running: bridge.js does, while it waits for
@@ -174,6 +177,16 @@ const fn size(value: usize) -> f64 {
     value as f64
 }
 
+/// How many calls there were, which take centuries to get to 2^53.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "2^53 calls take centuries"
+)]
+const fn count(calls: u64) -> f64 {
+    calls as f64
+}
+
 /// An ID, which are given out one by one.
 #[expect(
     clippy::as_conversions,
@@ -262,6 +275,28 @@ impl Batch {
             size(transport_number(transport)),
             f64::from(u8::from(early_data)),
         ]);
+    }
+
+    /// What is known of a call that started, and how it ended if it did.
+    fn report(&mut self, report: &Report) {
+        self.words.extend([
+            count(report.call),
+            count(report.taken()),
+            f64::from(report.kind.map_or(-1, i32::from)),
+            f64::from(u8::from(report.registered)),
+            size(transport_number(report.transport)),
+            size(report.request_size),
+        ]);
+        self.bytes(report.path.as_bytes());
+        self.address(report.address);
+        if let Some(end) = &report.end {
+            self.words.extend([
+                size(end.response_size),
+                end.elapsed.as_secs_f64() * 1000.0,
+                f64::from(end.code.as_u32()),
+            ]);
+            self.bytes(end.message.as_bytes());
+        }
     }
 
     #[expect(clippy::too_many_lines, reason = "an arm for each kind of event")]
@@ -372,6 +407,10 @@ impl Batch {
                 self.event(12, id);
                 self.words.push(id_number(server));
                 self.bytes(&head);
+            }
+            Event::Report { id, report } => {
+                self.event(if report.end.is_some() { 15 } else { 14 }, id);
+                self.report(&report);
             }
         }
     }
