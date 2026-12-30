@@ -178,6 +178,45 @@ test("retry delays follow the protobuf rules of google.rpc.RetryInfo", () => {
   assert.equal(new TrevRpcError(Code.NotFound, "missing").retryDelayMs, undefined);
 });
 
+test("status errors carry the retry delay they are given", () => {
+  const withDelay = (retryDelayMs, details) =>
+    new TrevRpcError(Code.ResourceExhausted, "slow down", {}, { retryDelayMs, details });
+  const encoded = (error) => Buffer.from(error.details.at(-1).value).toString("hex");
+  // The encodings of every runtime, and what clients read from them.
+  for (const [delay, hex, read = delay] of [
+    [1000.000002, "0a0408011002"],
+    [30_000, "0a02081e"],
+    [500, "0a061080cab5ee01"],
+    [1500, "0a0808011080cab5ee01"],
+    [0, "0a00"],
+    [-5, "0a00", 0],
+    // A fraction of a nanosecond that rounds up to a second.
+    [1999.9999999, "0a020802", 2000],
+    // One too long for a Duration is the longest one.
+    [Infinity, "0a1008ffffffffffffffff7f10ff93ebdc03", 2 ** 63 * 1000],
+  ]) {
+    const error = withDelay(delay);
+    assert.equal(encoded(error), hex, String(delay));
+    assert.equal(error.details[0].type, "google.rpc.RetryInfo");
+    assert.equal(error.retryDelayMs, read);
+  }
+
+  // It replaces the delay in the details and leaves the others alone.
+  const other = { type: "other.Type", value: Uint8Array.of(1) };
+  const details = [...withDelay(1000).details, other];
+  const error = withDelay(5000, details);
+  assert.equal(error.retryDelayMs, 5000);
+  assert.deepEqual(
+    error.details.map(({ type }) => type),
+    ["other.Type", "google.rpc.RetryInfo"],
+  );
+  assert.equal(details.length, 2);
+  assert.equal(withDelay(undefined, details).details, details);
+  for (const delay of [NaN, "5", null]) {
+    assert.throws(() => withDelay(delay), TypeError);
+  }
+});
+
 test("unary calls return as soon as the response arrives", async () => {
   // The server never reads the request or finishes the stream; the final status alone decides.
   const { echo } = setup(async (stream) => {

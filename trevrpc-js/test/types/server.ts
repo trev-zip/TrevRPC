@@ -4,8 +4,10 @@ import {
   bearerAuthorizer,
   bearerToken,
   chainAuthorizers,
+  createRateLimit,
   createServer,
   type AuthorizationContext,
+  type RatePolicy,
   type Server,
   type ServerAuthorizer,
   type ServerContext,
@@ -65,11 +67,23 @@ const implementation: ServiceImplementation<typeof Echo> = {
 // @ts-expect-error a method that the service does not have
 ({ other: () => ({}) }) satisfies ServiceImplementation<typeof Echo>;
 
+const perSecond: RatePolicy = { requests: 100, windowMs: 1000 };
+const rateLimit = createRateLimit({
+  policies: { "/trevrpc.interop.v1.Echo/Unary": { requests: 5, windowMs: 60_000 } },
+  default: perSecond,
+  key: ({ values }) => String(values.get("user")),
+  ipv6Prefix: 56,
+  maxBuckets: 100_000,
+}) satisfies ServerInterceptor;
+// @ts-expect-error a key that is no string
+createRateLimit({ default: perSecond, key: ({ values }) => values.get("user") });
+new TrevRpcError(Code.ResourceExhausted, "busy", {}, { retryDelayMs: 500 });
+
 const server: Server = createServer({
   developmentCertificate: ["localhost"],
   webTransport: { allowedOrigins: ["http://localhost:5173"] },
   authorizer: chainAuthorizers(bearerAuthorizer("token"), authorize),
-  interceptors: [authenticate],
+  interceptors: [authenticate, rateLimit],
   addressValidation: { aboveRate: 1000 },
   congestionController: "bbr3",
   fetch: (request, { protocol }) => new Response(`${request.url} ${protocol}`),

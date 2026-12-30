@@ -154,7 +154,10 @@ export class CallContext extends ArrivedContext {
   }
 
   get remoteAddress() {
-    return (this.#address ??= addressOf(this.#info));
+    // Not from what the addon knows of the call, which takes a look at its connection's stats.
+    return (this.#address ??= addressOf(
+      this.#lastInfo ?? this.#native.callAddress(this.#id) ?? undefined,
+    ));
   }
 
   get priority() {

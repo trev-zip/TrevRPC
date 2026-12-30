@@ -1,5 +1,5 @@
 import { fromBinary } from "@bufbuild/protobuf";
-import { BinaryReader, WireType } from "@bufbuild/protobuf/wire";
+import { BinaryReader, BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
 
 export const Code = Object.freeze({
   Ok: 0,
@@ -38,6 +38,12 @@ export class TrevRpcError extends Error {
     this.statusMessage = message;
     this.metadata = metadata;
     this.details = options.details ?? [];
+    if (options.retryDelayMs !== undefined) {
+      this.details = [
+        ...this.details.filter((detail) => detail.type !== RETRY_INFO_TYPE),
+        { type: RETRY_INFO_TYPE, value: encodeRetryInfo(options.retryDelayMs) },
+      ];
+    }
   }
 
   /**
@@ -73,6 +79,38 @@ Object.defineProperty(TrevRpcError.prototype, "retryDelayMs", {
     return undefined;
   },
 });
+
+/** The most seconds that a google.protobuf.Duration can hold. */
+const MaxSeconds = 0x7fffffffffffffffn;
+
+/**
+ * Encodes a google.rpc.RetryInfo that tells the client to wait `delayMs` milliseconds, as every
+ * protobuf library does. A negative delay is zero, and one too long for a google.protobuf.Duration
+ * is the longest one.
+ */
+function encodeRetryInfo(delayMs) {
+  if (typeof delayMs !== "number" || Number.isNaN(delayMs)) {
+    throw new TypeError("retryDelayMs must be a number of milliseconds");
+  }
+  const delay = Math.max(delayMs, 0);
+  let seconds = MaxSeconds;
+  let nanos = 999_999_999;
+  if (delay / 1000 < Number(MaxSeconds)) {
+    const whole = Math.floor(delay / 1000);
+    nanos = Math.round((delay - whole * 1000) * 1e6);
+    // The fraction can round up to a whole second.
+    seconds = BigInt(whole) + (nanos === 1e9 ? 1n : 0n);
+    nanos %= 1e9;
+  }
+  const duration = new BinaryWriter();
+  if (seconds !== 0n) {
+    duration.tag(1, WireType.Varint).int64(seconds);
+  }
+  if (nanos !== 0) {
+    duration.tag(2, WireType.Varint).int32(nanos);
+  }
+  return new BinaryWriter().tag(1, WireType.LengthDelimited).bytes(duration.finish()).finish();
+}
 
 /**
  * Decodes a google.rpc.RetryInfo into its delay in milliseconds. TrevRPC does this itself, so that

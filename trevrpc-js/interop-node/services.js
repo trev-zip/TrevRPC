@@ -1,5 +1,4 @@
 import { isFieldSet } from "@bufbuild/protobuf";
-import { BinaryWriter, WireType } from "@bufbuild/protobuf/wire";
 
 // The services of the interop server; see interop/README.md for what each does.
 import {
@@ -34,25 +33,11 @@ function clientPriority(context) {
     : `u=${priority.urgency}${priority.incremental ? ", i" : ""}`;
 }
 
-/** A google.rpc.RetryInfo of 1.5 seconds. */
-function retryInfo() {
-  const duration = new BinaryWriter()
-    .tag(1, WireType.Varint)
-    .int64(1)
-    .tag(2, WireType.Varint)
-    .int32(500_000_000)
-    .finish();
-  return {
-    type: "google.rpc.RetryInfo",
-    value: new BinaryWriter().tag(1, WireType.LengthDelimited).bytes(duration).finish(),
-  };
-}
-
 /** Throws the status that a request asks to fail with, if any. */
 function failAsRequested({ failCode, failMessage }) {
   if (failCode !== 0) {
-    const details = failCode === Code.ResourceExhausted ? [retryInfo()] : [];
-    throw new TrevRpcError(failCode, failMessage, {}, { details });
+    const retryDelayMs = failCode === Code.ResourceExhausted ? 1500 : undefined;
+    throw new TrevRpcError(failCode, failMessage, {}, { retryDelayMs });
   }
 }
 

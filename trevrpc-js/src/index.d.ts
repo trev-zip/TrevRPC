@@ -59,6 +59,12 @@ export interface StatusDetail {
 
 export interface TrevRpcErrorOptions extends ErrorOptions {
   details?: readonly StatusDetail[];
+  /**
+   * How long the client should wait before it retries, in milliseconds, which it reads from
+   * `retryDelayMs`. The error gets a `google.rpc.RetryInfo` detail that says so, in place of any in
+   * `details`. A negative delay counts as 0.
+   */
+  retryDelayMs?: number | undefined;
 }
 
 /** Error carrying a TrevRPC status code, message, metadata, and details. */

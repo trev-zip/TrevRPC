@@ -728,7 +728,37 @@ const server = createServer({
 
 `listen({ host, port, tcpPort, tcp })` resolves with the ports. `close()` cancels the calls that run, and resolves once their handlers are done and the UDP socket is closed, or a second later if the socket is still busy with connections that are closing. While it is, a server of the same process that listens on its port tries the port again for up to 5 seconds.
 
-ACME, metrics, OpenTelemetry and rate limiting, which the other servers have, are not there yet.
+ACME, metrics and OpenTelemetry, which the other servers have, are not there yet.
+
+### Rate limiting
+
+`createRateLimit()` from `trevrpc/server` returns a server interceptor that limits calls with a token bucket for each method and client; [Operations, Limits, and Security](Operations-Limits-and-Security.md#rate-limiting) explains what it limits and why it is an interceptor. A policy `{ requests, windowMs }` is a bucket of `requests` tokens that refills at `requests` per window:
+
+```ts
+import { createRateLimit, createServer } from "trevrpc/server";
+
+const server = createServer({
+  tls,
+  interceptors: [
+    createRateLimit({
+      policies: { "/example.auth.Auth/Login": { requests: 5, windowMs: 60_000 } },
+      default: { requests: 100, windowMs: 1_000 },
+    }),
+  ],
+});
+```
+
+- Methods without a policy get `default`, with a bucket of their own each, or are unlimited without one.
+- A client is its `context.remoteAddress`, IPv6 addresses by their first `ipv6Prefix` bits (64). `key: (context) => string` names it instead, such as by the user that the [authorizer](#authorization), or an interceptor before this one, put in `context.values`.
+- `maxBuckets` (10,000) bounds the memory. The least recently used bucket makes room for a new one.
+- Servers and services that are given the same interceptor share its buckets. Every process and worker thread counts on its own, so a client that reaches several of them, as with `node:cluster`, gets the limit of each.
+- `createRateLimit()` throws for invalid options, such as a policy without requests or for a name that is no `/<service>/<method>`. `clock` replaces `performance.now()` in tests.
+
+A rejected call fails as `ResourceExhausted`, and its client reads how long to wait from `error.retryDelayMs`. A handler or interceptor that refuses calls itself tells clients the same with the `retryDelayMs` option of the error, which adds the standard `google.rpc.RetryInfo` detail:
+
+```ts
+throw new TrevRpcError(Code.ResourceExhausted, "the queue is full", {}, { retryDelayMs: 500 });
+```
 
 ### Effect servers
 

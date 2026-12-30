@@ -60,6 +60,13 @@ pub struct CallInfo {
     pub priority: Option<u8>,
 }
 
+/// The address of the client of a server's call.
+#[napi(object, object_from_js = false)]
+pub struct CallAddress {
+    pub address: String,
+    pub port: u16,
+}
+
 /// The way between one JavaScript environment and the runtime. Numbers name the calls: positive ones
 /// those that JavaScript started, and negative ones those that arrived at its servers.
 #[napi]
@@ -305,6 +312,17 @@ impl Bridge {
             call.end(Err(convert::status(Some(status))?));
         }
         Ok(())
+    }
+
+    /// The address of the client of a server's call that is not released. Unlike `call_info`, it
+    /// costs no look at the connection's stats.
+    #[napi]
+    pub fn call_address(&self, id: i64) -> Option<CallAddress> {
+        let address = self.call(id)?.context().remote_addr()?;
+        Some(CallAddress {
+            address: address.ip().to_string(),
+            port: address.port(),
+        })
     }
 
     /// What the runtime knows about a server's call that is not released.

@@ -889,6 +889,23 @@ test("message timing tells when each response arrived", async (t) => {
   assert.equal((await plain.recvTimed()).timing, undefined);
 });
 
+test("the address of a client does not cost a look at its connection", async (t) => {
+  const { native } = nativeBridge();
+  const callInfo = t.mock.method(native, "callInfo");
+  const addresses = [];
+  const echo = await echoClient(t, {
+    unary(_request, context) {
+      addresses.push(context.remoteAddress, context.remoteAddress);
+      return {};
+    },
+  });
+  await echo.unary({});
+  assert.match(addresses[0].address, /^127\./);
+  assert.ok(addresses[0].port > 0);
+  assert.equal(addresses[1], addresses[0]);
+  assert.equal(callInfo.mock.callCount(), 0);
+});
+
 test("interceptors run around the calls of both sides", async (t) => {
   const events = [];
   const interceptor = (name) => async (call) => {

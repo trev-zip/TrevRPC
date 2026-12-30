@@ -244,6 +244,62 @@ export type ServerInterceptor = (
   context: ServerContext,
 ) => void | CallFinish | Promise<void | CallFinish>;
 
+/**
+ * A token bucket: a client may make `requests` calls at once, and the bucket refills at `requests`
+ * per window, one token every `windowMs / requests`.
+ */
+export interface RatePolicy {
+  /** The size of the bucket, a positive integer: the burst that an idle client may send. */
+  requests: number;
+  /** How long an empty bucket takes to refill, in milliseconds. */
+  windowMs: number;
+}
+
+/** Options of `createRateLimit()`. */
+export interface RateLimitOptions {
+  /**
+   * The policies of methods, by their full path, such as `/example.auth.Auth/Login`. Every method
+   * has a bucket of its own for each client, even when several have the same policy.
+   */
+  policies?: Readonly<Record<string, RatePolicy>>;
+  /** The policy of each method without one of its own, which is unlimited without this. */
+  default?: RatePolicy;
+  /**
+   * Names the client that a call is counted against, instead of its address: such as the user that
+   * the authorizer, or an interceptor before this one, put in `context.values`, or an API key in the
+   * metadata. The key is kept as long as the bucket is, so it must not be unbounded text that the client chooses
+   * without a check. The call fails as `Internal` if this throws or returns no string.
+   */
+  key?: (context: ServerContext) => string;
+  /**
+   * The length of the IPv6 prefix whose addresses share a bucket, from 1 to 128 bits; 64 by default,
+   * as a client often has a whole /64 and could change its address with every call. IPv4 addresses
+   * have a bucket each. It does nothing with a `key`.
+   */
+  ipv6Prefix?: number;
+  /**
+   * The most buckets kept, 10,000 by default. A new one then replaces the least recently used one,
+   * whose client starts with a full bucket again.
+   */
+  maxBuckets?: number;
+  /** The time in milliseconds, for tests; `performance.now()` by default. */
+  clock?: () => number;
+}
+
+/**
+ * Returns an interceptor that limits calls with a token bucket for each method and client. A call
+ * that finds its bucket empty fails as `ResourceExhausted`, with the time until a token is
+ * available, which clients read from `retryDelayMs`.
+ *
+ * A client is its `remoteAddress` unless there is a `key`. That is the real client behind a load
+ * balancer only if the server trusts its PROXY headers; see `ServerOptions.trustedTcpProxies` and
+ * `trustedUdpProxies`. Calls without an address share one bucket for each method.
+ *
+ * The buckets are the interceptor's: servers and services that are given the same one share them,
+ * while other processes and worker threads have their own. Throws for invalid options.
+ */
+export function createRateLimit(options: RateLimitOptions): ServerInterceptor;
+
 /** What applies to the methods of one service, in place of or on top of the server's. */
 export interface ServiceOptions {
   /** Interceptors that run after the server's. */
