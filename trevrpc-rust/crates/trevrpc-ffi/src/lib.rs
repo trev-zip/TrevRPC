@@ -13,7 +13,7 @@ mod events;
 mod queue;
 mod runtime;
 #[cfg(feature = "server")]
-mod server;
+pub mod server;
 #[cfg_attr(
     not(feature = "server"),
     allow(
@@ -24,6 +24,7 @@ mod server;
 mod serving;
 
 use std::ffi::c_void;
+use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::Arc;
@@ -45,7 +46,7 @@ use runtime::{Runtime, Trust};
 
 /// The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 /// function does.
-pub const TREVRPC_ABI_VERSION: u32 = 7;
+pub const TREVRPC_ABI_VERSION: u32 = 8;
 
 /// A number that is not known, or a time that has none.
 pub const TREVRPC_UNKNOWN: u64 = u64::MAX;
@@ -249,6 +250,10 @@ pub struct TrevrpcChannelOptions {
     /// the default.
     pub min_quic_connections: u32,
     pub max_quic_connections: u32,
+    /// Nonzero for QUIC connections to keep backup paths open, from the addresses that
+    /// `trevrpc_channel_set_backup_addresses` names, so that calls go on when the network they use
+    /// fails. The server has to support it too.
+    pub multipath: u32,
     /// The most bytes of a message, or 0 for the default, 4 MiB.
     pub max_message_size: usize,
     /// The zstd level of the messages that methods compress, or 0 for the default, 1.
@@ -863,6 +868,7 @@ unsafe fn connect_options(
         .with_compression(compression)
         .with_field_compression(options.no_field_compression == 0)
         .with_early_data(options.early_data != 0)
+        .with_multipath(options.multipath != 0)
         .with_connection_metadata(metadata);
     if let Some(timeout) = millis(options.idle_timeout_ms) {
         config = config.with_idle_timeout(timeout);
@@ -1133,6 +1139,44 @@ pub unsafe extern "C" fn trevrpc_channel_set_metadata(
         // SAFETY: the caller's.
         let (queue, metadata) = unsafe { (queue_ref(queue)?, read_metadata(metadata, len)?) };
         done(queue.set_metadata(channel, metadata))
+    })
+}
+
+/// Replaces the local IP addresses, two at most, that each QUIC connection of a channel with
+/// `multipath` keeps a backup path from, such as that of a second network interface. None closes the
+/// backup paths. When the path in use fails, calls go on over a backup path, and they return once the
+/// first path works again.
+///
+/// Call it once the channel has connected, which a path needs anyway: before that it returns
+/// `NOT_CONNECTED`. The channel keeps the addresses when it reconnects. An address may be named before
+/// an interface has it, as the channel tries again. One of the other IP version than the server's
+/// address is not used.
+///
+/// The system's routing decides which interface packets leave through. Linux sends them all through
+/// the default route unless a rule for the address says otherwise (`ip rule add from`).
+///
+/// With `INVALID_ARGUMENT` the addresses stay as they were: there are too many, one is not an address
+/// that an interface can have, or the channel was connected without `multipath`.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed. `addresses` points to `len` texts whose
+/// bytes are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_channel_set_backup_addresses(
+    queue: *const TrevrpcQueue,
+    channel: u64,
+    addresses: *const TrevrpcBytes,
+    len: usize,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let (queue, addresses) = unsafe { (queue_ref(queue)?, texts(addresses, len)?) };
+        let addresses = addresses
+            .iter()
+            .map(|address| address.parse().map_err(|_| TrevrpcResult::InvalidArgument))
+            .collect::<Result<Vec<IpAddr>, _>>()?;
+        done(queue.set_backup_addresses(channel, addresses))
     })
 }
 

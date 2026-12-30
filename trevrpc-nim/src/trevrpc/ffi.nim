@@ -78,6 +78,7 @@ type
     connect_timeout_ms*, idle_timeout_ms*, tcp_user_timeout_ms*: uint32
     fallback_delay_ms*, reprobe_interval_ms*, congestion_control*: uint32
     min_quic_connections*, max_quic_connections*: uint32
+    multipath*: uint32
     max_message_size*: csize_t
     compression_level*: int32
     no_field_compression*: uint32
@@ -151,7 +152,7 @@ type
     trusted_udp_proxies_len*: csize_t
     trusted_tcp_proxies*: ptr FfiBytes
     trusted_tcp_proxies_len*: csize_t
-    congestion_control*: uint32
+    congestion_control*, no_multipath*: uint32
     compression_level*: int32
     no_field_compression*: uint32
     dictionaries*: ptr FfiDictionary
@@ -209,6 +210,10 @@ proc trevrpc_channel_connect*(
 
 proc trevrpc_channel_set_metadata*(
   queue: ptr FfiQueue, channel: uint64, metadata: ptr FfiMetadata, len: csize_t
+): FfiResult
+
+proc trevrpc_channel_set_backup_addresses*(
+  queue: ptr FfiQueue, channel: uint64, addresses: ptr FfiBytes, len: csize_t
 ): FfiResult
 
 proc trevrpc_channel_stats*(

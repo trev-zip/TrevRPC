@@ -123,6 +123,7 @@ proc startConnect(
     congestion_control: uint32(options.congestionControl.ord),
     min_quic_connections: options.minQuicConnections,
     max_quic_connections: options.maxQuicConnections,
+    multipath: uint32(options.multipath),
     max_message_size: csize_t(options.maxMessageSize),
     compression_level: options.compressionLevel,
     no_field_compression: uint32(options.noFieldCompression),
@@ -177,6 +178,23 @@ proc setMetadata*(channel: RpcChannel, metadata: Metadata) {.raises: [RpcError].
   let entries = metadata.view
   trevrpc_channel_set_metadata(
     channel.client.raw, channel.handle, entries.first, csize_t(entries.len)
+  )
+    .check(ChannelClosed)
+
+proc setBackupAddresses*(
+    channel: RpcChannel, addresses: seq[string]
+) {.raises: [RpcError].} =
+  ## Replaces the local IP addresses, two at most, that each QUIC connection of a channel with
+  ## `multipath` keeps a backup path from, such as that of a second network interface. None closes the
+  ## backup paths. The channel keeps the addresses when it reconnects, and one may be named before an
+  ## interface has it.
+  ##
+  ## Fails as `InvalidArgument`, which leaves the addresses as they were, if there are too many, one is
+  ## not an address that an interface can have, or the channel was connected without `multipath`.
+  channel.client.checkOpen()
+  let views = addresses.views
+  trevrpc_channel_set_backup_addresses(
+    channel.client.raw, channel.handle, views.first, csize_t(views.len)
   )
     .check(ChannelClosed)
 

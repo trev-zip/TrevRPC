@@ -319,6 +319,7 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     trusted_tcp_proxies: tcpProxies.first,
     trusted_tcp_proxies_len: csize_t(tcpProxies.len),
     congestion_control: uint32(options.congestionControl.ord),
+    no_multipath: uint32(options.noMultipath),
     compression_level: options.compressionLevel,
     no_field_compression: uint32(options.noFieldCompression),
     dictionaries: views.dictionaries.first,

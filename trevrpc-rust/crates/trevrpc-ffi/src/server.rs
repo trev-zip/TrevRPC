@@ -121,6 +121,9 @@ pub struct TrevrpcServerOptions {
     pub trusted_tcp_proxies_len: usize,
     /// A `TrevrpcCongestionControl`.
     pub congestion_control: u32,
+    /// Nonzero to not let clients keep backup paths open on a QUIC connection, with which their calls
+    /// go on when the network they use fails.
+    pub no_multipath: u32,
     /// The zstd level of the messages that methods compress, or 0 for the default, 1.
     pub compression_level: i32,
     /// Nonzero to not compress the fields that the schema marks for it.
@@ -234,6 +237,7 @@ fn server_options(options: &TrevrpcServerOptions) -> Result<ServerOptions, Trevr
         .with_congestion_control(congestion_control(options.congestion_control)?)
         .with_field_compression(options.no_field_compression == 0)
         .with_early_data(options.early_data != 0)
+        .with_multipath(options.no_multipath == 0)
         .with_webtransport_enabled(options.web_transport != 0)
         .with_misdirected_request_check(options.no_misdirected_request_check == 0);
     if options.max_message_size != 0 {

@@ -126,6 +126,13 @@ proc testServerStream(channel: RpcChannel) {.async.} =
   doAssert received.firstByteAt.get <= received.lastByteAt.get
   doAssert (await timed.receiveTimed()).isNone
 
+proc setBackups(channel: RpcChannel, addresses: seq[string]): StatusCode =
+  try:
+    channel.setBackupAddresses(addresses)
+    Ok
+  except RpcError as error:
+    error.status.code
+
 proc testOptions(client: Client, channel: RpcChannel, url, roots: string) {.async.} =
   let stats = channel.stats
   doAssert stats.transport == some(Quic) and stats.bytesSent.get > 0
@@ -164,9 +171,27 @@ proc testOptions(client: Client, channel: RpcChannel, url, roots: string) {.asyn
   let other = await client.connect(url, options)
   doAssert (await other.unary(Echo, message(1))).headers == metadata
   discard expectError(ResourceExhausted, await other.unary(Echo, message(1, 2048)))
+  # Backup paths need a channel that allows them.
+  doAssert other.setBackups(@["127.0.0.2"]) == InvalidArgument
   await other.close()
   options.dictionaries = @[Dictionary(data: @[1'u8], messages: @["a.B", "a.C"])]
   discard expectError(InvalidArgument, await client.connect(url, options))
+
+proc testMultipath(client: Client, url, roots: string) {.async.} =
+  ## That calls go on over a backup path is for trevrpc-ffi's own test, whose server can lose one.
+  let channel = await client.connect(
+    url,
+    ChannelOptions(
+      serverName: "localhost", rootCertificates: roots, transport: Quic, multipath: true
+    ),
+  )
+  for addresses in [@["127.0.0.2", "2001:db8::1"], @["127.0.0.2"], @[]]:
+    doAssert channel.setBackups(addresses) == Ok
+    doAssert (await channel.unary(Echo, message(1))).body == message(1)
+  for refused in [@["nonsense"], @["0.0.0.0"], @["127.0.0.2", "127.0.0.3", "127.0.0.4"]]:
+    doAssert channel.setBackups(refused) == InvalidArgument
+  await channel.close()
+  doAssert channel.setBackups(@["127.0.0.2"]) == Cancelled
 
 proc testBackpressure(channel: RpcChannel) {.async.} =
   ## Nobody receives, so sends stop finding room. A send that is cancelled then is not sent, and the
@@ -312,6 +337,7 @@ proc main(url, roots: string) {.async.} =
     await channel.testClientStream()
     await channel.testServerStream()
     await client.testOptions(channel, url, roots)
+    await client.testMultipath(url, roots)
     await channel.testBackpressure()
     await channel.testCancel()
     await client.testConnect(url, roots)

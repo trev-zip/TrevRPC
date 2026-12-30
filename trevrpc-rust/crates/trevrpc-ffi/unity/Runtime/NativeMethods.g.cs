@@ -23,7 +23,7 @@ namespace TrevRpc.Native
         ///  The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
         ///  function does.
         /// </summary>
-        internal const uint TREVRPC_ABI_VERSION = 7;
+        internal const uint TREVRPC_ABI_VERSION = 8;
 
 
 
@@ -151,6 +151,31 @@ namespace TrevRpc.Native
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_channel_set_metadata", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern TrevrpcResult trevrpc_channel_set_metadata(TrevrpcQueue* queue, ulong channel, TrevrpcMetadata* metadata, nuint len);
+
+        /// <summary>
+        ///  Replaces the local IP addresses, two at most, that each QUIC connection of a channel with
+        ///  `multipath` keeps a backup path from, such as that of a second network interface. None closes the
+        ///  backup paths. When the path in use fails, calls go on over a backup path, and they return once the
+        ///  first path works again.
+        ///
+        ///  Call it once the channel has connected, which a path needs anyway: before that it returns
+        ///  `NOT_CONNECTED`. The channel keeps the addresses when it reconnects. An address may be named before
+        ///  an interface has it, as the channel tries again. One of the other IP version than the server's
+        ///  address is not used.
+        ///
+        ///  The system's routing decides which interface packets leave through. Linux sends them all through
+        ///  the default route unless a rule for the address says otherwise (`ip rule add from`).
+        ///
+        ///  With `INVALID_ARGUMENT` the addresses stay as they were: there are too many, one is not an address
+        ///  that an interface can have, or the channel was connected without `multipath`.
+        ///
+        ///  # Safety
+        ///
+        ///  `queue` came from `trevrpc_queue_new` and is not freed. `addresses` points to `len` texts whose
+        ///  bytes are valid.
+        /// </summary>
+        [DllImport(__DllName, EntryPoint = "trevrpc_channel_set_backup_addresses", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern TrevrpcResult trevrpc_channel_set_backup_addresses(TrevrpcQueue* queue, ulong channel, TrevrpcBytes* addresses, nuint len);
 
         /// <summary>
         ///  Reads what the transport knows about a channel's connection into `stats`.
@@ -468,6 +493,12 @@ namespace TrevRpc.Native
         /// </summary>
         public uint min_quic_connections;
         public uint max_quic_connections;
+        /// <summary>
+        ///  Nonzero for QUIC connections to keep backup paths open, from the addresses that
+        ///  `trevrpc_channel_set_backup_addresses` names, so that calls go on when the network they use
+        ///  fails. The server has to support it too.
+        /// </summary>
+        public uint multipath;
         /// <summary>
         ///  The most bytes of a message, or 0 for the default, 4 MiB.
         /// </summary>

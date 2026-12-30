@@ -322,6 +322,7 @@ proc testStart(certificate: DevelopmentCertificate, port: uint16) {.async.} =
   options.idleTimeout = InfiniteDuration
   options.requestTimeout = 5.seconds
   options.trustedTcpProxies = @["10.0.0.0/8"]
+  options.noMultipath = true
   let server = newServer(options)
   for turns in 0 .. 3:
     let starting = server.start()

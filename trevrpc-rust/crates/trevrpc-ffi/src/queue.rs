@@ -1,6 +1,7 @@
 //! A queue's channels, servers and calls, addressed by handles, and what became of them.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -374,6 +375,17 @@ impl Queue {
     pub fn set_metadata(&self, channel: u64, metadata: Metadata) -> TrevrpcResult {
         match self.channel(channel) {
             Ok(channel) => match channel.set_connection_metadata(metadata) {
+                Ok(()) => TrevrpcResult::Ok,
+                Err(_) => TrevrpcResult::InvalidArgument,
+            },
+            Err(result) => result,
+        }
+    }
+
+    /// Replaces the local addresses that a channel's QUIC connections keep backup paths from.
+    pub fn set_backup_addresses(&self, channel: u64, addresses: Vec<IpAddr>) -> TrevrpcResult {
+        match self.channel(channel) {
+            Ok(channel) => match channel.set_backup_addrs(addresses) {
                 Ok(()) => TrevrpcResult::Ok,
                 Err(_) => TrevrpcResult::InvalidArgument,
             },

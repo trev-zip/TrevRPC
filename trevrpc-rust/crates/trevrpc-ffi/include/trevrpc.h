@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 7
+#define TREVRPC_ABI_VERSION 8
 
 // A number that is not known, or a time that has none.
 #define TREVRPC_UNKNOWN UINT64_MAX
@@ -247,6 +247,10 @@ typedef struct TrevrpcChannelOptions {
   // the default.
   uint32_t min_quic_connections;
   uint32_t max_quic_connections;
+  // Nonzero for QUIC connections to keep backup paths open, from the addresses that
+  // `trevrpc_channel_set_backup_addresses` names, so that calls go on when the network they use
+  // fails. The server has to support it too.
+  uint32_t multipath;
   // The most bytes of a message, or 0 for the default, 4 MiB.
   size_t max_message_size;
   // The zstd level of the messages that methods compress, or 0 for the default, 1.
@@ -467,6 +471,9 @@ typedef struct TrevrpcServerOptions {
   size_t trusted_tcp_proxies_len;
   // A `TrevrpcCongestionControl`.
   uint32_t congestion_control;
+  // Nonzero to not let clients keep backup paths open on a QUIC connection, with which their calls
+  // go on when the network they use fails.
+  uint32_t no_multipath;
   // The zstd level of the messages that methods compress, or 0 for the default, 1.
   int32_t compression_level;
   // Nonzero to not compress the fields that the schema marks for it.
@@ -639,6 +646,31 @@ enum TrevrpcResult trevrpc_channel_set_metadata(const struct TrevrpcQueue *queue
                                                 uint64_t channel,
                                                 const struct TrevrpcMetadata *metadata,
                                                 size_t len);
+
+// Replaces the local IP addresses, two at most, that each QUIC connection of a channel with
+// `multipath` keeps a backup path from, such as that of a second network interface. None closes the
+// backup paths. When the path in use fails, calls go on over a backup path, and they return once the
+// first path works again.
+//
+// Call it once the channel has connected, which a path needs anyway: before that it returns
+// `NOT_CONNECTED`. The channel keeps the addresses when it reconnects. An address may be named before
+// an interface has it, as the channel tries again. One of the other IP version than the server's
+// address is not used.
+//
+// The system's routing decides which interface packets leave through. Linux sends them all through
+// the default route unless a rule for the address says otherwise (`ip rule add from`).
+//
+// With `INVALID_ARGUMENT` the addresses stay as they were: there are too many, one is not an address
+// that an interface can have, or the channel was connected without `multipath`.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `addresses` points to `len` texts whose
+// bytes are valid.
+enum TrevrpcResult trevrpc_channel_set_backup_addresses(const struct TrevrpcQueue *queue,
+                                                        uint64_t channel,
+                                                        const struct TrevrpcBytes *addresses,
+                                                        size_t len);
 
 // Reads what the transport knows about a channel's connection into `stats`.
 //

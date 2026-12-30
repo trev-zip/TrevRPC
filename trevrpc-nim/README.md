@@ -138,6 +138,19 @@ let resumed = await client.connect(
 )
 ```
 
+## Backup paths
+
+With `multipath`, a channel keeps further paths to the server open, from the local addresses that `setBackupAddresses` names, two at most, such as that of a second network interface. When the network in use fails, its calls go on over another path:
+
+```nim
+let channel = await client.connect(
+  "https://example.com", ChannelOptions(multipath: true)
+)
+channel.setBackupAddresses(@["198.51.100.7"])
+```
+
+The addresses can change at any time, and the channel keeps them when it reconnects. The system's routing decides which interface their packets leave through, for which Linux needs a rule, and the server has to support it, as those on `trevrpc-rust` do by default: see [Backup Paths](https://trev.zip/llc/TrevRPC/wiki/Connection-Lifecycle#backup-paths). `ServerOptions.noMultipath` turns it off for a server.
+
 ## Without a proto
 
 Methods can also be made by hand, and take and return encoded messages, as `seq[byte]`:

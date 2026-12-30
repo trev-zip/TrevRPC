@@ -47,6 +47,9 @@ type
     congestionControl*: CongestionControl
     minQuicConnections*, maxQuicConnections*: uint32
       ## How many connections a busy channel spreads its calls over.
+    multipath*: bool
+      ## Whether connections over QUIC keep backup paths open, from the addresses that
+      ## `setBackupAddresses` names, so that calls go on when the network they use fails.
     maxMessageSize*: int
     compressionLevel*: int32 ## The zstd level of the messages that methods compress.
     noFieldCompression*: bool
@@ -95,6 +98,9 @@ type
     trustedUdpProxies*, trustedTcpProxies*: seq[string]
       ## The networks, such as `10.0.0.0/8`, of the load balancers that speak the PROXY protocol.
     congestionControl*: CongestionControl
+    noMultipath*: bool
+      ## Whether to not let clients keep backup paths open, with which their calls go on when the
+      ## network they use fails.
     compressionLevel*: int32 ## The zstd level of the messages that methods compress.
     noFieldCompression*: bool
     dictionaries*: seq[Dictionary]
