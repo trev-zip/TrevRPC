@@ -71,7 +71,8 @@ async with trevrpc.Channel("example.com:443") as channel:
 
 Every method takes the call options as keyword arguments: `timeout` (seconds), `metadata`,
 `max_frame_size` (at most the channel's, 4 MiB by default; a larger value raises
-`INVALID_ARGUMENT`), `priority` (a `trevrpc.Priority`, over the method's default),
+`INVALID_ARGUMENT`), `max_response_messages`, `max_response_stream_body_size` and
+`stream_idle_timeout` (seconds; limits on a response stream, none by default), `priority` (a `trevrpc.Priority`, over the method's default),
 `priority_updates` (lets a server-streaming call change its priority, holding its request side open
 until the response ends; servers of TrevRPC 1.14 and earlier stall such a call), and the
 `on_response_headers` and `on_response_metadata` callbacks. A streaming call changes its priority

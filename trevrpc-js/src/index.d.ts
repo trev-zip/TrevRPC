@@ -114,6 +114,26 @@ export interface CallOptions {
   timeoutMs?: number;
   /** Largest frame accepted or sent, in bytes. Defaults to 4 MiB. */
   maxFrameSize?: number;
+  /**
+   * The most messages the response stream may have: one more fails the call with
+   * ResourceExhausted. Like the two limits below, it guards against a server that streams without
+   * end, has no effect on unary calls, and is off by default; `null` turns off the one that the
+   * client's options set. A value that is not a non-negative integer throws InvalidArgument.
+   */
+  maxResponseMessages?: number | null;
+  /**
+   * The most bytes the messages of the response stream may add up to, each at its decompressed
+   * size: a message that goes past it fails the call with ResourceExhausted. A value that is not a
+   * non-negative integer throws InvalidArgument.
+   */
+  maxResponseStreamBodySize?: number | null;
+  /**
+   * How long a receive may wait for the next response message or the end, or `headers` for the
+   * headers, before the call fails with Unavailable. The time starts when someone waits and nothing
+   * is there, and starts over with everything that arrives, so an application may take its time
+   * between messages. Waiting for `status` alone does not count. A value that is not positive and finite throws InvalidArgument.
+   */
+  streamIdleTimeoutMs?: number | null;
   /** Request metadata. Keys are lowercase ASCII; the `trevrpc-` prefix is reserved. */
   metadata?: MetadataInput;
   /** Cancels the call. */

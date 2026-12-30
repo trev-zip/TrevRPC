@@ -5,8 +5,8 @@
  * a call that goes over a stream of the transport after all. No transport of the browser has one.
  *
  * An engine has `unary(rpc, body, options)`, which returns a promise of the response, and
- * `stream(rpc, body, options, timed, holdsEnd)`, which returns a call like the
- * BidirectionalStreamingCall in client.js. `rpc` is the method as createClient() describes it, `body`
+ * `stream(rpc, body, options, timed, holdsEnd, limits)`, which returns a call like the
+ * BidirectionalStreamingCall in client.js, with the limits of responseLimits(). `rpc` is the method as createClient() describes it, `body`
  * the encoded request of a method that does not stream it, and `options` the merged call options.
  */
 export const CallEngine = Symbol("trevrpc.callEngine");

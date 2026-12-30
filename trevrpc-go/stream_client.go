@@ -219,7 +219,7 @@ func (c *streamClient) openFlow(request *wireRequest, accept *dictSet) *datagram
 	request.DatagramFlow = flow.id
 	if mux.uni != nil {
 		request.MessageStreams = true
-		flow.enableMessageStreams(c.maxFrameSize, nil)
+		flow.enableMessageStreams(c.maxFrameSize, request.responses.budget())
 		if delivery.Requests != DeliveryReliable {
 			flow.enableMessageStreamSending(false)
 		}
@@ -908,7 +908,9 @@ func (s *transportResponseStream) Recv() (responseFrame, error) {
 		if !errors.Is(item.err, io.EOF) {
 			statusErr = callStatus(s.ctx, item.err)
 		}
-		s.finish(false)
+		// The stream itself is still open if the call failed for what a frame or
+		// a message stream has, and the server is to hear that the call is over.
+		s.finish(!errors.Is(item.err, io.EOF))
 		// A response that failed for a reason of its own, such as a protocol
 		// error, cancelled the upload: that cancellation is not the cause.
 		ownCause := !errors.Is(statusErr, io.EOF) && StatusFromError(statusErr).Code != CodeCancelled

@@ -586,7 +586,7 @@ let (reply, headers, trailers) = envelope.into_parts();
 | `with_max_response_body_size(n)`                       | Maximum response message (default 4 MiB)                                                          |
 | `with_max_response_messages(Option<n>)`                | Maximum messages on a response stream (default none)                                              |
 | `with_max_response_stream_body_size(Option<n>)`        | Maximum cumulative response stream body (default none)                                            |
-| `with_stream_idle_timeout(Option<d>)`                  | Maximum idle time between response messages (default none)                                        |
+| `with_stream_idle_timeout(Option<d>)`                  | Longest wait for the next response message, the headers or the end (default none)                 |
 | `with_delivery(d)`                                     | Overrides the schema's [message delivery](#message-delivery)                                      |
 | `with_priority(p)`                                     | The call's [priority](#call-priority), over the schema's                                          |
 | `with_priority_updates()`                              | Lets a server-streaming call change its priority; see [Call priority](#call-priority)             |

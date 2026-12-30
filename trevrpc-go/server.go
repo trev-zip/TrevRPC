@@ -1967,14 +1967,14 @@ func (s *limitedByteStream) finish() bool {
 
 func checkStreamLimits(direction string, limits streamLimits, messages, bodySize *int, itemLen int) error {
 	if limits.maxMessages >= 0 && *messages >= limits.maxMessages {
-		return ResourceExhausted(fmt.Sprintf("%s stream exceeded maximum of %d messages", direction, limits.maxMessages))
+		return errTooManyMessages(direction, int64(limits.maxMessages))
 	}
 
 	*messages = *messages + 1
 	*bodySize = saturatingAdd(*bodySize, itemLen)
 
 	if limits.maxBodySize >= 0 && *bodySize > limits.maxBodySize {
-		return ResourceExhausted(fmt.Sprintf("%s stream exceeded maximum body size of %d bytes", direction, limits.maxBodySize))
+		return errBodyTooLarge(direction, int64(limits.maxBodySize))
 	}
 
 	return nil

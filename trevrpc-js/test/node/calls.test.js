@@ -978,3 +978,145 @@ test("validators check requests on both sides", async (t) => {
   await assert.rejects(checked.unary({ message: "bad" }), failsWith(Code.InvalidArgument));
   assert.equal(handled, 0);
 });
+
+/** Handlers of Echo that send three responses, or go on until they are cancelled. */
+function limited(cancelled) {
+  const endless = async function* ({ message, count }, context) {
+    context.signal.addEventListener("abort", () => cancelled.push(message));
+    for (let index = 0; count === 0 || index < count; index += 1) {
+      yield { message, index };
+    }
+  };
+  return { serverStream: endless };
+}
+
+for (const transport of ["quic", "qmux"]) {
+  test(`limits end a response stream over ${transport}`, async (t) => {
+    const cancelled = [];
+    const served = await serve(t, limited(cancelled));
+    const channel = await dial(t, served, { transports: [transport] });
+    const echo = createClient(Echo, channel, { maxResponseMessages: 3 });
+
+    const indexes = [];
+    for await (const { index } of await echo.serverStream({ message: "exact", count: 3 })) {
+      indexes.push(index);
+    }
+    assert.deepEqual(indexes, [0, 1, 2]);
+
+    const messages = await echo.serverStream({ message: "messages" });
+    for (const index of indexes) {
+      assert.equal((await messages.recvTimed()).message.index, index);
+    }
+    const tooMany = failsWith(
+      Code.ResourceExhausted,
+      "response stream exceeded maximum of 3 messages",
+    );
+    await assert.rejects(messages.recvTimed(), tooMany);
+    await assert.rejects(messages.status, tooMany);
+    await until(() => cancelled.includes("messages"), "the end of the call on the server");
+
+    const options = { maxResponseMessages: null, maxResponseStreamBodySize: 20 };
+    const bytes = await echo.serverStream({ message: "0123456789" }, options);
+    assert.equal((await bytes.recvTimed()).message.index, 0);
+    await assert.rejects(
+      bytes.recvTimed(),
+      failsWith(Code.ResourceExhausted, "response stream exceeded maximum body size of 20 bytes"),
+    );
+    await until(() => cancelled.includes("0123456789"), "the end of the call on the server");
+
+    // A unary call has none.
+    assert.equal((await echo.unary({ message: "u" }, { maxResponseMessages: 0 })).message, "u");
+  });
+}
+
+test("a receive waits at most the stream idle timeout", async (t) => {
+  let ended = 0;
+  const echo = await echoClient(t, {
+    async *bidi(requests, context) {
+      context.signal.addEventListener("abort", () => (ended += 1));
+      let index = 0;
+      for await (const { message } of requests) {
+        yield { message, index };
+        index += 1;
+      }
+    },
+  });
+  const idle = failsWith(Code.Unavailable, "response stream idle timeout");
+  for (const wait of [
+    (call) => call.recv(),
+    (call) => call.recvAvailable(),
+    (call) => call.headers,
+  ]) {
+    const call = await echo.bidi({ streamIdleTimeoutMs: 100 });
+    await assert.rejects(wait(call), idle);
+    await assert.rejects(call.status, idle);
+  }
+  await until(() => ended === 3, "the end of the calls on the server");
+});
+
+test("the stream idle timeout counts only while someone receives", async (t) => {
+  const echo = await echoClient(t);
+  const call = await echo.bidi({ streamIdleTimeoutMs: 2_000 });
+  const quiet = new Promise((resolve) => setTimeout(resolve, 3_000));
+  // One that waited and got its message waits no more, and what is received at once never waited.
+  const receiving = [call.recv(), call.recv()];
+  for (const message of ["a", "b", "c"]) {
+    await call.send({ message });
+  }
+  assert.deepEqual(
+    (await Promise.all(receiving)).map(({ message }) => message),
+    ["a", "b"],
+  );
+  assert.equal((await call.recv()).message, "c");
+  let status;
+  call.status.catch((error) => (status = error));
+  await quiet;
+  assert.equal(status, undefined);
+  await assert.rejects(call.recv(), failsWith(Code.Unavailable, "response stream idle timeout"));
+});
+
+test("values that are no limits fail a call of Node.js before it starts", async (t) => {
+  const echo = await echoClient(t);
+  for (const options of [
+    { maxResponseMessages: -1 },
+    { maxResponseStreamBodySize: 0.5 },
+    { streamIdleTimeoutMs: 0 },
+  ]) {
+    await assert.rejects(echo.serverStream({}, options), failsWith(Code.InvalidArgument));
+  }
+  // Those too large for the addon's numbers are as good as none.
+  const huge = { maxResponseMessages: 1e300, maxResponseStreamBodySize: 1e300 };
+  const call = await echo.serverStream(
+    { message: "m", count: 2 },
+    { ...huge, streamIdleTimeoutMs: 1e300 },
+  );
+  assert.equal((await call.recvAvailable()).length > 0, true);
+  await call.close();
+});
+
+test("receives that wait tell the addon which message they wait for", async () => {
+  const told = [];
+  const incoming = new Incoming(
+    { consumed() {} },
+    1,
+    ([byte]) => byte,
+    (message) => told.push(message),
+  );
+  const push = (...bytes) => {
+    for (const byte of bytes) {
+      incoming.push(new Uint8Array([byte]));
+    }
+    incoming.flush();
+  };
+  const receiving = [incoming.recvAvailable(), incoming.recv(), incoming.recv()];
+  assert.deepEqual(told, [1, 2, 3]);
+  // The first receive takes them all, so the others wait for the ones after.
+  push(1, 2);
+  assert.deepEqual(await receiving[0], [1, 2]);
+  assert.deepEqual(told, [1, 2, 3, 4]);
+  push(3, 4, 5);
+  assert.deepEqual(await Promise.all(receiving.slice(1)), [3, 4]);
+  // What is there already is no wait.
+  assert.equal(await incoming.recv(), 5);
+  assert.deepEqual(told, [1, 2, 3, 4]);
+});

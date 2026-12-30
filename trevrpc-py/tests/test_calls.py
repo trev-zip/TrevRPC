@@ -15,9 +15,11 @@ from trevrpc import Code, Priority
 from .server import (
     BIDI,
     CLIENT_STREAM,
+    DROPPABLE,
     PRIORITIZED,
     SERVER_STREAM,
     UNARY,
+    UNRELIABLE,
     WAIT,
     ServerTest,
     method,
@@ -104,6 +106,13 @@ class OptionsTest(ServerTest):
             {"metadata": {"k": 1}},
             {"max_frame_size": 0},
             {"max_frame_size": trevrpc.DEFAULT_MAX_FRAME_SIZE + 1},
+            {"max_response_messages": -1},
+            {"max_response_messages": 1.5},
+            {"max_response_stream_body_size": -1},
+            {"max_response_stream_body_size": True},
+            {"stream_idle_timeout": 0},
+            {"stream_idle_timeout": float("inf")},
+            {"stream_idle_timeout": 1e30},
             {"priority": Priority(urgency=-1)},
             {"priority": Priority(incremental=1)},  # pyrefly: ignore[bad-argument-type]
         ):
@@ -229,6 +238,74 @@ class ServerStreamTest(ServerTest):
         self.assertEqual((await stream.recv() or s("")).value, "0")
         await stream.aclose()
         self.assertEqual([reply.value async for reply in stream], ["1", "2"])
+
+
+class LimitsTest(ServerTest):
+    async def test_the_most_messages(self) -> None:
+        call = self.channel.server_stream(SERVER_STREAM, s("3"), max_response_messages=3)
+        self.assertEqual([reply.value async for reply in call], ["0", "1", "2"])
+        call = self.channel.server_stream(SERVER_STREAM, s("flood"), max_response_messages=2)
+        for _ in range(2):
+            self.assertIsNotNone(await call.recv())
+        for _ in range(2):
+            error = await self.expect(call.recv(), Code.RESOURCE_EXHAUSTED)
+            self.assertEqual(error.message, "response stream exceeded maximum of 2 messages")
+        await self.server.cancelled("ServerStream")
+
+    async def test_the_most_bytes(self) -> None:
+        limit = 2 * len(s("x" * 64 * 1024).to_binary())
+        call = self.channel.server_stream(
+            SERVER_STREAM, s("flood"), max_response_stream_body_size=limit
+        )
+        for _ in range(2):
+            self.assertIsNotNone(await call.recv())
+        error = await self.expect(call.recv(), Code.RESOURCE_EXHAUSTED)
+        self.assertEqual(
+            error.message, f"response stream exceeded maximum body size of {limit} bytes"
+        )
+        await self.server.cancelled("ServerStream")
+
+    async def test_the_idle_timeout(self) -> None:
+        async with self.channel.bidi_stream(BIDI, stream_idle_timeout=0.2) as call:
+            error = await self.expect(call.recv(), Code.UNAVAILABLE)
+            self.assertEqual(error.message, "response stream idle timeout")
+            await self.server.cancelled("Bidi")
+
+    async def test_waiting_for_the_status_counts_as_idle_time(self) -> None:
+        async with self.channel.bidi_stream(BIDI, stream_idle_timeout=0.2) as call:
+            await self.expect(call.status(), Code.UNAVAILABLE)
+
+    async def test_the_headers_callback_does_not_count_as_idle_time(self) -> None:
+        headers: list[trevrpc.Metadata] = []
+        call = self.channel.client_stream(
+            CLIENT_STREAM, stream_idle_timeout=0.2, on_response_headers=headers.append
+        )
+        await call.send(s("a"))
+        # Longer than the timeout, in which the caller waits for nothing.
+        await asyncio.sleep(1)
+        self.assertEqual(headers, [])
+        # A call that ended would refuse it.
+        await call.send(s("b"))
+        await call.aclose()
+
+    async def test_messages_that_do_not_come_on_the_calls_stream_count(self) -> None:
+        for stream in (DROPPABLE, UNRELIABLE):
+            with self.subTest(method=stream.path):
+                call = self.channel.bidi_stream(stream, max_response_messages=2)
+                for value in "abc":
+                    await call.send(s(value))
+
+                async def receive(call: trevrpc.BidiStreamingCall[Any, Any] = call) -> None:
+                    async for _ in call:
+                        pass
+
+                await self.expect(receive(), Code.RESOURCE_EXHAUSTED)
+
+    async def test_a_unary_call_has_none(self) -> None:
+        reply = await self.channel.unary(
+            UNARY, s("a"), max_response_messages=0, max_response_stream_body_size=0
+        )
+        self.assertEqual(reply.value, "a")
 
 
 class ClientStreamTest(ServerTest):
@@ -506,6 +583,9 @@ class QMuxOptionsTest(QMux, OptionsTest): ...
 
 
 class QMuxServerStreamTest(QMux, ServerStreamTest): ...
+
+
+class QMuxLimitsTest(QMux, LimitsTest): ...
 
 
 class QMuxClientStreamTest(QMux, ClientStreamTest): ...

@@ -59,6 +59,12 @@ interface RpcStream {
     suspend fun headers(): Metadata
 
     /**
+     * As [headers], to hand them to [CallOptions.onResponseHeaders] while the application does something
+     * else: [CallOptions.streamIdleTimeout] does not count this wait.
+     */
+    suspend fun reportedHeaders(): Metadata = headers()
+
+    /**
      * Waits for the next response, whose bytes nobody else holds, or returns null once the call ended
      * with OK. Throws the status of one that ended otherwise. Cancelling it loses no message.
      */

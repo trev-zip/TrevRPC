@@ -163,7 +163,7 @@ impl Method {
         options: CallOptions,
         mut call: Reading<W>,
     ) -> Result<Status, Error> {
-        call.bound(options.timeout());
+        call.bound(&options);
         let path = &self.path;
         match self.kind {
             RpcKind::ServerStreaming | RpcKind::Unary => {

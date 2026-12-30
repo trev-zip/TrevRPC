@@ -215,6 +215,8 @@ type callConfig struct {
 	plainCompression PlainCompression
 	// priority is the call's priority, or nil for the default.
 	priority *callPriority
+	// responses are the limits on the call's response stream.
+	responses responseLimits
 	// timeMessages records how the call's response messages arrive; see
 	// WithMessageTiming.
 	timeMessages bool
@@ -368,6 +370,8 @@ func Unary[Req ProtoMessage, Res ProtoMessage](ctx context.Context, transport Tr
 		return zero, err
 	}
 
+	// The limits on response streams are not for the one response of this call.
+	config.responses = responseLimits{}
 	return readSingleResponse(newResponseMessageStream(ctx, frames, newResponse, config, cancel))
 }
 
@@ -589,6 +593,9 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 	if err := validateMetadata(metadata); err != nil {
 		return nil, err
 	}
+	if err := config.responses.validate(); err != nil {
+		return nil, err
+	}
 	var priority *wirePriority
 	if config.priority != nil {
 		priority = config.priority.wire()
@@ -603,6 +610,7 @@ func prepareClientRequest(method string, kind RPCKind, config callConfig, deadli
 		// The kind decides which directions stream.
 		streamCompression: config.streamCompression.effective(kind),
 		plainCompression:  config.plainCompression,
+		responses:         config.responses,
 		Priority:          priority,
 		// Only the calls whose responses stream have RecvTimed.
 		timeMessages:    config.timeMessages && (kind == RPCKindServerStreaming || kind == RPCKindBidirectionalStreaming),
@@ -746,8 +754,14 @@ type responseMessageStream[T ProtoMessage] struct {
 	cancel     context.CancelFunc
 	finishOnce sync.Once
 
-	// readMu serializes frame reads by Recv and Headers, and guards pending.
+	// readMu serializes frame reads by Recv and Headers, and guards pending,
+	// tally and idleTimer.
 	readMu sync.Mutex
+	// tally counts the messages against the limits of the call.
+	tally responseTally
+	// idleTimer ends the call once a read waited for longer than its idle
+	// timeout. The first read that has one makes it.
+	idleTimer *time.Timer
 	// pending is the first frame, when it is not HEADERS, that Headers read
 	// ahead for Recv.
 	pending *responseFrame
@@ -836,8 +850,14 @@ func (s *responseMessageStream[T]) recv() (T, arrival, error) {
 		case frameTypeHeaders:
 			continue
 		case frameTypeMessage:
+			if err := s.tally.chargeMessage(s.config.responses); err != nil {
+				return zero, arrival{}, s.abort(err)
+			}
 			if len(frame.body) > s.config.maxResponseSize {
 				return zero, arrival{}, s.abort(&FrameTooLargeError{Len: len(frame.body), Max: s.config.maxResponseSize})
+			}
+			if err := s.tally.chargeBody(s.config.responses, len(frame.body)); err != nil {
+				return zero, arrival{}, s.abort(err)
 			}
 
 			message, err := invokeResponseFactory(s.newMessage)
@@ -880,7 +900,7 @@ func (s *responseMessageStream[T]) finishWithStatus(status *Status) error {
 		return err
 	}
 
-	_, trailingErr := recvClientFrame(s.ctx, s.inner)
+	_, trailingErr := s.recvFrame()
 	if trailingErr == nil {
 		return s.abort(newResponseStreamFailure(
 			"trailing_frame",
@@ -999,7 +1019,7 @@ func (s *responseMessageStream[T]) nextFrame() (responseFrame, error) {
 // another frame. On failure the stream has ended and the returned error is the
 // one to report. The caller holds readMu.
 func (s *responseMessageStream[T]) readFrame() (responseFrame, error) {
-	frame, err := recvClientFrame(s.ctx, s.inner)
+	frame, err := s.recvFrame()
 	if err != nil {
 		switch {
 		case errors.Is(err, io.EOF):
@@ -1168,6 +1188,46 @@ func (s *responseMessageStream[T]) Close() error {
 	}
 	s.mu.Unlock()
 	return s.finish()
+}
+
+// recvFrame receives the next frame from the transport. A wait that takes
+// longer than the call's idle timeout ends the stream, and fails with an error
+// that abort replaces with the outcome. The caller holds readMu.
+func (s *responseMessageStream[T]) recvFrame() (responseFrame, error) {
+	timeout := s.config.responses.idleTimeout
+	if timeout == nil {
+		return recvClientFrame(s.ctx, s.inner)
+	}
+	if s.idleTimer == nil {
+		s.idleTimer = time.AfterFunc(*timeout, s.idleExpired)
+	} else {
+		s.idleTimer.Reset(*timeout)
+	}
+	frame, err := recvClientFrame(s.ctx, s.inner)
+	if !s.idleTimer.Stop() {
+		// It took too long, even if a frame arrived at the last moment.
+		s.idleExpired()
+		return responseFrame{}, errIdleTimeout()
+	}
+	return frame, err
+}
+
+// errIdleTimeout is the error of a call that waited for its server for longer
+// than its idle timeout.
+func errIdleTimeout() error { return Unavailable("response stream idle timeout") }
+
+// idleExpired ends the stream because the server was quiet for too long. After
+// the STATUS that is no failure: like a deadline, it only cuts the wait for the
+// end of the stream short.
+func (s *responseMessageStream[T]) idleExpired() {
+	s.mu.Lock()
+	if s.loadPhase() == phaseAwaitingEnd {
+		s.endLocked(statusOutcome(s.status))
+	} else {
+		s.endLocked(responseOutcome{err: errIdleTimeout()})
+	}
+	s.mu.Unlock()
+	_ = s.finish()
 }
 
 // recvClientFrame receives the next response frame, ending early with a

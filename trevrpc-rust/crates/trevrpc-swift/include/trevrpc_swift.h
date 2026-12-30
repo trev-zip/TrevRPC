@@ -11,9 +11,9 @@
 
 // The version of this ABI, which `trv_abi_version` returns. It changes when a struct or a function
 // does.
-#define TRV_ABI_VERSION 3
+#define TRV_ABI_VERSION 4
 
-// A time, in nanoseconds, that there is none of.
+// A time, in nanoseconds, or a limit, that there is none of.
 #define TRV_NONE UINT64_MAX
 
 // What `trv_stream_take` found.
@@ -38,6 +38,11 @@ typedef enum TrvEvent {
   TRV_EVENT_SEND = 3,
   // The message that `trv_stream_send` took is queued or failed.
   TRV_EVENT_SENT = 4,
+  // As `TRV_EVENT_HEADERS`, for a callback: the call's idle timeout counts only the waits for the
+  // first three, which are the application's.
+  TRV_EVENT_REPORT_HEADERS = 5,
+  // As `TRV_EVENT_END`, for a callback.
+  TRV_EVENT_REPORT_END = 6,
 } TrvEvent;
 
 // What `trv_stream_send` did.
@@ -210,6 +215,12 @@ typedef struct TrvCallOptions {
   bool incremental;
   bool priority_updates;
   bool message_timing;
+  // The most messages of a response stream, `TRV_NONE` for no limit.
+  uint64_t max_response_messages;
+  // The most bytes of all of them, `TRV_NONE` for no limit.
+  uint64_t max_response_stream_body_size;
+  // The longest wait for the next one, in nanoseconds, `TRV_NONE` for no limit.
+  uint64_t stream_idle_timeout;
 } TrvCallOptions;
 
 // A response message. Its times are in nanoseconds since the call started.

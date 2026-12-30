@@ -123,16 +123,21 @@ Python gives an iterator no signal when an `async for` stops early, so leaving o
 
 Every method takes the call options as keyword arguments:
 
-| Option                 | Purpose                                                                                                                                              |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeout`              | The deadline for the whole call, in seconds; it fails with `DEADLINE_EXCEEDED`                                                                       |
-| `metadata`             | Request metadata, a mapping of keys to `str` or `bytes`. Keys are lowercased; the `trevrpc-` prefix is reserved                                      |
-| `max_frame_size`       | The largest frame the call accepts or sends, from 1 up to the channel's; a larger value raises `INVALID_ARGUMENT`                                    |
-| `on_response_headers`  | Called with the response headers, empty when the server sent none, once they, a message, or the status arrive                                        |
-| `on_response_metadata` | Called with the trailing metadata of a successful call's status                                                                                      |
-| `priority`             | The call's [priority](#call-priority), a `trevrpc.Priority`, over its method's default                                                               |
-| `priority_updates`     | `True` lets a server-streaming call change its priority while it runs with `set_priority()`; see [Call priority](#call-priority)                     |
-| `message_timing`       | `True` records when each response message of a server-streaming or bidirectional call arrives; see [Message arrival timing](#message-arrival-timing) |
+| Option                          | Purpose                                                                                                                                                 |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`                       | The deadline for the whole call, in seconds; it fails with `DEADLINE_EXCEEDED`                                                                          |
+| `metadata`                      | Request metadata, a mapping of keys to `str` or `bytes`. Keys are lowercased; the `trevrpc-` prefix is reserved                                         |
+| `max_frame_size`                | The largest frame the call accepts or sends, from 1 up to the channel's; a larger value raises `INVALID_ARGUMENT`                                       |
+| `max_response_messages`         | The most messages of a response stream; one more fails the call with `RESOURCE_EXHAUSTED`. None by default                                              |
+| `max_response_stream_body_size` | The most bytes of all the messages of a response stream together; a message that goes past it fails the call with `RESOURCE_EXHAUSTED`. None by default |
+| `stream_idle_timeout`           | The longest wait, in seconds, for the next response message, the headers or the end; the call then fails with `UNAVAILABLE`. None by default            |
+| `on_response_headers`           | Called with the response headers, empty when the server sent none, once they, a message, or the status arrive                                           |
+| `on_response_metadata`          | Called with the trailing metadata of a successful call's status                                                                                         |
+| `priority`                      | The call's [priority](#call-priority), a `trevrpc.Priority`, over its method's default                                                                  |
+| `priority_updates`              | `True` lets a server-streaming call change its priority while it runs with `set_priority()`; see [Call priority](#call-priority)                        |
+| `message_timing`                | `True` records when each response message of a server-streaming or bidirectional call arrives; see [Message arrival timing](#message-arrival-timing)    |
+
+The limits on response streams guard against a server that streams without end, or that stopped sending; [Client Defaults](Operations-Limits-and-Security.md#client-defaults) says what counts. A negative limit, or an idle timeout that is not positive and finite, raises `INVALID_ARGUMENT`.
 
 Streaming calls also have `headers()` and `status()`, which wait for the response headers and the final OK status.
 

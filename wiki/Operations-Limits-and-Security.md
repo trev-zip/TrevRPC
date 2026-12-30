@@ -131,17 +131,25 @@ Keys are lowercase ASCII letters, digits, `.`, `_`, or `-`; the `trevrpc-` prefi
 
 ## Client Defaults
 
-| Setting                             | Rust / Kotlin   | Go / JavaScript                                    | Erlang                                 | Python                                                  |
-| ----------------------------------- | --------------- | -------------------------------------------------- | -------------------------------------- | ------------------------------------------------------- |
-| Timeout                             | None            | None (`WithTimeout`; `timeoutMs`)                  | None (`timeout`, `deadline`)           | None (`timeout`)                                        |
-| Max frame size                      | 4 MiB           | 4 MiB (`DialOptions.MaxFrameSize`; `maxFrameSize`) | 4 MiB (`max_frame_size`)               | 4 MiB (`max_frame_size`, per channel or lower per call) |
-| Max unary response body             | 4 MiB           | Frame limit                                        | Frame limit                            | Frame limit                                             |
-| Max response messages               | None (settable) | Not available                                      | None (`max_response_messages`)         | Not available                                           |
-| Max cumulative response stream body | None (settable) | Not available                                      | None (`max_response_stream_body_size`) | Not available                                           |
-| Stream idle timeout                 | None (settable) | Not available                                      | None (`stream_idle_timeout`)           | Not available                                           |
-| Stream compression memory           | 96 MiB          | 96 MiB                                             | 96 MiB (`stream_compression_memory`)   | 96 MiB (`stream_compression_memory`)                    |
+| Setting                             | Rust / Kotlin   | Go / JavaScript                                                     | Erlang                                 | Python                                                  |
+| ----------------------------------- | --------------- | ------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------- |
+| Timeout                             | None            | None (`WithTimeout`; `timeoutMs`)                                   | None (`timeout`, `deadline`)           | None (`timeout`)                                        |
+| Max frame size                      | 4 MiB           | 4 MiB (`DialOptions.MaxFrameSize`; `maxFrameSize`)                  | 4 MiB (`max_frame_size`)               | 4 MiB (`max_frame_size`, per channel or lower per call) |
+| Max unary response body             | 4 MiB           | Frame limit                                                         | Frame limit                            | Frame limit                                             |
+| Max response messages               | None (settable) | None (`WithMaxResponseMessages`; `maxResponseMessages`)             | None (`max_response_messages`)         | None (`max_response_messages`)                          |
+| Max cumulative response stream body | None (settable) | None (`WithMaxResponseStreamBodySize`; `maxResponseStreamBodySize`) | None (`max_response_stream_body_size`) | None (`max_response_stream_body_size`)                  |
+| Stream idle timeout                 | None (settable) | None (`WithStreamIdleTimeout`; `streamIdleTimeoutMs`)               | None (`stream_idle_timeout`)           | None (`stream_idle_timeout`)                            |
+| Stream compression memory           | 96 MiB          | 96 MiB                                                              | 96 MiB (`stream_compression_memory`)   | 96 MiB (`stream_compression_memory`)                    |
 
-No client limits how many messages a response stream carries, how much it carries in total, or how long it stays quiet, so long-lived streams work everywhere by default. Rust (`CallOptions::with_max_response_messages`, `with_max_response_stream_body_size`, `with_stream_idle_timeout`), Kotlin (`maxResponseMessages`, `maxResponseStreamBodySize`, `streamIdleTimeout`) and Erlang (the call options `max_response_messages`, `max_response_stream_body_size`, `stream_idle_timeout`) can set those limits per call. Set a deadline on production clients that make bounded calls; without one, a call can wait indefinitely if the connection stays open but progress stops.
+No client limits how many messages a response stream carries, how much it carries in total, or how long it stays quiet, so long-lived streams work everywhere by default. All but the Nim client can set those limits per call: Rust (`CallOptions::with_max_response_messages`, `with_max_response_stream_body_size`, `with_stream_idle_timeout`), Go (`WithMaxResponseMessages`, `WithMaxResponseStreamBodySize`, `WithStreamIdleTimeout`), JavaScript in browsers and in Node.js (`maxResponseMessages`, `maxResponseStreamBodySize`, `streamIdleTimeoutMs`), Kotlin and Swift (`maxResponseMessages`, `maxResponseStreamBodySize`, `streamIdleTimeout`), and Erlang and Python (`max_response_messages`, `max_response_stream_body_size`, `stream_idle_timeout`). Go, JavaScript and Kotlin also take them as defaults of a client. Set them on calls to a server that you don't trust, and an idle timeout on a subscription whose server sends something regularly, to tell one that stopped from one with nothing to say. Set a deadline on production clients that make bounded calls; without one, a call can wait indefinitely if the connection stays open but progress stops.
+
+The limits mean the same in every client:
+
+- A limit of n messages lets n through, and the next one fails the call with `ResourceExhausted`. So does a message that takes the stream past its limit of bytes. Each message counts at its decompressed size, whether it comes on the call's stream, on a message stream or in a datagram; one that a datagram queue without room dropped does not count.
+- A [message stream](Protocol-and-Wire-Format.md#message-streams) counts as soon as its frame's header arrives, before the application receives its message, and what it skips of unknown frames counts as bytes. One that goes past a limit fails the call at once, so the application may not get the messages that it has not received yet. On the call's stream and in datagrams, it gets every message before the one that went past the limit first.
+- The idle timeout counts while the application waits: for the next message, the end or the status, or for the headers. It starts over with everything that arrives, so an application that takes its time between messages does not use it up. A callback for the headers or the trailing metadata is no wait. If the application gives up a wait, as Python's and Kotlin's can by cancelling it, the time until the next one does not count, and the next one gets what is left. A Rust client can't tell, so a receive whose future was dropped counts on until something arrives. The `status` promise of a JavaScript call does not say whether anyone waits for it, so it does not count: receive too. Only the Erlang client, which passes on what arrives to the calling process whether or not that waits in `recv`, counts from the last thing that arrived. It fails the call with `Unavailable` (`response stream idle timeout`).
+- A call that a limit ends is cancelled on the server. Rust cancels it once the application drops the response stream.
+- They apply to every call but unary ones, which ignore them.
 
 ## Server Defaults
 
@@ -169,12 +177,12 @@ Go additionally bounds concurrent admission callbacks (`MaxConcurrentAdmissionCa
 
 ### Disabling limits
 
-| Runtime | How                                                                                                                              |
-| ------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Go      | Server: stream limits are off unless positive; `Disable...` booleans turn the other timeouts off. The client has no such limits. |
-| Rust    | `None` disables optional limits and timeouts.                                                                                    |
-| Kotlin  | `null` disables the optional message-count, body, and idle limits.                                                               |
-| Erlang  | `infinity` disables the stream limits and timeouts, the connection idle timeout, and a client call's response limits.            |
+| Runtime                   | How                                                                                                                                                               |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Go                        | Server: stream limits are off unless positive; `Disable...` booleans turn the other timeouts off. A client's calls have no response limits without their options. |
+| Rust                      | `None` disables optional limits and timeouts.                                                                                                                     |
+| Kotlin, Swift, JavaScript | `null` (Swift: `nil`) disables the optional message-count, body, and idle limits of a client's calls.                                                             |
+| Erlang                    | `infinity` disables the stream limits and timeouts, the connection idle timeout, and a client call's response limits.                                             |
 
 Keep the connection-level limits (frame size, concurrency, connection idle timeout) on; they bound memory and dead peers. Per-stream limits are for servers whose streams all have a known size or cadence.
 

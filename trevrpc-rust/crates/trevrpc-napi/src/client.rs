@@ -19,8 +19,8 @@ use trevrpc::client::{
 };
 use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{
-    CompressMessages, CompressStream, Delivery, Error, MessageOptions, MethodDelivery, Priority,
-    Status, SupersedeFilter,
+    CompressMessages, CompressStream, Delivery, Error, MessageOptions, Metadata, MethodDelivery,
+    Priority, Status, SupersedeFilter,
 };
 use trevrpc_binding::Wire;
 
@@ -31,7 +31,7 @@ use crate::convert::{
     timeout_option, whole,
 };
 use crate::events::{Event, Queue};
-use crate::flow::{Credit, poll_stream};
+use crate::flow::{Attention, Credit, poll_stream};
 use crate::runtime::{lock, runtime};
 use crate::tls::{Trust, Verify};
 
@@ -319,6 +319,10 @@ impl Drop for NativeChannel {
 /// one, and its largest response or minus one.
 type Numbers = (f64, i32, f64);
 
+/// The limits on a response stream: its most messages, the most bytes of all of them, and the
+/// longest wait for the next one in milliseconds, each minus one for none.
+type Limits = (f64, f64, f64);
+
 fn call_options((time, priority, size): Numbers, metadata: Option<&[u8]>) -> Result<CallOptions> {
     let mut options = CallOptions::new();
     if let Some(timeout) = timeout(Some(time).filter(|time| *time >= 0.0)) {
@@ -334,6 +338,15 @@ fn call_options((time, priority, size): Numbers, metadata: Option<&[u8]>) -> Res
         options = options.with_metadata_map(convert::metadata(metadata)?);
     }
     Ok(options)
+}
+
+fn with_limits(options: CallOptions, (messages, size, idle): Limits) -> CallOptions {
+    // One that is absurdly large is as good as the largest.
+    let limit = |value: f64| (value >= 0.0).then(|| whole(value).unwrap_or(usize::MAX));
+    options
+        .with_max_response_messages(limit(messages))
+        .with_max_response_stream_body_size(limit(size))
+        .with_stream_idle_timeout(timeout(Some(idle).filter(|idle| *idle >= 0.0)))
 }
 
 #[napi]
@@ -526,6 +539,7 @@ impl NativeChannel {
         metadata: Option<&[u8]>,
         timed: bool,
         priority_updates: bool,
+        limits: Option<Limits>,
     ) -> Result<bool> {
         let Some(channel) = self.ready() else {
             return Ok(false);
@@ -540,6 +554,9 @@ impl NativeChannel {
         if priority_updates {
             options = options.with_priority_updates();
         }
+        if let Some(limits) = limits {
+            options = with_limits(options, limits);
+        }
         let request = RawMessage::new(body.map(<[u8]>::to_vec).unwrap_or_default());
         let method = Arc::clone(&method.0);
         let (changes, updates) = mpsc::unbounded_channel();
@@ -548,6 +565,7 @@ impl NativeChannel {
             queue: Arc::clone(&self.queue),
             runtime: self.runtime,
             credit: Credit::default(),
+            attention: options.stream_idle_timeout().map(|_| Attention::default()),
             ahead: method.delivery.requests == Delivery::Reliable,
             requests: Mutex::new(Requests {
                 phase: if method.kind == Kind::ServerStreaming {
@@ -647,6 +665,8 @@ pub struct Stream {
     queue: Arc<Queue>,
     runtime: &'static Runtime,
     pub credit: Credit,
+    /// For a call with an idle timeout, whether JavaScript waits.
+    pub attention: Option<Attention>,
     /// Whether messages may wait here for the ones before them.
     ahead: bool,
     requests: Mutex<Requests>,
@@ -691,13 +711,14 @@ impl Stream {
         mut response: ResponseStream<Bytes, Raw>,
         mut updates: mpsc::UnboundedReceiver<Priority>,
     ) -> trevrpc::Result<Status> {
-        let headers = loop {
-            tokio::select! {
-                biased;
-                Some(priority) = updates.recv() => response.set_priority(priority),
-                headers = response.headers() => break headers?.clone(),
-            }
-        };
+        let headers = std::future::poll_fn(|cx| {
+            self.before_poll(&mut response, &mut updates, cx);
+            // Waiting keeps nothing between polls but in the response itself.
+            let headers = std::pin::pin!(response.headers());
+            headers.poll(cx).map(trevrpc::Result::<&Metadata>::cloned)
+        })
+        .await?;
+        self.delivered();
         self.queue.push(Event::Headers {
             id: self.id,
             headers,
@@ -705,14 +726,38 @@ impl Stream {
         let mut response = response.timed();
         self.credit
             .forward(&self.queue, self.id, |cx| {
-                while let Poll::Ready(Some(priority)) = updates.poll_recv(cx) {
-                    response.get_mut().set_priority(priority);
+                self.before_poll(response.get_mut(), &mut updates, cx);
+                let next = poll_stream(&mut response, cx);
+                if matches!(next, Poll::Ready(Some(Ok(_)))) {
+                    self.delivered();
                 }
-                poll_stream(&mut response, cx)
+                next
             })
             .await?;
         let status = response.get_mut().terminal_status().cloned();
         Ok(status.unwrap_or_else(Status::ok))
+    }
+
+    /// Passes on the priority changes made meanwhile, and whether JavaScript waits.
+    fn before_poll(
+        &self,
+        response: &mut ResponseStream<Bytes, Raw>,
+        updates: &mut mpsc::UnboundedReceiver<Priority>,
+        cx: &mut Context<'_>,
+    ) {
+        while let Poll::Ready(Some(priority)) = updates.poll_recv(cx) {
+            response.set_priority(priority);
+        }
+        if let Some(attention) = &self.attention {
+            attention.attend(response, cx);
+        }
+    }
+
+    /// The headers or another message go to JavaScript.
+    fn delivered(&self) {
+        if let Some(attention) = &self.attention {
+            attention.delivered();
+        }
     }
 
     /// Takes the sender of the opened call, and sends what waited for it.

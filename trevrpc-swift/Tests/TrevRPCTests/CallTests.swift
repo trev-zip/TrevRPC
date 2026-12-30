@@ -121,6 +121,10 @@ import Testing
             CallOptions(metadata: ["trevrpc-a": []]),
             CallOptions(maxFrameSize: 1001),
             CallOptions(maxFrameSize: 0),
+            CallOptions(maxResponseMessages: -1),
+            CallOptions(maxResponseStreamBodySize: -1),
+            CallOptions(streamIdleTimeout: .zero),
+            CallOptions(streamIdleTimeout: .seconds(Int64.max)),
         ]
         for options in options {
             let unary = await failure {
@@ -197,6 +201,79 @@ import Testing
             #expect(error == RPCError(.aborted, "stopped"))
         }
         #expect(await failure { try await call.status() }?.code == .aborted)
+    }
+
+    @Test(arguments: transports) func aStreamHasAtMostSoManyMessages(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let most = CallOptions(maxResponseMessages: 3)
+        #expect(try await all(channel.serverStream(Echo.serverStream, text("3"), options: most)) == ["0", "1", "2"])
+        let call = channel.serverStream(
+            Echo.serverStream, text("flood"), options: CallOptions(maxResponseMessages: 2))
+        for _ in 0..<2 { #expect(try await call.receive() != nil) }
+        for _ in 0..<2 {
+            #expect(
+                await failure { try await call.receive() }
+                    == RPCError(.resourceExhausted, "response stream exceeded maximum of 2 messages"))
+        }
+        try await server.sawCancelled("ServerStream")
+    }
+
+    @Test(arguments: transports) func aStreamHasAtMostSoManyBytes(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let limit = 2 * (try text(String(repeating: "x", count: 64 * 1024)).serializedData().count)
+        let call = channel.serverStream(
+            Echo.serverStream, text("flood"), options: CallOptions(maxResponseStreamBodySize: limit))
+        for _ in 0..<2 { #expect(try await call.receive() != nil) }
+        #expect(
+            await failure { try await call.receive() }
+                == RPCError(.resourceExhausted, "response stream exceeded maximum body size of \(limit) bytes"))
+        try await server.sawCancelled("ServerStream")
+    }
+
+    @Test(arguments: transports) func aQuietStreamTimesOut(_ transport: TransportPolicy) async throws {
+        let channel = try server.channel(transport)
+        let call = channel.bidiStream(Echo.bidi, options: CallOptions(streamIdleTimeout: .milliseconds(200)))
+        #expect(
+            await failure { try await call.receive() } == RPCError(.unavailable, "response stream idle timeout"))
+        try await server.sawCancelled("Bidi")
+    }
+
+    @Test func waitingForTheStatusCountsAsIdleTime() async throws {
+        let channel = try server.channel()
+        let call = channel.bidiStream(Echo.bidi, options: CallOptions(streamIdleTimeout: .milliseconds(200)))
+        #expect(
+            await failure { try await call.status() } == RPCError(.unavailable, "response stream idle timeout"))
+    }
+
+    @Test func theCallbacksDoNotCountAsIdleTime() async throws {
+        let channel = try server.channel()
+        let reported = Mutex(0)
+        let call = channel.clientStream(
+            Echo.clientStream,
+            options: CallOptions(
+                streamIdleTimeout: .milliseconds(200),
+                onResponseHeaders: { _ in reported.withLock { $0 += 1 } },
+                onResponseMetadata: { _ in reported.withLock { $0 += 1 } }))
+        try await call.send(text("a"))
+        // Longer than the timeout, in which the caller waits for nothing.
+        try await Task.sleep(for: .seconds(1))
+        #expect(reported.withLock { $0 } == 0)
+        // A call that ended would refuse it.
+        try await call.send(text("b"))
+    }
+
+    @Test func messagesThatDoNotComeOnTheCallsStreamCount() async throws {
+        let channel = try server.channel()
+        for method in [Echo.droppable, Echo.unreliable] {
+            let call = channel.bidiStream(method, options: CallOptions(maxResponseMessages: 2))
+            for value in ["a", "b", "c"] { try await call.send(text(value)) }
+            #expect(await failure { try await all(call) }?.code == .resourceExhausted)
+        }
+    }
+
+    @Test func aUnaryCallHasNoLimitsOnStreams() async throws {
+        let options = CallOptions(maxResponseMessages: 0, maxResponseStreamBodySize: 0)
+        #expect(try await server.channel().unary(Echo.unary, text("a"), options: options) == text("a"))
     }
 
     @Test(arguments: transports) func droppingACallCancelsIt(_ transport: TransportPolicy) async throws {

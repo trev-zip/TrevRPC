@@ -329,17 +329,20 @@ With `TransportAuto`, QUIC starts first and QMux over TLS starts after `Fallback
 
 Pass `trevrpc.CallOption`s to `NewGreeterClient` (defaults for every call) or to individual methods (per-call overrides).
 
-| Option                         | Meaning                                                                                       |
-| ------------------------------ | --------------------------------------------------------------------------------------------- |
-| `WithTimeout(d)`               | Call deadline, also sent to the server. The earlier of this and the context deadline applies. |
-| `WithMetadata(key, value)`     | Adds request metadata; repeat it for more entries.                                            |
-| `WithMetadataEntries(md)`      | Adds every entry of `md` as request metadata, such as trace context a propagator injected.    |
-| `WithMaxFrameSize(n)`          | Maximum encoded size of each response message (default 4 MiB).                                |
-| `WithPriority(u, incremental)` | The call's [priority](#call-priority) against the connection's other calls.                   |
-| `CaptureResponseHeaders(&md)`  | Stores the response headers of a unary or client-streaming call; see below.                   |
-| `CaptureResponseMetadata(&md)` | Stores the trailing metadata of a unary or client-streaming call; see below.                  |
+| Option                             | Meaning                                                                                       |
+| ---------------------------------- | --------------------------------------------------------------------------------------------- |
+| `WithTimeout(d)`                   | Call deadline, also sent to the server. The earlier of this and the context deadline applies. |
+| `WithMetadata(key, value)`         | Adds request metadata; repeat it for more entries.                                            |
+| `WithMetadataEntries(md)`          | Adds every entry of `md` as request metadata, such as trace context a propagator injected.    |
+| `WithMaxFrameSize(n)`              | Maximum encoded size of each response message (default 4 MiB).                                |
+| `WithMaxResponseMessages(n)`       | Maximum messages on a response stream (none by default).                                      |
+| `WithMaxResponseStreamBodySize(n)` | Maximum bytes of all the messages on a response stream (none by default).                     |
+| `WithStreamIdleTimeout(d)`         | Longest wait for the next response message, the headers or the end (none by default).         |
+| `WithPriority(u, incremental)`     | The call's [priority](#call-priority) against the connection's other calls.                   |
+| `CaptureResponseHeaders(&md)`      | Stores the response headers of a unary or client-streaming call; see below.                   |
+| `CaptureResponseMetadata(&md)`     | Stores the trailing metadata of a unary or client-streaming call; see below.                  |
 
-The client enforces no response message-count, cumulative-size, or idle limit. Bound a call with a deadline (`WithTimeout` or a context deadline); the frame size limit still applies to every message.
+Bound a call with a deadline (`WithTimeout` or a context deadline), or, if it has none, such as a subscription, with the limits on response streams, which are off by default: a call that goes past one fails with `CodeResourceExhausted`, or `CodeUnavailable` for the idle timeout, and is canceled on the server ([Client Defaults](Operations-Limits-and-Security.md#client-defaults)). A negative limit, or an idle timeout that is not positive, fails the call with `CodeInvalidArgument`.
 
 ### Connection metadata
 

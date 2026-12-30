@@ -27,12 +27,20 @@ export class Incoming {
   #failure;
   #receivedMessages = 0;
   #receivedBytes = 0;
+  #awaits;
+  /** How many messages arrived, and the last one that `awaits` was told about. */
+  #arrived = 0;
+  #awaited = 0;
 
-  /** `decode` returns the message of a body, or throws what fails the receives from it on. */
-  constructor(native, id, decode) {
+  /**
+   * `decode` returns the message of a body, or throws what fails the receives from it on. `awaits`,
+   * if any, is told the number of the message, from one up, that the last receive waits for.
+   */
+  constructor(native, id, decode, awaits) {
     this.#native = native;
     this.#id = id;
     this.#decode = decode;
+    this.#awaits = awaits;
   }
 
   /** Whether everything that will arrive was received. */
@@ -42,6 +50,7 @@ export class Incoming {
 
   /** Queues a message; flush() hands it to who waits. */
   push(body, arrival) {
+    this.#arrived += 1;
     if (this.#failure === undefined) {
       this.#queue.push([body, arrival]);
     }
@@ -74,6 +83,18 @@ export class Incoming {
         reject(error);
       }
     }
+    this.#tellAwaited();
+  }
+
+  #tellAwaited() {
+    if (this.#awaits === undefined || this.#waiters.length === 0) {
+      return;
+    }
+    const message = this.#arrived + this.#waiters.length;
+    if (message > this.#awaited) {
+      this.#awaited = message;
+      this.#awaits(message);
+    }
   }
 
   /** The next message, or undefined after the last. */
@@ -100,6 +121,7 @@ export class Incoming {
         (this.#queue.length === 0 && this.#end === undefined)
       ) {
         this.#waiters.push({ kind, resolve, reject });
+        this.#tellAwaited();
       } else {
         // What it throws rejects the promise.
         resolve(this.#take(kind));

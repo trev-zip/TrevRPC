@@ -161,10 +161,22 @@ internal object Native {
     external fun take(stream: Long): Any?
 
     @JvmStatic
-    external fun headers(stream: Long): Array<ByteArray>?
+    external fun headers(
+        stream: Long,
+        awaited: Boolean,
+    ): Array<ByteArray>?
 
     @JvmStatic
-    external fun status(stream: Long): Array<ByteArray>?
+    external fun status(
+        stream: Long,
+        awaited: Boolean,
+    ): Array<ByteArray>?
+
+    @JvmStatic
+    external fun forget(
+        stream: Long,
+        wait: Int,
+    )
 
     @JvmStatic
     external fun send(

@@ -168,8 +168,9 @@ export class NativeSession {
   }
 
   /** Runs a streaming call; see call-engine.js. */
-  stream(rpc, body, options, timed, holdsEnd) {
-    const call = new StreamingCall(this.#bridge, rpc, options, timed);
+  stream(rpc, body, options, timed, holdsEnd, limits) {
+    const idles = limits?.idleTimeoutMs !== undefined;
+    const call = new StreamingCall(this.#bridge, rpc, options, timed, idles);
     if (!call.settled) {
       this.#start(call, options.maxFrameSize, body, () =>
         this.#channel.stream(
@@ -180,6 +181,7 @@ export class NativeSession {
           marshalMetadata(options.metadata),
           timed,
           holdsEnd,
+          limits && [limits.messages ?? -1, limits.bodySize ?? -1, limits.idleTimeoutMs ?? -1],
         ),
       );
     }
@@ -330,6 +332,8 @@ class UnaryCall extends NativeCall {
 class StreamingCall extends NativeCall {
   #rpc;
   #maxFrameSize;
+  /** Whether the addon is told when someone waits, as the call has an idle timeout. */
+  #idles;
   #onResponseHeaders;
   #onResponseMetadata;
   #incoming;
@@ -354,14 +358,17 @@ class StreamingCall extends NativeCall {
   #turns = new Turns();
   status = this.#status.promise;
 
-  constructor(bridge, rpc, options, timed) {
+  constructor(bridge, rpc, options, timed, idles) {
     super(bridge, options);
     this.#rpc = rpc;
+    this.#idles = idles;
     this.#maxFrameSize = options.maxFrameSize;
     this.#onResponseHeaders = options.onResponseHeaders;
     this.#onResponseMetadata = options.onResponseMetadata;
     this.#clock = timed ? performance.now() - bridge.native.clock() : undefined;
-    this.#incoming = new Incoming(bridge.native, this.id, (body) => this.#decode(body));
+    // The headers are the first part of the response that the addon counts.
+    const awaits = idles ? (message) => this.#awaits(message + 1) : undefined;
+    this.#incoming = new Incoming(bridge.native, this.id, (body) => this.#decode(body), awaits);
     this.status.catch(() => {});
     if (options.signal?.aborted) {
       this.cancel(options.signal.reason);
@@ -377,7 +384,17 @@ class StreamingCall extends NativeCall {
       return Promise.reject(error);
     }
     this.#headersKnown ??= deferred();
+    if (this.#idles) {
+      this.#awaits(1);
+    }
     return this.#headersKnown.promise;
+  }
+
+  /** Tells the addon that someone waits for this part of the response, or one before it. */
+  #awaits(part) {
+    if (!this.settled) {
+      this.bridge.native.awaits(this.id, part);
+    }
   }
 
   // Refuses a message before it waits for anything, as the call in client.js says.

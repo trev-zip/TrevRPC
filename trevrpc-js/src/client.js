@@ -15,6 +15,7 @@ import { interceptCall, interceptorList } from "./interceptor.js";
 import { checkMessageOptions } from "./message-options.js";
 import { validateMetadata } from "./metadata.js";
 import { methodPath, methodSettings } from "./method-options.js";
+import { IdleTimer, ResponseTally, responseLimits } from "./response-limits.js";
 import { Code, cancelled, internal, invalidArgument, statusError } from "./status.js";
 import { iterateCall, sendEach } from "./streaming.js";
 import { requestValidation } from "./validator.js";
@@ -127,7 +128,8 @@ const MethodShapes = Object.freeze({
  * request does not stream takes `request`, which goes out with the REQUEST, and closes its request
  * side in the background, as the response decides the outcome; a server-streaming call with the
  * `priorityUpdates` option holds it open for priority changes until the response ends instead. A
- * transport with a call engine of its own runs the call in it (see call-engine.js).
+ * transport with a call engine of its own runs the call in it (see call-engine.js). The limits on
+ * response streams do nothing for unary calls.
  */
 async function openCall(transport, rpc, shape, request, options) {
   const body = rpc.streamsRequest
@@ -136,6 +138,8 @@ async function openCall(transport, rpc, shape, request, options) {
   // Only streaming responses have a timed receive; the option does nothing for the other calls.
   const timed = shape.timed === true && Boolean(options.messageTiming);
   const holdsEnd = shape.priorityUpdates === true && Boolean(options.priorityUpdates);
+  const checkedLimits = responseLimits(options);
+  const limits = shape === MethodShapes.unary ? undefined : checkedLimits;
   let engine = transport[CallEngine]?.(options);
   if (engine instanceof Promise) {
     const { timeoutMs } = options;
@@ -148,13 +152,13 @@ async function openCall(transport, rpc, shape, request, options) {
   if (engine !== undefined) {
     return shape === MethodShapes.unary
       ? engine.unary(rpc, body, options)
-      : await shape.open(engine.stream(rpc, body, options, timed, holdsEnd));
+      : await shape.open(engine.stream(rpc, body, options, timed, holdsEnd, limits));
   }
-  const opened = await Call.open(transport, rpc.requestFields, body, options, rpc, timed);
+  const opened = await Call.open(transport, rpc.requestFields, body, options, rpc, timed, limits);
   if (holdsEnd) {
     opened.holdRequestEnd();
   }
-  const call = new BidirectionalStreamingCall(opened, rpc, options);
+  const call = new BidirectionalStreamingCall(opened, rpc, options, limits);
   if (!rpc.streamsRequest && !holdsEnd) {
     call.closeSend().catch(() => {});
   }
@@ -296,12 +300,24 @@ class BidirectionalStreamingCall {
   #onResponseMetadata;
   /** Whether the headers were handed to onResponseHeaders. */
   #headersReported = false;
+  /** What the responses count toward as they are queued, undefined for a call without limits. */
+  #tally;
+  /** Ends the call once a receiver waited too long, undefined for a call without an idle timeout. */
+  #idle;
 
   /** The final status, or the error that ended the call. */
   status = this.#status.promise;
 
-  constructor(call, rpc, options) {
+  constructor(call, rpc, options, limits) {
     this.#call = call;
+    this.#tally = limits === undefined ? undefined : new ResponseTally(limits);
+    if (limits?.idleTimeoutMs !== undefined) {
+      this.#idle = new IdleTimer(
+        limits.idleTimeoutMs,
+        () => this.#isAwaited(),
+        (error) => this.#endWithError(error),
+      );
+    }
     this.#rpc = rpc;
     this.#streamsRequest = rpc.streamsRequest;
     this.#arrivals = call.timed ? [] : undefined;
@@ -333,6 +349,7 @@ class BidirectionalStreamingCall {
   get headers() {
     this.#headersWanted = true;
     this.#kick();
+    this.#idle?.waits();
     return this.#headers.promise;
   }
 
@@ -622,6 +639,7 @@ class BidirectionalStreamingCall {
       const changed = this.#changed.promise;
       this.#demand += 1;
       this.#kick();
+      this.#idle?.waits();
       try {
         await changed;
       } finally {
@@ -639,6 +657,14 @@ class BidirectionalStreamingCall {
     }
   }
 
+  /** Whether a receiver waits for a response that is not there yet, or someone for the headers. */
+  #isAwaited() {
+    return (
+      (this.#demand > 0 && this.#queue.length === 0) ||
+      (this.#headersWanted && !this.#sawHeaders && !this.#sawMessage)
+    );
+  }
+
   #wantsRead() {
     if (this.#terminal !== undefined || this.#failure !== undefined) {
       return false;
@@ -646,10 +672,7 @@ class BidirectionalStreamingCall {
     if (this.#ending !== undefined) {
       return true;
     }
-    if (this.#demand > 0 && this.#queue.length === 0) {
-      return true;
-    }
-    if (this.#headersWanted && !this.#sawHeaders && !this.#sawMessage) {
+    if (this.#isAwaited()) {
       return true;
     }
     // A call with a datagram flow always reads ahead, so datagrams are released after HEADERS
@@ -694,17 +717,40 @@ class BidirectionalStreamingCall {
   /**
    * Queues a message event, or ends the response with a status event: at once, or, if the server
    * announced datagrams or message streams that have not arrived, once the pump waited for them.
+   * The frame of the event let the call's flow deliver what it held, and one of those messages may
+   * have ended the response already.
    */
   #enqueue(event) {
+    if (this.#terminal !== undefined || this.#failure !== undefined) {
+      return;
+    }
     if (event.type === FrameType.Message) {
-      this.#queue.push(event.payload);
-      this.#arrivals?.push(event.arrival);
-      this.#queuedBytes += event.payload.byteLength;
+      this.#queueMessage(event.payload, event.arrival);
     } else if (this.#datagramsMissing() || this.#streamsMissing()) {
       this.#ending = event.status;
     } else {
       this.#endWithStatus(event.status);
     }
+  }
+
+  /**
+   * Queues a response message, whichever way it came. One that goes past the call's limits ends the
+   * response instead, after the messages before it.
+   */
+  #queueMessage(payload, arrival) {
+    if (this.#tally !== undefined) {
+      try {
+        this.#tally.chargeMessage();
+        this.#tally.chargeBytes(payload.byteLength);
+      } catch (error) {
+        this.#endWithError(error);
+        return;
+      }
+    }
+    this.#queue.push(payload);
+    this.#arrivals?.push(arrival);
+    this.#queuedBytes += payload.byteLength;
+    this.#idle?.arrived();
   }
 
   /** Whether the server's DATAGRAM_COUNT announced more datagrams than the flow received. */
@@ -793,6 +839,7 @@ class BidirectionalStreamingCall {
     const error =
       code === Code.Ok ? undefined : statusError(code, message, metadata, undefined, details);
     this.#terminal = { status: { code, message, metadata }, error };
+    this.#idle?.stop();
     this.#call.finish(error);
     if (error === undefined) {
       this.#outcomeSettled = true;
@@ -815,6 +862,7 @@ class BidirectionalStreamingCall {
     const reason = this.#call.fail(error);
     this.#failingInOrder = false;
     this.#terminal = { error: reason };
+    this.#idle?.stop();
     this.#rejectOutcome(reason);
     this.#notify();
   }
@@ -903,6 +951,7 @@ class BidirectionalStreamingCall {
         const headers = decodeWireMessage(RpcHeaders, frame.payload);
         validateResponseMetadata(headers.metadata, "headers");
         this.#sawHeaders = true;
+        this.#idle?.arrived();
         this.#settleHeaders(headers.metadata);
         this.#flow?.connect(this.#sink);
         return undefined;
@@ -978,9 +1027,7 @@ class BidirectionalStreamingCall {
     if (!this.#fitsDatagram(payload.byteLength)) {
       return;
     }
-    this.#queue.push(payload);
-    this.#arrivals?.push(arrival);
-    this.#queuedBytes += payload.byteLength;
+    this.#queueMessage(payload, arrival);
     this.#notify();
   }
 
@@ -1001,9 +1048,7 @@ class BidirectionalStreamingCall {
     ) {
       return false;
     }
-    this.#queue.push(payload);
-    this.#arrivals?.push(arrival);
-    this.#queuedBytes += payload.byteLength;
+    this.#queueMessage(payload, arrival);
     this.#notify();
     return true;
   }
@@ -1011,6 +1056,7 @@ class BidirectionalStreamingCall {
   /** Ends the call out of order: receivers fail with `error` without draining the queue. */
   #settleFailure(error) {
     this.#failure ??= error;
+    this.#idle?.stop();
     this.#rejectOutcome(error);
     this.#notify();
     return this.#failure;

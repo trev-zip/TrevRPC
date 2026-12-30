@@ -35,9 +35,9 @@ use crate::waiter::{Waiter, Wake};
 
 /// The version of this ABI, which `trv_abi_version` returns. It changes when a struct or a function
 /// does.
-pub const TRV_ABI_VERSION: u32 = 3;
+pub const TRV_ABI_VERSION: u32 = 4;
 
-/// A time, in nanoseconds, that there is none of.
+/// A time, in nanoseconds, or a limit, that there is none of.
 pub const TRV_NONE: u64 = u64::MAX;
 
 /// Resumes the Swift continuation that `context` points to. Called exactly once, from any thread,
@@ -103,6 +103,11 @@ unsafe fn metadata(entries: *const TrvEntry, len: usize) -> Metadata {
 /// The time of `nanoseconds`, unless it is `TRV_NONE`.
 fn time(nanoseconds: u64) -> Option<Duration> {
     (nanoseconds != TRV_NONE).then(|| Duration::from_nanos(nanoseconds))
+}
+
+/// A limit, of which one that does not fit the platform's sizes is as good as the largest.
+fn count(limit: u64) -> Option<usize> {
+    (limit != TRV_NONE).then(|| usize::try_from(limit).unwrap_or(usize::MAX))
 }
 
 fn nanoseconds(time: Option<Duration>) -> u64 {
@@ -743,11 +748,21 @@ pub struct TrvCallOptions {
     pub incremental: bool,
     pub priority_updates: bool,
     pub message_timing: bool,
+    /// The most messages of a response stream, `TRV_NONE` for no limit.
+    pub max_response_messages: u64,
+    /// The most bytes of all of them, `TRV_NONE` for no limit.
+    pub max_response_stream_body_size: u64,
+    /// The longest wait for the next one, in nanoseconds, `TRV_NONE` for no limit.
+    pub stream_idle_timeout: u64,
 }
 
 unsafe fn settings(options: *const TrvCallOptions) -> Settings {
     let options = unsafe { &*options };
-    let mut call = CallOptions::new().with_max_response_body_size(options.max_frame_size);
+    let mut call = CallOptions::new()
+        .with_max_response_body_size(options.max_frame_size)
+        .with_max_response_messages(count(options.max_response_messages))
+        .with_max_response_stream_body_size(count(options.max_response_stream_body_size))
+        .with_stream_idle_timeout(time(options.stream_idle_timeout));
     if let Some(timeout) = time(options.timeout) {
         call = call.with_timeout(timeout);
     }
@@ -1089,6 +1104,11 @@ pub enum TrvEvent {
     Send = 3,
     /// The message that `trv_stream_send` took is queued or failed.
     Sent = 4,
+    /// As `TRV_EVENT_HEADERS`, for a callback: the call's idle timeout counts only the waits for the
+    /// first three, which are the application's.
+    ReportHeaders = 5,
+    /// As `TRV_EVENT_END`, for a callback.
+    ReportEnd = 6,
 }
 
 /// Calls `wake` with `context` once `event` happened, or at once if it has.
@@ -1106,6 +1126,8 @@ pub unsafe extern "C" fn trv_stream_wait(
         TrvEvent::End => Event::End,
         TrvEvent::Send => Event::Send,
         TrvEvent::Sent => Event::Sent,
+        TrvEvent::ReportHeaders => Event::ReportHeaders,
+        TrvEvent::ReportEnd => Event::ReportEnd,
     };
     // One that is returned wakes as it is dropped.
     drop(unsafe { &*stream }.call.wait(event, waiter));

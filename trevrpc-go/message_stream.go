@@ -123,11 +123,17 @@ func (fr *frameReader) readMessageStreamMessage() (frame, error) {
 		case received:
 			return frame{}, &frameDecodeError{Err: errors.New("message stream carries more than one message")}
 		case typ == frameTypeZstdMessage:
+			if err := fr.budget.chargeMessage(); err != nil {
+				return frame{}, err
+			}
 			message, err = fr.readCompressed(size)
 			if received = err == nil; received {
 				fr.markArrival()
 			}
 		default:
+			if err := fr.budget.chargeMessage(); err != nil {
+				return frame{}, err
+			}
 			if fr.chargeMessages {
 				if err := fr.charge(size); err != nil {
 					return frame{}, err

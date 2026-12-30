@@ -25,7 +25,7 @@ The wire version is `1`, negotiated per connection (see [Wire Version](Protocol-
 
 - Servers serve WebTransport only when enabled (Go `EnableWebTransport`, Rust `with_webtransport_enabled`, Erlang `webtransport => true`, Node.js `webTransport`). They differ when no admission policy is configured: Go rejects every session, Rust and Erlang reject requests that carry an `Origin`, and Node.js admits pages of the server's own origin. See [WebTransport](WebTransport.md#admission).
 - The Rust and Erlang servers allow one WebTransport session per HTTP/3 connection.
-- No client limits response streams by message count, cumulative body, or idle time by default. Rust, Erlang, and Kotlin can set those limits per call; the browser, Go, Python and Swift clients cannot, and enforce only deadlines and frame size.
+- No client limits response streams by message count, cumulative body, or idle time by default. All but the Nim client can [set those limits per call](Operations-Limits-and-Security.md#client-defaults); the Nim client enforces only deadlines and frame size.
 - Browser certificate-hash trust requires an ECDSA certificate valid for at most 14 days, and applies to WebTransport only. The WebSocket fallback needs a certificate the browser trusts.
 
 ## TCP Fallback

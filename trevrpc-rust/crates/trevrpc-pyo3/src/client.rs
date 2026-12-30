@@ -375,7 +375,8 @@ impl Client {
     }
 
     /// Starts a streaming call. `body` is the request of a server-streaming one, and `clock`
-    /// tells the event loop's time, for a call whose messages come with when they arrived.
+    /// tells the event loop's time, for a call whose messages come with when they arrived. `limits`
+    /// are the most response messages, the most bytes of them, and the idle timeout.
     fn stream(
         &self,
         method: &Method,
@@ -386,6 +387,7 @@ impl Client {
         max_frame_size: usize,
         clock: Option<Bound<'_, PyAny>>,
         priority_updates: bool,
+        limits: Option<(Option<usize>, Option<usize>, Option<f64>)>,
     ) -> PyResult<Stream> {
         let channel = self.channel()?;
         let mut options = call_options(timeout, metadata, priority, max_frame_size)?;
@@ -394,6 +396,12 @@ impl Client {
         }
         if priority_updates {
             options = options.with_priority_updates();
+        }
+        if let Some((messages, body_size, idle_timeout)) = limits {
+            options = options
+                .with_max_response_messages(messages)
+                .with_max_response_stream_body_size(body_size)
+                .with_stream_idle_timeout(idle_timeout.map(seconds).transpose()?);
         }
         let request = RawMessage::new(body.unwrap_or_default().to_vec());
         let method = Arc::clone(&method.0);

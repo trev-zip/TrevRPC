@@ -25,14 +25,14 @@ use bytes::Bytes;
 use jni::errors::{Result, ThrowRuntimeExAndDefault};
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JObjectArray, JString};
 use jni::strings::JNIString;
-use jni::sys::{jint, jlong};
+use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, jni_str};
 use trevrpc::client::{CallOptions, Channel, ChannelConfig, TransportPolicy};
 use trevrpc::{
     Compression, CongestionControl, Dictionary, MessageOptions, MessageTiming, Metadata, Priority,
     Status, SupersedeFilter,
 };
-use trevrpc_binding::{Closed, Message, Sent, Taken};
+use trevrpc_binding::{Closed, Event, Message, Sent, Taken};
 
 use crate::client::Client;
 use crate::handles::{CHANNELS, METHODS, SESSIONS, STREAMS, UNARY};
@@ -596,8 +596,13 @@ fn timings<'a>(messages: impl Iterator<Item = &'a Message>) -> Vec<u8> {
 
 native! {
     /// The response headers, or null when they are not known yet, which wakes Kotlin once they are.
-    fn Java_zip_trev_trevrpc_Native_headers<'local>(env, stream: jlong) -> Arrays<'local> {
-        match STREAMS.get(stream).and_then(|stream| stream.headers()) {
+    /// The idle timeout counts only a wait that is `awaited` by the application.
+    fn Java_zip_trev_trevrpc_Native_headers<'local>(
+        env,
+        stream: jlong,
+        awaited: jboolean,
+    ) -> Arrays<'local> {
+        match STREAMS.get(stream).and_then(|stream| stream.headers(awaited)) {
             Some(headers) => java::entries(env, &headers),
             None => Ok(Arrays::null()),
         }
@@ -605,12 +610,32 @@ native! {
 }
 
 native! {
-    /// The status the call ended with, or null while it goes on.
-    fn Java_zip_trev_trevrpc_Native_status<'local>(env, stream: jlong) -> Arrays<'local> {
-        match STREAMS.get(stream).and_then(|stream| stream.status()) {
+    /// The status the call ended with, or null while it goes on, which wakes Kotlin once it ended. For
+    /// `awaited`, see `headers`.
+    fn Java_zip_trev_trevrpc_Native_status<'local>(
+        env,
+        stream: jlong,
+        awaited: jboolean,
+    ) -> Arrays<'local> {
+        match STREAMS.get(stream).and_then(|stream| stream.status(awaited)) {
             Some(status) => java::status(env, &status),
             None => Ok(Arrays::null()),
         }
+    }
+}
+
+native! {
+    /// Ends the wait of someone who gave up: 0 for `take`, 1 for `headers`, and 2 for `status`, whose
+    /// other waits are woken to look again.
+    fn Java_zip_trev_trevrpc_Native_forget<'local>(_env, stream: jlong, wait: jint) -> () {
+        if let Some(stream) = STREAMS.get(stream) {
+            stream.forget(match wait {
+                0 => Event::Response,
+                1 => Event::Headers,
+                _ => Event::End,
+            });
+        }
+        Ok(())
     }
 }
 

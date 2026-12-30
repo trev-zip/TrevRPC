@@ -214,6 +214,19 @@ impl Bridge {
         Ok(())
     }
 
+    /// Says that the application waits for the parts of a client's call up to `part`: one is the
+    /// headers, and the messages follow. For a call with an idle timeout, which counts only then.
+    #[napi]
+    pub fn awaits(&self, id: i64, part: f64) -> Result<()> {
+        let part = convert::whole(part).ok_or_else(|| convert::invalid("not a part"))?;
+        if let Some(stream) = self.stream(id)
+            && let Some(attention) = &stream.attention
+        {
+            attention.wants(u64::try_from(part).unwrap_or(u64::MAX));
+        }
+        Ok(())
+    }
+
     /// Abandons the unfinished messages of a call's outgoing side: `all`, or those of the groups
     /// below `before_group` and of the layers from `from_layer`.
     #[napi]

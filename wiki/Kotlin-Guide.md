@@ -188,7 +188,7 @@ The client reads every call ahead of the application, up to 128 messages or 1 Mi
 | `maxResponseBodySize`       | 4 MiB   | Maximum size of one response message                                                                               |
 | `maxResponseMessages`       | `null`  | Maximum messages on a response stream (`null` for none)                                                            |
 | `maxResponseStreamBodySize` | `null`  | Maximum cumulative stream body (`null` for none)                                                                   |
-| `streamIdleTimeout`         | `null`  | Maximum idle time between messages (`null` for none)                                                               |
+| `streamIdleTimeout`         | `null`  | Longest wait for the next message, the headers or the end (`null` for none)                                        |
 | `metadata`                  | empty   | Request `Metadata`, for example `Metadata.of("authorization" to "Bearer token".encodeToByteArray())`               |
 | `onResponseHeaders`         | `null`  | Called with the response headers                                                                                   |
 | `onResponseMetadata`        | `null`  | Called with the trailing metadata of a successful call                                                             |

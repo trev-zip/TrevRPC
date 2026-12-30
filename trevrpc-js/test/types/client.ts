@@ -13,6 +13,7 @@ import {
   type BidirectionalStreamingCall,
   type CallEnd,
   type CallInterceptor,
+  type CallOptions,
   type ChannelStateChange,
   type ClientStreamingCall,
   type Compression,
@@ -129,6 +130,14 @@ createClient(Echo, wrapper, { validator: { validateFunc: () => 1 } });
 lazy.close();
 
 const echo = createClient(Echo, channel, { timeoutMs: 10_000, metadata: { trace: "abc" } });
+const limits: CallOptions = {
+  maxResponseMessages: 10,
+  maxResponseStreamBodySize: 1 << 20,
+  streamIdleTimeoutMs: null,
+};
+// @ts-expect-error A limit is a number.
+limits.maxResponseMessages = "10";
+createClient(Echo, channel, limits);
 echo satisfies Client<typeof Echo>;
 
 // Requests take an init object or a message; responses are messages.

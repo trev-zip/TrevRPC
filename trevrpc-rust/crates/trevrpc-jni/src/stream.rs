@@ -17,8 +17,11 @@ use crate::java;
 /// The call's `SignalCallback`.
 struct Callback(Global<JObject<'static>>);
 
-/// Whoever waits in Kotlin. One wake reaches them all, and each looks again.
+/// Whoever waits in Kotlin. One wake reaches them all, and each looks again. It has no size, as Kotlin
+/// waits again after every wake, and those who wait for the end stay until then.
 struct Waiting;
+
+const _: () = assert!(size_of::<Waiting>() == 0);
 
 impl Wake for Callback {
     type Waiter = Waiting;
@@ -91,14 +94,32 @@ impl Stream {
     }
 
     /// The response headers, once known. Until then, Kotlin is woken when they are, or the call
-    /// ended.
-    pub fn headers(&self) -> Option<Metadata> {
-        self.look(Event::Headers, || self.call.headers())
+    /// ended. The call's idle timeout counts only a wait that is `awaited` by the application.
+    pub fn headers(&self, awaited: bool) -> Option<Metadata> {
+        let event = if awaited {
+            Event::Headers
+        } else {
+            Event::ReportHeaders
+        };
+        self.look(event, || self.call.headers())
     }
 
-    /// The status the call ended with. Until then, Kotlin is woken when it has.
-    pub fn status(&self) -> Option<Status> {
-        self.look(Event::End, || self.call.status())
+    /// The status the call ended with. Until then, Kotlin is woken when it has. For `awaited`, see
+    /// [`Self::headers`].
+    pub fn status(&self, awaited: bool) -> Option<Status> {
+        let event = if awaited {
+            Event::End
+        } else {
+            Event::ReportEnd
+        };
+        self.look(event, || self.call.status())
+    }
+
+    /// Ends the wait for `event` of someone in Kotlin who gave up. Whoever else waits for it is woken,
+    /// and looks again.
+    pub fn forget(&self, event: Event) {
+        self.call.forget_all(event);
+        self.callback.wake(vec![Waiting]);
     }
 
     /// Sends a message. Kotlin is woken once one that was taken is queued or failed, and once one

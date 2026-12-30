@@ -16,7 +16,9 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * Options of one call. By default a call has no deadline and no metadata, and a response stream is
  * bounded only by [maxResponseBodySize] per message: [maxResponseMessages],
- * [maxResponseStreamBodySize], and [streamIdleTimeout] are off until set.
+ * [maxResponseStreamBodySize], and [streamIdleTimeout] are off until set. The time of
+ * [streamIdleTimeout] counts while the application waits for a message, the headers or the end, which
+ * [onResponseHeaders] does not. A wait that is cancelled leaves the next one the rest of the time.
  *
  * [timeout] is the call's deadline, which includes the time that a channel without a connection takes
  * to make one.
@@ -121,7 +123,7 @@ class Client(
     ): Res =
         coroutineScope {
             val call = openClientStreaming(method, options)
-            val headers = if (options.onResponseHeaders == null) null else launch { call.reader.reportHeaders() }
+            val headers = if (options.onResponseHeaders == null) null else launch { call.reader.reportHeaders(awaited = false) }
             try {
                 call.sendAll(requests)
                 call.receive()
@@ -320,11 +322,14 @@ internal class ResponseReader<T>(
 
     suspend fun headers(): Metadata = stream.headers().also(::report)
 
-    /** Waits for the headers and passes them on, unless the call ends before they come. */
-    suspend fun reportHeaders() {
+    /**
+     * Waits for the headers and passes them on, unless the call ends before they come. The application
+     * waits for them too if they are [awaited].
+     */
+    suspend fun reportHeaders(awaited: Boolean = true) {
         val headers =
             try {
-                stream.headers()
+                if (awaited) stream.headers() else stream.reportedHeaders()
             } catch (_: TrevRpcException) {
                 // Whoever reads the responses gets that error.
                 return

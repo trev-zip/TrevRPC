@@ -177,18 +177,21 @@ channel.close();
 
 Every method takes `CallOptions` as its last argument; `createClient()` accepts the same options as defaults, and per-call `metadata` is merged over the defaults per key. `createClient()` also takes `interceptors` ([below](#interceptors)) and `validator` ([below](#request-validation)).
 
-| Option               | Meaning                                                                                                                                                                  |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `timeoutMs`          | Deadline for the whole call, from the request to the final status. Also sent to the server, and bounds the wait for the server to end the stream after its final status. |
-| `signal`             | `AbortSignal` that cancels the call.                                                                                                                                     |
-| `metadata`           | Request metadata (`{ key: "value" }` or a `Map`); keys are lowercase, `trevrpc-` is reserved.                                                                            |
-| `maxFrameSize`       | Largest frame accepted or sent in bytes (default 4 MiB).                                                                                                                 |
-| `onResponseHeaders`  | Called with the response headers.                                                                                                                                        |
-| `onResponseMetadata` | Called with the trailing metadata of a successful call.                                                                                                                  |
-| `priority`           | The call's [priority](#call-priority), `{ urgency, incremental }`, over its method's default.                                                                            |
-| `messageTiming`      | `true` records when each response message of a server-streaming or bidirectional call arrives; see [Message arrival timing](#message-arrival-timing).                    |
+| Option                      | Meaning                                                                                                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `timeoutMs`                 | Deadline for the whole call, from the request to the final status. Also sent to the server, and bounds the wait for the server to end the stream after its final status. |
+| `signal`                    | `AbortSignal` that cancels the call.                                                                                                                                     |
+| `metadata`                  | Request metadata (`{ key: "value" }` or a `Map`); keys are lowercase, `trevrpc-` is reserved.                                                                            |
+| `maxFrameSize`              | Largest frame accepted or sent in bytes (default 4 MiB).                                                                                                                 |
+| `maxResponseMessages`       | Most messages of a response stream; none by default.                                                                                                                     |
+| `maxResponseStreamBodySize` | Most bytes of all the messages of a response stream together; none by default.                                                                                           |
+| `streamIdleTimeoutMs`       | Longest wait for the next response message, the headers or the end; none by default.                                                                                     |
+| `onResponseHeaders`         | Called with the response headers.                                                                                                                                        |
+| `onResponseMetadata`        | Called with the trailing metadata of a successful call.                                                                                                                  |
+| `priority`                  | The call's [priority](#call-priority), `{ urgency, incremental }`, over its method's default.                                                                            |
+| `messageTiming`             | `true` records when each response message of a server-streaming or bidirectional call arrives; see [Message arrival timing](#message-arrival-timing).                    |
 
-The browser client enforces no response message-count, cumulative-body, or idle limits; use `timeoutMs`, `signal`, and `maxFrameSize`.
+The three limits on response streams work the same in browsers and in Node.js. A call that goes past one fails with `Code.ResourceExhausted`, or `Code.Unavailable` for the idle timeout, and is cancelled on the server ([Client Defaults](Operations-Limits-and-Security.md#client-defaults)). `null` turns off a limit that the client's defaults set. A count or size that is not a non-negative integer, or an idle timeout that is not positive and finite, fails the call with `Code.InvalidArgument`.
 
 ### Delivery
 

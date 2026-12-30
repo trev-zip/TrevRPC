@@ -5,9 +5,10 @@ import * as tls from "node:tls";
 import { abortable } from "../async.js";
 import { byteView } from "../bytes.js";
 import { CallEngine } from "../call-engine.js";
-import { MaxTimerDelayMs, checkTimeout } from "../call.js";
+import { checkTimeout } from "../call.js";
 import { certificateHashesUrl, fetchServerCertificateHashes } from "../certificate-hashes.js";
 import { Channel as BaseChannel, Transports, WithSession, connectTimeoutMs } from "../channel.js";
+import { MaxTimerDelayMs } from "../response-limits.js";
 import {
   TrevRpcError,
   cancelled,

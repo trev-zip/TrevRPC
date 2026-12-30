@@ -698,7 +698,7 @@ func (fr *frameReader) charge(n int) error {
 		return fr.budget.charge(n)
 	}
 	if fr.maxBytes >= 0 && fr.charged > fr.maxBytes {
-		return errRequestBodyLimit(int64(fr.maxBytes))
+		return errBodyTooLarge("request", int64(fr.maxBytes))
 	}
 	return nil
 }

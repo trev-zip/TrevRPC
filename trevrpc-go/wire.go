@@ -130,6 +130,9 @@ type wireRequest struct {
 	// plainCompression is the directions the client may compress without a
 	// dictionary.
 	plainCompression PlainCompression
+	// responses are the limits the client sets on the call's response stream,
+	// which its message streams are charged to as they are read.
+	responses responseLimits
 	// timeMessages says the client records how the call's response messages
 	// arrive; see WithMessageTiming.
 	timeMessages bool

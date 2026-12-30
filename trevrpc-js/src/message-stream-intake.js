@@ -2,6 +2,8 @@
 // Protocol and Wire Format). The session's endpoint accepts every unidirectional stream and reads
 // its prefix; a stream of a call that takes message streams comes here to be read to its end, and
 // its message is delivered to the call, merged with the datagram messages, in arrival order.
+import { FrameType } from "./framing.js";
+import { ResponseTally } from "./response-limits.js";
 import { TrevRpcError, cancelStreamReason, internal, unavailable } from "./status.js";
 
 /**
@@ -28,6 +30,8 @@ export function stopStream(reader) {
 export class MessageStreamIntake {
   #inflate;
   #maxFrameSize;
+  /** What the message streams count toward, as their frames' headers are read. */
+  #tally;
   #fail;
   #timed;
   /** Where messages go: `{ stream(payload) }`, which returns whether the call took the message. */
@@ -54,8 +58,11 @@ export class MessageStreamIntake {
    * and throws the status that fails the call if it is invalid. `maxFrameSize` is the call's
    * limit. `fail(error)` fails the call. A `timed` intake gives each message to the sink with its
    * arrival (see FlowEndpoint.openFlow()), and an intake that is not timed reads no clock for it.
+   * `limits`, from responseLimits(), are those of the call's messages: a stream that goes past them
+   * fails the call before its payload is read. The call counts the messages it takes itself.
    */
-  constructor({ inflate, maxFrameSize, fail, timed = false }) {
+  constructor({ inflate, maxFrameSize, fail, timed = false, limits }) {
+    this.#tally = new ResponseTally(limits);
     this.#timed = timed;
     this.#arrivals = timed ? [] : undefined;
     this.#inflate = inflate;
@@ -126,7 +133,7 @@ export class MessageStreamIntake {
     this.#reading.add(reader);
     let result;
     try {
-      result = await stream.readMessage(this.#maxFrameSize, Infinity, this.#timed);
+      result = await stream.readMessage(this.#maxFrameSize, Infinity, this.#timed, this.#tally);
     } catch (error) {
       // A reset or a failed session drops the stream; a limit that the stream broke fails the call.
       this.#stopReading(reader);
@@ -143,6 +150,10 @@ export class MessageStreamIntake {
     let payload;
     try {
       payload = result.kind === "message" ? this.#inflate(result.frame) : undefined;
+      if (result.frame?.type === FrameType.ZstdMessage) {
+        // A compressed message counts at its decompressed size.
+        this.#tally.chargeBytes(payload.byteLength);
+      }
     } catch (error) {
       this.#release();
       this.#fail(error);

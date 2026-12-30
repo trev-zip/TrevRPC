@@ -193,6 +193,43 @@ class RpcChannelTest {
         }
 
     @Test
+    fun `the idle timeout does not count the wait of the headers callback`() =
+        test { client, _ ->
+            var goesOn = false
+            val requests =
+                flow {
+                    emit("a")
+                    // Longer than the timeout, in which the caller waits for nothing.
+                    delay(1.seconds)
+                    // A call that ended takes no more, and stops this.
+                    emit("b")
+                    goesOn = true
+                    error("enough")
+                }
+            var reported = false
+            val options = CallOptions(streamIdleTimeout = 200.milliseconds, onResponseHeaders = { reported = true })
+            runCatching { client.clientStreaming(Echo.clientStream, requests, options) }
+            assertTrue(goesOn)
+            assertFalse(reported)
+        }
+
+    @Test
+    fun `the idle timeout does not count a wait that was given up`() =
+        test { client, _ ->
+            val options = CallOptions(streamIdleTimeout = 2.seconds)
+            val received = client.openBidirectionalStreaming(Echo.bidirectional, options)
+            assertNull(withTimeoutOrNull(100.milliseconds) { received.receive() })
+            val headers = client.openBidirectionalStreaming(Echo.bidirectional, options)
+            assertNull(withTimeoutOrNull(100.milliseconds) { headers.headers() })
+            delay(3.seconds)
+            for (call in listOf(received, headers)) {
+                // A call that ended would refuse it.
+                call.send("a")
+                call.close()
+            }
+        }
+
+    @Test
     fun `a request that is too large fails and the call goes on`() =
         test(server.options().copy(maxFrameSize = 10_000)) { client, _ ->
             val call = client.openBidirectionalStreaming(Echo.bidirectional)

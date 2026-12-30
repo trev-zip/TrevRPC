@@ -351,7 +351,8 @@ impl CallOptions {
         self
     }
 
-    /// Sets the maximum number of response messages allowed on a stream.
+    /// Sets the maximum number of response messages allowed on a stream. One more fails the call
+    /// with `ResourceExhausted`. A unary call ignores it, like the other limits on streams.
     #[must_use]
     pub const fn with_max_response_messages(
         mut self,
@@ -361,7 +362,8 @@ impl CallOptions {
         self
     }
 
-    /// Sets the maximum response message body size allowed on a stream.
+    /// Sets the most bytes that the response messages of a stream may add up to, each at its
+    /// decompressed size. A message that goes past it fails the call with `ResourceExhausted`.
     #[must_use]
     pub const fn with_max_response_stream_body_size(
         mut self,
@@ -371,7 +373,12 @@ impl CallOptions {
         self
     }
 
-    /// Sets the maximum idle time allowed while waiting for the next stream message.
+    /// Sets how long the application may wait for the next stream message, or for the headers or the
+    /// end, before the call fails with `Unavailable`. The time starts when the stream is polled
+    /// and has nothing, and starts over with every frame of the response: an application that
+    /// takes its time between messages does not use it up. A wait that was given up, such as by
+    /// dropping the future of [`ResponseStream::recv_timed`], counts as going on until the next
+    /// frame.
     #[must_use]
     pub const fn with_stream_idle_timeout(mut self, stream_idle_timeout: Option<Duration>) -> Self {
         self.stream_idle_timeout = stream_idle_timeout;
@@ -1535,6 +1542,14 @@ pub struct ResponseStream<T, C = Prost> {
     messages: usize,
     stream_body_size: usize,
     deadline: Option<Instant>,
+    /// Whether the application waits for the response; see [`Self::set_awaited`].
+    awaited: bool,
+    /// When the application has waited `stream_idle_timeout` for the next frame, while it waits.
+    idle_at: Option<Instant>,
+    /// What was left of `stream_idle_timeout` when the application stopped waiting for the next
+    /// frame.
+    idle_left: Option<Duration>,
+    /// The timer of the wait for the next frame, when it ends, and what it ends with.
     wait: Option<(Pin<Box<tokio::time::Sleep>>, TimeoutReason)>,
     state: ResponseState,
     /// The response headers, once known: a HEADERS frame arrived, or the first message or the
@@ -1593,6 +1608,9 @@ where
             messages: 0,
             stream_body_size: 0,
             deadline,
+            awaited: true,
+            idle_at: None,
+            idle_left: None,
             wait: None,
             state: ResponseState::default(),
             headers: None,
@@ -1635,6 +1653,24 @@ where
     pub fn set_priority(&self, priority: Priority) {
         if let Some(changes) = &self.priority {
             changes.set(priority);
+        }
+    }
+
+    /// Says whether the application waits for the response, for a wrapper that reads ahead of it:
+    /// the time of [`CallOptions::with_stream_idle_timeout`] runs only while it does, so that a
+    /// server that waits for the application is not taken for one that stopped sending. The waits
+    /// for one frame add up. Without this, whoever polls the stream is taken to wait for it, until
+    /// the next frame.
+    ///
+    /// The stream has to be polled again after a change.
+    #[doc(hidden)]
+    pub fn set_awaited(&mut self, awaited: bool) {
+        if self.awaited != awaited {
+            self.awaited = awaited;
+            self.wait = None;
+            if let Some(idle_at) = self.idle_at.take() {
+                self.idle_left = Some(idle_at.saturating_duration_since(Instant::now()));
+            }
         }
     }
 
@@ -1682,26 +1718,23 @@ where
             return Poll::Ready(Err(error));
         }
 
-        match self.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(frame)) => {
-                self.wait = None;
-                return Poll::Ready(frame.map(Some));
-            }
-            Poll::Ready(None) => {
-                self.wait = None;
-                return Poll::Ready(Ok(None));
-            }
-            Poll::Pending => {}
+        if let Poll::Ready(frame) = self.inner.as_mut().poll_next(cx) {
+            self.wait = None;
+            self.idle_at = None;
+            self.idle_left = None;
+            return Poll::Ready(frame.transpose());
         }
 
         if self.wait.is_none() {
-            match next_timeout(self.deadline, self.stream_idle_timeout) {
-                Ok(Some((timeout, reason))) => {
-                    self.wait = Some((Box::pin(tokio::time::sleep(timeout)), reason));
-                }
-                Ok(None) => return Poll::Pending,
-                Err(error) => return Poll::Ready(Err(error)),
+            if self.awaited && self.idle_at.is_none() {
+                self.idle_at = self
+                    .idle_left
+                    .take()
+                    .or(self.stream_idle_timeout)
+                    .and_then(|timeout| Instant::now().checked_add(timeout));
             }
+            self.wait = next_timeout(self.deadline, self.idle_at)
+                .map(|(at, reason)| (Box::pin(tokio::time::sleep_until(at)), reason));
         }
 
         let Some((wait, reason)) = &mut self.wait else {
@@ -1920,19 +1953,18 @@ impl TimeoutReason {
     }
 }
 
+/// What ends the wait for the next frame first, and when.
 fn next_timeout(
     deadline: Option<Instant>,
-    idle_timeout: Option<Duration>,
-) -> Result<Option<(Duration, TimeoutReason)>> {
-    let deadline = remaining_timeout(deadline)?.map(|timeout| (timeout, TimeoutReason::Deadline));
-    let idle = idle_timeout.map(|timeout| (timeout, TimeoutReason::Idle));
-
-    Ok(match (deadline, idle) {
-        (Some(deadline), Some(idle)) if deadline.0 <= idle.0 => Some(deadline),
-        (Some(_) | None, Some(idle)) => Some(idle),
-        (Some(deadline), None) => Some(deadline),
-        (None, None) => None,
-    })
+    idle_at: Option<Instant>,
+) -> Option<(Instant, TimeoutReason)> {
+    match (deadline, idle_at) {
+        (Some(deadline), Some(idle_at)) if idle_at < deadline => {
+            Some((idle_at, TimeoutReason::Idle))
+        }
+        (Some(deadline), _) => Some((deadline, TimeoutReason::Deadline)),
+        (None, idle_at) => idle_at.map(|idle_at| (idle_at, TimeoutReason::Idle)),
+    }
 }
 
 fn remaining_timeout(deadline: Option<Instant>) -> Result<Option<Duration>> {
@@ -3339,6 +3371,97 @@ mod tests {
         let error = response.next().await.unwrap().unwrap_err().into_status();
         assert_eq!(error.code(), Code::Unavailable);
         assert!(response.next().await.is_none());
+    }
+
+    /// The idle timeout counts while the application waits: neither the time it takes between
+    /// messages, nor, for a wrapper that says so, the time the wrapper waits on its own.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_timeout_counts_only_while_the_application_waits() {
+        const IDLE: Duration = Duration::from_secs(1);
+        let (frames, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut response = ResponseStream::<TestMessage>::new(
+            Prost,
+            Box::pin(futures_util::stream::poll_fn(move |cx| {
+                receiver.poll_recv(cx)
+            })),
+            crate::framing::DEFAULT_MAX_FRAME_SIZE,
+            None,
+            None,
+            Some(IDLE),
+            Some(tokio::time::Instant::now() + IDLE * 100),
+        );
+        frames.send(Ok(test_message("one"))).unwrap();
+        assert_eq!(response.next().await.unwrap().unwrap().value, "one");
+        tokio::time::sleep(IDLE * 5).await;
+
+        response.set_awaited(false);
+        let quiet = tokio::time::timeout(IDLE * 5, response.next()).await;
+        assert!(quiet.is_err(), "nobody waits");
+        response.set_awaited(true);
+        let quiet = tokio::time::timeout(IDLE / 2, response.next()).await;
+        assert!(quiet.is_err(), "it is not over yet");
+        response.set_awaited(false);
+        let quiet = tokio::time::timeout(IDLE * 5, response.next()).await;
+        assert!(quiet.is_err(), "nobody waits");
+        // Only the time that the application waited adds up, once it waits again.
+        response.set_awaited(true);
+        let quiet = tokio::time::timeout(IDLE / 4, response.next()).await;
+        assert!(quiet.is_err(), "a quarter is left");
+        response.set_awaited(false);
+        let quiet = tokio::time::timeout(IDLE * 5, response.next()).await;
+        assert!(quiet.is_err(), "nobody waits");
+
+        // A frame that arrives starts it over.
+        frames.send(Ok(test_message("two"))).unwrap();
+        response.set_awaited(true);
+        assert_eq!(response.next().await.unwrap().unwrap().value, "two");
+        let waited = tokio::time::Instant::now();
+        let error = response.next().await.unwrap().unwrap_err().into_status();
+        assert_eq!(waited.elapsed(), IDLE);
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "response stream idle timeout");
+    }
+
+    /// A receive that gives up leaves the next one what is left of the idle timeout.
+    #[tokio::test(start_paused = true)]
+    async fn the_waits_for_one_frame_add_up() {
+        const IDLE: Duration = Duration::from_secs(1);
+        let mut response = ResponseStream::<TestMessage>::new(
+            Prost,
+            pending_frame_stream(),
+            crate::framing::DEFAULT_MAX_FRAME_SIZE,
+            None,
+            None,
+            Some(IDLE),
+            None,
+        );
+        let quiet = tokio::time::timeout(IDLE / 2, response.next()).await;
+        assert!(quiet.is_err(), "half is left");
+        response.set_awaited(false);
+        let quiet = tokio::time::timeout(IDLE * 5, response.next()).await;
+        assert!(quiet.is_err(), "nobody waits");
+        response.set_awaited(true);
+        let waited = tokio::time::Instant::now();
+        let error = response.next().await.unwrap().unwrap_err().into_status();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(waited.elapsed(), IDLE / 2);
+    }
+
+    /// The deadline ends a wait that the idle timeout does not count.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_counts_while_the_application_does_not_wait() {
+        let mut response = ResponseStream::<TestMessage>::new(
+            Prost,
+            pending_frame_stream(),
+            crate::framing::DEFAULT_MAX_FRAME_SIZE,
+            None,
+            None,
+            Some(Duration::from_secs(1)),
+            Some(tokio::time::Instant::now() + Duration::from_secs(5)),
+        );
+        response.set_awaited(false);
+        let error = response.next().await.unwrap().unwrap_err().into_status();
+        assert_eq!(error.code(), Code::DeadlineExceeded);
     }
 
     /// What follows STATUS is classified the same by the stream and by `collect_unary_response`

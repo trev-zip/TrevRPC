@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from types import TracebackType
@@ -34,6 +35,22 @@ class CallOptions(TypedDict, total=False):
     """Largest frame accepted or sent, in bytes: from 1 up to the channel's `max_frame_size`, which
     is the default (4 MiB). The channel's sizes the connection's receive windows, so a larger value
     raises `INVALID_ARGUMENT`."""
+    max_response_messages: int
+    """The most messages the response stream may have: one more fails the call with
+    `RESOURCE_EXHAUSTED`. There is no limit by default. Like the two limits below, it guards against
+    a server that streams without end, and has no effect on unary calls. A negative value raises
+    `INVALID_ARGUMENT`."""
+    max_response_stream_body_size: int
+    """The most bytes the messages of the response stream may add up to, each at its decompressed
+    size: a message that goes past it fails the call with `RESOURCE_EXHAUSTED`. There is no limit by
+    default. A negative value raises `INVALID_ARGUMENT`."""
+    stream_idle_timeout: float
+    """How long, in seconds, the caller may wait for the next response message, or for the headers
+    or the end, before the call fails with `UNAVAILABLE`. The time starts when the caller waits and
+    nothing is there, and starts over with everything that arrives, so the caller may take its time
+    between messages. A wait that is cancelled leaves the next one the rest of the time, and
+    `on_response_headers` is no wait. There is no limit by default. A value that is not positive and
+    finite raises `INVALID_ARGUMENT`."""
     on_response_headers: Callable[[Metadata], None]
     """Called with the response headers, empty when the server sent none: by a unary call with its
     response, and by a streaming call as soon as the headers, the first message or the final status
@@ -104,6 +121,8 @@ class CallSettings:
     deadline: float | None
     metadata: Metadata | None
     priority: tuple[int, bool] | None
+    limits: tuple[int | None, int | None, float | None] | None = None
+    """The most response messages, the most bytes of them, and the idle timeout."""
 
     def timeout(self, loop: asyncio.AbstractEventLoop) -> float | None:
         """The time left."""
@@ -111,6 +130,37 @@ class CallSettings:
 
 
 _NO_SETTINGS = CallSettings(None, None, None)
+
+
+def _count(options: CallOptions, name: str) -> int | None:
+    value = options.get(name)
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise TrevRpcError(Code.INVALID_ARGUMENT, f"{name} must be a non-negative integer")
+    return min(value, sys.maxsize)
+
+
+def response_limits(
+    options: CallOptions,
+) -> tuple[int | None, int | None, float | None] | None:
+    """The limits on a response stream, or `None` if there are none."""
+    messages = _count(options, "max_response_messages")
+    body_size = _count(options, "max_response_stream_body_size")
+    idle_timeout = options.get("stream_idle_timeout")
+    if idle_timeout is not None:
+        if not (idle_timeout > 0 and math.isfinite(idle_timeout)):
+            raise TrevRpcError(
+                Code.INVALID_ARGUMENT,
+                "stream_idle_timeout must be a positive finite number of seconds",
+            )
+        if idle_timeout * 1e9 >= 1 << 64:
+            raise TrevRpcError(
+                Code.INVALID_ARGUMENT, "stream_idle_timeout does not fit in 64-bit nanoseconds"
+            )
+    if messages is None and body_size is None and idle_timeout is None:
+        return None
+    return messages, body_size, idle_timeout
 
 
 def call_settings(
@@ -135,6 +185,7 @@ def call_settings(
         deadline,
         normalize_metadata(options.get("metadata")) or None,
         native_priority(priority) if priority is not None else None,
+        response_limits(options),
     )
 
 
@@ -272,6 +323,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
             self._loop.time if self._timed else None,
             bool(self._options.get("priority_updates"))
             and self._method.kind is MethodKind.SERVER_STREAMING,
+            settings.limits,
         )
         if self._priority is not None:
             stream.set_priority(*self._priority)
@@ -305,7 +357,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
     async def _report_headers(self, on_headers: Callable[[Metadata], None]) -> None:
         headers: Metadata = {}
         with contextlib.suppress(TrevRpcError):
-            headers = await self.headers()
+            headers = await self.headers(reporting=True)
         if self._failure is not None:
             # The call ended on this side, before anything arrived.
             return
@@ -350,7 +402,7 @@ class _StreamingCall[Req: Message, Resp: Message]:
             if self._callback is not None and not self._callback.done():
                 # The headers are reported before the first response, and a callback that raises
                 # fails the call.
-                await wait(stream.wait_headers, stream.forget)
+                await wait(lambda future: stream.wait_headers(future, False), stream.forget)
                 await asyncio.shield(self._callback)
             if self._queue:
                 return self._queue.pop()
@@ -390,13 +442,15 @@ class _StreamingCall[Req: Message, Resp: Message]:
         body, timing = taken
         return self._decoded(body), MessageTiming(*timing) if timing is not None else None
 
-    async def headers(self) -> Metadata:
+    async def headers(self, *, reporting: bool = False) -> Metadata:
+        """The response headers. The idle timeout does not count a wait that is `reporting` them to
+        a callback, as the caller does not wait then."""
         stream = await self._ready()
         while (headers := stream.headers()) is None:
             if (status := stream.status()) is not None:
                 self._outcome(status)
                 return {}
-            await wait(stream.wait_headers, stream.forget)
+            await wait(lambda future: stream.wait_headers(future, reporting), stream.forget)
         return headers
 
     async def status(self) -> Status:

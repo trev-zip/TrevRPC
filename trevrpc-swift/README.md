@@ -198,7 +198,10 @@ that waits on a call cancels the call, and so does dropping a streaming call bef
 a unary call, or `closeAndReceive()`, that finished before its task was cancelled still returns its response.
 A task that was already cancelled starts no call: it fails with `cancelled`.
 `CallOptions` carries the timeout, metadata, priority, frame size limit and callbacks for response headers and trailing
-metadata. A unary call that fails reports no headers, nor does a streaming one that fails before they arrived; the
+metadata. `maxResponseMessages`, `maxResponseStreamBodySize` and `streamIdleTimeout` limit a response stream, and are
+`nil`, for no limit, by default: a call that goes past one of the first two fails with `resourceExhausted`, and one that
+waits longer than the last for its next response with `unavailable`
+([Client Defaults](https://trev.zip/llc/TrevRPC/wiki/Operations-Limits-and-Security#client-defaults)). A unary call that fails reports no headers, nor does a streaming one that fails before they arrived; the
 `RPCError` has the metadata the server sent with the status. A server-streaming or bidirectional call started with `CallOptions(messageTiming: true)`
 reports when each response arrived and how many bytes it took:
 

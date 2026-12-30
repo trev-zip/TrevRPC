@@ -12,6 +12,20 @@ public struct CallOptions: Sendable {
     /// Largest frame accepted or sent, in bytes: from 1 up to the channel's
     /// ``ChannelOptions/maxFrameSize``, which is the default.
     public var maxFrameSize: Int?
+    /// The most messages the response stream may have: one more fails the call with
+    /// `resourceExhausted`. `nil`, the default, is no limit. Like the two limits below, it guards
+    /// against a server that streams without end, and unary calls ignore it.
+    public var maxResponseMessages: Int?
+    /// The most bytes the messages of the response stream may add up to, each at its decompressed
+    /// size: a message that goes past it fails the call with `resourceExhausted`. `nil`, the
+    /// default, is no limit.
+    public var maxResponseStreamBodySize: Int?
+    /// How long a task may wait for the next response message, or for the headers or the end, before
+    /// the call fails with `unavailable`. The time starts when a task waits and nothing is there, and
+    /// starts over with everything that arrives, so the receiver may take its time between messages.
+    /// The callbacks of these options are no waits.
+    /// It must be positive. `nil`, the default, is no limit.
+    public var streamIdleTimeout: Duration?
     /// The call's priority, over its method's default.
     public var priority: Priority?
     /// Lets a server-streaming call change its priority while it runs, with
@@ -37,6 +51,9 @@ public struct CallOptions: Sendable {
         timeout: Duration? = nil,
         metadata: Metadata = [:],
         maxFrameSize: Int? = nil,
+        maxResponseMessages: Int? = nil,
+        maxResponseStreamBodySize: Int? = nil,
+        streamIdleTimeout: Duration? = nil,
         priority: Priority? = nil,
         priorityUpdates: Bool = false,
         messageTiming: Bool = false,
@@ -46,6 +63,9 @@ public struct CallOptions: Sendable {
         self.timeout = timeout
         self.metadata = metadata
         self.maxFrameSize = maxFrameSize
+        self.maxResponseMessages = maxResponseMessages
+        self.maxResponseStreamBodySize = maxResponseStreamBodySize
+        self.streamIdleTimeout = streamIdleTimeout
         self.priority = priority
         self.priorityUpdates = priorityUpdates
         self.messageTiming = messageTiming
@@ -62,6 +82,9 @@ struct CallSettings {
     let priority: Priority?
     let priorityUpdates: Bool
     let messageTiming: Bool
+    let maxResponseMessages: UInt64
+    let maxResponseStreamBodySize: UInt64
+    let streamIdleTimeout: UInt64
 
     init(_ options: CallOptions, kind: MethodKind, defaultPriority: Priority?, channel: ChannelOptions) throws(RPCError)
     {
@@ -86,9 +109,31 @@ struct CallSettings {
         } else {
             timeout = UInt64.max
         }
+        maxResponseMessages = try Self.limit(options.maxResponseMessages, "maxResponseMessages")
+        maxResponseStreamBodySize = try Self.limit(options.maxResponseStreamBodySize, "maxResponseStreamBodySize")
+        if let timeout = options.streamIdleTimeout {
+            guard timeout > .zero else {
+                throw RPCError(.invalidArgument, "streamIdleTimeout must be positive")
+            }
+            guard timeout < Duration(nanoseconds: .max) else {
+                throw RPCError(.invalidArgument, "streamIdleTimeout does not fit in 64-bit nanoseconds")
+            }
+            streamIdleTimeout = timeout.nanoseconds
+        } else {
+            streamIdleTimeout = UInt64.max
+        }
         priority = options.priority ?? defaultPriority
         priorityUpdates = kind == .serverStreaming && options.priorityUpdates
         messageTiming = options.messageTiming && kind.streamsResponses
+    }
+
+    /// A limit as the runtime takes it, for which the largest number is none.
+    private static func limit(_ value: Int?, _ name: String) throws(RPCError) -> UInt64 {
+        guard let value else { return UInt64.max }
+        guard value >= 0 else {
+            throw RPCError(.invalidArgument, "\(name) must not be negative")
+        }
+        return UInt64(value)
     }
 
     /// Throws for a request message larger than the call's frames.
@@ -110,7 +155,10 @@ struct CallSettings {
                 urgency: priority?.level ?? 0,
                 incremental: priority?.incremental ?? false,
                 priority_updates: priorityUpdates,
-                message_timing: messageTiming)
+                message_timing: messageTiming,
+                max_response_messages: maxResponseMessages,
+                max_response_stream_body_size: maxResponseStreamBodySize,
+                stream_idle_timeout: streamIdleTimeout)
             return body(&options)
         }
     }
@@ -256,13 +304,13 @@ final class CallCore: Sendable {
         started = checked!.messageTiming ? stream.started : nil
         reportingHeaders = options.onResponseHeaders.map { report in
             Task {
-                await stream.wait(for: TRV_EVENT_HEADERS)
+                await stream.wait(for: TRV_EVENT_REPORT_HEADERS)
                 if let headers = stream.headers { report(headers) }
             }
         }
         reportingEnd = options.onResponseMetadata.map { report in
             Task {
-                await stream.wait(for: TRV_EVENT_END)
+                await stream.wait(for: TRV_EVENT_REPORT_END)
                 if case .success(let status)? = stream.end { report(status.metadata) }
             }
         }

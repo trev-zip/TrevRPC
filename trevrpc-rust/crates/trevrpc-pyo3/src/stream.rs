@@ -104,9 +104,15 @@ impl Stream {
             .transpose()
     }
 
-    /// As `wait`, for the headers or the end.
-    fn wait_headers(&self, future: Py<PyAny>) -> bool {
-        self.call.wait(Event::Headers, future).is_none()
+    /// As `wait`, for the headers or the end. A wait for a callback, `reporting`, is none of the
+    /// application's, which the idle timeout counts.
+    fn wait_headers(&self, future: Py<PyAny>, reporting: bool) -> bool {
+        let event = if reporting {
+            Event::ReportHeaders
+        } else {
+            Event::Headers
+        };
+        self.call.wait(event, future).is_none()
     }
 
     /// The status the call ended with, once it has.

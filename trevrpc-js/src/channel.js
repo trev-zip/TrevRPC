@@ -1,7 +1,7 @@
 import { QMuxSession } from "@trevrpc/qmux";
 
 import { settledOrAborted, sleep } from "./async.js";
-import { MaxTimerDelayMs, checkTimeout } from "./call.js";
+import { checkTimeout } from "./call.js";
 import { certificateHashesUrl, fetchServerCertificateHashes } from "./certificate-hashes.js";
 import { CompressionPending } from "./compression.js";
 import { ConnectionMetadataSource } from "./connection-metadata.js";
@@ -9,6 +9,7 @@ import { readConnectionStats } from "./connection-stats.js";
 import { interceptorList } from "./interceptor.js";
 import { clientConnectionWindow, DefaultMaxFrameSize, MaxFrameHeaderSize } from "./limits.js";
 import { closeQuietly, dialRace } from "./race.js";
+import { MaxTimerDelayMs } from "./response-limits.js";
 import {
   Code,
   TrevRpcError,

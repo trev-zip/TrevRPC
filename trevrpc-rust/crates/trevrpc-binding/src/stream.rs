@@ -6,13 +6,12 @@ use std::future::poll_fn;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
-use trevrpc::client::{RequestSender, ResponseStream};
+use trevrpc::client::{CallOptions, RequestSender, ResponseStream, TimedResponseStream};
 use trevrpc::codec::{Raw, RawMessage};
 use trevrpc::{Error, MessageOptions, Metadata, Priority, RpcKind, Status, SupersedeFilter};
 
@@ -29,6 +28,41 @@ struct Responses<T> {
     receivers: Vec<T>,
     header_waiters: Vec<T>,
     end_waiters: Vec<T>,
+    /// Who hands the headers and the end to callbacks, for which the application does not wait.
+    header_reporters: Vec<T>,
+    end_reporters: Vec<T>,
+    /// The reading task of a call with an idle timeout, and whether it was told that the application
+    /// waits.
+    reader: Option<(bool, Waker)>,
+}
+
+impl<T> Responses<T> {
+    /// Whether the application waits for what the reading task reads next.
+    const fn is_awaited(&self) -> bool {
+        !self.receivers.is_empty()
+            || !self.end_waiters.is_empty()
+            || (self.headers.is_none() && !self.header_waiters.is_empty())
+    }
+
+    /// Who waits for `event`, one of the response.
+    const fn waiters(&mut self, event: Event) -> &mut Vec<T> {
+        match event {
+            Event::Response => &mut self.receivers,
+            Event::Headers => &mut self.header_waiters,
+            Event::ReportHeaders => &mut self.header_reporters,
+            Event::ReportEnd => &mut self.end_reporters,
+            _ => &mut self.end_waiters,
+        }
+    }
+
+    /// The reading task, to be woken once this is unlocked, if whether the application waits is not
+    /// what it was told.
+    fn misled_reader(&mut self) -> Option<Waker> {
+        let awaited = self.is_awaited();
+        self.reader
+            .take_if(|(told, _)| *told != awaited)
+            .map(|(_, reader)| reader)
+    }
 }
 
 impl<T> Default for Responses<T> {
@@ -39,6 +73,9 @@ impl<T> Default for Responses<T> {
             receivers: Vec::new(),
             header_waiters: Vec::new(),
             end_waiters: Vec::new(),
+            header_reporters: Vec::new(),
+            end_reporters: Vec::new(),
+            reader: None,
         }
     }
 }
@@ -110,6 +147,8 @@ impl<W: Wake> Shared<W> {
             let mut waiters = std::mem::take(&mut responses.receivers);
             waiters.append(&mut responses.header_waiters);
             waiters.append(&mut responses.end_waiters);
+            waiters.append(&mut responses.header_reporters);
+            waiters.append(&mut responses.end_reporters);
             waiters
         };
         self.wake.wake(waiters);
@@ -125,6 +164,8 @@ pub struct Reading<W: Wake> {
     updates: mpsc::UnboundedReceiver<Priority>,
     /// The call's deadline.
     deadline: Option<tokio::time::Instant>,
+    /// Whether the call has an idle timeout, whose time runs only while the application waits.
+    idles: bool,
 }
 
 impl<W: Wake> Reading<W> {
@@ -144,10 +185,29 @@ impl<W: Wake> Reading<W> {
         self.shared.wake.wake(waiters);
     }
 
-    /// Sets how long the call may still take.
-    pub(crate) fn bound(&mut self, timeout: Option<Duration>) {
-        self.deadline =
-            timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+    /// Sets how long the call may still take, and whether it may be quiet, as `options` say.
+    pub(crate) fn bound(&mut self, options: &CallOptions) {
+        self.deadline = options
+            .timeout()
+            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+        self.idles = options.stream_idle_timeout().is_some();
+    }
+
+    /// Tells `response`, before it is polled, whether the application waits for it, which its idle
+    /// timeout depends on, and has the task woken once that changes. Returns whether it waits for the
+    /// end, and so goes on waiting after a message.
+    fn attend(&self, response: &mut ResponseStream<Bytes, Raw>, cx: &Context<'_>) -> bool {
+        if !self.idles {
+            return false;
+        }
+        let (awaited, for_end) = {
+            let mut responses = lock(&self.shared.responses);
+            let awaited = responses.is_awaited();
+            responses.reader = Some((awaited, cx.waker().clone()));
+            (awaited, !responses.end_waiters.is_empty())
+        };
+        response.set_awaited(awaited);
+        for_end
     }
 
     /// Waits until more may be read ahead, and returns how many messages and bytes. The response
@@ -186,17 +246,23 @@ impl<W: Wake> Reading<W> {
         mut self,
         mut response: ResponseStream<Bytes, Raw>,
     ) -> Result<Status, Error> {
-        let headers = {
-            let updates = &mut self.updates;
-            match response_priority(&mut response, updates).await {
-                Ok(headers) => headers,
-                Err(error) => return ended(&response, error),
-            }
+        let headers = poll_fn(|cx| {
+            self.reprioritize(&response, cx);
+            self.attend(&mut response, cx);
+            // Waiting keeps nothing between polls but in the response itself.
+            let headers = pin!(response.headers());
+            headers.poll(cx).map(Result::<&Metadata, _>::cloned)
+        });
+        let headers = match headers.await {
+            Ok(headers) => headers,
+            Err(error) => return ended(&response, error),
         };
         let waiters = {
             let mut responses = lock(&self.shared.responses);
             responses.headers = Some(headers);
-            std::mem::take(&mut responses.header_waiters)
+            let mut waiters = std::mem::take(&mut responses.header_waiters);
+            waiters.append(&mut responses.header_reporters);
+            waiters
         };
         self.shared.wake.wake(waiters);
 
@@ -209,10 +275,10 @@ impl<W: Wake> Reading<W> {
                 .room(|priority| response.get_mut().set_priority(priority))
                 .await?;
             let end = poll_fn(|cx| {
-                while let Poll::Ready(Some(priority)) = self.updates.poll_recv(cx) {
-                    response.get_mut().set_priority(priority);
-                }
-                poll_batch(&mut response, cx, &mut batch, room, |message| message)
+                self.reprioritize(response.get_mut(), cx);
+                let for_end = self.attend(response.get_mut(), cx);
+                let mut messages = Read(&mut response, for_end);
+                poll_batch(&mut messages, cx, &mut batch, room, |message| message)
             })
             .await;
             received = received.saturating_add(batch.len());
@@ -234,6 +300,13 @@ impl<W: Wake> Reading<W> {
                 }
                 return Ok(status);
             }
+        }
+    }
+
+    /// Passes on the priority changes made meanwhile.
+    fn reprioritize(&mut self, response: &ResponseStream<Bytes, Raw>, cx: &mut Context<'_>) {
+        while let Poll::Ready(Some(priority)) = self.updates.poll_recv(cx) {
+            response.set_priority(priority);
         }
     }
 
@@ -260,17 +333,19 @@ fn ended(response: &ResponseStream<Bytes, Raw>, error: Error) -> Result<Status, 
     }
 }
 
-/// Waits for the response headers, and passes on the priority changes made meanwhile.
-async fn response_priority(
-    response: &mut ResponseStream<Bytes, Raw>,
-    updates: &mut mpsc::UnboundedReceiver<Priority>,
-) -> Result<Metadata, Error> {
-    loop {
-        tokio::select! {
-            biased;
-            Some(priority) = updates.recv() => response.set_priority(priority),
-            headers = response.headers() => return Ok(headers?.clone()),
+/// The messages of a batch, and whether the application waits for the end. Unless it does, whoever
+/// waited has a message after the first, so nobody waits for the next.
+struct Read<'a>(&'a mut TimedResponseStream<Bytes, Raw>, bool);
+
+impl futures_util::Stream for Read<'_> {
+    type Item = trevrpc::Result<Message>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = Pin::new(&mut *self.0).poll_next(cx);
+        if !self.1 && matches!(next, Poll::Ready(Some(Ok(_)))) {
+            self.0.get_mut().set_awaited(false);
         }
+        next
     }
 }
 
@@ -364,6 +439,7 @@ impl<W: Wake> Stream<W> {
                 shared: Arc::clone(call),
                 updates,
                 deadline: None,
+                idles: false,
             };
             let status = run(reading)
                 .await
@@ -378,8 +454,9 @@ impl<W: Wake> Stream<W> {
     }
 }
 
-/// What a wait is for.
-#[derive(Clone, Copy)]
+/// What a wait is for. The waits for the first three are the application's, which the call's idle
+/// timeout counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A response, or the end.
     Response,
@@ -387,6 +464,11 @@ pub enum Event {
     Headers,
     /// The end.
     End,
+    /// As [`Event::Headers`], to hand them to a callback, for which nobody waits.
+    ReportHeaders,
+    /// As [`Event::End`], to tell a callback of it or to look for it in passing, for which nobody
+    /// waits.
+    ReportEnd,
     /// A send may be taken again, or the end.
     Send,
     /// The message that was taken is queued or failed.
@@ -449,7 +531,11 @@ impl<W: Wake> Stream<W> {
     /// Has `waiter` woken once `event` happened, or returns it when that is so already.
     pub fn wait(&self, event: Event, waiter: W::Waiter) -> Option<W::Waiter> {
         match event {
-            Event::Response | Event::Headers | Event::End => self.wait_response(event, waiter),
+            Event::Response
+            | Event::Headers
+            | Event::End
+            | Event::ReportHeaders
+            | Event::ReportEnd => self.wait_response(event, waiter),
             Event::Send | Event::Sent => self.wait_request(event, waiter),
         }
     }
@@ -461,26 +547,50 @@ impl<W: Wake> Stream<W> {
             responses.receivers.retain(|waiter| !gone(waiter));
             responses.header_waiters.retain(|waiter| !gone(waiter));
             responses.end_waiters.retain(|waiter| !gone(waiter));
+            responses.header_reporters.retain(|waiter| !gone(waiter));
+            responses.end_reporters.retain(|waiter| !gone(waiter));
+            // The time that nobody waits is not to count from now on.
+            let reader = responses.misled_reader();
+            drop(responses);
+            if let Some(reader) = reader {
+                reader.wake();
+            }
         }
         let mut requests = lock(&self.shared.requests);
         requests.waiters.retain(|waiter| !gone(waiter));
         requests.sent_waiters.retain(|waiter| !gone(waiter));
     }
 
+    /// Drops everyone who waits for `event`, one of the response, for a language that wakes all of
+    /// them at once and so need not tell them apart.
+    pub fn forget_all(&self, event: Event) {
+        let mut responses = lock(&self.shared.responses);
+        responses.waiters(event).clear();
+        // As in `forget`.
+        let reader = responses.misled_reader();
+        drop(responses);
+        if let Some(reader) = reader {
+            reader.wake();
+        }
+    }
+
     fn wait_response(&self, event: Event, waiter: W::Waiter) -> Option<W::Waiter> {
         let mut responses = lock(&self.shared.responses);
         let over = match event {
             Event::Response => responses.ahead.is_ready(),
-            Event::Headers => responses.headers.is_some() || responses.ahead.end.is_some(),
+            Event::Headers | Event::ReportHeaders => {
+                responses.headers.is_some() || responses.ahead.end.is_some()
+            }
             _ => responses.ahead.end.is_some(),
         };
         if over {
             return Some(waiter);
         }
-        match event {
-            Event::Response => responses.receivers.push(waiter),
-            Event::Headers => responses.header_waiters.push(waiter),
-            _ => responses.end_waiters.push(waiter),
+        responses.waiters(event).push(waiter);
+        let reader = responses.misled_reader();
+        drop(responses);
+        if let Some(reader) = reader {
+            reader.wake();
         }
         None
     }
@@ -653,7 +763,11 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use trevrpc::{Code, RpcKind, Status};
+    use futures_util::{FutureExt as _, StreamExt as _, stream};
+    use tokio::sync::oneshot;
+    use trevrpc::client::{CallOptions, RpcTransport, StreamingRpcTransport, server_streaming};
+    use trevrpc::codec::{Raw, RawMessage};
+    use trevrpc::{BoxStream, Code, ResponseEnvelope, ResponseFrame, RpcKind, RpcRequest, Status};
 
     use super::{Event, Reading, Sending, Stream, Taking};
     use crate::ahead::{BATCH, MESSAGES};
@@ -750,6 +864,7 @@ mod tests {
             shared: Arc::clone(&call.shared),
             updates: tokio::sync::mpsc::unbounded_channel().1,
             deadline: None,
+            idles: false,
         };
         let message = || vec![(Bytes::from_static(b"message"), None)];
         reading.received(&mut message());
@@ -788,6 +903,201 @@ mod tests {
             assert_eq!(taken, MESSAGES);
         }
         call.cancel("done");
+    }
+
+    /// Tells an asynchronous test that a waiter was woken.
+    struct Signals;
+
+    impl Wake for Signals {
+        type Waiter = oneshot::Sender<()>;
+
+        fn wake(&self, waiters: Vec<Self::Waiter>) {
+            for waiter in waiters {
+                let _ = waiter.send(());
+            }
+        }
+    }
+
+    /// Answers a call with the frames that the test sends.
+    struct Frames(std::sync::Mutex<Option<BoxStream<ResponseFrame>>>);
+
+    #[trevrpc::async_trait]
+    impl RpcTransport for Frames {
+        async fn call(
+            &self,
+            _request: RpcRequest,
+            _body: Vec<u8>,
+        ) -> trevrpc::Result<ResponseEnvelope<Bytes>> {
+            Err(Status::unimplemented("streaming only").into())
+        }
+    }
+
+    #[trevrpc::async_trait]
+    impl StreamingRpcTransport for Frames {
+        async fn streaming_call(
+            &self,
+            _request: RpcRequest,
+            _body: BoxStream<Vec<u8>>,
+        ) -> trevrpc::Result<BoxStream<ResponseFrame>> {
+            let frames = lock(&self.0).take();
+            frames.ok_or_else(|| Status::unavailable("one call only").into())
+        }
+    }
+
+    const IDLE: Duration = Duration::from_secs(1);
+
+    /// A call with an idle timeout, on the test's own paused runtime, that gets the frames that the
+    /// test sends.
+    struct Quiet {
+        call: Stream<Signals>,
+        frames: tokio::sync::mpsc::UnboundedSender<ResponseFrame>,
+    }
+
+    impl Quiet {
+        fn start() -> Self {
+            let (frames, received) = tokio::sync::mpsc::unbounded_channel();
+            let received = stream::unfold(received, |mut received| async move {
+                received.recv().await.map(|frame| (Ok(frame), received))
+            });
+            let options = CallOptions::new().with_stream_idle_timeout(Some(IDLE));
+            let kind = RpcKind::ServerStreaming;
+            let handle = tokio::runtime::Handle::current();
+            let transport = Frames(std::sync::Mutex::new(Some(received.boxed())));
+            let call = Stream::start(
+                Signals,
+                &handle,
+                Closed::default(),
+                kind,
+                |mut reading| async move {
+                    reading.bound(&options);
+                    let request = RawMessage::new(Vec::new());
+                    let path = "/test.Service/Method";
+                    let call = server_streaming::<_, _, Bytes, _>(
+                        &transport, path, &request, options, Raw,
+                    );
+                    reading.read(call.await?).await
+                },
+            );
+            Self { call, frames }
+        }
+
+        fn send(&self, frame: ResponseFrame) {
+            self.frames.send(frame).expect("the call runs");
+        }
+
+        fn wait(&self, event: Event) -> oneshot::Receiver<()> {
+            let (waiter, woken) = oneshot::channel();
+            let waiter = self.call.wait(event, waiter);
+            assert!(waiter.is_none(), "nothing happened yet");
+            woken
+        }
+
+        /// Lets the time pass that nobody waits, after which the call goes on.
+        async fn nobody_waits(&self) {
+            tokio::time::sleep(IDLE.saturating_mul(5)).await;
+            assert_eq!(self.call.status(), None);
+        }
+
+        /// Checks that the call ends once the application waited for `event` for `left`.
+        async fn ends_after(&self, event: Event, left: Duration) {
+            let waited = tokio::time::Instant::now();
+            ended(self.wait(event)).await;
+            assert_eq!(waited.elapsed(), left);
+            let end = self.call.status().expect("the call ended");
+            assert_eq!(end.code(), Code::Unavailable);
+            assert_eq!(end.message(), "response stream idle timeout");
+            let let_go = self.frames.closed().now_or_never().is_some();
+            assert!(let_go, "the call let go of the response");
+        }
+    }
+
+    /// Waits for the end of a call, which fails rather than hangs if the call does not time out.
+    async fn ended(woken: oneshot::Receiver<()>) {
+        let woken = tokio::time::timeout(IDLE.saturating_mul(100), woken).await;
+        woken.expect("the call timed out").expect("the call ended");
+    }
+
+    fn message() -> ResponseFrame {
+        ResponseFrame::message(Bytes::from_static(b"message"))
+    }
+
+    /// Although the task reads ahead, the idle timeout counts only while someone waits: a server that
+    /// waits for the application, which takes its time, did not stop sending.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_timeout_counts_only_while_someone_waits() {
+        let quiet = Quiet::start();
+        // Neither before the headers nor after them does it count while nobody waits.
+        quiet.nobody_waits().await;
+        let headers = quiet.wait(Event::Headers);
+        quiet.send(ResponseFrame::Headers(trevrpc::Metadata::new()));
+        headers.await.expect("the headers arrived");
+        quiet.nobody_waits().await;
+        for _ in 0..2 {
+            let response = quiet.wait(Event::Response);
+            tokio::time::sleep(IDLE / 2).await;
+            quiet.send(message());
+            response.await.expect("a message arrived");
+            // Whether or not the application took it.
+            quiet.nobody_waits().await;
+            assert!(matches!(quiet.call.take(), Taken::Messages(messages) if messages.len() == 1));
+            quiet.nobody_waits().await;
+        }
+        quiet.ends_after(Event::Response, IDLE).await;
+    }
+
+    /// The bindings wait for the headers and the end by themselves to hand them to callbacks.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_callback_does_not_count_as_idle_time() {
+        let quiet = Quiet::start();
+        let headers = quiet.wait(Event::ReportHeaders);
+        let end = quiet.wait(Event::ReportEnd);
+        quiet.nobody_waits().await;
+        quiet.send(message());
+        headers.await.expect("the headers are known");
+        quiet.nobody_waits().await;
+        assert!(matches!(quiet.call.take(), Taken::Messages(messages) if messages.len() == 1));
+        quiet.ends_after(Event::Response, IDLE).await;
+        end.await.expect("the end is known");
+    }
+
+    /// A message is not what the application waits for that waits for the end.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_end_counts_as_idle_time() {
+        let quiet = Quiet::start();
+        quiet.ends_after(Event::End, IDLE).await;
+
+        let quiet = Quiet::start();
+        let end = quiet.wait(Event::End);
+        tokio::time::sleep(IDLE / 2).await;
+        quiet.send(message());
+        let started = tokio::time::Instant::now();
+        ended(end).await;
+        assert_eq!(started.elapsed(), IDLE, "the message started it over");
+        assert_eq!(
+            quiet.call.status().expect("an end").code(),
+            Code::Unavailable
+        );
+    }
+
+    /// The time between two waits does not count, and the waits themselves add up.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_waits_add_up_after_one_was_given_up() {
+        for (event, all) in [Event::Response, Event::Headers, Event::End]
+            .into_iter()
+            .flat_map(|event| [(event, false), (event, true)])
+        {
+            let quiet = Quiet::start();
+            let waiting = quiet.wait(event);
+            tokio::time::sleep(IDLE / 4).await;
+            if all {
+                quiet.call.forget_all(event);
+            } else {
+                quiet.call.forget(|_| true);
+            }
+            waiting.await.expect_err("the waiter is gone");
+            quiet.nobody_waits().await;
+            quiet.ends_after(event, IDLE * 3 / 4).await;
+        }
     }
 
     #[test]

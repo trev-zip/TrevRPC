@@ -192,6 +192,8 @@ class FlowEndpoint {
    *   and message streams it receives, and the sink gets each message with its arrival, `{
    *   firstByteAt, lastByteAt, wireSize, laterBytes }` with `performance.now()` times. A flow that
    *   is not timed reads no clock.
+   * - `limits`: the limits of the call's responses, from responseLimits(), which its message streams
+   *   count toward as they are read.
    */
   openFlow({
     unreliable,
@@ -203,6 +205,7 @@ class FlowEndpoint {
     sendOptions,
     fail,
     timed = false,
+    limits,
   }) {
     const useStreams = this.#startStreams();
     const useDatagrams = (unreliable || receive) && this.#startDatagrams();
@@ -211,7 +214,7 @@ class FlowEndpoint {
     }
     const intake =
       useStreams && receive
-        ? new MessageStreamIntake({ inflate, maxFrameSize, fail, timed })
+        ? new MessageStreamIntake({ inflate, maxFrameSize, fail, timed, limits })
         : undefined;
     const flow = new CallFlow(this, this.#nextFlow, {
       check,
@@ -615,6 +618,10 @@ class CallFlow {
    * block or throw. Without a sink it is buffered, and dropped when the buffer is full.
    */
   #deliver(message, arrival) {
+    if (this.#released) {
+      // A message before this one, of the same datagram, failed the call.
+      return;
+    }
     if (this.#sink !== undefined) {
       this.#sink.datagram(message, arrival);
     } else if (this.#fits(message.byteLength)) {

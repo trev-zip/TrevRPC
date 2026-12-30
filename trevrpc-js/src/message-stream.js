@@ -108,9 +108,13 @@ export class MessageStreamReader {
    * message's frame arrived, as FrameReader.arrival says it, where the frame alone counts, not the
    * stream type and flow ID before it. A chunk that holds both is stamped when it arrived, not when
    * the frame is read.
+   *
+   * `tally`, a ResponseTally that streams share, counts the message and what `charged` does, and
+   * its errors reject.
    */
-  async readMessage(maxFrameSize = DefaultMaxFrameSize, budget = Infinity, timed = false) {
+  async readMessage(maxFrameSize = DefaultMaxFrameSize, budget = Infinity, timed = false, tally) {
     const frames = new FrameReader(this.#source, timed);
+    let message;
     let charged = 0;
     const charge = (type, known, headerLength, payloadLength) => {
       // Other known frames make the stream invalid and cost nothing.
@@ -119,9 +123,14 @@ export class MessageStreamReader {
       if (size > budget - charged) {
         throw resourceExhausted(`message stream exceeds the cumulative limit of ${budget} bytes`);
       }
+      if (message === undefined && (type === FrameType.Message || type === FrameType.ZstdMessage)) {
+        tally?.chargeMessage();
+      }
+      if (message === undefined || !known) {
+        tally?.chargeBytes(size);
+      }
       charged += size;
     };
-    let message;
     let arrival;
     for (;;) {
       let frame;

@@ -3,7 +3,6 @@ package trevrpc
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 )
@@ -24,24 +23,25 @@ const messageStreamLimit = 16
 
 // bodyBudget is the cumulative limit of the bytes a call's direction may
 // charge, shared by the reader of the call's stream and the readers of its
-// message streams, which run on goroutines of their own.
+// message streams, which run on goroutines of their own. For the responses of a
+// client's call it is only the readers of the message streams, and they charge
+// their messages to it as well (see responseLimits.budget).
 type bodyBudget struct {
-	used atomic.Int64
+	// direction is "request" or "response", for the errors.
+	direction string
+	used      atomic.Int64
 	// max is the limit, negative for none.
-	max int64
+	max      int64
+	messages atomic.Int64
+	// maxMessages is the most message streams, negative for no limit.
+	maxMessages int64
 }
 
-// errRequestBodyLimit is the error of a request that charged more than the
-// cumulative limit of limit bytes, whether on the call's stream or on a message
-// stream.
-func errRequestBodyLimit(limit int64) error {
-	return ResourceExhausted(fmt.Sprintf("request stream exceeded maximum body size of %d bytes", limit))
-}
-
-// newBodyBudget returns a budget of limit bytes, negative for none, with used
-// bytes already charged.
+// newBodyBudget returns the budget of a server's requests: limit bytes,
+// negative for none, with used bytes already charged. Its messages are counted
+// as the handler receives them.
 func newBodyBudget(limit, used int) *bodyBudget {
-	b := &bodyBudget{max: int64(limit)}
+	b := &bodyBudget{direction: "request", max: int64(limit), maxMessages: -1}
 	b.used.Store(int64(used))
 	return b
 }
@@ -50,7 +50,19 @@ func newBodyBudget(limit, used int) *bodyBudget {
 func (b *bodyBudget) charge(n int) error {
 	used := b.used.Add(int64(n))
 	if b.max >= 0 && used > b.max {
-		return errRequestBodyLimit(b.max)
+		return errBodyTooLarge(b.direction, b.max)
+	}
+	return nil
+}
+
+// chargeMessage adds the message of a message stream, and reports an error when
+// that is one too many. It is safe on nil.
+func (b *bodyBudget) chargeMessage() error {
+	if b == nil || b.maxMessages < 0 {
+		return nil
+	}
+	if b.messages.Add(1) > b.maxMessages {
+		return errTooManyMessages(b.direction, b.maxMessages)
 	}
 	return nil
 }

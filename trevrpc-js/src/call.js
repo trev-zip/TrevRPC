@@ -23,6 +23,7 @@ import {
 import { selects, supersedeSelection } from "./message-options.js";
 import { normalizeMetadata, validateMetadata } from "./metadata.js";
 import { checkPriority, sendOrder } from "./priority.js";
+import { MaxTimerDelayMs } from "./response-limits.js";
 import {
   Code,
   TrevRpcError,
@@ -43,8 +44,6 @@ import {
 } from "./stream-compression.js";
 import { openWhenAvailable } from "./stream-open.js";
 
-/** Longest delay setTimeout can represent; it fires immediately beyond this. */
-export const MaxTimerDelayMs = 2_147_483_647;
 const MaxUint64 = 0xffffffffffffffffn;
 
 /** Returns the default call options, with the largest frame of a transport that has one. */
@@ -246,6 +245,8 @@ export class Call {
   #releaseResponse;
   /** Whether the call records when its response messages arrive; see the `arrival` getter. */
   #timed;
+  /** The limits on the call's responses, from responseLimits(). */
+  #limits;
   /** The writable side of the call's stream, whose `sendOrder` a priority change sets. */
   #writable;
   /** The writes on the call's current stream that have not completed yet. */
@@ -291,9 +292,10 @@ export class Call {
    * setPriority() changes it while the call runs.
    *
    * With `timed`, the call records when its response messages arrive, on its stream, in datagrams
-   * and on message streams, and a replay keeps doing it; nothing is recorded otherwise.
+   * and on message streams, and a replay keeps doing it; nothing is recorded otherwise. `limits`,
+   * from responseLimits(), are those that the response message streams count toward.
    */
-  static async open(transport, request, message, options, rpc = {}, timed = false) {
+  static async open(transport, request, message, options, rpc = {}, timed = false, limits) {
     const priority = checkPriority(options.priority) ?? rpc.priority;
     const prioritized = priority === undefined ? request : { ...request, priority };
     const streamOptions =
@@ -320,6 +322,7 @@ export class Call {
       const session = perSession ? {} : undefined;
       const stream = await openStream(transport, scope.signal, session, streamOptions);
       call = new Call(stream, scope, options.maxFrameSize, timed);
+      call.#limits = limits;
       call.#setup = {
         transport,
         request: { ...prioritized, metadata: options.metadata },
@@ -367,6 +370,7 @@ export class Call {
         sendOptions: (urgency) => this.#messageStreamOptions(urgency),
         fail: (error) => this.fail(error),
         timed: this.#timed,
+        limits: this.#limits,
       });
       const flow = this.#flow;
       this.#sendDatagrams = flow !== undefined && Boolean(datagrams?.send);

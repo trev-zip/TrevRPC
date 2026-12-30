@@ -1,5 +1,6 @@
 package zip.trev.trevrpc
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -58,7 +59,24 @@ internal class NativeStream(
         }
     }
 
-    private fun ended(): Status? = closed ?: Native.status(call)?.let(::statusOf)
+    /**
+     * As [await], for an application that waits as [wait] says. The runtime's idle timeout counts the
+     * time that it does, so one that gives up says so.
+     */
+    private suspend fun <T : Any> await(
+        wait: Int,
+        look: () -> T?,
+    ): T {
+        try {
+            return await(look)
+        } catch (error: CancellationException) {
+            Native.forget(call, wait)
+            throw error
+        }
+    }
+
+    /** How the call ended, if it did, for an application that waits for that if it is [awaited]. */
+    private fun ended(awaited: Boolean = false): Status? = closed ?: Native.status(call, awaited)?.let(::statusOf)
 
     override suspend fun send(
         message: ByteArray,
@@ -108,11 +126,14 @@ internal class NativeStream(
 
     override fun closeSend() = Native.finish(call)
 
-    override suspend fun headers(): Metadata =
-        await {
-            val headers = Native.headers(call) ?: closedHeaders
-            headers?.let { Metadata.fromArrays(it) } ?: ended()?.let { throw TrevRpcException(it) }
-        }
+    override suspend fun headers(): Metadata = await(HEADERS) { headersOrEnd(awaited = true) }
+
+    override suspend fun reportedHeaders(): Metadata = await { headersOrEnd(awaited = false) }
+
+    private fun headersOrEnd(awaited: Boolean): Metadata? {
+        val headers = Native.headers(call, awaited) ?: closedHeaders
+        return headers?.let { Metadata.fromArrays(it) } ?: ended()?.let { throw TrevRpcException(it) }
+    }
 
     override suspend fun receive(): TimedMessage<ByteArray>? = reading.withLock { receiveNext() }
 
@@ -121,7 +142,12 @@ internal class NativeStream(
             batch.next()?.let { return it }
             when (val taken = Native.take(call)) {
                 null -> {
-                    readable.receive()
+                    try {
+                        readable.receive()
+                    } catch (error: CancellationException) {
+                        Native.forget(call, RESPONSE)
+                        throw error
+                    }
                 }
 
                 is ByteArray -> {
@@ -141,7 +167,7 @@ internal class NativeStream(
         }
     }
 
-    override suspend fun status(): Status = await(::ended)
+    override suspend fun status(): Status = await(END) { ended(awaited = true) }
 
     override fun supersede(filters: List<SupersedeFilter>) =
         Native.supersede(call, filters.flatMap { listOf(it.kind, it.value) }.toLongArray())
@@ -153,8 +179,8 @@ internal class NativeStream(
     override fun close() {
         if (closed != null) return
         // Before the call is gone, so that whoever does not find them there finds them here.
-        closedHeaders = Native.headers(call)
-        closed = Native.status(call)?.let(::statusOf) ?: CLOSED
+        closedHeaders = Native.headers(call, false)
+        closed = Native.status(call, false)?.let(::statusOf) ?: CLOSED
         Native.closeStream(call)
         wake()
     }
@@ -163,6 +189,11 @@ internal class NativeStream(
         const val QUEUED = 0
         const val WAITING = 1
         const val BUSY = 2
+
+        // What the application waits for, as Native.forget has it.
+        const val RESPONSE = 0
+        const val HEADERS = 1
+        const val END = 2
         val CLOSED = Status.cancelled("the call was closed before its final status")
     }
 }
