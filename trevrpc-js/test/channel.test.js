@@ -87,6 +87,19 @@ test("connect resolves with a channel once the session is ready", async () => {
   assert.equal(channel.state, "closed");
 });
 
+test("a browser's channel has no backup paths", async () => {
+  const { WebTransport } = fakeWebTransport();
+  const channel = createChannel("https://example.test/trevrpc", {
+    WebTransport,
+    transports: WebTransportOnly,
+    multipath: true,
+  });
+  const refused = { code: Code.FailedPrecondition };
+  assert.throws(() => channel.setBackupAddresses(["192.0.2.1"]), refused);
+  assert.throws(() => channel.setBackupInterfaces(["wwan0"]), refused);
+  channel.close();
+});
+
 test("the protocols option is the protocol version and cannot be overridden", async () => {
   const { WebTransport, sessions } = fakeWebTransport();
   const connecting = connect("https://example.test/trevrpc", {

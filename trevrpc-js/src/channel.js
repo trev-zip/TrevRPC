@@ -211,6 +211,16 @@ export class Channel {
     this.#connectionMetadata.set(metadata);
   }
 
+  /** Only the channels of Node.js have backup paths; see index.d.ts. */
+  setBackupAddresses() {
+    throw failedPrecondition("backup paths need Node.js");
+  }
+
+  /** As setBackupAddresses(). */
+  setBackupInterfaces() {
+    throw failedPrecondition("backup paths need Node.js");
+  }
+
   /**
    * Opens a bidirectional stream on the current session, with WebTransport's
    * `createBidirectionalStream` options, such as `sendOrder`, which QMux over WebSocket takes too.

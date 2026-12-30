@@ -85,8 +85,11 @@ impl Client {
 
     /// Keeps a backup path over the interface of this name, or none.
     pub fn set_backup_interface(&self, name: Option<String>) -> Result<(), Status> {
-        self.backup_networks
-            .set(&self.channel, name, |name| Network::interface(name.clone()))
+        self.backup_networks.set(
+            name,
+            |name| Network::interface(name.clone()),
+            |networks| self.channel.set_backup_networks(networks),
+        )
     }
 
     pub fn is_closed(&self) -> bool {

@@ -143,8 +143,11 @@ impl Client {
     /// Replaces the networks that the QUIC connections keep backup paths over, by their handles.
     pub fn set_backup_networks(&self, handles: &[u64]) -> Result<(), Status> {
         let handles = handles.iter().copied();
-        self.backup_networks
-            .set(&self.channel, handles, |&handle| network::of(handle))
+        self.backup_networks.set(
+            handles,
+            |&handle| network::of(handle),
+            |networks| self.channel.set_backup_networks(networks),
+        )
     }
 
     /// Moves the QUIC connection to the network that is the default one now; see

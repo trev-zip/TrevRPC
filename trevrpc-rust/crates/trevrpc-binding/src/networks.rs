@@ -24,30 +24,32 @@ impl<K> Default for BackupNetworks<K> {
 }
 
 impl<K: PartialEq> BackupNetworks<K> {
-    /// Replaces them by the networks of `keys`, which `network` makes. One that was there before
-    /// stays the same, and so does its path.
+    /// Replaces them by the networks of `keys`, which `network` makes, one for each key, and has `apply` set these, as
+    /// [`LazyChannel::set_backup_networks`] does. One that was there before stays the same, and so
+    /// does its path.
     ///
     /// # Errors
     ///
-    /// When `channel` refuses them; see [`LazyChannel::set_backup_networks`].
-    pub fn set(
+    /// When `apply` refuses them, which leaves them as they were.
+    pub fn set<E>(
         &self,
-        channel: &LazyChannel,
         keys: impl IntoIterator<Item = K>,
         network: impl Fn(&K) -> Network,
-    ) -> Result<(), Status> {
+        apply: impl FnOnce(Vec<Network>) -> Result<(), E>,
+    ) -> Result<(), E> {
         // Held until the channel has them, so that they are set in the order of the calls.
         let mut current = lock(&self.0);
-        let networks: Vec<_> = keys
-            .into_iter()
-            .map(|key| {
-                let known = current.iter().find(|(other, _)| *other == key);
-                let network = known.map_or_else(|| network(&key), |(_, network)| network.clone());
-                (key, network)
-            })
-            .collect();
+        let mut networks: Vec<(K, Network)> = Vec::new();
+        for key in keys {
+            if networks.iter().any(|(other, _)| *other == key) {
+                continue;
+            }
+            let known = current.iter().find(|(other, _)| *other == key);
+            let network = known.map_or_else(|| network(&key), |(_, network)| network.clone());
+            networks.push((key, network));
+        }
         let named = networks.iter().map(|(_, network)| network.clone());
-        channel.set_backup_networks(named.collect())?;
+        apply(named.collect())?;
         *current = networks;
         drop(current);
         Ok(())
@@ -117,7 +119,8 @@ mod tests {
                 count.fetch_add(1, Ordering::Relaxed);
                 Network::new(|_| Ok(()))
             };
-            networks.set(&channel, keys.iter().copied(), make).unwrap();
+            let apply = |networks| channel.set_backup_networks(networks);
+            networks.set(keys.iter().copied(), make, apply).unwrap();
             count.load(Ordering::Relaxed) - before
         };
         assert_eq!(set(&["cellular"]), 1);
@@ -125,5 +128,6 @@ mod tests {
         assert_eq!(set(&["cellular"]), 0);
         assert_eq!(set(&[]), 0);
         assert_eq!(set(&["cellular"]), 1, "it is another one after it was gone");
+        assert_eq!(set(&["cellular", "wired", "wired"]), 1, "one for each key");
     }
 }

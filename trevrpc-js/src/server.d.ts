@@ -441,6 +441,11 @@ export interface ServerOptions extends ServiceOptions {
    */
   earlyData?: boolean;
   /**
+   * Whether clients may keep backup paths open on a QUIC connection, so that their calls go on when
+   * the network that they use fails; true by default.
+   */
+  multipath?: boolean;
+  /**
    * The congestion controller of QUIC connections, HTTP/3 and WebTransport included, which decides
    * how fast the server sends: `"cubic"`, the default, or `"bbr3"`, which is experimental; see
    * "Congestion Control" in the wiki. Each client picks its own for what it sends. Connections

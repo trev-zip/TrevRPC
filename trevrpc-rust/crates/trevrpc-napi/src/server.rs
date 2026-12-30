@@ -100,6 +100,8 @@ pub struct NativeServerOptions {
     pub connection_idle_timeout: Option<f64>,
     pub shutdown_timeout: Option<f64>,
     pub misdirected_request_check: Option<bool>,
+    /// Whether clients may keep backup paths open.
+    pub multipath: bool,
     /// The attempts to connect per second above which clients must prove their address, or zero for
     /// always.
     pub address_validation_rate: Option<u32>,
@@ -117,6 +119,7 @@ fn server_options(options: &mut NativeServerOptions) -> Result<ServerOptions> {
         .with_compression(convert::compression(options.compression.take())?)
         .with_field_compression(options.field_compression)
         .with_early_data(options.early_data)
+        .with_multipath(options.multipath)
         .with_congestion_control(convert::congestion_control(
             options.congestion_controller.as_deref(),
         )?)

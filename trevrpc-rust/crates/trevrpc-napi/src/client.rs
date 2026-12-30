@@ -25,6 +25,7 @@ use trevrpc::{
 use trevrpc_binding::Wire;
 
 use crate::Bridge;
+use crate::backup::NativeBackupPaths;
 use crate::convert::{
     self, CompressionOptions, Stats, bytes_size, count, delivery, intern, invalid, thrown, timeout,
     timeout_option, whole,
@@ -360,15 +361,24 @@ impl NativeChannel {
             .map_err(|error| thrown(&error.into_status()))
     }
 
-    /// Connects, and ends operation `id`. Cancelling it gives up.
+    /// Connects, and ends operation `id`. Cancelling it gives up. With `backups`, QUIC connections use
+    /// several paths if the server does too, and keep those.
     #[napi]
-    pub fn connect(&self, id: i64, mut options: ChannelOptions) -> Result<()> {
+    pub fn connect(
+        &self,
+        id: i64,
+        mut options: ChannelOptions,
+        backups: Option<&NativeBackupPaths>,
+    ) -> Result<()> {
         let configs = options.trust().config().map_err(|status| thrown(&status))?;
         let mut config = options
             .config()?
             .with_reconnect_backoff(ExponentialBackoff::new(NEVER, NEVER));
         if options.qmux {
             config = config.with_tcp_fallback(configs.tcp);
+        }
+        if let Some(backups) = backups {
+            config = config.with_backup_paths(backups.paths.clone());
         }
         let mut builder = Channel::builder(&options.url)
             .map_err(|error| thrown(&error.into_status()))?

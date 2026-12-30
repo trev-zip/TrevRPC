@@ -24,8 +24,8 @@ use super::resolve::DialEndpoint;
 use crate::networks::{Network, NetworkSocket};
 use crate::{Error, Result, Status};
 
-/// The most backup paths that [`Channel::set_backup_addrs`](super::Channel::set_backup_addrs) and
-/// [`Channel::set_backup_networks`](super::Channel::set_backup_networks) take.
+/// The most backup paths that [`Channel::set_backup_addrs`](super::Channel::set_backup_addrs),
+/// [`Channel::set_backup_networks`](super::Channel::set_backup_networks) and [`BackupPaths`] take.
 pub const MAX_BACKUP_PATHS: usize = 2;
 
 /// How long a path that failed waits before it is opened again, at first and at most.
@@ -34,7 +34,7 @@ const MAX_RETRY_DELAY: Duration = Duration::from_mins(1);
 
 /// Where a backup path starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Backup {
+enum Backup {
     /// A local address, through the endpoint's own socket.
     Addr(IpAddr),
     /// A network, through a socket of its own.
@@ -55,8 +55,13 @@ impl Backup {
 /// end of the path, or its own.
 const SOCKET_LINGER: Duration = Duration::from_secs(3);
 
-/// What a channel's connections keep backup paths from.
-#[derive(Clone)]
+/// What the QUIC connections of channels keep backup paths from, which its clones share.
+///
+/// A channel has its own, which [`Channel::set_backup_addrs`](super::Channel::set_backup_addrs) and
+/// [`Channel::set_backup_networks`](super::Channel::set_backup_networks) set. Give several channels,
+/// or one that is not connected yet, the same with
+/// [`ChannelConfig::with_backup_paths`](super::ChannelConfig::with_backup_paths).
+#[derive(Clone, Debug)]
 pub struct BackupPaths(watch::Sender<Vec<Backup>>);
 
 /// Keeps the backup paths of one connection open until it is dropped, which leaves the paths as they
@@ -69,9 +74,39 @@ impl Drop for KeptPaths {
     }
 }
 
+impl Default for BackupPaths {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BackupPaths {
+    /// None, until they are set.
+    #[must_use]
     pub fn new() -> Self {
         Self(watch::Sender::new(Vec::new()))
+    }
+
+    /// Does for every channel that has these what
+    /// [`Channel::set_backup_addrs`](super::Channel::set_backup_addrs) does for one.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for too many addresses or one that no interface can have. The backup paths
+    /// stay as they were then.
+    pub fn set_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> Result<()> {
+        self.set(addrs.into_iter().map(Backup::Addr))
+    }
+
+    /// Does for every channel that has these what
+    /// [`Channel::set_backup_networks`](super::Channel::set_backup_networks) does for one. Channels
+    /// on an endpoint of the caller's go without.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for too many networks. The backup paths stay as they were then.
+    pub fn set_networks(&self, networks: impl IntoIterator<Item = Network>) -> Result<()> {
+        self.set(networks.into_iter().map(Backup::Network))
     }
 
     /// Replaces the backups, for the connections there are and those to come.
@@ -80,7 +115,7 @@ impl BackupPaths {
     ///
     /// `InvalidArgument` for more than [`MAX_BACKUP_PATHS`], or an address that no interface can
     /// have, which leaves them as they were.
-    pub fn set(&self, backups: impl IntoIterator<Item = Backup>) -> Result<()> {
+    fn set(&self, backups: impl IntoIterator<Item = Backup>) -> Result<()> {
         let mut wanted = Vec::new();
         for backup in backups {
             let backup = match backup {
@@ -114,7 +149,11 @@ impl BackupPaths {
 
     /// Opens the paths of `connection`, one of `endpoint`'s, now and whenever they or the backups
     /// change.
-    pub fn keep(&self, connection: &quinn::Connection, endpoint: &DialEndpoint) -> KeptPaths {
+    pub(crate) fn keep(
+        &self,
+        connection: &quinn::Connection,
+        endpoint: &DialEndpoint,
+    ) -> KeptPaths {
         let keeper = Keeper {
             connection: connection.clone(),
             endpoint: endpoint.clone(),

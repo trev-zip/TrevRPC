@@ -46,7 +46,7 @@ mod upload;
 
 pub use crate::networks::Network;
 pub use crate::{ConnectionStats, TransportKind};
-pub use backup_paths::MAX_BACKUP_PATHS;
+pub use backup_paths::{BackupPaths, MAX_BACKUP_PATHS};
 pub use builder::ChannelBuilder;
 pub use call::{Call, bidirectional_streaming, client_streaming, server_streaming, unary};
 pub use channel::{

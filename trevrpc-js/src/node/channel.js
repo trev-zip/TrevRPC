@@ -8,13 +8,22 @@ import { CallEngine } from "../call-engine.js";
 import { MaxTimerDelayMs, checkTimeout } from "../call.js";
 import { certificateHashesUrl, fetchServerCertificateHashes } from "../certificate-hashes.js";
 import { Channel as BaseChannel, Transports, WithSession, connectTimeoutMs } from "../channel.js";
-import { TrevRpcError, cancelled, deadlineExceeded, invalidArgument } from "../status.js";
+import {
+  TrevRpcError,
+  cancelled,
+  deadlineExceeded,
+  failedPrecondition,
+  invalidArgument,
+} from "../status.js";
 import { checked, nativeBridge } from "./bridge.js";
 import { held } from "./keep-alive.js";
 import { NativeSession, connectSession } from "./session.js";
 
 const NativeTransports = Object.freeze(["quic", "qmux"]);
 const DefaultIdleTimeoutMs = 30_000;
+
+/** The backup paths of each channel with the `multipath` option, which its sessions share. */
+const backupPaths = new WeakMap();
 
 /**
  * A connection to a TrevRPC server that reconnects in the background after it is lost: native QUIC,
@@ -63,6 +72,8 @@ export class Channel extends BaseChannel {
     const { addon } = nativeBridge();
     checked(() => addon.NativeChannel.check({ ...addonOptions, qmux: false }));
     const metadata = this.connectionMetadata;
+    const backups = options.multipath === true ? new addon.NativeBackupPaths() : undefined;
+    backupPaths.set(this, backups);
     const native = (qmux) => ({
       transport: qmux ? "qmux" : "quic",
       dial: async (signal) => {
@@ -71,7 +82,7 @@ export class Channel extends BaseChannel {
         if (signal?.aborted) {
           throw cancelled("connection cancelled", signal.reason);
         }
-        return await connectSession(settings, metadata, signal);
+        return await connectSession(settings, metadata, qmux ? undefined : backups, signal);
       },
     });
     return {
@@ -88,6 +99,26 @@ export class Channel extends BaseChannel {
   [CallEngine](options) {
     const session = super[WithSession](nativeSession);
     return session instanceof Promise ? held(whileConnecting(session, options)) : session;
+  }
+
+  setBackupAddresses(addresses) {
+    const backups = this.#backups();
+    checked(() => backups.setAddresses([...addresses]));
+  }
+
+  setBackupInterfaces(names) {
+    const backups = this.#backups();
+    if (!checked(() => backups.setInterfaces([...names]))) {
+      throw failedPrecondition("backup interfaces need Linux or macOS");
+    }
+  }
+
+  #backups() {
+    const backups = backupPaths.get(this);
+    if (backups === undefined) {
+      throw failedPrecondition('backup paths need the multipath option and the "quic" transport');
+    }
+    return backups;
   }
 
   /**

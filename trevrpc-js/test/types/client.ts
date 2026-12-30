@@ -59,6 +59,11 @@ createChannel("https://localhost:4433/trevrpc", {
     fetch,
   })
 )[0]?.value satisfies ArrayBuffer | ArrayBufferView | undefined;
+const failover = createChannel("https://localhost:4433", { multipath: true });
+failover.setBackupAddresses(new Set(["198.51.100.7"]));
+failover.setBackupInterfaces(["wwan0"]);
+// @ts-expect-error a list of them
+failover.setBackupInterfaces(5);
 channel.state satisfies "connecting" | "ready" | "reconnecting" | "closed";
 channel.transport satisfies "webtransport" | "websocket" | "quic" | "qmux" | undefined;
 const stats: ConnectionStats | undefined = await channel.connectionStats();

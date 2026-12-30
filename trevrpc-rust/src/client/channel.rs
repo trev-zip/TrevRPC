@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::{broadcast, watch};
 
-use super::backup_paths::{Backup, BackupPaths};
+use super::backup_paths::BackupPaths;
 use super::pool::{
     DEFAULT_BYTE_RATE, DEFAULT_CALL_RATE, DEFAULT_CROWDED_DIAL_WAIT, DEFAULT_IDLE_TIMEOUT,
     default_max_connections,
@@ -151,6 +151,7 @@ pub struct ChannelConfig {
     early_data: bool,
     congestion_control: CongestionControl,
     multipath: bool,
+    backup_paths: Option<BackupPaths>,
 }
 
 impl ChannelConfig {
@@ -182,6 +183,7 @@ impl ChannelConfig {
             early_data: false,
             congestion_control: CongestionControl::Cubic,
             multipath: false,
+            backup_paths: None,
         }
     }
 
@@ -234,6 +236,16 @@ impl ChannelConfig {
     pub const fn with_multipath(mut self, multipath: bool) -> Self {
         self.multipath = multipath;
         self
+    }
+
+    /// Has the channel keep the backup paths of `paths`, which can be set before it connects and
+    /// which it may share with others, instead of its own. It turns multipath on, as
+    /// [`Self::with_multipath`] does. [`Channel::set_backup_addrs`] and
+    /// [`Channel::set_backup_networks`] then set those of every channel that shares them.
+    #[must_use]
+    pub fn with_backup_paths(mut self, paths: BackupPaths) -> Self {
+        self.backup_paths = Some(paths);
+        self.with_multipath(true)
     }
 
     /// Returns whether QUIC connections may use several paths.
@@ -733,7 +745,9 @@ impl Channel {
             quic_crowded_dial_wait: config.quic_crowded_dial_wait,
             quic_failed_at: Arc::default(),
             early_data: config.early_data,
-            backup_paths: config.multipath.then(BackupPaths::new),
+            backup_paths: config
+                .multipath
+                .then(|| config.backup_paths.clone().unwrap_or_default()),
         };
         let transport = dialer.dial_early().await?;
         let initial_state = ChannelState {
@@ -812,8 +826,7 @@ impl Channel {
     /// `FailedPrecondition` without [`ChannelConfig::with_multipath`], and `InvalidArgument` for too
     /// many addresses or one that no interface can have. The addresses stay as they were then.
     pub fn set_backup_addrs(&self, addrs: impl IntoIterator<Item = IpAddr>) -> Result<()> {
-        self.backup_paths()?
-            .set(addrs.into_iter().map(Backup::Addr))
+        self.backup_paths()?.set_addrs(addrs)
     }
 
     /// Sets the networks that each of the channel's QUIC connections keeps a backup path over, at
@@ -837,7 +850,7 @@ impl Channel {
                 "backup networks need a channel that binds its own endpoint",
             )));
         }
-        paths.set(networks.into_iter().map(Backup::Network))
+        paths.set_networks(networks)
     }
 
     fn backup_paths(&self) -> Result<&BackupPaths> {

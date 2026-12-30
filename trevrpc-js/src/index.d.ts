@@ -1053,6 +1053,13 @@ export interface ConnectOptions {
    */
   earlyData?: boolean;
   /**
+   * Lets the "quic" transport of Node.js keep backup paths to the server open, those of
+   * `Channel.setBackupAddresses()` or `setBackupInterfaces()`, so that its calls go on when the network
+   * that they use fails. The server has to support it, as those on trevrpc-rust do. False by
+   * default. Browsers ignore it.
+   */
+  multipath?: boolean;
+  /**
    * The congestion controller of the "quic" transport of Node.js, which decides how fast the
    * client sends: `"cubic"`, the default, or `"bbr3"`, which is experimental; see "Congestion
    * Control" in the wiki. The server picks its own for what it sends. Browsers ignore it, and so
@@ -1170,6 +1177,23 @@ export class Channel implements Transport {
    * the old.
    */
   setConnectionMetadata(metadata?: MetadataInput): void;
+  /**
+   * Replaces the backup paths of a channel with the `multipath` option by paths from these local IP
+   * addresses, two at most, such as that of a second network interface; none closes them. The
+   * system's routing decides which interface their packets leave through, for which Linux needs a
+   * rule. The channel keeps the addresses when it reconnects, and one may be named before an
+   * interface has it. Throws a TrevRpcError with `FailedPrecondition` without the option and in
+   * browsers, and with `InvalidArgument` for too many addresses or what is none, which leaves the
+   * paths as they were. See "Backup Paths" in the wiki.
+   */
+  setBackupAddresses(addresses: Iterable<string>): void;
+  /**
+   * As `setBackupAddresses()`, but with paths through the network interfaces of these names, such as
+   * `wwan0`, whatever the system's routing says of their addresses. Each needs a route to the server.
+   * On Linux and macOS only; it throws `FailedPrecondition` elsewhere. Each of the two replaces what
+   * either set before.
+   */
+  setBackupInterfaces(names: Iterable<string>): void;
   createBidirectionalStream(): Promise<TransportStream>;
   /** Opens a stream together with the session that carries it. */
   createBidirectionalStreamWithSession(): Promise<{

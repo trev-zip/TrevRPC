@@ -12,7 +12,7 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime as _, UdpSender};
-use trevrpc::client::{Channel, ChannelConfig, MAX_BACKUP_PATHS, Network};
+use trevrpc::client::{BackupPaths, Channel, ChannelConfig, MAX_BACKUP_PATHS, Network};
 use trevrpc::server::{RequestContext, Server, ServerOptions};
 use trevrpc::{BoxStream, Code, Status};
 
@@ -306,6 +306,29 @@ async fn backup_addresses_can_change() -> TestResult {
     ensure_eq!(test.client_ip().await?, MAIN);
     ensure_eq!(test.channel.state().generation(), 1);
     test.stop().await
+}
+
+#[tokio::test]
+async fn channels_share_backup_paths() -> TestResult {
+    let paths = BackupPaths::new();
+    // Before any of them is there.
+    paths.set_addrs([BACKUP])?;
+    let config = || ChannelConfig::new().with_backup_paths(paths.clone());
+    let first = Test::connect(true, config()).await?;
+    let second = Test::connect(true, config()).await?;
+    let wait = async |expected: &[IpAddr]| {
+        for test in [&first, &second] {
+            within!(TEST_TIMEOUT, wait_for_backups(&test.channel, 1, expected))?;
+        }
+        TestResult::Ok(())
+    };
+    wait(&[BACKUP]).await?;
+    paths.set_addrs([OTHER_BACKUP])?;
+    wait(&[OTHER_BACKUP]).await?;
+    first.channel.set_backup_addrs([])?;
+    wait(&[]).await?;
+    first.stop().await?;
+    second.stop().await
 }
 
 /// An address that no interface has neither ends the connection nor keeps others from working.

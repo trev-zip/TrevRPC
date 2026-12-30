@@ -70,15 +70,22 @@ export async function dial(t, { url, tls, tcpPort }, options = {}) {
  * hold() keeps back what the server sends from then on, until release(): a handshake that starts
  * meanwhile goes no further than the first flight of the client. `sent` has the number of
  * datagrams each client sent, by its port, in the order they came.
+ *
+ * `lost` has the addresses of clients whose datagrams it drops in both directions, as if a network of
+ * theirs had failed, and `answered` the number of datagrams that each address got. `port` can change, to
+ * that of another server.
  */
 export async function relay(t, port) {
   const front = createSocket("udp4");
   /** The answers that wait for release(), while hold() keeps them back. */
   let held;
   const relayed = {
+    port,
     isBlocked: port === undefined,
     connections: new Set(),
     sent: new Map(),
+    lost: new Set(),
+    answered: new Map(),
     hold() {
       held ??= [];
     },
@@ -90,7 +97,7 @@ export async function relay(t, port) {
       }
     },
   };
-  /** The sockets towards the server, by the port of the client. */
+  /** The sockets towards the server, by the address and port of the client. */
   const backs = new Map();
   front.on("message", (packet, client) => {
     relayed.sent.set(client.port, (relayed.sent.get(client.port) ?? 0) + 1);
@@ -100,16 +107,18 @@ export async function relay(t, port) {
       const id = packet.subarray(source + 1, source + 1 + packet[source]);
       relayed.connections.add(id.toString("hex"));
     }
-    if (relayed.isBlocked) {
+    if (relayed.isBlocked || relayed.lost.has(client.address)) {
       return;
     }
-    let back = backs.get(client.port);
+    const name = `${client.address}:${client.port}`;
+    let back = backs.get(name);
     if (back === undefined) {
       back = createSocket("udp4");
       back.on("message", (answer) => {
-        if (relayed.isBlocked) {
+        if (relayed.isBlocked || relayed.lost.has(client.address)) {
           return;
         }
+        relayed.answered.set(client.address, (relayed.answered.get(client.address) ?? 0) + 1);
         const send = () => front.send(answer, client.port, client.address);
         if (held === undefined) {
           send();
@@ -117,9 +126,9 @@ export async function relay(t, port) {
           held.push(send);
         }
       });
-      backs.set(client.port, back);
+      backs.set(name, back);
     }
-    back.send(packet, port, "127.0.0.1");
+    back.send(packet, relayed.port, "127.0.0.1");
   });
   front.bind(0, "127.0.0.1");
   await once(front, "listening");

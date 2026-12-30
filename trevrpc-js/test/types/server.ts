@@ -41,7 +41,7 @@ const metrics: ServerMetrics = {
   callFinished: ({ registered, method, code, elapsedMs }: FinishedCall) =>
     console.log(registered ? method : "other", code === Code.Ok, elapsedMs / 1000),
 };
-createServer({ developmentCertificate: true, metrics });
+createServer({ developmentCertificate: true, metrics, multipath: false });
 // @ts-expect-error not a callback of metrics
 createServer({ developmentCertificate: true, metrics: { callEnded() {} } });
 

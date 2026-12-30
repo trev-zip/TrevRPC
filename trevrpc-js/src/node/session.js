@@ -62,10 +62,11 @@ function nativeMethod(bridge, rpc) {
 
 /**
  * Connects a session with the addon's `options`, whose calls carry the connection metadata of
- * `metadata`, a ConnectionMetadataSource. Aborting `signal` gives up. Whoever waits for it keeps the
+ * `metadata`, a ConnectionMetadataSource. With `backups`, the addon's NativeBackupPaths, its QUIC
+ * connections keep those. Aborting `signal` gives up. Whoever waits for it keeps the
  * process running, as a channel that nobody uses should not when it reconnects.
  */
-export async function connectSession(options, metadata, signal) {
+export async function connectSession(options, metadata, backups, signal) {
   const bridge = nativeBridge();
   const closed = deferred();
   const id = bridge.register({ ended: ({ error }) => closed.resolve(error), flush() {} });
@@ -75,10 +76,11 @@ export async function connectSession(options, metadata, signal) {
     await bridge.operation(
       (operation) =>
         checked(() =>
-          channel.connect(operation, {
-            ...options,
-            connectionMetadata: marshalMetadata(current?.metadata),
-          }),
+          channel.connect(
+            operation,
+            { ...options, connectionMetadata: marshalMetadata(current?.metadata) },
+            backups,
+          ),
         ),
       { signal, background: true },
     );
