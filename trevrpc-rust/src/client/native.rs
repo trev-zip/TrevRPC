@@ -467,9 +467,14 @@ fn split_flow(
     if let Some(streams) = &mut request_streams {
         streams.set_priority(Some(priority));
     }
+    let datagrams = requests.map(|sender| sender.with_compression(dict.clone()));
     let request_flow = RequestFlow {
-        datagrams: requests.map(|sender| sender.with_compression(dict.clone())),
-        streams: request_streams.map(|streams| streams.with_compression(dict.clone())),
+        streams: request_streams.map(|streams| {
+            streams
+                .with_compression(dict.clone())
+                .beside(datagrams.as_ref())
+        }),
+        datagrams,
         accepted: accepted.clone(),
     };
     (

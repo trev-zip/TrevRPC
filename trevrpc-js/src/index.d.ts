@@ -781,6 +781,21 @@ export type Client<S extends DescService> = {
 };
 
 /**
+ * How messages travel: reliable and in order, on message streams of their own that a supersede can
+ * abandon, or as datagrams where they fit.
+ */
+export type Delivery = "reliable" | "droppable" | "unreliable";
+
+/**
+ * How the messages of each direction of `method`, of a protobuf-es service descriptor, travel, as its
+ * `trevrpc.method` option says (`request_delivery` and `response_delivery`). A direction that does
+ * not stream is reliable.
+ *
+ * @throws TrevRpcError with `Code.InvalidArgument` for an option that `createClient` refuses.
+ */
+export function methodDelivery(method: DescMethod): { requests: Delivery; responses: Delivery };
+
+/**
  * Creates a client for `service`, a service descriptor of protobuf-es (such as
  * `Greeter` from `greeter_pb.js`). The `trevrpc.method` option of each method decides
  * how its messages are delivered (`request_delivery`, `response_delivery`) and what its calls

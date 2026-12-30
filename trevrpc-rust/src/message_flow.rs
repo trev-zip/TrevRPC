@@ -32,7 +32,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::compression::{Accept, CallDict, inflate};
 use crate::congestion::{self, Progress};
-use crate::datagram::{Arrivals, MessageCount, Packable};
+use crate::datagram::{Arrivals, FlowSender, MessageCount, Packable};
 use crate::framing::{self, MAX_FRAME_HEADER_LEN, frame_type};
 use crate::limits::SharedTally;
 use crate::message_options::{self, CurrentOptions, MessageOptions, SupersedeFilter};
@@ -551,6 +551,9 @@ struct ControlState {
     /// Set for a client call's sender, which has no message streams until the server's ANSWER
     /// accepts them: until then a supersede does not set the floor, as it abandons nothing.
     gate: Option<Accepted>,
+    /// Set for the sender of an unreliable client call: what sends the messages that fit a
+    /// datagram, which are none of the direction's streams.
+    datagrams: Option<FlowSender>,
     /// The streams that are finished and not yet known to be delivered, with their lengths: they
     /// hold one of the direction's [`MAX_OPEN_STREAMS`] slots, and their bytes count toward the
     /// budget, until the peer has read or stopped them.
@@ -853,6 +856,7 @@ impl Control {
     fn abort(&self) {
         let mut state = self.state.lock_unpoisoned();
         state.aborted = true;
+        state.datagrams = None;
         state.queue.clear();
         drop(state);
         self.changed.notify_waiters();
@@ -904,6 +908,29 @@ impl Supersede {
     /// selects, or every one if there is none; see the type's documentation.
     pub fn supersede_matching(&self, filters: &[SupersedeFilter]) {
         self.0.supersede(filters);
+    }
+
+    /// Whether a supersede with `filters` abandons `message`, which a client call sends with
+    /// `options` and the direction has not taken yet: it does if a filter selects it and it would
+    /// go on a message stream, not as a datagram, nor on the call's stream, as all do until the
+    /// server's ANSWER accepts message streams. One that would fit a datagram only once compressed is
+    /// abandoned too: it is as stale, and has not gone out.
+    pub(crate) fn abandons(
+        &self,
+        filters: &[SupersedeFilter],
+        message: &[u8],
+        options: MessageOptions,
+    ) -> bool {
+        if !message_options::selected(filters, options) {
+            return false;
+        }
+        let state = self.0.state.lock_unpoisoned();
+        if !state.gate.as_ref().is_some_and(Accepted::get) {
+            return false;
+        }
+        let datagrams = state.datagrams.clone();
+        drop(state);
+        !datagrams.is_some_and(|datagrams| datagrams.fits(message))
     }
 
     /// Makes the messages that the stream feeding the direction yields from now on be sent with
@@ -1076,6 +1103,14 @@ impl StreamSender {
     #[must_use]
     pub(crate) fn gated_by(self, accepted: &Accepted) -> Self {
         self.control.state.lock_unpoisoned().gate = Some(accepted.clone());
+        self
+    }
+
+    /// Tells what a supersede leaves alone of the messages that the direction has not taken yet:
+    /// those that `datagrams` sends.
+    #[must_use]
+    pub(crate) fn beside(self, datagrams: Option<&FlowSender>) -> Self {
+        self.control.state.lock_unpoisoned().datagrams = datagrams.cloned();
         self
     }
 

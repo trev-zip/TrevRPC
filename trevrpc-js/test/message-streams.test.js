@@ -420,6 +420,23 @@ test("message options are checked, and a message on the call's stream accepts th
   assert.equal(uni.opened.length, 0);
 });
 
+test("a message that is refused has its send rejected already", async () => {
+  const { call } = await bidiCall({ call: { maxFrameSize: 1000 } });
+  const unencodable = {
+    toString() {
+      throw new Error("no string");
+    },
+  };
+  for (const [message, options] of [
+    [{ text: unencodable }],
+    [{ text: "x".repeat(2000) }],
+    [{ text: "a" }, { layer: 256 }],
+  ]) {
+    await assert.rejects(Promise.race([call.send(message, options), Promise.resolve()]));
+  }
+  await call.close();
+});
+
 test("a message larger than the call's limit fails its send and leaves the call going", async () => {
   const { call, uni, frames } = await bidiCall({ call: { maxFrameSize: 64 } });
   await call.headers;

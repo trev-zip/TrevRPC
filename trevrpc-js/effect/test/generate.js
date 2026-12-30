@@ -1,5 +1,5 @@
-// Generates build/test/gen/ from test/proto/echo.proto with the protoc-gen-es of this package, for
-// the runtime and type tests.
+// Generates build/test/gen/ from test/proto/, and the trevrpc/options.proto it imports, with the
+// protoc-gen-es of this package, for the runtime and type tests.
 import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -9,8 +9,11 @@ const outDir = fileURLToPath(new URL("../build/test/gen", import.meta.url));
 
 await rm(outDir, { recursive: true, force: true });
 await generateEs({
-  protoDirs: [fileURLToPath(new URL("proto", import.meta.url))],
-  files: ["echo.proto"],
+  protoDirs: [
+    fileURLToPath(new URL("proto", import.meta.url)),
+    fileURLToPath(new URL("../../../proto", import.meta.url)),
+  ],
+  files: ["echo.proto", "track.proto", "trevrpc/options.proto"],
   outDir,
   from: import.meta.url,
 });

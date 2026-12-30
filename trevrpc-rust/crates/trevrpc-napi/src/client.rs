@@ -34,8 +34,8 @@ use crate::runtime::{lock, runtime};
 use crate::tls::{Trust, Verify};
 
 /// How many reliable messages, and bytes, of a call may wait for the ones before them before the
-/// next send waits. Messages that newer ones may supersede do not wait here, where they would not be
-/// found.
+/// next send waits. Messages that newer ones may supersede do not wait here, unless JavaScript sends
+/// them without waiting.
 const SEND_AHEAD: usize = 64;
 const SEND_AHEAD_BYTES: usize = 256 * 1024;
 
@@ -706,11 +706,15 @@ impl Stream {
         self.room(requests);
     }
 
+    /// Whether little enough waits for JavaScript to send more, if messages may wait.
+    fn has_room(requests: &Requests) -> bool {
+        requests.messages.len() <= SEND_AHEAD / 2 && requests.bytes <= SEND_AHEAD_BYTES / 2
+    }
+
     /// Tells JavaScript that there is room, if it waits for it and there is.
     fn room(&self, requests: &mut Requests) {
         let closed = matches!(requests.phase, Phase::Closed) && !requests.finish;
-        let room = requests.messages.len() <= SEND_AHEAD / 2
-            && requests.bytes <= SEND_AHEAD_BYTES / 2
+        let room = Self::has_room(requests)
             && (self.ahead || !matches!(requests.phase, Phase::Pumping(_)));
         if requests.waiting && (closed || room) {
             requests.waiting = false;
@@ -775,9 +779,31 @@ impl Stream {
         }
     }
 
+    /// Abandons the unfinished messages that any of `filters` selects, or all without any: those
+    /// that `trevrpc` has, and those that still wait here for the pump, as JavaScript may send
+    /// several without waiting for room.
     pub fn supersede(&self, filters: &[SupersedeFilter]) {
-        if let Phase::Open(sender) | Phase::Pumping(sender) = &lock(&self.requests).phase {
-            sender.supersede_requests_matching(filters);
+        let mut requests = lock(&self.requests);
+        let requests = &mut *requests;
+        let (Phase::Open(sender) | Phase::Pumping(sender)) = &requests.phase else {
+            return;
+        };
+        sender.supersede_requests_matching(filters);
+        let waited = requests.messages.len();
+        requests
+            .messages
+            .retain(|(body, options)| !sender.supersede_abandons(filters, body, *options));
+        if requests.messages.len() < waited {
+            requests.bytes = requests.messages.iter().map(|(body, _)| body.len()).sum();
+            // The sends of the messages that were dropped are done, although the pump may never
+            // get to the end of a queue that JavaScript keeps adding to.
+            if requests.waiting && Self::has_room(requests) {
+                requests.waiting = false;
+                self.queue.push(Event::Room {
+                    id: self.id,
+                    closed: false,
+                });
+            }
         }
     }
 

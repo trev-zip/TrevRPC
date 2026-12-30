@@ -1384,6 +1384,22 @@ impl FlowSender {
         self
     }
 
+    /// Whether `message` alone fits a datagram now as it is, for whoever asks whether it may go as
+    /// one: one that only fits once compressed is not worth compressing for the answer, so it counts
+    /// as one that does not.
+    pub(crate) fn fits(&self, message: &[u8]) -> bool {
+        self.link
+            .max_size()
+            .is_some_and(|max| self.fits_in(max, message, message.len()))
+    }
+
+    /// Whether a datagram of `max` bytes holds the frame of `message` with a payload of
+    /// `payload_len` bytes, which compression may have made shorter.
+    fn fits_in(&self, max: usize, message: &[u8], payload_len: usize) -> bool {
+        let frame = message_frame_len(payload_len);
+        message.len() <= self.max_frame_size && self.header.len().saturating_add(frame) <= max
+    }
+
     /// Sends the messages in `batch`, draining it, as few datagrams as fit, in order; the messages
     /// that have to travel on the stream are pushed to `on_stream`, in order.
     ///
@@ -1431,10 +1447,7 @@ impl FlowSender {
                     |compressed| (ZSTD_MESSAGE_FRAME, compressed),
                 );
             let frame = message_frame_len(payload.len());
-            let max = max.filter(|max| {
-                message.bytes().len() <= self.max_frame_size
-                    && self.header.len().saturating_add(frame) <= *max
-            });
+            let max = max.filter(|max| self.fits_in(*max, message.bytes(), payload.len()));
             let Some(max) = max else {
                 on_stream.push(message);
                 continue;

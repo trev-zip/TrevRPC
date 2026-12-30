@@ -53,6 +53,21 @@ const replies = greeter.chat(
 - **Chunks.** Each chunk of a response stream holds the messages that arrived together, those of the [client's](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#errors-cancellation-and-streams) `batches()`, so chunk boundaries follow the network: `Stream.runForEachArray(responses, (chunk) => ...)` handles every message that has arrived in one go, and costs one effect per chunk rather than one per message. A chunk is never empty, and a failure comes after the chunk of the messages before it.
 - **Rendering.** Response streams deliver buffered messages without returning to the event loop, as the client does; see [Rendering long streams](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#rendering-long-streams) before rendering a long stream, and update a view once per chunk.
 
+### Superseding requests and arrival timing
+
+`createEffectDeliveryClient(service, transport, options?)` makes a client whose calls control how their messages are delivered, and see how they were. Its request streams yield messages, `requestWithOptions(message, { group, layer, urgency })` and `supersedeRequests(...filters)`, which do what the options of [`send()` and `supersedeRequests()`](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#message-streams) of the plain client do, in order with the messages:
+
+```ts
+const track = createEffectDeliveryClient(Track, channel, { messageTiming: true });
+
+// Each position makes those before it worthless.
+const replies = track.follow(
+  positions.pipe(Stream.flatMap((position) => Stream.make(supersedeRequests(), position))),
+);
+```
+
+So that a supersede does not wait behind the messages that it abandons, calls whose requests are droppable or unreliable pull the next one while up to `maxWaitingRequests` of those before (256 by default) wait to be sent. With `messageTiming`, response streams yield `{ message, timing }`, with [when each message arrived](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#message-arrival-timing). The [guide](https://trev.zip/llc/TrevRPC/wiki/JavaScript-Guide#effect) has more.
+
 ## Servers
 
 `@trevrpc/effect/server` makes the server a `Layer`. It runs on `trevrpc/server`, so a browser cannot import it.

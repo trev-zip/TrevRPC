@@ -617,7 +617,9 @@ export class Call {
    * has a stream to open, which waits while the call has as many as it may, and for the session's
    * stream credit. `options` are the message's options, which supersedeRequests() selects it by
    * (see checkMessageOptions()) and whose urgency, if any, its message stream takes in place of the
-   * call's; a message on the call's stream, or in a datagram, ignores them.
+   * call's; a message on the call's stream, or in a datagram, ignores them. Throws for a message
+   * larger than the call's frame size limit, except on a call that is optimistic, whose promise then
+   * rejects.
    */
   sendMessage(body, options) {
     if (this.#uploadEnded !== undefined) {
@@ -631,11 +633,7 @@ export class Call {
     }
     const message = this.#encode(body);
     if (this.#queueing) {
-      try {
-        checkFrameLength(message.size, this.#maxFrameSize);
-      } catch (error) {
-        return Promise.reject(error);
-      }
+      checkFrameLength(message.size, this.#maxFrameSize);
       return this.#upload(
         new Promise((resolve, reject) => {
           this.#unsent.push({ message, options, resolve, reject, dropped: false });

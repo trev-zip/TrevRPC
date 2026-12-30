@@ -8,6 +8,7 @@ import {
   createChannel,
   createClient,
   fetchServerCertificateHashes,
+  methodDelivery,
   type Client,
   type BidirectionalStreamingCall,
   type CallEnd,
@@ -16,6 +17,7 @@ import {
   type ClientStreamingCall,
   type Compression,
   type ConnectionStats,
+  type Delivery,
   type MessageOptions,
   type MessageTiming,
   type RequestValidator,
@@ -28,6 +30,10 @@ import {
 import { createCompression } from "trevrpc/zstd";
 
 import { Echo, EchoRequestSchema, type EchoResponse } from "../../build/interop/gen/interop_pb.js";
+
+methodDelivery(Echo.method.bidi) satisfies { requests: Delivery; responses: Delivery };
+// @ts-expect-error It takes a method, not a service.
+methodDelivery(Echo);
 
 const channel = await connect("https://localhost:4433/trevrpc", {
   serverCertificateHashes: [{ algorithm: "sha-256", value: new Uint8Array(32) }],

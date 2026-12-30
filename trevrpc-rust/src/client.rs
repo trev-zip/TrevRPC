@@ -947,6 +947,23 @@ impl<T, C> RequestSender<T, C> {
         }
     }
 
+    /// Whether a supersede with `filters` abandons `message`, encoded, which the caller would send
+    /// with `options` but still holds back: a binding that queues messages in front of the sender
+    /// drops those with it that [`Self::supersede_requests_matching`] cannot reach.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn supersede_abandons(
+        &self,
+        filters: &[SupersedeFilter],
+        message: &[u8],
+        options: MessageOptions,
+    ) -> bool {
+        self.state
+            .supersede
+            .get()
+            .is_some_and(|supersede| supersede.abandons(filters, message, options))
+    }
+
     /// The status the server ended the call with, once it is known, which can be before the
     /// response stream returns it. It tells a send that failed with `Cancelled` because the server
     /// completed the call, whose status is then `OK`, from one that failed for another reason.

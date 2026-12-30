@@ -378,6 +378,7 @@ class StreamingCall extends NativeCall {
     return this.#headersKnown.promise;
   }
 
+  // Refuses a message before it waits for anything, as the call in client.js says.
   async send(message, options) {
     const tag = checkMessageOptions(options);
     const { requestType, validate, requestCodec } = this.#rpc;

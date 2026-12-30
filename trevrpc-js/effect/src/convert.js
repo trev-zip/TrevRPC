@@ -18,9 +18,24 @@ export function toTrevRpcError(error) {
  * Ending the stream does not cancel the call.
  */
 export function messageStream(call) {
-  const pull = Effect.tryPromise({
-    try: () => call.recvAvailable(),
-    catch: toTrevRpcError,
-  }).pipe(Effect.flatMap((batch) => (batch === undefined ? Cause.done() : Effect.succeed(batch))));
+  return receiveStream(() => call.recvAvailable());
+}
+
+/**
+ * Like messageStream(), but of `{ message, timing }`, as `recvTimed()` of a client's call returns
+ * them, one in each chunk.
+ */
+export function timedMessageStream(call) {
+  return receiveStream(async () => {
+    const next = await call.recvTimed();
+    return next === undefined ? undefined : [next];
+  });
+}
+
+/** The stream of the chunks that the promises of `receive` resolve with, until one has none. */
+function receiveStream(receive) {
+  const pull = Effect.tryPromise({ try: receive, catch: toTrevRpcError }).pipe(
+    Effect.flatMap((chunk) => (chunk === undefined ? Cause.done() : Effect.succeed(chunk))),
+  );
   return Stream.fromPull(Effect.succeed(pull));
 }

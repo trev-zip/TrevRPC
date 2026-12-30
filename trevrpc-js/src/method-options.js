@@ -144,6 +144,15 @@ export function methodSettings(method) {
   };
 }
 
+/**
+ * How the messages of each direction of `method` travel, as its `(trevrpc.method)` option says:
+ * `{ requests, responses }`, each a `Delivery`.
+ */
+export function methodDelivery(method) {
+  const { requestDelivery, responseDelivery } = methodSettings(method);
+  return { requests: requestDelivery, responses: responseDelivery };
+}
+
 /** `{ requests, responses }`, or undefined if neither is set. */
 function directions(requests, responses) {
   return requests || responses ? { requests, responses } : undefined;

@@ -206,7 +206,7 @@ buildNpmPackage (final: {
         const runtime = await import("trevrpc/client");
         assert.deepEqual(Object.keys(runtime).sort(), [
           "Channel", "Code", "TrevRpcError", "bearerMetadata", "codeName", "connect", "createChannel",
-          "createClient", "fetchServerCertificateHashes",
+          "createClient", "fetchServerCertificateHashes", "methodDelivery",
         ]);
         const server = await import("trevrpc/server");
         assert.deepEqual(Object.keys(server).sort(), [

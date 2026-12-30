@@ -131,8 +131,8 @@ runCommand "trevrpc-js-release-check"
       package/package.json package/src/plugin.js package/src/protoc-gen-es.js \
       | diff -u - "$out/trevrpc-js-protoc-gen.list"
     printf '%s\n' package/LICENSE package/README.md package/package.json package/src/convert.js \
-      package/src/index.d.ts package/src/index.js package/src/server.d.ts package/src/server.js \
-      | diff -u - "$out/trevrpc-js-effect.list"
+      package/src/delivery.js package/src/index.d.ts package/src/index.js package/src/server.d.ts \
+      package/src/server.js | diff -u - "$out/trevrpc-js-effect.list"
     printf '%s\n' package/LICENSE package/README.md package/package.json \
       package/src/index.d.ts package/src/index.js | diff -u - "$out/trevrpc-js-protovalidate.list"
 

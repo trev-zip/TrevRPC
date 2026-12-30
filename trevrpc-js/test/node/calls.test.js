@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { DroppableEcho } from "../../build/interop/gen/unreliable_pb.js";
+import { DroppableEcho, UnreliableEcho } from "../../build/interop/gen/unreliable_pb.js";
 import { withCodecs } from "../../src/codec.js";
 import { Sent, nativeBridge } from "../../src/node/bridge.js";
 import { HttpExchange } from "../../src/node/http.js";
@@ -607,6 +607,64 @@ test("a refused request on a message stream ends its call", async (t) => {
       for await (const _ of call);
     }, failsWith(Code.ResourceExhausted));
   }
+});
+
+for (const [service, methods] of Object.entries({
+  droppable: DroppableEcho,
+  unreliable: UnreliableEcho,
+})) {
+  for (const [filter, filters] of Object.entries({
+    "by group": [{ beforeGroup: 2 }],
+    "by layer": [{ fromLayer: 1 }],
+    "of every message": [],
+  })) {
+    test(`a supersede ${filter} drops the ${service} messages sent without waiting for room`, async (t) => {
+      const superseded = Promise.withResolvers();
+      const received = [];
+      const bidi = async function* (requests) {
+        yield { message: "started" };
+        await superseded.promise;
+        for await (const { message } of requests) {
+          received.push(message.trimEnd());
+        }
+      };
+      const served = await serve(t, {}, { services: [[methods, { bidi }]] });
+      const channel = await dial(t, served, { transports: ["quic"] });
+      const call = await createClient(methods, channel).bidi();
+      assert.equal((await call.recv()).message, "started");
+      // Several times what the client has on its way and the server reads ahead, each too large for
+      // a datagram.
+      const count = 800;
+      const message = "old".padEnd(16 * 1024);
+      const sends = Array.from({ length: count }, () =>
+        call.send({ message }, { group: 1, layer: 1 }),
+      );
+      call.supersedeRequests(...filters);
+      sends.push(call.send({ message: "new".padEnd(16 * 1024) }, { group: 2 }));
+      superseded.resolve();
+      // A dropped message is no failed send.
+      await Promise.all(sends);
+      await call.closeSend();
+      assert.equal(await call.recv(), undefined);
+      assert.ok(received.includes("new"), `received ${received.length} messages`);
+      assert.ok(received.length < count / 2, `received ${received.length} messages`);
+    });
+  }
+}
+
+test("a message that is refused has its send rejected already", async (t) => {
+  const bidi = (requests) => requests;
+  const served = await serve(t, {}, { services: [[DroppableEcho, { bidi }]] });
+  const channel = await dial(t, served, { transports: ["quic"] });
+  const call = await createClient(DroppableEcho, channel, { maxFrameSize: 1000 }).bidi();
+  for (const [message, options] of [
+    [{ count: -1 }],
+    [{ message: "x".repeat(2000) }],
+    [{ message: "a" }, { layer: 256 }],
+  ]) {
+    await assert.rejects(Promise.race([call.send(message, options), Promise.resolve()]));
+  }
+  await call.close();
 });
 
 test("a handler can answer requests that time out, which do not end its call", async (t) => {

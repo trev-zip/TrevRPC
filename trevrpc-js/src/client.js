@@ -353,6 +353,11 @@ class BidirectionalStreamingCall {
    * leave the client. A group that is not a non-negative safe integer, a layer that is not an
    * integer from 0 to 255, or an urgency that is not a non-negative integer fails with TypeError or
    * RangeError, and the message is not sent.
+   *
+   * The promise of a message that is refused for what it is, by its options, its encoding, the
+   * validator or its size, is rejected when send() returns, if the method's requests are not
+   * reliable. So a caller that sends without waiting, as @trevrpc/effect does, can tell before it
+   * sends the next.
    */
   async send(message, options) {
     const tag = checkMessageOptions(options);
@@ -365,8 +370,9 @@ class BidirectionalStreamingCall {
       this.#rpc.requestCodec,
       !this.#rpc.messageStreams?.send,
     );
+    const sending = this.#call.sendMessage(body, tag);
     try {
-      await this.#call.sendMessage(body, tag);
+      await sending;
     } catch (error) {
       throw await this.#explainUploadFailure(error);
     }

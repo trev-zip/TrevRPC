@@ -9,7 +9,7 @@ import { timestampDate, timestampFromMs } from "@bufbuild/protobuf/wkt";
 import * as methods from "../build/test/gen/methods_pb.js";
 import { SampleSchema, Sample_Kind, Samples, TimeInterval } from "../build/test/gen/types_pb.js";
 import { createClient } from "../src/client.js";
-import { methodSettings } from "../src/method-options.js";
+import { methodDelivery, methodSettings } from "../src/method-options.js";
 import { Code } from "../src/status.js";
 import { fakeTransport } from "./support.js";
 
@@ -69,6 +69,10 @@ test("the trevrpc.method option's request_delivery and response_delivery pick ho
     server: ["reliable", "unreliable"],
     client: ["unreliable", "reliable"],
     bidi: ["unreliable", "unreliable"],
+  });
+  assert.deepEqual(methodDelivery(methods.Droppable.method.mixed), {
+    requests: "droppable",
+    responses: "unreliable",
   });
   assert.deepEqual(deliveriesOf(methods.Droppable), {
     unary: ["reliable", "reliable"],

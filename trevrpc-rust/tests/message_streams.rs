@@ -14,7 +14,8 @@ use trevrpc::codec::Prost;
 use trevrpc::framing::frame_type;
 use trevrpc::server::{RouteOptions, Server, ServerOptions};
 use trevrpc::{
-    MessageOptions, Metadata, MethodDelivery, RpcKind, RpcRequest, Status, SupersedeFilter,
+    CompressMessages, MessageOptions, Metadata, MethodDelivery, RpcKind, RpcRequest, Status,
+    SupersedeFilter,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1137,6 +1138,77 @@ async fn a_client_superseding_a_layer_keeps_every_message_of_the_lower_layers() 
     }
     // At most the big messages that no supersede reached arrive besides.
     ensure!(echoed.len() <= 1 + 2 * rounds, "{}", echoed.len());
+
+    connection.close(0_u32.into(), b"done");
+    endpoint.wait_idle().await;
+    server.stop(TEST_TIMEOUT).await
+}
+
+/// A supersede abandons the messages that a binding still holds back where it would abandon them
+/// in the call: if a filter selects them and they would go on a message stream, not as a datagram
+/// or on the call's stream.
+#[tokio::test]
+async fn a_supersede_abandons_held_back_messages_that_would_go_on_message_streams() -> TestResult {
+    let server = spawn_server(server_options()).await?;
+    let (endpoint, connection) = support::connect_quic(server.udp, &server.cert, &[]).await?;
+    let transport = QuicTransport::new(connection.clone());
+    let max = connection
+        .max_datagram_size()
+        .ok_or("the server does not accept datagrams")?;
+    // More than a datagram ever holds, as path MTU discovery raises the limit.
+    let large = vec![9_u8; max.saturating_mul(3)];
+    let compressed = CompressMessages {
+        requests: true,
+        responses: false,
+    };
+    for (delivery, method, compress, abandons_small, abandons_large) in [
+        (MethodDelivery::DROPPABLE, LIVE, compressed, true, true),
+        (
+            MethodDelivery::UNRELIABLE,
+            LIVE_UNRELIABLE,
+            CompressMessages::default(),
+            false,
+            true,
+        ),
+        // The large one would fit once compressed, which is not worth finding out for it.
+        (
+            MethodDelivery::UNRELIABLE,
+            LIVE_UNRELIABLE,
+            compressed,
+            false,
+            true,
+        ),
+        (MethodDelivery::default(), LIVE, compressed, false, false),
+    ] {
+        let options = CallOptions::new().with_delivery(delivery);
+        let call = trevrpc::client::bidirectional_streaming::<_, Blob, Blob, _>(
+            &transport, method, options, Prost,
+        )
+        .message_types("Blob", "Blob")
+        .compress(compress)
+        .await?;
+        let (sender, mut response) = call.split();
+        sender.send(blob(b"first")).await?;
+        // The headers come after the answer, which the client has then read.
+        within!(TEST_TIMEOUT, response.headers())??;
+        let layer = MessageOptions::new().with_layer(1);
+        let filters = [SupersedeFilter::from_layer(1)];
+        for filters in [&[][..], &filters[..]] {
+            ensure_eq!(
+                sender.supersede_abandons(filters, b"small", layer),
+                abandons_small
+            );
+            ensure_eq!(
+                sender.supersede_abandons(filters, &large, layer),
+                abandons_large
+            );
+        }
+        ensure!(!sender.supersede_abandons(&filters, &large, MessageOptions::new()));
+        sender.finish()?;
+        while let Some(reply) = within!(TEST_TIMEOUT, response.next())? {
+            reply?;
+        }
+    }
 
     connection.close(0_u32.into(), b"done");
     endpoint.wait_idle().await;

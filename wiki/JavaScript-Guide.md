@@ -202,6 +202,7 @@ rpc Track(stream Position) returns (stream Position) {
 - `DELIVERY_UNRELIABLE` directions may send their messages as WebTransport [datagrams](Protocol-and-Wire-Format.md#datagram-messages), which can be lost or reordered. Datagrams are used only over WebTransport: over the WebSocket fallback the same calls are reliable. Messages larger than the session's `datagrams.maxDatagramSize` travel on a [message stream](#message-streams) once the server accepted them, and on the call's stream before that and with servers that do not. A direction that sent datagrams ends with a count of them, and the receiving call waits up to 10 ms for any still on their way before it ends (see [Datagram Count](Protocol-and-Wire-Format.md#datagram-count)).
 - `DELIVERY_DROPPABLE` directions send each message on a [message stream](Protocol-and-Wire-Format.md#message-streams) of its own over WebTransport, which the sender can abandon once the message is stale (see [Message streams](#message-streams)), and so do the messages of a `DELIVERY_UNRELIABLE` direction that do not fit a datagram. Over the WebSocket fallback, and with servers that do not take message streams, they travel on the call's stream, reliable and in order.
 - Directions that are not reliable are not stream-compressed, whatever `COMPRESSION_STREAM` says.
+- `methodDelivery(Greeter.method.track)` returns what a method's option says, as `{ requests, responses }`, each `"reliable"`, `"droppable"` or `"unreliable"`.
 
 ### Message streams
 
@@ -227,6 +228,8 @@ await call.send(frame, { group: gop, layer: 1 });
 call.supersedeRequests({ beforeGroup: gop }); // what is left of the older groups
 call.supersedeRequests({ fromLayer: 1 }); // all but the base layer
 ```
+
+In Node.js, a supersede without filters or by layer misses the messages that the Rust runtime took and has no message stream for yet: up to 65 of them, or about 128 KiB of larger ones. One with `beforeGroup` lasts, so it reaches those too; prefer it where every stale message should go.
 
 The options also take an `urgency` from 0 to 7 (larger values count as 7), a priority of the message's own: its message stream takes that urgency's `sendOrder`, with the call's incremental flag (incremental for a call without a priority), instead of the call's, so a keyframe can go ahead of the delta frames the call queued before it, where the browser honours `sendOrder`. A message without one follows the call's priority, and one with it keeps it when `setPriority` changes the call's.
 
@@ -484,6 +487,30 @@ const upload = greeter.upload(chunks); // chunks: Stream<MessageInitShape<typeof
 - Requests are pulled as the transport accepts them. When the server ends the call first, the rest of the request stream is not pulled and the server's outcome is the result; a request stream that fails cancels the call, which fails with its error, and so does a request that does not encode or that the client's [validator](#request-validation) rejects.
 - Calls fail with `TrevRpcError`, whose `_tag` is `"TrevRpcError"` for `Effect.catchTag`. Anything else a call rejects with becomes a `TrevRpcError` with `Code.Unknown`, with the original as `cause`.
 - Response streams deliver buffered messages without returning to the event loop, as the client does; see [Rendering long streams](#rendering-long-streams). Each chunk of a response `Stream` holds the messages that arrived together, as `batches()` does, so `Stream.runForEachArray` sees the network's batches and costs one effect per batch rather than per message.
+
+A client of `createEffectDeliveryClient(service, transport, options)` can also supersede its requests, give them [message options](#message-streams), and see when responses arrived:
+
+```ts
+import { createEffectDeliveryClient, requestWithOptions, supersedeRequests } from "@trevrpc/effect";
+
+const camera = createEffectDeliveryClient(Camera, channel, { messageTiming: true });
+
+// frames: Stream<{ data: Uint8Array; gop: number; isKey: boolean }>
+const requests = frames.pipe(
+  Stream.flatMap(({ data, gop, isKey }) => {
+    const frame = requestWithOptions({ data }, { group: gop, layer: isKey ? 0 : 1 });
+    return isKey ? Stream.make(supersedeRequests({ beforeGroup: gop }), frame) : Stream.make(frame);
+  }),
+);
+const replies = camera.meet(requests); // Stream<{ message, timing }, TrevRpcError>
+```
+
+- **Requests** are a stream of messages, of `requestWithOptions(message, { group, layer, urgency })`, and of `supersedeRequests(...filters)`, which abandons the requests that the stream yielded before it, as [`supersedeRequests()`](#message-streams) of the plain client does. As they are elements of the stream, they stay in order with the messages through any operator, `Stream.buffer` included.
+- **Pulling ahead.** A supersede must not wait behind the messages that it abandons, so calls of a method with a droppable or unreliable `request_delivery` pull the next request while those before still wait to be sent. They stop once `maxWaitingRequests` messages wait, 256 by default, and pull on when one was sent, or a supersede dropped it (in Node.js, the dropped ones count until no more than 32 others, or 128 KiB of them, wait). A supersede further back in the stream has to wait until then, so allow for as many messages as can come between two. A source that has everything ready is read ahead by that much too. Reliable requests cannot be superseded, so their calls pull only the next one while a message waits.
+- **Refused requests.** Nothing is sent after a request that does not encode, or that the validator, the size limit or the check of its options rejects, as in calls of `createEffectClient`.
+- **`messageTiming: true`**, an option of the client and not of a call, makes response streams yield `{ message, timing }`, with the [`MessageTiming`](#message-arrival-timing) of each message. Each message is then a chunk of its own.
+
+In everything else, its calls are those of `createEffectClient`, whose request streams take messages only.
 
 ## Channels
 
