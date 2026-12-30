@@ -133,10 +133,11 @@ class MeasureTest(unittest.TestCase):
                 _ = self.measure(script)
 
     def test_a_late_client_starts_late(self) -> None:
-        with mock.patch.object(fairness.time, "sleep") as sleep, self.assertRaises(RunnerError):
+        # Not time.sleep itself, which subprocess also calls while it waits for the client's end.
+        with mock.patch.object(fairness, "time") as time, self.assertRaises(RunnerError):
             _ = fairness.measure(["false"], Path(os.devnull), 60, 60, start=15)
 
-        sleep.assert_called_once_with(15)
+        time.sleep.assert_called_once_with(15)
 
     def test_a_client_that_hangs_stops_the_run(self) -> None:
         # Without a core dump from the SIGQUIT that a late client gets.

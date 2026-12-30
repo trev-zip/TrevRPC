@@ -948,7 +948,8 @@
                 ./trevrpc-erlang/protovalidate/rebar.lock
               ];
               # The harness makes certificates with openssl, and the bench tests train the benchmark
-              # dictionary with zstd and build the emulated link in namespaces with unshare and tc.
+              # dictionary with zstd and build the emulated link in namespaces with unshare, ip, tc and
+              # ethtool.
               packages =
                 with pkgs;
                 [
@@ -959,6 +960,7 @@
                 ++ lib.optionals stdenv.hostPlatform.isLinux [
                   util-linux
                   iproute2
+                  ethtool
                 ];
               script = ''
                 python3 -I -m unittest discover -s interop

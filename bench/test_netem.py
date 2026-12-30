@@ -2,8 +2,10 @@
 `python3 -I -m unittest discover -s bench`."""
 
 import argparse
+import itertools
 import json
 import os
+import shlex
 import shutil
 import socket
 import struct
@@ -13,11 +15,15 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
 import netem
+import tables
 from harness import RunnerError
 
 
@@ -307,12 +313,33 @@ class CommandTest(unittest.TestCase):
             [sys.executable, "-I", "/bench/run.py", "--netem", "delay 1ms"], command[5:]
         )
 
-    def test_segments_frames_to_the_mtu(self) -> None:
-        link, ipv4, ipv6, add, limits, queue, hook, detour = netem.link_commands()
+    def test_refuses_a_kernel_whose_veth_may_drop_packets_or_stall(self) -> None:
+        with (
+            mock.patch.object(netem.platform, "release", return_value="6.17.13"),
+            mock.patch.object(netem.sys, "platform", "linux"),
+            mock.patch.object(netem.os, "execvpe") as execute,
+            self.assertRaisesRegex(RunnerError, "needs Linux 6.18 or later, not 6.17.13"),
+        ):
+            netem.enter_namespace(Path("/bench/run.py"), [], {})
+        execute.assert_not_called()
+
+    def test_reads_the_version_of_a_kernel_release(self) -> None:
+        self.assertEqual((6, 18), netem.linux_version("6.18.68"))
+        self.assertEqual((7, 0), netem.linux_version("7.0-rc1"))
+        with self.assertRaises(RunnerError):
+            _ = netem.linux_version("unknown")
+
+    def test_the_link_starts_with_an_ethernet_mtu_and_an_address_of_each_family(self) -> None:
+        link, ipv4, ipv6, *rest = netem.link_commands()
 
         self.assertEqual(["ip", "link", "set", "lo", "mtu", "1500", "up"], link)
         self.assertEqual(["ip", "address", "add", "192.0.2.1/32", "dev", "lo"], ipv4)
         self.assertEqual(["ip", "address", "add", "2001:db8::1/128", "dev", "lo"], ipv6)
+        self.assertEqual([*netem.segmenter_commands(), *netem.wire_commands()], rest)
+
+    def test_segments_frames_to_the_mtu(self) -> None:
+        add, limits, queue, hook, detour = netem.segmenter_commands()
+
         self.assertEqual(["ip", "link", "add", netem.SEGMENTER, "type", "ifb"], add)
         self.assertEqual(["mtu", "1500", "gso_max_segs", "1", "up"], limits[4:])
         self.assertEqual(["pfifo", "limit", "1000000"], queue[-3:])
@@ -323,7 +350,7 @@ class CommandTest(unittest.TestCase):
     def test_the_directions_split_under_the_root(self) -> None:
         prio, *_ = netem.tree_commands(netem.parse("delay 10ms"), [])
 
-        self.assertEqual(["add", "dev", "lo", "root", "handle", "10:"], prio[2:8])
+        self.assertEqual(["add", "dev", netem.WIRE, "root", "handle", "10:"], prio[2:8])
         self.assertEqual(["prio", "bands", "3"], prio[8:11])
         # Everything goes to the third band, past the netems, unless a filter says otherwise.
         self.assertEqual(["priomap", *["2"] * 16], prio[11:])
@@ -331,7 +358,9 @@ class CommandTest(unittest.TestCase):
     def test_profile_follows_the_default_limit_so_its_own_limit_wins(self) -> None:
         _, up, down = netem.tree_commands(netem.parse("delay 10ms limit 50 down rate 1mbit"), [])
 
-        self.assertEqual(["add", "dev", "lo", "parent", "10:1", "handle", "20:", "netem"], up[2:10])
+        self.assertEqual(
+            ["add", "dev", netem.WIRE, "parent", "10:1", "handle", "20:", "netem"], up[2:10]
+        )
         self.assertEqual(["limit", "1000000", "delay", "10ms", "limit", "50"], up[10:])
         self.assertEqual(["parent", "10:2", "handle", "30:", "netem"], down[5:10])
         self.assertEqual(
@@ -405,10 +434,10 @@ class CommandTest(unittest.TestCase):
         commands = netem.tree_commands(netem.parse("delay 1ms trace lte"), [])
 
         self.assertEqual(
-            [["tc", "qdisc", "add", "dev", "lo", "parent", "22:1", "handle", netem.UP_PLUG,
+            [["tc", "qdisc", "add", "dev", netem.WIRE, "parent", "22:1", "handle", netem.UP_PLUG,
               "plug", "limit", str(netem.PLUG_LIMIT)],
              netem.plug_command("up", "release_indefinite"),
-             ["tc", "qdisc", "add", "dev", "lo", "parent", "32:1", "handle", netem.DOWN_PLUG,
+             ["tc", "qdisc", "add", "dev", netem.WIRE, "parent", "32:1", "handle", netem.DOWN_PLUG,
               "plug", "limit", str(netem.PLUG_LIMIT)],
              netem.plug_command("down", "release_indefinite")],
             commands[5:],
@@ -450,11 +479,18 @@ class LinkTest(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.commands: list[list[str]] = []
-        self.reserved: list[list[int]] = []
-        self.link = netem.Link(self.commands.append, self.reserved.append)
+        # What the link wrote to the kernel's settings, in order.
+        self.settings: list[tuple[Path, str]] = []
+        self.link = netem.Link(
+            self.commands.append, lambda setting, value: self.settings.append((setting, value))
+        )
+
+    def reserved(self) -> list[str]:
+        """The ports it reserved, each time it did."""
+        return [value for setting, value in self.settings if setting == netem.RESERVED_PORTS]
 
     def filters(self) -> list[list[str]]:
-        """The commands of the prio qdisc's filters, without the segmenter's."""
+        """The commands of the prio qdisc's filters, without the link's own."""
         return [
             command for command in self.commands if command[1] == "filter" and netem.PRIO in command
         ]
@@ -471,6 +507,12 @@ class LinkTest(unittest.TestCase):
              *netem.delete_filters_commands(netem.DIRECTION_PRIORITIES)],
             self.commands,
         )  # fmt: skip
+
+    def test_configure_has_loopback_take_what_the_link_delivers(self) -> None:
+        self.link.configure(["delay 1ms"])
+
+        settings = [(setting, "1") for setting in netem.LOOPBACK_SETTINGS]
+        self.assertEqual([*settings, (netem.RESERVED_PORTS, "")], self.settings)
 
     def test_each_profile_builds_its_qdiscs_anew(self) -> None:
         # Changing a netem in place would keep the rate and the slot for the second profile.
@@ -494,17 +536,17 @@ class LinkTest(unittest.TestCase):
              *netem.outage_start([netem.PROBE_PORT]), *netem.OUTAGE_END],
             self.filters(),
         )  # fmt: skip
-        self.assertEqual([[]], self.reserved)
+        self.assertEqual([""], self.reserved())
 
     def test_a_pausing_profile_puts_a_released_plug_under_each_netem(self) -> None:
         commands = netem.tree_commands(netem.parse("delay 1ms pause 1s every 5s"), [])
 
         plugs = [command for command in commands if "plug" in command]
         self.assertEqual(
-            [["tc", "qdisc", "add", "dev", "lo", "parent", "20:1", "handle", netem.UP_PLUG,
+            [["tc", "qdisc", "add", "dev", netem.WIRE, "parent", "20:1", "handle", netem.UP_PLUG,
               "plug", "limit", str(netem.PLUG_LIMIT)],
              netem.plug_command("up", "release_indefinite"),
-             ["tc", "qdisc", "add", "dev", "lo", "parent", "30:1", "handle", netem.DOWN_PLUG,
+             ["tc", "qdisc", "add", "dev", netem.WIRE, "parent", "30:1", "handle", netem.DOWN_PLUG,
               "plug", "limit", str(netem.PLUG_LIMIT)],
              netem.plug_command("down", "release_indefinite")],
             plugs,
@@ -544,13 +586,13 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(
             [*netem.direction_commands(netem.PROBE_PORT, split=False), *delete], self.filters()
         )
-        self.assertEqual([[]], self.reserved)
+        self.assertEqual([""], self.reserved())
 
     def test_a_shared_profile_sends_both_directions_to_one_band(self) -> None:
         self.link.serve([4433, 4434])
         self.link.apply("delay 10ms rate 20mbit")
 
-        self.assertEqual([[4433, 4434]], self.reserved)
+        self.assertEqual(["4433,4434"], self.reserved())
         self.assertEqual(
             [*netem.direction_commands(4433, split=False),
              *netem.direction_commands(4434, split=False)],
@@ -561,7 +603,7 @@ class LinkTest(unittest.TestCase):
         self.link.serve([4434, 4433, 4434])
         self.link.apply("delay 10ms up rate 5mbit")
 
-        self.assertEqual([[4433, 4434]], self.reserved)
+        self.assertEqual(["4433,4434"], self.reserved())
         self.assertEqual(
             [*netem.direction_commands(4433, split=True),
              *netem.direction_commands(4434, split=True)],
@@ -631,7 +673,7 @@ class LinkTest(unittest.TestCase):
                 if command == last:
                     late.set()
 
-            link = netem.Link(run, lambda _ports: None)
+            link = netem.Link(run, lambda _setting, _value: None)
             with (
                 mock.patch.dict(os.environ, {netem.TRACES_VARIABLE: directory}),
                 link.impairments(profile, 0.05, 0.35),
@@ -659,7 +701,7 @@ class LinkTest(unittest.TestCase):
             if command == outage[-1]:
                 started.set()
 
-        link = netem.Link(run, lambda _ports: None)
+        link = netem.Link(run, lambda _setting, _value: None)
         link.serve([4433])
         with link.impairments(profile, 0.02) as times:
             self.assertTrue(started.wait(5))
@@ -681,7 +723,7 @@ class LinkTest(unittest.TestCase):
             if len(commands) > len(tree) and command == netem.PAUSE_END[-1]:
                 released.set()
 
-        link = netem.Link(run, lambda _ports: None)
+        link = netem.Link(run, lambda _setting, _value: None)
         with link.impairments(profile, 0.02) as times:
             self.assertTrue(released.wait(5))
 
@@ -699,7 +741,7 @@ class LinkTest(unittest.TestCase):
             if command == netem.PAUSE_START[-1]:
                 blocked.set()
 
-        link = netem.Link(run, lambda _ports: None)
+        link = netem.Link(run, lambda _setting, _value: None)
         # The first pause runs from 1 s to 2.9 s: the block ends long before it would.
         with link.impairments(profile, 10.0) as times:
             self.assertTrue(blocked.wait(5))
@@ -715,7 +757,7 @@ class LinkTest(unittest.TestCase):
                 called.set()
                 raise RunnerError(f"{command[1]} failed")
 
-        link = netem.Link(run, lambda _ports: None)
+        link = netem.Link(run, lambda _setting, _value: None)
         link.serve([4433])
         with (
             self.assertRaises(RunnerError),
@@ -735,7 +777,7 @@ QUEUED = 40
 def backlog() -> int:
     """How many packets the namespace's prio qdisc holds, its shapers' and netems' included."""
     shown = subprocess.run(
-        ["tc", "-s", "qdisc", "show", "dev", "lo", "handle", netem.PRIO],
+        ["tc", "-s", "qdisc", "show", "dev", netem.WIRE, "handle", netem.PRIO],
         capture_output=True, text=True, check=True,
     ).stdout  # fmt: skip
     return int(shown.split(" backlog ")[1].split()[1].removesuffix("p"))
@@ -819,16 +861,19 @@ def detour_probe() -> dict[str, float]:
     return found
 
 
-# Linux's UDP_SEGMENT, from linux/udp.h, which Python's socket module does not name.
+# Linux's UDP_SEGMENT and UDP_GRO, from linux/udp.h, which Python's socket module does not name.
 UDP_SEGMENT = 103
+UDP_GRO = 104
 
 
 def segment_probe() -> dict[str, list[int]]:
     """Runs inside new user and network namespaces, as the runner does: sends GSO batches to a
     server over the emulated link, and says how many packets the link held of each, and the
-    sizes of the datagrams that arrived. The link's plugs hold the packets until they are counted,
+    sizes of what the server read. The link's plugs hold the packets until they are counted,
     however long that takes."""
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # Takes datagrams that arrive merged in one read, as the QUIC stacks do.
+    server.setsockopt(socket.IPPROTO_UDP, UDP_GRO, 1)
     server.bind(("127.0.0.1", 0))
     server.settimeout(10)
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -857,6 +902,94 @@ def segment_probe() -> dict[str, list[int]]:
             netem.run_tc(command)
         found[name] = [len(server.recv(2048)) for _ in sizes]
     return found
+
+
+def reordered(numbers: Iterable[int]) -> int:
+    """How many of the numbers come after a higher one."""
+    highest, late = -1, 0
+    for number in numbers:
+        late += number < highest
+        highest = max(highest, number)
+    return late
+
+
+def sack_reorderings() -> int:
+    """How often the namespace's TCP senders saw a segment arrive after a later one."""
+    names, values = (
+        line.split()
+        for line in Path("/proc/net/netstat").read_text(encoding="ascii").splitlines()
+        if line.startswith("TcpExt:")
+    )
+    return int(values[names.index("TCPSACKReorder")])
+
+
+def order_probe(profile: str) -> dict[str, list[int]]:
+    """Runs inside new user and network namespaces, as the runner does: sends numbered datagrams
+    both ways at once over the emulated link, then bulk data both ways over TCP. Says how many
+    datagrams arrived each way, how many of them after a later one, and how often TCP saw
+    segments do so."""
+    seconds = 2.0
+    link = netem.Link()
+    link.configure([profile])
+    server, client = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+    for end in (server, client):
+        end.bind(("127.0.0.1", 0))
+    server.connect(client.getsockname())
+    client.connect(server.getsockname())
+    listener = socket.create_server(("127.0.0.1", 0))
+    link.serve([server.getsockname()[1], listener.getsockname()[1]])
+    link.apply(profile)
+
+    def send_numbers(sender: socket.socket) -> None:
+        # Bursts of 10 frames, at 30 Mbit/s.
+        until = time.monotonic() + seconds
+        for burst in itertools.count():
+            if time.monotonic() > until:
+                break
+            for number in range(10 * burst, 10 * burst + 10):
+                _ = sender.send(struct.pack("!Q", number) + b"f" * (PAYLOAD - 8))
+            time.sleep(0.004)
+
+    def receive_numbers(receiver: socket.socket, into: list[int]) -> None:
+        receiver.settimeout(2)
+        with suppress(TimeoutError):
+            while True:
+                into.append(cast(int, struct.unpack("!Q", receiver.recv(2048)[:8])[0]))
+
+    def send_bulk(end: socket.socket) -> None:
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            end.sendall(b"f" * 65536)
+        end.shutdown(socket.SHUT_WR)
+
+    def receive_bulk(end: socket.socket) -> None:
+        while end.recv(1 << 18):
+            pass
+
+    up: list[int] = []
+    down: list[int] = []
+    with ThreadPoolExecutor() as pool:
+        jobs = [
+            pool.submit(receive_numbers, server, up),
+            pool.submit(receive_numbers, client, down),
+            pool.submit(send_numbers, client),
+            pool.submit(send_numbers, server),
+        ]
+        for job in jobs:
+            job.result()
+    connecting = socket.create_connection(listener.getsockname())
+    accepted, _ = listener.accept()
+    before = sack_reorderings()
+    with ThreadPoolExecutor() as pool:
+        ends = (connecting, accepted)
+        jobs = [pool.submit(work, end) for end in ends for work in (send_bulk, receive_bulk)]
+        for job in jobs:
+            job.result()
+    return {
+        "arrived": [len(up), len(down)],
+        "reordered": [reordered(up), reordered(down)],
+        "tcp": [sack_reorderings() - before],
+    }
 
 
 def bypass_probe() -> dict[str, float | None]:
@@ -930,8 +1063,8 @@ def bypass_probe() -> dict[str, float | None]:
 def run_in_namespace(test: unittest.TestCase, call: str, *arguments: str) -> object:
     """Runs `test_netem.CALL(*ARGUMENTS)` in new user and network namespaces, with the runner's
     command, and returns what it returns; skips the test, saying why, where the host cannot
-    create them or has no tc."""
-    for tool in ("unshare", "tc"):
+    create them or lacks a tool."""
+    for tool in ("unshare", "tc", "ethtool"):
         if shutil.which(tool) is None:
             test.skipTest(f"no {tool} to build the link with")
     here = Path(__file__).resolve().parent
@@ -951,7 +1084,7 @@ def run_in_namespace(test: unittest.TestCase, call: str, *arguments: str) -> obj
 
 class NamespaceTest(unittest.TestCase):
     """The link in new user and network namespaces, as the runner builds it. Skips, saying why,
-    where the host cannot create them or has no tc."""
+    where the host cannot create them or lacks a tool."""
 
     def test_the_link_replays_a_trace_on_a_fresh_queue(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -976,9 +1109,22 @@ class NamespaceTest(unittest.TestCase):
     def test_the_link_splits_every_batch_into_frames(self) -> None:
         found = cast(dict[str, list[int]], run_in_namespace(self, "segment_probe"))
 
-        # Each datagram of a batch is a packet of its own to the link, which can lose it alone.
+        # Each datagram of a batch is a packet of its own to the link, which can lose it alone, and
+        # none are merged again behind it.
         self.assertEqual({"small_held": [2], "small": [135, 24],
                           "large_held": [3], "large": [PAYLOAD, PAYLOAD, 100]}, found)  # fmt: skip
+
+    def test_the_link_keeps_packets_in_order(self) -> None:
+        # Large slots release many packets at once, which is when they are most likely to overtake
+        # each other: the Wi-Fi profile as it is during its episodes.
+        wifi = netem.parse(tables.WIFI)
+        profile = shlex.join([*wifi.up, *wifi.episode_arguments])
+        found = cast(dict[str, list[int]], run_in_namespace(self, "order_probe", profile))
+
+        for arrived in found["arrived"]:
+            self.assertGreater(arrived, 0)
+        self.assertEqual([0, 0], found["reordered"])
+        self.assertEqual([0], found["tcp"])
 
     def test_a_server_further_away_adds_its_delay_on_the_way_up(self) -> None:
         found = cast(dict[str, float], run_in_namespace(self, "detour_probe"))

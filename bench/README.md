@@ -446,15 +446,26 @@ one table per profile, and each JSON record carries the profile as `netem`.
   packets of one segment only, has the kernel split TCP and UDP offload (TSO
   and GSO) super-packets into frames, as a NIC does, so loss applies to each
   frame. Otherwise netem would drop up to 64 KB of TCP, or a QUIC stack's
-  whole batch of datagrams, as one packet. The detour caps the link at
-  roughly 6 Gbit/s over TCP. Sessions up to 2026-12-23 split only the
-  super-packets larger than a frame, with a `tbf`, so a batch that fits one,
-  such as the two small probes erlang_quic sends at a probe timeout, was lost
-  or delivered as a whole
-  ([#1325](https://trev.zip/llc/TrevRPC/issues/1325)). The device needs the
-  kernel's `ifb`, `sch_ingress` (for `clsact`), `cls_matchall` and
-  `act_mirred` modules, without which `ip` or `tc` fails before any
-  benchmark runs.
+  whole batch of datagrams, as one packet. Sessions up to 2026-12-23 split
+  only the super-packets larger than a frame, with a `tbf`, so a batch that
+  fits one, such as the two small probes erlang_quic sends at a probe timeout,
+  was lost or delivered as a whole
+  ([#1325](https://trev.zip/llc/TrevRPC/issues/1325)).
+- The link keeps packets in order. netem runs on one end of a `veth` pair,
+  whose other end has one queue for all it receives, and hands it back to
+  loopback. In sessions up to 2026-12-29, netem ran on loopback itself, which
+  delivers a packet on the CPU that netem released it on, so packets overtook
+  each other as netem moved between CPUs
+  ([#1462](https://trev.zip/llc/TrevRPC/issues/1462)).
+- The link, which `fairness.py` uses too, needs Linux 6.18 or later. When the
+  queue of a `veth` device's other end, of 256 packets, is full, netem waits.
+  Before 6.16 the device drops the packets instead, and until late in 6.17 a
+  race can leave netem waiting for good. The runners refuse older kernels.
+- It also needs `unshare`, `ip`, `tc` and `ethtool`, and the kernel modules
+  `ifb`, `veth`, `sch_ingress` (for `clsact`), `sch_prio`, `sch_netem`,
+  `cls_matchall`, `cls_u32`, `act_mirred` and `act_skbedit`, plus `act_gact` for
+  outages, `sch_plug` for pauses and traces, and `sch_tbf` for traces. Without
+  one of them, `ip` or `tc` fails before any benchmark runs.
 - netem's queue holds 1,000,000 packets, so delay alone never drops any. A
   `limit` in the profile overrides it, which matters with `rate`: a queue
   that deep in front of a slow rate adds seconds of delay.
@@ -575,7 +586,8 @@ bench/fairness.py --binary CMD [--links LIST] [--flows LIST] [--duration SECONDS
                   [--warmup SECONDS] [--repeat N] [--out DIR]
 ```
 
-Each run has the flows of one group on one emulated link (Linux only), each a
+Each run has the flows of one group on one emulated link, whose requirements
+[Network emulation](#network-emulation) lists (Linux only), each a
 `server-stream` download of 1 KiB messages from a server of its own, so that
 the servers' controllers fill the same queue. A flow is `cubic` or `bbr3`, over
 QUIC, or `tcp`, over QMux with the kernel's TCP. Next to them a probe makes one

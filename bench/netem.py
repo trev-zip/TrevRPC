@@ -1,18 +1,27 @@
 """Network emulation for `run.py --netem`; see README.md.
 
-The runner re-executes itself in a new user and network namespace, whose loopback link it shapes
-with netem, so benchmarks see delay and loss without root and without touching the host's network.
-Every server and client the runner starts inherits the namespace.
+The runner re-executes itself in a new user and network namespace, whose loopback packets it sends
+over a link shaped with netem, so benchmarks see delay and loss without root and without touching
+the host's network. Every server and client the runner starts inherits the namespace.
 
-The link carries Ethernet-sized frames. Every packet loopback sends takes a detour through an ifb
-device, the SEGMENTER, which takes no super-packets, so the kernel splits TCP (TSO) and UDP (GSO)
-ones into frames on the way in, and which hands the frames back to loopback's qdiscs: netem sees
-each frame, as the network does behind a NIC. Without it netem would drop whole super-packets: up
-to 64 KB of TCP, or a QUIC stack's whole batch of datagrams, as one "packet". A tbf qdisc also
-splits super-packets, but only those larger than its bucket: batches that fit one frame, such as
-the two small probes erlang_quic sends at a probe timeout, would still be lost together (#1325).
+A packet that loopback sends passes these, and each keeps packets in order:
 
-Loopback's root qdisc is a prio with three bands: band 1 (UP_NETEM) and band 2 (DOWN_NETEM), each
+1. An ifb device, the SEGMENTER, which takes no super-packets, so the kernel splits TCP (TSO) and
+   UDP (GSO) ones into Ethernet-sized frames on the way in: netem sees each frame, as the network
+   does behind a NIC. Without it netem would drop whole super-packets: up to 64 KB of TCP, or a
+   QUIC stack's whole batch of datagrams, as one "packet". A tbf qdisc also splits super-packets,
+   but only those larger than its bucket: batches that fit one frame, such as the two small probes
+   erlang_quic sends at a probe timeout, would still be lost together (#1325).
+2. Loopback's root qdisc, to which the SEGMENTER hands the frames back, and whose one filter
+   (ENTRY) redirects them to the WIRE.
+3. The WIRE, one end of a veth pair, whose qdiscs emulate the link.
+4. FAR_END, the other end, which hands them to loopback as received.
+
+Loopback cannot carry the netems itself. It hands what its qdiscs release to the CPU they ran on,
+and as they move between CPUs, packets on one overtake those still waiting on another (#1462). A
+veth pair whose FAR_END polls for its packets has one queue for them all.
+
+The WIRE's root qdisc is a prio with three bands: band 1 (UP_NETEM) and band 2 (DOWN_NETEM), each
 with its own netem, and band 3, which has none. Only what goes to and from the servers' ports is the
 emulated link: filters on each server port, for IPv4 and IPv6, send what the servers receive to
 band 1, and every other packet goes to band 3, past the netems, such as adb's traffic to an
@@ -58,6 +67,7 @@ import functools
 import itertools
 import math
 import os
+import platform
 import re
 import shlex
 import subprocess
@@ -87,8 +97,21 @@ ADDRCONFIG_ADDRESSES = ("192.0.2.1/32", "2001:db8::1/128")
 NETEM_LIMIT = 1_000_000
 # The ifb device that splits super-packets into frames.
 SEGMENTER = "segmenter"
-# The root prio qdisc, its bands, the netem in each, the shaper under each netem with a trace, and
-# the plug under each shaper, or each netem with a pause.
+# The veth pair that is the link, by the end that has its qdiscs and the end that receives.
+WIRE, FAR_END = "wire", "far-end"
+# Loopback's root qdisc, whose filter sends every frame to the WIRE.
+ENTRY = "1:"
+# The first Linux series whose veth devices reliably have their qdiscs wait while the other end's
+# queue, of 256 packets, is full. Before 6.16 they drop what does not fit, which no profile asks
+# for, and until late in 6.17 a race can leave the qdiscs waiting for good.
+MINIMUM_LINUX = (6, 18)
+# What has loopback take packets from and to its own addresses that come without the route they
+# were sent with, which a veth pair drops.
+LOOPBACK_SETTINGS = tuple(
+    Path("/proc/sys/net/ipv4/conf/lo", name) for name in ("accept_local", "route_localnet")
+)
+# The WIRE's root prio qdisc, its bands, the netem in each, the shaper under each netem with a
+# trace, and the plug under each shaper, or each netem with a pause.
 PRIO = "10:"
 UP_BAND, DOWN_BAND = "10:1", "10:2"
 # The band past the netems, which the prio qdisc's priomap sends every packet to that no filter
@@ -419,11 +442,24 @@ def namespace_command(script: Path, argv: list[str]) -> list[str]:
     ]  # fmt: skip
 
 
+def linux_version(release: str) -> tuple[int, int]:
+    """The major and minor version of a kernel release, such as 6.18.68 or 7.0-rc1."""
+    found = re.match(r"(\d+)\.(\d+)", release)
+    if found is None:
+        raise RunnerError(f"cannot read the version of Linux {release}")
+    return int(found[1]), int(found[2])
+
+
 def enter_namespace(script: Path, argv: list[str], environment: dict[str, str]) -> NoReturn:
     """Replaces this process with `script ARGV...` inside new namespaces. `environment` is the
     environment to run it with, as this process started with it."""
     if not sys.platform.startswith("linux"):
-        raise RunnerError("--netem needs Linux network namespaces")
+        raise RunnerError("the emulated link needs Linux network namespaces")
+    if linux_version(platform.release()) < MINIMUM_LINUX:
+        needed = ".".join(map(str, MINIMUM_LINUX))
+        raise RunnerError(
+            f"the emulated link needs Linux {needed} or later, not {platform.release()}"
+        )
     command = namespace_command(script, argv)
     try:
         os.execvpe(command[0], command, {**environment, NAMESPACE_VARIABLE: "1"})
@@ -432,13 +468,21 @@ def enter_namespace(script: Path, argv: list[str], environment: dict[str, str]) 
 
 
 def link_commands() -> list[list[str]]:
-    """Brings up the namespace's loopback link with an Ethernet MTU, gives it an address of
+    """Brings up the namespace's loopback device with an Ethernet MTU, gives it an address of
     each family that is not a loopback one (see ADDRCONFIG_ADDRESSES), and sends its packets
-    through the SEGMENTER. That takes packets of one segment only, so the kernel splits
-    larger ones before it, and its queue drops none of them."""
+    through the SEGMENTER and over the WIRE, whose qdiscs `tree_commands` adds."""
     return [
         ["ip", "link", "set", "lo", "mtu", str(MTU), "up"],
         *(["ip", "address", "add", address, "dev", "lo"] for address in ADDRCONFIG_ADDRESSES),
+        *segmenter_commands(),
+        *wire_commands(),
+    ]
+
+
+def segmenter_commands() -> list[list[str]]:
+    """Sends loopback's packets through the SEGMENTER. That takes packets of one segment only,
+    so the kernel splits larger ones before it, and its queue drops none of them."""
+    return [
         ["ip", "link", "add", SEGMENTER, "type", "ifb"],
         [
             "ip", "link", "set", SEGMENTER, "mtu", str(MTU), "gso_max_segs", "1", "up",
@@ -455,11 +499,43 @@ def link_commands() -> list[list[str]]:
     ]  # fmt: skip
 
 
+def wire_commands() -> list[list[str]]:
+    """Sends the frames that the SEGMENTER hands back to loopback over the WIRE, and what
+    FAR_END receives to loopback, as packets it received.
+
+    FAR_END polls for its packets, rather than having each CPU deliver what it sent, only with GRO
+    on, and only for a WIRE without TSO. GRO would also merge the frames again, which a maximum
+    size of one byte prevents. Neither end gets an IPv6 address, for which it would send packets
+    of its own. The frames are addressed to no device, as loopback's are, so they are marked as
+    meant for this host."""
+    return [
+        ["ip", "link", "add", WIRE, "type", "veth", "peer", "name", FAR_END],
+        ["ethtool", "-K", WIRE, "tso", "off"],
+        ["ethtool", "-K", FAR_END, "gro", "on"],
+        ["ip", "link", "set", FAR_END, "gro_max_size", "1", "gro_ipv4_max_size", "1"],
+        *(
+            ["ip", "link", "set", end, "mtu", str(MTU), "addrgenmode", "none", "up"]
+            for end in (WIRE, FAR_END)
+        ),
+        ["tc", "qdisc", "add", "dev", FAR_END, "clsact"],
+        [
+            "tc", "filter", "add", "dev", FAR_END, "ingress", "matchall",
+            "action", "skbedit", "ptype", "host", "pipe",
+            "action", "mirred", "ingress", "redirect", "dev", "lo",
+        ],
+        ["tc", "qdisc", "add", "dev", "lo", "root", "handle", ENTRY, "prio"],
+        [
+            "tc", "filter", "add", "dev", "lo", "parent", ENTRY, "matchall",
+            "action", "mirred", "egress", "redirect", "dev", WIRE,
+        ],
+    ]  # fmt: skip
+
+
 def netem_command(verb: str, direction: str, arguments: Sequence[str]) -> list[str]:
     """Adds or changes the netem of a direction, `up` or `down`, with these arguments."""
     band, handle = (UP_BAND, UP_NETEM) if direction == "up" else (DOWN_BAND, DOWN_NETEM)
     return [
-        "tc", "qdisc", verb, "dev", "lo", "parent", band, "handle", handle,
+        "tc", "qdisc", verb, "dev", WIRE, "parent", band, "handle", handle,
         "netem", "limit", str(NETEM_LIMIT), *arguments,
     ]  # fmt: skip
 
@@ -472,7 +548,7 @@ def shaper_command(verb: str, direction: str, rate: int) -> list[str]:
     netem has delayed, so the time a packet waits in it adds to the delay."""
     netem, handle = (UP_NETEM, UP_SHAPER) if direction == "up" else (DOWN_NETEM, DOWN_SHAPER)
     return [
-        "tc", "qdisc", verb, "dev", "lo", "parent", class_of(netem), "handle", handle,
+        "tc", "qdisc", verb, "dev", WIRE, "parent", class_of(netem), "handle", handle,
         "tbf", "rate", f"{rate}bit", "burst", str(FRAME_BYTES), "limit", str(SHAPER_LIMIT),
     ]  # fmt: skip
 
@@ -485,7 +561,7 @@ def class_of(handle: str) -> str:
 def plug_command(direction: str, action: str) -> list[str]:
     """Blocks (`block`) or releases (`release_indefinite`) the plug of a direction."""
     handle = UP_PLUG if direction == "up" else DOWN_PLUG
-    return ["tc", "qdisc", "change", "dev", "lo", "handle", handle, "plug", action]
+    return ["tc", "qdisc", "change", "dev", WIRE, "handle", handle, "plug", action]
 
 
 def detour_commands(
@@ -509,7 +585,7 @@ def detour_commands(
     for index, delay in enumerate(delays):
         bands[delay] = f"{PRIO}{BANDS + index + 1:x}"
         commands.append([
-            "tc", "qdisc", "add", "dev", "lo", "parent", bands[delay], "handle", f"{40 + index}:",
+            "tc", "qdisc", "add", "dev", WIRE, "parent", bands[delay], "handle", f"{40 + index}:",
             "netem", "limit", str(NETEM_LIMIT), *netem.up, "delay", f"{delay * 1000:g}ms",
         ])  # fmt: skip
     return commands, {port: bands[delay] for port, delay in uplinks.items()}
@@ -526,7 +602,7 @@ def tree_commands(
     `detour_commands`."""
     detours, bands = detour_commands(netem, uplinks or {})
     prio = [
-        "tc", "qdisc", "add", "dev", "lo", "root", "handle", PRIO,
+        "tc", "qdisc", "add", "dev", WIRE, "root", "handle", PRIO,
         "prio", "bands", str(BANDS + len(detours)), "priomap", *[BYPASS_BAND_INDEX] * 16,
     ]  # fmt: skip
     netems = [netem_command("add", "up", netem.up), netem_command("add", "down", netem.down)]
@@ -544,7 +620,7 @@ def tree_commands(
         ):
             plugs += [
                 [
-                    "tc", "qdisc", "add", "dev", "lo", "parent", class_of(parent),
+                    "tc", "qdisc", "add", "dev", WIRE, "parent", class_of(parent),
                     "handle", handle, "plug", "limit", str(PLUG_LIMIT),
                 ],
                 plug_command(direction, "release_indefinite"),
@@ -560,7 +636,7 @@ def tree_commands(
 # Removes the prio qdisc with its shapers, netems, plugs and filters. A profile's qdiscs are
 # built anew rather than changed, since changing a netem keeps every option the new arguments
 # leave out: a rate or a slot would carry over to a profile that has none.
-REMOVE_TREE = ["tc", "qdisc", "del", "dev", "lo", "root", "handle", PRIO]
+REMOVE_TREE = ["tc", "qdisc", "del", "dev", WIRE, "root", "handle", PRIO]
 
 
 def port_filters(
@@ -570,7 +646,7 @@ def port_filters(
     IPv6, with `target`: a flowid or an action."""
     return [
         [
-            "tc", "filter", "add", "dev", "lo", "parent", PRIO, "protocol", protocol,
+            "tc", "filter", "add", "dev", WIRE, "parent", PRIO, "protocol", protocol,
             "prio", priorities[protocol], "u32", "match", match, end, str(port), "0xffff", *target,
         ]
         for protocol, match in PROTOCOLS.items()
@@ -592,7 +668,7 @@ def direction_commands(port: int, split: bool, up: str = UP_BAND) -> list[list[s
 def delete_filters_commands(priorities: dict[str, str]) -> list[list[str]]:
     """Deletes the filters of every protocol's priority."""
     return [
-        ["tc", "filter", "del", "dev", "lo", "parent", PRIO, "prio", priority]
+        ["tc", "filter", "del", "dev", WIRE, "parent", PRIO, "prio", priority]
         for priority in priorities.values()
     ]
 
@@ -692,7 +768,7 @@ def run_tc(command: list[str]) -> None:
     try:
         completed = subprocess.run(command, capture_output=True, text=True, check=False)
     except OSError as error:
-        raise RunnerError(f"cannot run {command[0]} (from iproute2): {error}") from error
+        raise RunnerError(f"cannot run {command[0]} (from iproute2 or ethtool): {error}") from error
     if completed.returncode != 0:
         raise RunnerError(f"{shlex.join(command)} failed: {completed.stderr.strip()}")
 
@@ -704,10 +780,10 @@ class Link:
     def __init__(
         self,
         run: Callable[[list[str]], None] = run_tc,
-        reserve: Callable[[list[int]], None] | None = None,
+        write: Callable[[Path, str], None] | None = None,
     ) -> None:
         self._run = run
-        self._reserve = reserve if reserve is not None else _reserve_ports
+        self._write = write if write is not None else _write_setting
         self._ports: list[int] = []
         self._uplinks: dict[int, float] = {}
         # The profile whose qdiscs are built, if any.
@@ -724,6 +800,8 @@ class Link:
         parsed = [parse(netem) for netem in profiles]
         for command in link_commands():
             self._run(command)
+        for setting in LOOPBACK_SETTINGS:
+            self._write(setting, "1")
         for text, netem in zip(profiles, parsed, strict=True):
             self.apply(text)
             # The changes a profile makes in place, once each: blocking and releasing its plugs,
@@ -769,6 +847,9 @@ class Link:
         for command in tree_commands(parsed, self._ports, self._uplinks):
             self._run(command)
         self._profile = netem
+
+    def _reserve(self, ports: Iterable[int]) -> None:
+        self._write(RESERVED_PORTS, ",".join(map(str, ports)))
 
     @contextmanager
     def impairments(
@@ -834,9 +915,8 @@ class Link:
             raise errors[0]
 
 
-def _reserve_ports(ports: list[int]) -> None:
+def _write_setting(setting: Path, value: str) -> None:
     try:
-        _ = RESERVED_PORTS.write_text(",".join(map(str, ports)) + "\n", encoding="ascii")
+        _ = setting.write_text(value + "\n", encoding="ascii")
     except OSError as error:
-        message = f"cannot reserve the servers' ports in {RESERVED_PORTS}: {error}"
-        raise RunnerError(message) from error
+        raise RunnerError(f"cannot write {value!r} to {setting}: {error}") from error

@@ -2,6 +2,7 @@
   lib,
   stdenv,
   callPackage,
+  ethtool,
   iproute2,
   util-linux,
   zstd,
@@ -23,14 +24,15 @@ callPackage ../interop/runner.nix {
   name = "trevrpc-bench";
   script = "bench/run.py";
   # zstd trains the dictionary of the dictionary compression modes. --netem runs the benchmark
-  # in network namespaces, which only Linux has: unshare creates them and ip and tc shape their
-  # loopback link.
+  # in network namespaces, which only Linux has: unshare creates them, and ip, tc and
+  # ethtool set up the emulated link in them.
   # trevrpc-interop-browser drives the browsers' lanes.
   runtimeInputs = [
     trevrpc-js-interop
     zstd
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux [
+    ethtool
     iproute2
     util-linux
   ];
