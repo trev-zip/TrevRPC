@@ -5,7 +5,7 @@ import
     authorizers, bearer, calls, certificates, client, details, events, http, importing,
     options, ratelimit, server, sessions, status, typed,
   ]
-import protobuf_nim/runtime
+import protobuf_nim/[maps, runtime]
 
 export client except UnaryCall, answer, startUnary
 export authorizers, bearer, details, options, sessions.Session, status
@@ -32,6 +32,7 @@ export
   server.setTrailers, server.start, server.stats, server.stop, server.tcpPort
 
 export importing.importProto, importing.importServicesFor, typed
+export maps except SipKey, sipHash, longestSearch
 export
   runtime.ProtobufError, runtime.UnknownFields, runtime.encode, runtime.decode,
   runtime.mergeFrom

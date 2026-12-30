@@ -44,6 +44,8 @@ message GreetReply {
 
 `importProto "greet.proto"` runs `protoc`, which must be on `PATH` or be named with `-d:protoc=`, while Nim compiles. It gives the messages and, for each service, its methods, such as `GreeterGreet`, and a client, `GreeterClient`. Where a message, an enum or a type of this library has that name, they are called `GreeterGreetMethod` and `GreeterClientService`. To name a type that a method has from another proto, import that proto too.
 
+Messages are objects as [`protobuf-nim`](https://trev.zip/llc/protobuf-nim#messages) makes them. A `map` field is a `ProtoMap`, which is used as Nim's `Table` is, and made with `{"a": 1}.toProtoMap`. Its hash has a secret, so that no client can choose keys that make it slow.
+
 The options of methods, [`trevrpc/options.proto`](src/trevrpc/protos/trevrpc/options.proto), are followed: compression, priority, delivery and early data. That file comes with the package, for every proto to import. As in every language, the `compression` option leaves out messages with a field marked `debug_redact`, but the dictionaries of a channel or server still apply to them. Options that a method cannot have are an error, here of the compiler.
 
 ### Generated files

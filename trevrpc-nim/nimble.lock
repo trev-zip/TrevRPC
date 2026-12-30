@@ -85,20 +85,20 @@
       }
     },
     "protobuf_nim": {
-      "version": "0.3.0",
-      "vcsRevision": "db65dbc27956f18b1f83cdad6d814b916e5f1864",
+      "version": "0.4.0",
+      "vcsRevision": "8b9caa18290239d0e414638abc88fa77ad86d425",
       "url": "https://trev.zip/llc/protobuf-nim",
       "downloadMethod": "git",
       "dependencies": [
         "nim"
       ],
       "checksums": {
-        "sha1": "8fd743fcbb7d28f302e4cc510d5fd678640eb2ae"
+        "sha1": "740f363d0927730fd7b82281c8fb60c0bbeb6da3"
       }
     },
     "protovalidate_nim": {
-      "version": "#f17935e0199682f50ce5068901f6a27d509c79a4",
-      "vcsRevision": "f17935e0199682f50ce5068901f6a27d509c79a4",
+      "version": "0.1.1",
+      "vcsRevision": "780ac6f4d99a552643b309febdb0fd912b8947b2",
       "url": "https://trev.zip/llc/protovalidate-nim",
       "downloadMethod": "git",
       "dependencies": [
@@ -106,7 +106,7 @@
         "protobuf_nim"
       ],
       "checksums": {
-        "sha1": "fd58d2cf5efee7f0099cf287f3e8c00d5c1e70aa"
+        "sha1": "78da42459ae1302afc7f04f0f1c56cdc44bf1885"
       }
     }
   },

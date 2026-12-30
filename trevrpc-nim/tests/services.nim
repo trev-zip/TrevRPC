@@ -50,7 +50,11 @@ proc newNotesServer(
       doAssert await call.send(notes[id])
   result.handle(NotesSync) do(call: MessageStream[Note, Note]) {.async.}:
     while (let note = await call.receive(); note.isSome):
-      doAssert await call.send(Note(id: note.get.id, text: note.get.text & "!"))
+      var answer = Note(id: note.get.id, text: note.get.text & "!")
+      # `trevrpc` has all that a map takes.
+      for tag, count in note.get.tags:
+        answer.tags[tag] = count + 1
+      doAssert await call.send(answer)
 
   result.handle(NamesRepeat) do(call: ServerCall, request: Fields) -> Future[Fields] {.
     async
@@ -163,9 +167,14 @@ proc main() {.async.} =
   let syncing = notes.sync()
   # There are none, which it knows once a message arrives.
   let headers = syncing.raw.receiveHeaders()
-  doAssert await syncing.send(Note(id: 9, text: "hi"))
+  doAssert await syncing.send(
+    Note(id: 9, text: "hi", tags: {"a": 1'u32, "b": 2}.toProtoMap)
+  )
   doAssert (await headers).len == 0
-  doAssert (await syncing.receive()) == some(Note(id: 9, text: "hi!"))
+  let synced = await syncing.receive()
+  doAssert synced ==
+    some(Note(id: 9, text: "hi!", tags: {"a": 2'u32, "b": 3}.toProtoMap))
+  doAssert synced.get.tags["b"] == 3 and "c" notin synced.get.tags
   # Nor once that was received, though the call goes on.
   doAssert (await syncing.raw.receiveHeaders()).len == 0
   syncing.finish()

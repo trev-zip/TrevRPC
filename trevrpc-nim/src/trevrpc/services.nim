@@ -105,7 +105,7 @@ const libraryTypes = [
   "CongestionControl", "ConnectionStats", "Delivery", "DevelopmentCertificate",
   "Dictionary", "DictionaryViews", "ErrorHandler", "HttpHeaders", "HttpRequest",
   "HttpResponse", "HttpVersion", "MessageOptions", "MessageStream", "Metadata",
-  "MethodKind", "MethodOptions", "Priority", "ProtobufError", "RateLimit",
+  "MethodKind", "MethodOptions", "Priority", "ProtoMap", "ProtobufError", "RateLimit",
   "RateLimitOptions", "RatePolicy", "RequestCall", "RequestRules", "RequestStream",
   "RequestsReceived", "Response", "ResponseCall", "ResponseStream", "RpcChannel",
   "RpcError", "RpcMethod", "SendResult", "Server", "ServerCall", "ServerOptions",
