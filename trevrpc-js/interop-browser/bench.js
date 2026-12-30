@@ -1,9 +1,8 @@
-// The load benchmark's browser client: runs one scenario of bench/README.md over one lane for a
-// warmup and a measured window, and summarizes it as the native clients do. It only needs the web
-// platform, so the measuring also runs under Node tests.
+// The load benchmark's JavaScript client, which the browsers' page (bench-page.js) and Node.js
+// (interop-node/bench.js) share: runs one scenario of bench/README.md for a warmup and a measured
+// window, on what they connect, and summarizes it as the native clients do. It only needs the web
+// platform.
 import { create, toBinary } from "@bufbuild/protobuf";
-import { createClient as createConnectClient } from "@connectrpc/connect";
-import { createConnectTransport, createGrpcWebTransport } from "@connectrpc/connect-web";
 
 import { CompressedEcho } from "../build/interop/gen/compressed_pb.js";
 import { Echo, EchoRequestSchema } from "../build/interop/gen/interop_pb.js";
@@ -12,20 +11,19 @@ import { ValidationBench } from "../build/interop/gen/validation_bench_pb.js";
 import { createRequestValidator } from "../protovalidate/src/index.js";
 import { createClient } from "../src/index.js";
 import {
-  BenchLanes,
   BurstScenarios,
   Compressions,
   LiveScenarios,
+  PacedScenarios,
   ValidationScenarios,
   VideoScenarios,
 } from "./bench-lanes.js";
 import { interopCompression } from "./compression.js";
-import { createJsonClient } from "./json-client.js";
-import { connectLane } from "./lane.js";
 import { liveFrameSize, liveRequest, meanFrameSize, measureCalls } from "./live.js";
 import { newPayload } from "./records.js";
 
-const ConnectTimeoutMs = 10_000;
+/** How long a client may take to connect. */
+export const ConnectTimeoutMs = 10_000;
 /**
  * What the error of a run that could not connect starts with, which bench/run.py runs again, as it
  * does for the native clients: over a lossy link, one burst can hold a TCP handshake for seconds.
@@ -34,7 +32,7 @@ const Unconnected = "could not connect";
 /** How long operations still running at the end of the window get to finish, as natively. */
 const GraceMs = 10_000;
 /** How long a worker waits after a failed operation before the next. */
-const ErrorBackoffMs = 1;
+export const ErrorBackoffMs = 1;
 /**
  * How long a live call stays open past the end of the window, so that the frames due at its end
  * can still arrive.
@@ -45,41 +43,62 @@ const PadKey = "bench-pad";
 const PayloadSampleMessages = 100;
 
 /**
- * Runs the benchmark that input describes: { transport (the lane), url, webSocketUrl, certHash,
- * scenario, size, metadataSize, concurrency, duration, warmup (seconds), messages, rate (the
- * frames per second of the live scenarios), pause (the seconds a burst scenario's worker leaves
- * its stream idle between bursts), payload (repeat, records or structured), compression, dictionary (the trained
- * dictionary in base64, for the modes that use it), slowUs and timelineMs (0 leaves the result's
- * slow count and timeline out), validation (the rule set of the validation scenarios, none,
- * standard or cel) and clientValidation ("on" checks each of their requests against the rules of
- * the rule set's request type before sending it) }.
+ * Runs the benchmark that input describes: { transport (what the result says), scenario, size,
+ * metadataSize, metadataScope ("call", the default, or "connection"), concurrency, connections (1
+ * by default), duration, warmup (seconds), messages, rate (the frames per second of the live
+ * scenarios, or a worker's messages per second in the paced ones), pause (the seconds a burst
+ * scenario's worker leaves its stream idle between bursts), payload (repeat, records or
+ * structured), compression, dictionary (the trained dictionary in base64, for the modes that use
+ * it), slowUs and timelineMs (0 leaves the result's slow count and timeline out), validation (the
+ * rule set of the validation scenarios, none, standard or cel) and clientValidation ("on" checks
+ * each of their requests against the rules of the rule set's request type before sending it) }.
+ *
+ * openTarget(input, signal) connects, and resolves with what the scenarios run on until signal
+ * aborts:
+ *
+ * - operation(scenario, payload, messages, worker) is a worker's operation; see measure().
+ * - frames(scenario, request, worker) opens a worker's live calls; see measureLive().
+ * - measure(window), if there, measures the scenario instead, and resolves with what measure()
+ *   does. window has measure()'s options but its operations.
+ * - json says that requests are JSON objects, whose keys differ from protobuf-es's in one field.
+ * - meter, if there, meters the bytes on the wire; see measure(). begin(start, end) tells it the
+ *   window, and perMessage(messages) is the result's wire_bytes_per_msg, if it has one.
+ * - close() closes the connections.
+ *
  * Resolves with the result line's fields. onError sees the first operation that fails. now is the
- * clock of the window, in milliseconds, and timeOrigin its zero by the wall clock, in milliseconds
- * since the Unix epoch.
+ * clock of the window, in milliseconds, timeOrigin its zero by the wall clock, in milliseconds
+ * since the Unix epoch, and sleep(ms) waits by it.
  */
 export async function runBench(
   input,
-  { now = () => performance.now(), timeOrigin = performance.timeOrigin, onError = () => {} } = {},
+  openTarget,
+  {
+    now = () => performance.now(),
+    timeOrigin = performance.timeOrigin,
+    sleep = delay,
+    onError = () => {},
+  } = {},
 ) {
-  const lane = BenchLanes[input.transport];
-  // The JSON lanes post the structured payload's records as JSON objects, whose keys differ from
-  // protobuf-es's in one field.
-  const json = lane.protocol === "json";
-  // Measured before the window, and left out of the live scenarios, whose frames carry no payload.
-  const payloadSize = LiveScenarios.includes(input.scenario)
-    ? undefined
-    : payloadBytes(input.payload, input.size, json);
   const abort = new AbortController();
-  const target = lane.transport
-    ? await trevrpcTarget(input, abort.signal)
-    : await fetchTarget(input, lane, abort.signal);
+  const target = await openTarget(input, abort.signal);
+  const timers = [];
   try {
+    const { json = false, meter } = target;
+    const isLive = LiveScenarios.includes(input.scenario);
+    // Measured before the window, and left out of the live scenarios, whose frames carry no payload.
+    const payloadSize = isLive ? undefined : payloadBytes(input.payload, input.size, json);
     const start = now() + input.warmup * 1000;
     const end = start + input.duration * 1000;
-    const stop = setTimeout(
-      () => abort.abort(new Error("the measured window ended")),
-      end + GraceMs - now(),
+    timers.push(
+      setTimeout(() => abort.abort(new Error("the measured window ended")), end + GraceMs - now()),
     );
+    if (meter !== undefined) {
+      meter.begin(start, end);
+      // Workers that wait through an end of the window look at the clock too late for it.
+      for (const at of [start, end]) {
+        timers.push(setTimeout(() => meter.observe(now()), at - now()));
+      }
+    }
     const common = {
       start,
       end,
@@ -87,43 +106,54 @@ export async function runBench(
       timeOrigin,
       slowUs: input.slowUs,
       timelineMs: input.timelineMs,
+      sleep,
+      meter,
       onError,
     };
-    const request = LiveScenarios.includes(input.scenario) ? liveRequest(input) : undefined;
-    const measured = request
-      ? await measureLive({
-          ...common,
-          workers: Array.from({ length: input.concurrency }, () =>
-            target.frames(input.scenario, request),
-          ),
-          size: input.size,
-          rate: input.rate,
-          gop: request.gop,
-          keyframeSize: request.keyframeSize,
-        })
-      : await measure({
-          ...common,
-          operations: Array.from({ length: input.concurrency }, (_, worker) =>
-            target.operation(
-              input.scenario,
-              newPayload(input.payload, input.size, worker, json),
-              input.messages,
-            ),
-          ),
-          ...(BurstScenarios.includes(input.scenario) && { pauseMs: input.pause * 1000 }),
-        });
-    clearTimeout(stop);
+    const measured = await measureTarget(input, target, common);
     // windowStartUs: when the window started by the wall clock, from which run.py measures what the
     // client and the server used in it.
     return summarize(input, {
       ...measured,
       payloadBytes: payloadSize,
+      wireBytesPerMessage: meter?.perMessage(measured.messages),
       windowStartUs: Math.round((timeOrigin + start) * 1000),
     });
   } finally {
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
     abort.abort();
     target.close();
   }
+}
+
+/** Measures the scenario of input on target in the window of common. */
+function measureTarget(input, target, common) {
+  const { scenario, concurrency, size, rate, messages, payload } = input;
+  if (target.measure !== undefined) {
+    return target.measure(common);
+  }
+  if (LiveScenarios.includes(scenario)) {
+    const request = liveRequest(input);
+    return measureLive({
+      ...common,
+      workers: Array.from({ length: concurrency }, (_, worker) =>
+        target.frames(scenario, request, worker),
+      ),
+      size,
+      rate,
+      gop: request.gop,
+      keyframeSize: request.keyframeSize,
+    });
+  }
+  return measure({
+    ...common,
+    operations: Array.from({ length: concurrency }, (_, worker) =>
+      target.operation(scenario, newPayload(payload, size, worker, target.json), messages, worker),
+    ),
+    ...(BurstScenarios.includes(scenario) && { pauseMs: input.pause * 1000 }),
+  });
 }
 
 /**
@@ -149,6 +179,15 @@ export async function runBench(
  * the window adds to busy, the milliseconds the workers spent in bursts, summed over them. The
  * result then also has ops, the bursts that finished inside the window, and busy. sleep(ms)
  * resolves after that many milliseconds, for the pauses and the backoff.
+ *
+ * An operation may have more methods: settle() runs after run(), outside its latency, and can still
+ * fail it; and of an operation that the window counts, lost() is how many messages it lost, whose
+ * sum is the result's lost, and wasEarly() whether it ran from 0-RTT early data, whose count is the
+ * result's earlyOps.
+ *
+ * With a meter, observe(at) hears the time as each operation is about to start, and moved(count) of
+ * messages as they move, in the window or not, before the time is read that they count by. Messages
+ * of an operation that settles are not metered.
  */
 export async function measure({
   operations,
@@ -161,15 +200,16 @@ export async function measure({
   pauseMs,
   backoffMs = ErrorBackoffMs,
   sleep = delay,
+  meter,
   onError = () => {},
 }) {
   const latencies = [];
   let slow = 0;
   let ops = 0;
   let busy = 0;
-  const buckets =
-    timelineMs > 0 ? Math.ceil(Math.round((end - start) * 1000) / 1000 / timelineMs) : 0;
-  const timeline = Array.from({ length: buckets }, () => 0);
+  let lost = 0;
+  let earlyOps = 0;
+  const timeline = newTimeline({ start, end, timeOrigin, timelineMs });
   let messages = 0;
   let errors = 0;
   let failed = false;
@@ -187,15 +227,14 @@ export async function measure({
       return;
     }
     messages += carried;
-    if (buckets > 0) {
-      timeline[Math.min(Math.floor((at - start) / timelineMs), buckets - 1)] += carried;
-    }
+    timeline?.add(at, carried);
   };
   await Promise.all(
     operations.map(async (operation) => {
       // When each message of the running operation moved.
       const moments = [];
       const moved = () => {
+        meter?.moved(1);
         moments.push(now());
       };
       try {
@@ -206,14 +245,23 @@ export async function measure({
           }
           let began;
           let carried;
+          let finished;
           try {
             await operation.open?.();
             began = now();
+            meter?.observe(began);
             if (began >= end) {
               return;
             }
             moments.length = 0;
             carried = await operation.run(moved);
+            if (moments.length === 0) {
+              meter?.moved(carried);
+            }
+            finished = now();
+            if (operation.settle !== undefined) {
+              await operation.settle();
+            }
           } catch (error) {
             if (!failed) {
               failed = true;
@@ -225,7 +273,6 @@ export async function measure({
             await sleep(backoffMs);
             continue;
           }
-          const finished = now();
           if (pauseMs !== undefined) {
             busy += Math.max(Math.min(finished, end) - Math.max(began, start), 0);
             if (inside(finished)) {
@@ -236,6 +283,8 @@ export async function measure({
             }
           } else if (inside(finished)) {
             record((finished - began) * 1000);
+            lost += operation.lost?.() ?? 0;
+            earlyOps += operation.wasEarly?.() ? 1 : 0;
           }
           if (moments.length > 0) {
             for (const at of moments) {
@@ -255,19 +304,38 @@ export async function measure({
     messages,
     errors,
     ...(pauseMs !== undefined && { ops, busy }),
+    ...(operations.some((operation) => operation.lost !== undefined) && { lost }),
+    ...(operations.some((operation) => operation.wasEarly !== undefined) && { earlyOps }),
     ...(slowUs > 0 && { slow }),
-    ...(timelineMs > 0 && {
-      timeline: {
-        start_unix_us: Math.round((timeOrigin + start) * 1000),
-        bucket_ms: timelineMs,
-        msgs: timeline,
-      },
-    }),
+    ...(timeline !== undefined && { timeline: timeline.result }),
+  };
+}
+
+/**
+ * The timeline of the window [start, end) in intervals of timelineMs, or undefined when that is 0:
+ * add(at, count) counts messages at an instant inside the window, and result is the result line's.
+ * timeOrigin is the clock's zero by the wall clock, in milliseconds since the Unix epoch.
+ */
+export function newTimeline({ start, end, timeOrigin, timelineMs }) {
+  if (!(timelineMs > 0)) {
+    return undefined;
+  }
+  const buckets = Math.ceil(Math.round((end - start) * 1000) / 1000 / timelineMs);
+  const msgs = Array.from({ length: buckets }, () => 0);
+  return {
+    add(at, count) {
+      msgs[Math.min(Math.floor((at - start) / timelineMs), buckets - 1)] += count;
+    },
+    result: {
+      start_unix_us: Math.round((timeOrigin + start) * 1000),
+      bucket_ms: timelineMs,
+      msgs,
+    },
   };
 }
 
 /** Resolves after ms milliseconds. */
-function delay(ms) {
+export function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -412,7 +480,8 @@ export async function measureLive({
  * keyframes_lost, how many keyframes were due in the window and how many of them never arrived.
  * payloadBytes, if given, is the result's payload_bytes (see payloadBytes). windowStartUs, when the
  * window started by the wall clock in microseconds since the Unix epoch, goes in the result as
- * window_start_unix_us when given.
+ * window_start_unix_us when given, as do wireBytesPerMessage, earlyOps, how many operations ran from
+ * 0-RTT early data, and bulkMessages, the responses of the bulk calls next to the paced ones.
  */
 export function summarize(
   input,
@@ -429,6 +498,9 @@ export function summarize(
     keyframes = [],
     keyframesLost = 0,
     payloadBytes: payloadSize,
+    wireBytesPerMessage,
+    earlyOps,
+    bulkMessages,
   },
 ) {
   if (latencies.length === 0 && messages === 0) {
@@ -446,9 +518,9 @@ export function summarize(
     transport: input.transport,
     size: input.size,
     metadata_size: input.metadataSize,
-    metadata_scope: "call",
+    metadata_scope: input.metadataScope ?? "call",
     concurrency: input.concurrency,
-    connections: 1,
+    connections: input.connections ?? 1,
     duration_s: seconds,
     ...(windowStartUs !== undefined && { window_start_unix_us: windowStartUs }),
     ops,
@@ -465,13 +537,16 @@ export function summarize(
       keyframes: keyframes.length,
       keyframes_lost: keyframesLost,
     }),
+    ...(wireBytesPerMessage !== undefined && { wire_bytes_per_msg: wireBytesPerMessage }),
     lost,
     payload: input.payload,
     compression: input.compression,
     ...(payloadSize !== undefined && { payload_bytes: payloadSize }),
     ...(slow !== undefined && { slow }),
     ...(timeline !== undefined && { timeline }),
-    ...(LiveScenarios.includes(input.scenario) && { rate: input.rate }),
+    ...([...LiveScenarios, ...PacedScenarios].includes(input.scenario) && { rate: input.rate }),
+    ...(earlyOps !== undefined && { early_ops: earlyOps }),
+    ...(bulkMessages !== undefined && { bulk_msgs: bulkMessages }),
     ...(burst && { pause_s: input.pause, busy_s: busy / 1000 }),
     ...(ValidationScenarios.includes(input.scenario) && {
       validation: input.validation,
@@ -495,9 +570,14 @@ export function percentile(sorted, p) {
   return Math.round(sorted[Math.max(Math.ceil(p * sorted.length), 1) - 1] * 1000) / 1000;
 }
 
-/** The bench-pad entry as a string, or no metadata. */
-function padValue(input) {
-  return input.metadataSize > 0 ? "x".repeat(input.metadataSize) : undefined;
+/** The metadata that --metadata-size asks for, the bench-pad entry, or undefined for none. */
+export function padMetadata({ metadataSize }) {
+  return metadataSize > 0 ? { [PadKey]: "x".repeat(metadataSize) } : undefined;
+}
+
+/** The metadata of every call: what padMetadata() returns, unless the connection has it. */
+export function callMetadata(input) {
+  return input.metadataScope === "connection" ? undefined : padMetadata(input);
 }
 
 /**
@@ -524,7 +604,8 @@ export function payloadBytes(kind, size, json) {
  * Echo's request around a payload message: the repeat and records payloads' text is its message,
  * and the structured payload's array its records.
  */
-const echoRequest = (message) => (typeof message === "string" ? { message } : { records: message });
+export const echoRequest = (message) =>
+  typeof message === "string" ? { message } : { records: message };
 
 /** The bytes of message a payload message carries, and the records. */
 const messageBytes = (message) => (typeof message === "string" ? message.length : 0);
@@ -710,125 +791,69 @@ export function validationOperations(client, validation, options) {
 }
 
 /**
- * A TrevRPC channel over the lane's transport, and the scenarios' operations on it. A compression
- * mode gives the channel compression settings, and the stream modes call CompressedEcho, as the
- * native clients do.
+ * The compression settings that input's mode gives a channel, or undefined. The stream modes call
+ * CompressedEcho, as the native clients do.
  */
-async function trevrpcTarget(input, signal) {
-  const mode = Compressions[input.compression];
-  const compression =
-    (mode.dictionary || mode.stream) &&
-    (await interopCompression(mode.dictionary ? input.dictionary : undefined));
-  const channel = await connecting(() =>
-    connectLane({
-      url: input.url,
-      certHash: input.certHash,
-      transport: input.transport,
-      webSocketUrl: input.webSocketUrl,
-      ...(compression && { compression }),
-      signal: AbortSignal.timeout(ConnectTimeoutMs),
-    }),
-  );
-  if (channel.transport !== input.transport) {
-    channel.close();
-    throw new Error(`connected over ${channel.transport}, want ${input.transport}`);
-  }
-  // With the generated codecs, which the services of protoc-gen-trevrpc-js carry.
-  const echo = mode.stream ? createClient(CompressedEcho, channel) : createClient(Echo, channel);
-  const live = createClient(LiveBench, channel);
-  const pad = padValue(input);
-  const options = { signal, ...(pad && { metadata: { [PadKey]: pad } }) };
-  const operations = {
-    ...echoOperations(echo, options),
-    // Only the validation scenarios need the ValidationBench client, which compiles the rules of
-    // its request types when it is made.
-    ...(ValidationScenarios.includes(input.scenario) &&
-      validationOperations(
-        validationClient(channel, input.clientValidation),
-        input.validation,
-        options,
-      )),
-  };
-  // The live scenarios' calls, which each worker keeps for the whole run: Frames on the call's
-  // stream, DroppableFrames, with the video scenarios' frames, with its frames droppable.
-  const frames = {
-    live: live.frames,
-    "live-droppable": live.droppableFrames,
-    ...Object.fromEntries(VideoScenarios.map((scenario) => [scenario, live.droppableFrames])),
-  };
-  return {
-    operation: (scenario, payload, count) => operations[scenario](payload, count),
-    frames: (scenario, request) => async (callSignal) =>
-      await frames[scenario].call(live, request, { signal: AbortSignal.any([signal, callSignal]) }),
-    close: () => channel.close(),
-  };
+export function channelCompression({ compression, dictionary }) {
+  const mode = Compressions[compression];
+  return mode.dictionary || mode.stream
+    ? interopCompression(mode.dictionary ? dictionary : undefined)
+    : undefined;
 }
 
 /**
- * The resource timing entry of the last request to a URL under url, or undefined after timeoutMs.
- * Chromium can add the entry of a fetch after the fetch has resolved, so it waits for one.
+ * The target (see runBench) that runs input's scenario on channels, which the workers take in turn.
+ * signal, if given, ends every call; without one, closing the channels has to.
  */
-function resourceTiming(url, timeoutMs) {
-  const matches = (entry) => entry.name.startsWith(url);
-  const queued = performance.getEntriesByType("resource").findLast(matches);
-  if (queued) {
-    return Promise.resolve(queued);
-  }
-  return new Promise((resolve) => {
-    const finish = (entry) => {
-      clearTimeout(timer);
-      observer.disconnect();
-      resolve(entry);
-    };
-    const observer = new PerformanceObserver((list) => {
-      const entry = list.getEntries().findLast(matches);
-      if (entry) {
-        finish(entry);
+export function channelTarget(input, channels, signal) {
+  const metadata = callMetadata(input);
+  const options = { ...(signal && { signal }), ...(metadata && { metadata }) };
+  const runs = channels.map((channel) => channelRuns(input, channel, options));
+  return {
+    operation: (scenario, payload, count, worker) =>
+      runs[worker % runs.length].operations[scenario](payload, count),
+    frames: (scenario, request, worker) => async (callSignal) =>
+      await runs[worker % runs.length].frames[scenario](request, {
+        ...options,
+        signal: signal === undefined ? callSignal : AbortSignal.any([signal, callSignal]),
+      }),
+    close: () => {
+      for (const channel of channels) {
+        channel.close();
       }
-    });
-    const timer = setTimeout(() => finish(undefined), timeoutMs);
-    observer.observe({ type: "resource", buffered: true });
-  });
-}
-
-/** The lane's fetch client of Echo: connect-web, gRPC-Web, or plain JSON. */
-function fetchClient(input, lane) {
-  if (lane.protocol === "json") {
-    return createJsonClient(input.url);
-  }
-  const createTransport =
-    lane.protocol === "connect" ? createConnectTransport : createGrpcWebTransport;
-  return createConnectClient(Echo, createTransport({ baseUrl: input.url, useBinaryFormat: true }));
+    },
+  };
 }
 
 /**
- * A connect-web, gRPC-Web or JSON client over the lane's HTTP version, checked with a first call.
+ * The scenarios' operations and live calls on one channel. options go to every operation's calls; a
+ * live call gets its own.
  */
-async function fetchTarget(input, lane, signal) {
-  const client = fetchClient(input, lane);
-  const pad = padValue(input);
-  const options = { signal, ...(pad && { headers: { [PadKey]: pad } }) };
-
-  await connecting(() =>
-    client.unary({ message: "probe" }, { signal: AbortSignal.timeout(ConnectTimeoutMs) }),
-  );
-  const probe = await resourceTiming(input.url, ConnectTimeoutMs);
-  if (!probe) {
-    throw new Error(`the probe call left no resource timing entry within ${ConnectTimeoutMs} ms`);
-  }
-  if (probe.nextHopProtocol !== lane.http) {
-    throw new Error(
-      `called over ${probe.nextHopProtocol || "an unknown protocol"}, want ${lane.http}`,
-    );
-  }
-  // Every call would add an entry to the resource timeline.
-  performance.clearResourceTimings();
-  performance.setResourceTimingBufferSize(0);
-
-  const operations = fetchOperations(client, options);
+function channelRuns(input, channel, options) {
+  // With the generated codecs, which the services of protoc-gen-trevrpc-js carry.
+  const { stream } = Compressions[input.compression];
+  const echo = stream ? createClient(CompressedEcho, channel) : createClient(Echo, channel);
+  const live = createClient(LiveBench, channel);
+  const droppable = (request, callOptions) => live.droppableFrames(request, callOptions);
   return {
-    operation: (scenario, payload, count) => operations[scenario](payload, count),
-    close: () => {},
+    operations: {
+      ...echoOperations(echo, options),
+      // Only the validation scenarios need the ValidationBench client, which compiles the rules of
+      // its request types when it is made.
+      ...(ValidationScenarios.includes(input.scenario) &&
+        validationOperations(
+          validationClient(channel, input.clientValidation),
+          input.validation,
+          options,
+        )),
+    },
+    // The live scenarios' calls, which each worker keeps for the whole run: Frames on the call's
+    // stream, DroppableFrames, with the video scenarios' frames, with its frames droppable.
+    frames: {
+      live: (request, callOptions) => live.frames(request, callOptions),
+      "live-droppable": droppable,
+      ...Object.fromEntries(VideoScenarios.map((scenario) => [scenario, droppable])),
+    },
   };
 }
 
@@ -863,7 +888,7 @@ export function fetchOperations(client, options) {
 }
 
 /** What connect resolves with, or an error that says it could not connect. */
-async function connecting(connect) {
+export async function connecting(connect) {
   try {
     return await connect();
   } catch (error) {
@@ -899,7 +924,8 @@ function once(run) {
   return { run, close: () => {} };
 }
 
-function expectLength(response, message) {
+/** Throws unless response has as many bytes of message as message, a string. */
+export function expectLength(response, message) {
   if (response.message.length !== message.length) {
     throw new Error(`response has ${response.message.length} bytes, want ${message.length}`);
   }
@@ -909,7 +935,7 @@ function expectLength(response, message) {
  * Throws unless response echoes a payload message: the same number of bytes of message and of
  * records. A JSON response leaves its records out when it has none.
  */
-function expectEcho(response, message) {
+export function expectEcho(response, message) {
   expectEchoOf(response, messageBytes(message), messageRecords(message));
 }
 

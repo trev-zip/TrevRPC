@@ -99,7 +99,7 @@ The Effect and protovalidate adapters, the plugin and [`@trevrpc/proto-import`](
 
 ### Interop client
 
-`trevrpc-interop-js` (`interop-node/`, the `trevrpc-js-interop-node` Nix package) is the interop server and client of Node.js, with the command line of the native runtimes. Its client runs the scenarios of the browsers' (`interop-browser/scenarios.js`).
+`trevrpc-interop-js` (`interop-node/`, the `trevrpc-js-interop-node` Nix package) is the interop server and client of Node.js, with the command line of the native runtimes. Its client runs the scenarios of the browsers' (`interop-browser/scenarios.js`). `trevrpc-interop-js bench` runs the load benchmark (see [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#client)), with the workloads that browsers run too from `interop-browser/bench.js`.
 
 `trevrpc-interop-browser` runs the cross-runtime interop scenarios from [`interop/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) in a real browser over WebTransport, QMux over WebSocket, or the fallback between them. It is built from `interop/proto/interop.proto` with `protoc-gen-trevrpc-js`, so it also serves as a complete example of a client. `interop/run.py` runs it against every server; see [Interop Tests](https://trev.zip/llc/TrevRPC/wiki/Local-Development#interop-tests).
 

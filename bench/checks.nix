@@ -42,6 +42,15 @@ let
       echo "$unsplit" >&2
       exit 1
     fi
+    # Node.js drives those lanes, but as a native client or a server it is what is measured, whole.
+    split=$(jq -r 'select(.client == "node" and (.client_usage | has("processes"))
+        or .server == "node" and (.server_usage | has("processes")))
+      | "\(.client) over \(.transport) to \(.server): \(.scenario)"' "$out"/*/results.jsonl)
+    if [ -n "$split" ]; then
+      echo "Node.js runs whose usage was split as a browser's:" >&2
+      echo "$split" >&2
+      exit 1
+    fi
   '';
 
   runs = {

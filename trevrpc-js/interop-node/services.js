@@ -1,6 +1,7 @@
 import { isFieldSet } from "@bufbuild/protobuf";
 
-// The services of the interop server; see interop/README.md for what each does.
+// The services of the interop server; see interop/README.md for what each does, and bench/README.md
+// for those of the load benchmark.
 import {
   CompressedEcho,
   RefusingEcho as SchemaRefusingEcho,
@@ -8,11 +9,13 @@ import {
 import { EarlyDataEcho } from "../build/interop/gen/early_data_pb.js";
 import { EditionsEcho, EditionsRequestSchema } from "../build/interop/gen/editions_pb.js";
 import { Echo } from "../build/interop/gen/interop_pb.js";
+import { LiveBench } from "../build/interop/gen/live_bench_pb.js";
 import { DroppableEcho, UnreliableEcho } from "../build/interop/gen/unreliable_pb.js";
 import { ValidatedEcho } from "../build/interop/gen/validated_pb.js";
 import { ValidationBench } from "../build/interop/gen/validation_bench_pb.js";
 import { createRequestValidator } from "../protovalidate/src/index.js";
 import { Code, TrevRpcError } from "../src/node/index.js";
+import { liveBench } from "./live-bench.js";
 
 const decoder = new TextDecoder();
 
@@ -278,6 +281,7 @@ export function addServices(server) {
     .addService(DroppableEcho, droppableEcho)
     .addService(ValidatedEcho, validatedEcho, { validator })
     .addService(ValidationBench, validationBench, { validator })
+    .addService(LiveBench, liveBench)
     .addService(EarlyDataEcho, earlyDataEcho)
     .addService(EditionsEcho, editionsEcho);
 }

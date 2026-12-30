@@ -11,11 +11,12 @@ import { toBinary } from "@bufbuild/protobuf";
 
 import { ViolationsSchema } from "../build/interop/gen/buf/validate/validate_pb.js";
 import { Echo, EchoRequestSchema, EchoResponseSchema } from "../build/interop/gen/interop_pb.js";
-import { LiveShed } from "../build/interop/gen/live_bench_pb.js";
+import { FrameSchema, LiveShed } from "../build/interop/gen/live_bench_pb.js";
 import { BenchRequestSchema } from "../build/interop/gen/validation_bench_pb.js";
 import { parseBenchArguments } from "../interop-browser/bench-cli.js";
 import {
   benchRequest,
+  channelTarget,
   echoOperations,
   fetchOperations,
   measure,
@@ -27,6 +28,7 @@ import {
   validationClient,
   validationOperations,
 } from "../interop-browser/bench.js";
+import { openLane } from "../interop-browser/browser-targets.js";
 import { createJsonClient, jsonLines } from "../interop-browser/json-client.js";
 import {
   decodable,
@@ -261,6 +263,88 @@ test("the timeline has ceil(duration / bucket) intervals, even where nothing com
   assert.equal(uneven.timeline.msgs.length, 4);
 });
 
+test("an operation settles outside its latency, and fails if that does", async () => {
+  const clock = fakeClock();
+  // Operations of 2 ms that settle for 3 ms: they answer at 2, 7, 12, 17, 22, 27, of which 12, 17
+  // and 22 are in [10, 25), and the one that answered at 17 fails as it settles.
+  let settled = 0;
+  const operation = {
+    ...clock.operation(2, 1),
+    async settle() {
+      await clock.sleep(3);
+      settled++;
+      if (settled === 4) {
+        throw new Error("no ticket");
+      }
+    },
+  };
+  const failures = [];
+  const measured = await measure({
+    operations: [operation],
+    start: 10,
+    end: 25,
+    now: clock.now,
+    sleep: clock.sleep,
+    backoffMs: 0,
+    onError: (error) => failures.push(error.message),
+  });
+  assert.deepEqual(measured, { latencies: [2000, 2000], messages: 2, errors: 1 });
+  assert.deepEqual(failures, ["no ticket"]);
+});
+
+test("the messages lost and the early operations are those of the operations that count", async () => {
+  const clock = fakeClock();
+  // Operations end at 4, 8, 12, 16, 20: those at 12 and 16 are in [10, 20).
+  let runs = 0;
+  const answering = clock.operation(4, 7);
+  const operation = {
+    ...answering,
+    run: () => {
+      runs++;
+      return answering.run();
+    },
+    lost: () => runs,
+    wasEarly: () => runs === 4,
+  };
+  const measured = await measure({ operations: [operation], start: 10, end: 20, now: clock.now });
+  assert.deepEqual(measured, {
+    latencies: [4000, 4000],
+    messages: 14,
+    errors: 0,
+    lost: 3 + 4,
+    earlyOps: 1,
+  });
+  const input = { scenario: "first-call-early", size: 64, duration: 0.01 };
+  const result = summarize(input, { ...measured, wireBytesPerMessage: 141.5, bulkMessages: 9 });
+  assert.equal(result.lost, 7);
+  assert.equal(result.early_ops, 1);
+  assert.equal(result.wire_bytes_per_msg, 141.5);
+  assert.equal(result.bulk_msgs, 9);
+});
+
+test("a meter hears of every message before the time that it counts by", async () => {
+  for (const streamed of [false, true]) {
+    const clock = fakeClock();
+    const events = [];
+    const now = () => {
+      events.push(clock.now());
+      return clock.now();
+    };
+    const meter = {
+      observe: (at) => events.push(`at ${at}`),
+      moved: (count) => events.push(`moved ${count}`),
+    };
+    const operation = streamed ? clock.streamed(2, 5) : clock.operation(10, 1);
+    await measure({ operations: [operation], start: 0, end: 10, now, meter });
+    assert.deepEqual(
+      events,
+      streamed
+        ? [0, "at 0", "moved 1", 5, "moved 1", 10, 10, 10, "at 10"]
+        : [0, "at 0", "moved 1", 10, 10, "at 10"],
+    );
+  }
+});
+
 test("operations close when their worker stops", async () => {
   const clock = fakeClock();
   let closed = 0;
@@ -294,16 +378,19 @@ test("a run that cannot connect says so, for run.py to run it again", async (t) 
     compression: "none",
   };
   await assert.rejects(
-    runBench({
-      ...input,
-      transport: "websocket",
-      url: `https://127.0.0.1:${port}`,
-      webSocketUrl: `ws://127.0.0.1:${port}/trevrpc`,
-    }),
+    runBench(
+      {
+        ...input,
+        transport: "websocket",
+        url: `https://127.0.0.1:${port}`,
+        webSocketUrl: `ws://127.0.0.1:${port}/trevrpc`,
+      },
+      openLane,
+    ),
     /^Error: could not connect: /,
   );
   await assert.rejects(
-    runBench({ ...input, transport: "json", url: `http://127.0.0.1:${port}` }),
+    runBench({ ...input, transport: "json", url: `http://127.0.0.1:${port}` }, openLane),
     /^Error: could not connect: /,
   );
 });
@@ -945,6 +1032,36 @@ test("a live worker keeps one call for the window, and a failed call counts an e
     msgs: [2, 2],
   });
   assert.equal(sources.length, 0);
+});
+
+test("live calls carry the metadata of --metadata-size, as every other call", async () => {
+  const requests = [];
+  const handler = async (stream) => {
+    requests.push(await stream.readRequest());
+    await stream.writeMessage(FrameSchema, { index: 0n, payload: new Uint8Array(8) });
+    await stream.writeStatus();
+    await stream.finish();
+    await stream.stopSending();
+  };
+  const input = { compression: "none", metadataSize: 3 };
+  const scenarios = ["live", "live-droppable", "live-video"];
+  // Browsers give the target a signal for every call, Node.js none.
+  for (const signal of [new AbortController().signal, undefined]) {
+    for (const metadataScope of ["call", "connection"]) {
+      for (const scenario of scenarios) {
+        const channel = fakeTransport(handler);
+        const target = channelTarget({ ...input, scenario, metadataScope }, [channel], signal);
+        const open = target.frames(scenario, { size: 8, rate: 1 }, 0);
+        const frames = await Array.fromAsync(await open(new AbortController().signal));
+        assert.equal(frames.length, 1);
+        const { metadata } = requests.pop();
+        const pad = metadata["bench-pad"];
+        // The connection has it in the other scope.
+        const want = metadataScope === "call" ? "xxx" : "";
+        assert.equal(new TextDecoder().decode(pad), want);
+      }
+    }
+  }
 });
 
 test("a frame due inside the window that arrives while the call drains is not lost", async () => {

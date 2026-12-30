@@ -66,13 +66,34 @@ export async function dial(t, { url, tls, tcpPort }, options = {}) {
  * Relays QUIC to `port` of the loopback interface until the test ends. While `isBlocked` is true, as
  * it is from the start without a port, it drops it, as if the server had vanished. `url` is the way
  * through it, and `connections` has the IDs that clients gave their connections.
+ *
+ * hold() keeps back what the server sends from then on, until release(): a handshake that starts
+ * meanwhile goes no further than the first flight of the client. `sent` has the number of
+ * datagrams each client sent, by its port, in the order they came.
  */
 export async function relay(t, port) {
   const front = createSocket("udp4");
-  const relayed = { isBlocked: port === undefined, connections: new Set() };
+  /** The answers that wait for release(), while hold() keeps them back. */
+  let held;
+  const relayed = {
+    isBlocked: port === undefined,
+    connections: new Set(),
+    sent: new Map(),
+    hold() {
+      held ??= [];
+    },
+    release() {
+      const answers = held ?? [];
+      held = undefined;
+      for (const answer of answers) {
+        answer();
+      }
+    },
+  };
   /** The sockets towards the server, by the port of the client. */
   const backs = new Map();
   front.on("message", (packet, client) => {
+    relayed.sent.set(client.port, (relayed.sent.get(client.port) ?? 0) + 1);
     if (packet[0] >= 0x80) {
       // A long header: the version, and then both connection IDs, each after its length.
       const source = 6 + packet[5];
@@ -86,8 +107,14 @@ export async function relay(t, port) {
     if (back === undefined) {
       back = createSocket("udp4");
       back.on("message", (answer) => {
-        if (!relayed.isBlocked) {
-          front.send(answer, client.port, client.address);
+        if (relayed.isBlocked) {
+          return;
+        }
+        const send = () => front.send(answer, client.port, client.address);
+        if (held === undefined) {
+          send();
+        } else {
+          held.push(send);
         }
       });
       backs.set(client.port, back);

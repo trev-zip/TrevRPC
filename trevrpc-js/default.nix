@@ -176,7 +176,7 @@ buildNpmPackage (final: {
     cp interop-browser/cli.js interop-browser/arguments.js interop-browser/interop-cli.js \
       interop-browser/driver.js interop-browser/names.js interop-browser/safari.js \
       interop-browser/scenario-list.js \
-      interop-browser/bench-cli.js interop-browser/bench-lanes.js \
+      interop-browser/bench-arguments.js interop-browser/bench-cli.js interop-browser/bench-lanes.js \
       "$interopRoot/interop-browser/"
     cp build/interop/page.js build/interop/bench.js "$interopRoot/build/interop/"
 

@@ -49,26 +49,14 @@
 // The page is cross-origin isolated, so its timers resolve to microseconds; servers reached
 // through fetch must answer CORS requests.
 import { parseCertHash, parseOptions, UsageError } from "./arguments.js";
-import {
-  BenchLanes,
-  ClientValidations,
-  Compressions,
-  KeyframeScale,
-  LiveMaxSize,
-  LiveScenarios,
-  Payloads,
-  StructuredScenarios,
-  ValidationRuleSets,
-  ValidationScenarios,
-  VideoScenarios,
-} from "./bench-lanes.js";
+import { ScenarioOptions, scenarioDictionary, scenarioInput } from "./bench-arguments.js";
+import { BenchLanes, BrowserCompressions } from "./bench-lanes.js";
 import {
   Browsers,
   describe,
   LaunchAttempts,
   LaunchTimeoutMs,
   pageHtml,
-  readDictionary,
   runPage,
 } from "./driver.js";
 
@@ -126,22 +114,7 @@ export async function parseBenchArguments(args) {
     "ws-url": { type: "string" },
     "cert-hash": { type: "string" },
     cert: { type: "string" },
-    scenario: { type: "string", default: "unary" },
-    size: { type: "string", default: "64" },
-    "metadata-size": { type: "string", default: "0" },
-    concurrency: { type: "string", default: "1" },
-    duration: { type: "string", default: "5" },
-    warmup: { type: "string", default: "1" },
-    messages: { type: "string", default: "100" },
-    rate: { type: "string", default: "100" },
-    pause: { type: "string", default: "1" },
-    payload: { type: "string", default: "repeat" },
-    compression: { type: "string", default: "none" },
-    dictionary: { type: "string" },
-    "slow-us": { type: "string", default: "0" },
-    "timeline-ms": { type: "string", default: "0" },
-    validation: { type: "string", default: "none" },
-    "client-validation": { type: "string", default: "off" },
+    ...ScenarioOptions,
   });
 
   const browser = Browsers[values.browser];
@@ -155,58 +128,11 @@ export async function parseBenchArguments(args) {
   if (!values.url || !URL.canParse(values.url)) {
     throw new UsageError("--url must be an absolute URL");
   }
-  if (!lane.scenarios.includes(values.scenario)) {
-    throw new UsageError(`the ${values.transport} lane runs ${lane.scenarios.join(", ")}`);
-  }
-  if (!Payloads.includes(values.payload)) {
-    throw new UsageError(`--payload must be one of ${Payloads.join(", ")}`);
-  }
-  if (LiveScenarios.includes(values.scenario) && values.payload !== "repeat") {
-    throw new UsageError(`the ${values.scenario} scenario runs --payload repeat only`);
-  }
-  if (values.payload === "structured" && !StructuredScenarios.includes(values.scenario)) {
-    throw new UsageError(`--payload structured runs ${StructuredScenarios.join(", ")}`);
-  }
-  const size = integer(values, "size", 0);
-  if (VideoScenarios.includes(values.scenario) && size * KeyframeScale > LiveMaxSize) {
-    throw new UsageError(
-      `--size must be at most ${LiveMaxSize / KeyframeScale} for the ${values.scenario} scenario, ` +
-        `whose keyframes are ${KeyframeScale} times as large`,
-    );
-  }
-  if (!ValidationRuleSets.includes(values.validation)) {
-    throw new UsageError(`--validation must be one of ${ValidationRuleSets.join(", ")}`);
-  }
-  if (!ClientValidations.includes(values["client-validation"])) {
-    throw new UsageError(`--client-validation must be one of ${ClientValidations.join(", ")}`);
-  }
-  if (!ValidationScenarios.includes(values.scenario)) {
-    if (values.validation !== "none") {
-      throw new UsageError(
-        `--validation ${values.validation} runs ${ValidationScenarios.join(", ")}`,
-      );
-    }
-    if (values["client-validation"] !== "off") {
-      throw new UsageError(
-        `--client-validation ${values["client-validation"]} runs ${ValidationScenarios.join(", ")}`,
-      );
-    }
-  }
-  const mode = Compressions[values.compression];
-  if (mode === undefined) {
-    throw new UsageError(`--compression must be one of ${Object.keys(Compressions).join(", ")}`);
-  }
-  if (values.compression !== "none" && lane.transport === undefined) {
-    throw new UsageError(`the ${values.transport} lane does not compress`);
-  }
-  if (!mode.scenarios.includes(values.scenario)) {
-    throw new UsageError(`--compression ${values.compression} runs ${mode.scenarios.join(", ")}`);
-  }
-  if (Boolean(mode.dictionary) !== (values.dictionary !== undefined)) {
-    throw new UsageError(
-      "--dictionary goes with the dictionary and stream-dictionary compression modes",
-    );
-  }
+  const input = scenarioInput(values, {
+    runner: `the ${values.transport} lane`,
+    scenarios: lane.scenarios,
+    compressions: lane.transport === undefined ? ["none"] : BrowserCompressions,
+  });
   // Only WebTransport needs the hash, to trust the certificate.
   const certHash =
     lane.transport === "webtransport"
@@ -230,60 +156,7 @@ export async function parseBenchArguments(args) {
     url: values.url,
     webSocketUrl: values["ws-url"],
     certHash,
-    scenario: values.scenario,
-    size,
-    metadataSize: integer(values, "metadata-size", 0),
-    concurrency: integer(values, "concurrency", 1),
-    messages: integer(values, "messages", 1),
-    rate: positive(values, "rate"),
-    pause: pauseSeconds(values),
-    duration: seconds(values, "duration", false),
-    warmup: seconds(values, "warmup", true),
-    payload: values.payload,
-    compression: values.compression,
-    slowUs: integer(values, "slow-us", 0),
-    timelineMs: integer(values, "timeline-ms", 0),
-    validation: values.validation,
-    clientValidation: values["client-validation"],
-    dictionary: await readDictionary(values.dictionary).catch((error) => {
-      throw new UsageError(`--dictionary: ${error.message}`, { cause: error });
-    }),
+    ...input,
+    dictionary: await scenarioDictionary(values),
   };
-}
-
-function integer(values, name, least) {
-  const value = Number(values[name]);
-  if (!Number.isSafeInteger(value) || value < least) {
-    throw new UsageError(`--${name} must be an integer of at least ${least}`);
-  }
-  return value;
-}
-
-function positive(values, name) {
-  const value = Number(values[name]);
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new UsageError(`--${name} must be a positive number`);
-  }
-  return value;
-}
-
-/** --pause, from 0 to a day, far longer than any window, as every bench client takes it. */
-function pauseSeconds(values) {
-  const value = Number(values.pause);
-  if (!(value >= 0 && value <= MaxPauseSeconds)) {
-    throw new UsageError(`--pause must be between 0 and ${MaxPauseSeconds} seconds`);
-  }
-  return value;
-}
-
-const MaxPauseSeconds = 86400;
-
-function seconds(values, name, zero) {
-  const value = Number(values[name]);
-  if (!Number.isFinite(value) || value < 0 || (!zero && value === 0)) {
-    throw new UsageError(
-      `--${name} must be a ${zero ? "non-negative" : "positive"} number of seconds`,
-    );
-  }
-  return value;
 }

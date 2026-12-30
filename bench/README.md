@@ -1,8 +1,8 @@
 # Load benchmarks
 
 `bench/` measures end-to-end throughput and latency of every native client
-(Go, Rust, Erlang, Python and Swift) against every server over QUIC and QMux over TLS, plus each
-of those languages' stock gRPC and Connect libraries over HTTP/2, and plain JSON over their usual HTTP/2 and HTTP/1.1 stacks (REST), as [baselines](baseline/README.md), and the browser client in Chromium next to connect-web,
+(Go, Rust, Erlang, Python, Swift and Node.js) against every server over QUIC and QMux over TLS, plus each
+of those languages', but Node.js's, stock gRPC and Connect libraries over HTTP/2, and plain JSON over their usual HTTP/2 and HTTP/1.1 stacks (REST), as [baselines](baseline/README.md), and the browser client in Chromium next to connect-web,
 gRPC-Web and plain JSON over `fetch` ([Browsers](#browsers)). Per-function microbenchmarks live in each runtime (`go test -bench` in
 `trevrpc-go`, `cargo bench` in `trevrpc-rust`), which `bench/micro.py`
 (`nix run .#trevrpc-bench-micro`) runs and compares across commits with
@@ -36,7 +36,7 @@ bench/run.py --remote NAME=HOST:PORT --ca FILE [--server-name NAME] [--round-tri
              --client NAME=CMD... [--table NAME] [matrix options as above, but --netem]
 ```
 
-The packaged `trevrpc-bench` runs the packaged Go and Rust servers and clients,
+The packaged `trevrpc-bench` runs the packaged Go, Rust and Node.js servers and clients,
 the Python client (`trevrpc-interop-python`, which has no server), the Swift client (`trevrpc-interop-swift`, which has no server either), the Go, Rust, Python and Swift [baselines](baseline/README.md), and on Linux Chromium's lanes, unless the command line names any
 `--server`, `--client`, `--baseline`, or `--browser`, which then replace all four. Every baseline's gRPC client
 runs against every baseline's gRPC server, its Connect client against every Connect server and its REST clients against every REST server, as the TrevRPC clients run against every TrevRPC server: so grpc-swift runs against tonic and grpcbox as well as grpc-go, and connect-rust's client against connect-go. A client skips the compression modes the server's library does not have, as grpcbox has no zstd. With `--baseline-pairs home`, which the flake check runs, each baseline's clients run against its own server only, and the Python and Swift baselines, which have
@@ -99,7 +99,7 @@ flags still override them. The tables are in [`tables.py`](tables.py):
 `burst` runs `burst-stream` with `--pause 1` and `--messages 100`, for 20 s after 2 s of warmup
 (see [`burst-stream`](#client)).
 They refer to the packaged servers and clients
-by name (`go`, `rust`, `python`, `swift`, the baselines' `grpc-go`, `connect-go`, `grpc-rust` and so on, and
+by name (`go`, `rust`, `python`, `swift`, `node`, the baselines' `grpc-go`, `connect-go`, `grpc-rust` and so on, and
 `chromium`) and run each native TrevRPC client against its own runtime's server only, and the Python and Swift
 clients against the Go server, and the baselines likewise. `comparison` and `lossy` run every language's
 baselines, `link` Go's and Rust's, and the other tables Go's only. `pairs` is the exception: it runs
@@ -124,7 +124,7 @@ every cell once per compression mode, on the transports that have it:
 | `zstd`              | `grpc`, `connect` | each message on its own, with the library's zstd, or for Go a third-party codec (see [`baseline/go`](baseline/go/README.md))                                                                                                                                       |
 | `dictionary`        | TrevRPC           | each message on its own, with TrevRPC's [dictionary compression](../wiki/Compression.md) and a trained dictionary                                                                                                                                                  |
 | `stream`            | TrevRPC           | each streamed direction of a call with one zstd context ([stream compression](../wiki/Compression.md#stream-compression)), and every other message of 256 bytes or more on its own [without a dictionary](../wiki/Compression.md#compression-without-a-dictionary) |
-| `stream-zstd`       | `quic`, `tcp`     | as `stream`, with [field compression](../wiki/Compression.md#field-compression) off, which `stream` adds where both peers implement it; only the Go, Rust, Python and Erlang clients run it                                                                        |
+| `stream-zstd`       | `quic`, `tcp`     | as `stream`, with [field compression](../wiki/Compression.md#field-compression) off, which `stream` adds where both peers implement it; only the Go, Rust, Python, Erlang and Node.js clients run it                                                               |
 | `stream-dictionary` | TrevRPC           | stream compression, starting from the trained dictionary, and the other messages with it                                                                                                                                                                           |
 
 Compression modes other than `none` run `unary`, `client-stream` and `bidi`
@@ -181,7 +181,7 @@ each cell once per rule set:
   `DialOptions.Validator`, the Rust client with `trevrpc-protovalidate`'s request check, the
   Erlang client with `trevrpc_protovalidate` as its channel's `validator`, the Python client with
   `trevrpc.protovalidate.RequestValidator`, the Swift client with `TrevRPCProtoValidate`'s
-  `ProtoValidateValidator` as its `ChannelOptions.validator`, the browser client with
+  `ProtoValidateValidator` as its `ChannelOptions.validator`, the browser and Node.js clients with
   `@trevrpc/protovalidate`, and the Android client with
   [`zip.trev.trevrpc:protovalidate-javalite`](../trevrpc-kotlin/protovalidate-javalite), whose
   rules `protoc-gen-protovalidate-javalite` compiled with the client. The summary marks those
@@ -317,6 +317,16 @@ connection has nothing to resume, so it falls in the warmup.
   tickets only with `early_data`, so its `first-call-resumed` turns early data on too, and calls
   `Echo.Unary`, which never goes early. Its `first-call-early` makes the call right after it
   starts the channel, which holds the call until its resumed connection takes it.
+- The Node.js client has no session store of its own to hand around: its channels resume the sessions
+  of those before them that trust the same, by the bytes of `tls.ca`. So each connection of
+  `first-call`, and each worker of the resumed scenarios, trusts the certificate with another
+  comment in its PEM. The runtime remembers the sessions of 16 trusts, so the client refuses the
+  resumed scenarios with more than 16 workers, and `run.py` skips those cells. Nothing tells a
+  program that a ticket arrived, but a server sends it before it answers a call that waited for the
+  handshake. So `first-call-resumed`, whose call does, waits no longer, and `first-call-early`
+  makes an `Echo.Unary` call outside its latency and waits for that. A ticket that is lost goes
+  unnoticed, and the next connection may then run a full handshake, so run these scenarios with
+  this client over links without loss, as the `first-call` table does.
 - The Go and Rust baselines run `first-call` and `first-call-resumed` over `grpc`, `connect`, `rest`
   and `rest-h1`. Each operation is a new gRPC channel or HTTP client. Their session store is their TLS library's
   (`tls.ClientSessionCache` and rustls' `ClientSessionStore`). tonic builds its rustls config
@@ -399,11 +409,12 @@ outside their processes, so that no client and no baseline has to measure itself
   crash handler `crashpad`, and every other process `driver`. A process changes roles when it
   runs another program, or when a Chromium zygote's child renames itself after the fork; what it
   used before stays with the role it had.
-- A browser lane's `client_usage` counts the browser's processes only, without its driver: Node,
+- A browser lane's `client_usage` counts the browser's processes only, without its driver: Node.js,
   which runs Playwright and serves the page, and is test harness, not what the browser costs an
   application. Its `processes` holds what each role used, the driver's included, each with the
   same fields as `client_usage`. Native clients have no `processes`: their whole tree is the
-  client. A browser's figures are still what the browser costs, not only the page's JavaScript,
+  client. That goes for the Node.js client and server too, whose `node` process drives no browser.
+  A browser's figures are still what the browser costs, not only the page's JavaScript,
   and they include Chromium's own memory, of hundreds of megabytes.
 - The Android client runs on its phone or emulator, where the host cannot tell its CPU time from
   the emulator's and the guest system's, so it measures itself and reports `client_usage` in its
@@ -831,7 +842,7 @@ for the whole run.
   first-call scenarios only. The Rust baseline's REST clients report no
   `wire_B/msg`: reqwest dials its connections itself. Every worker shares
   one channel, which uses one connection, except that a TrevRPC client uses
-  its runtime's defaults: the Rust, Erlang and Swift channels spread QUIC
+  its runtime's defaults: the Rust, Erlang, Swift and Node.js channels spread QUIC
   calls over several connections (see the Rust guide), and `rest-h1` keeps
   a pool of HTTP/1.1 connections, one for each worker's call in flight.
 - The Python client runs every worker as a task on one asyncio event loop,
@@ -843,6 +854,14 @@ for the whole run.
   worker as a task on Swift's global concurrent executor, and its connections on
   the runtime's own threads, up to four. It runs every scenario and compression mode, and reports no
   `wire_B/msg`: its connection stats count no bytes received.
+- The Node.js client, `trevrpc-interop-js bench` from `trevrpc-js-interop-node`, runs
+  every worker on the one JavaScript thread, and its connections on the runtime's
+  own two threads. It shares the workloads it has in common with the
+  [browsers](#browsers), and runs every scenario and compression mode. Its calls take no
+  abort signal, as an application's rarely do, but for those of the first-call and
+  live scenarios and the bulk calls: a first call's latency counts what the signal costs. It counts UDP payload bytes for
+  `wire_B/msg` over QUIC, but reports none when a channel lost its connection during the run, and
+  its counters with it.
 - The Android client, `trevrpc-bench-android` from `trevrpc-kotlin`, runs the
   cell on a phone or emulator that adb reaches. It needs a server whose
   certificate the device trusts, so it runs against `--remote` servers (see
@@ -971,7 +990,7 @@ for the whole run.
 | `first-call-resumed`       | `first-call`, resuming the TLS session of the worker's previous connection                                                     | 1                      |
 | `first-call-early`         | `first-call-resumed` with 0-RTT early data, on `EarlyDataEcho.Unary`                                                           | 1                      |
 
-`paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust, Erlang and Swift channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show.
+`paced-bulk` and `paced-background` measure [call priority](../wiki/Protocol-and-Wire-Format.md#priority): how much a bulk call on the same connection delays the paced calls' echoes. Next to the paced workers, each channel keeps one bulk call running, `ServerStream {message: "b" × 16384, count: 2^20}`, reading its responses as fast as they arrive and starting another if it ends, so the server always has bulk data queued for the connection. The bulk call counts only in `bulk_msgs`. In `paced-bulk` it has the default priority, urgency 3, incremental, as the paced calls do, so the server's stack shares the connection between them in turns; in `paced-background` it asks for urgency 7, so the server sends the paced echoes first. Compare their `p99us` with `paced`'s at the same rate, which has no bulk call. Each channel uses one connection, so that the bulk call shares it with the paced calls: the Rust, Erlang, Swift and Node.js channels, which spread calls over several QUIC connections, keep to one in these scenarios. They report no `wire_bytes_per_msg`, which the bulk call's bytes would swamp. The bulk call takes a stream of its own on each channel, and the servers allow 64 concurrent streams by default, so `run.py` runs these scenarios with at most 63 workers and skips their cells above. The `priority` table runs them with one worker, at 64 bytes and 100 messages per second, and at 64 KiB and 10, over a 50 Mbit/s link; see the wiki's Benchmarks page for what they show.
 
 `burst-stream` measures how a transport delivers a burst after an idle pause on a warm stream, the way a watch that is quiet for seconds delivers a batch of changes, or a feed a page at a time. `Echo.Bidi` answers a request with `count` echoes (see [`interop/README.md`](../interop/README.md#service)), so one request asks for the whole burst, and the stream is idle in both directions during the pause. Each worker opens its stream when it starts and keeps it until the end of the window, opening a new one after a failed burst, which counts one error. A stream is opened before its first burst begins, but where a call sends its headers with its first request, as Python's does, that burst carries them; the first burst on a stream normally falls in the warmup. A burst is one operation, from its request to its last echo, and counts when it finishes inside the window; each echo counts in `msgs` when it arrives inside the window, and its latency is the time from the request to its arrival, so `latency_us` is per message, with `p50` about half a burst. Only the time in bursts counts towards `msgs_per_sec`: the part of each successful burst inside the window adds to the workers' `busy_s`, and `msgs_per_sec` is `msgs` over each worker's mean busy time, `msgs / (busy_s / concurrency)`: a worker's rate within its bursts, times the workers. That is what the workers carry together only while their bursts overlap; they start together, but bursts of different lengths drift apart. `ops_per_sec` counts bursts over the whole window. The baselines do not run `burst-stream`, and the browsers run it on their TrevRPC lanes. The `burst` table runs it over loopback with one worker and with 64, at 64 bytes and 4 KiB, in bursts of 100 messages a second apart, for 20 s after 2 s of warmup, so that each worker bursts about 20 times in a window; see the wiki's Benchmarks page for what it shows.
 
@@ -1003,8 +1022,8 @@ HTTP/2 they would show what `tcp` does.
 - Every worker holds one stream for the whole run, so a run needs one stream
   per worker. TrevRPC servers allow 64 concurrent streams per connection by
   default: 256 workers on one connection fail to open most of theirs, unless
-  the client spreads its calls over several connections, as the Rust, Erlang
-  and Swift channels do over QUIC.
+  the client spreads its calls over several connections, as the Rust, Erlang,
+  Swift and Node.js channels do over QUIC.
 
 The client prints exactly one JSON line to stdout and exits 0, or exits
 non-zero if it could not connect or measure:
@@ -1124,7 +1143,7 @@ non-zero if it could not connect or measure:
 ## Payload
 
 The `records` payload is log records, one JSON object per line, generated by
-[`payload.py`](payload.py); the Go, Rust, Erlang, Python, Swift and baseline clients implement the
+[`payload.py`](payload.py); the Go, Rust, Erlang, Python, Swift, JavaScript and baseline clients implement the
 same generator byte for byte and check it against `payload.GOLDEN_SHA256`. A record
 looks like this:
 

@@ -742,6 +742,7 @@
                 trevrpc-bench-baseline-swift
                 trevrpc-go-interop
                 trevrpc-js-interop
+                trevrpc-js-interop-node
                 trevrpc-py-interop
                 trevrpc-rust
                 trevrpc-swift

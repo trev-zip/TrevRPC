@@ -39,8 +39,8 @@
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { parseCertHash, parseOptions, UsageError } from "./arguments.js";
-import { Browsers, describe, pageHtml, readDictionary, runPage } from "./driver.js";
+import { parseCertHash, parseOptions, readDictionary, UsageError } from "./arguments.js";
+import { Browsers, describe, pageHtml, runPage } from "./driver.js";
 import { ScenarioNames } from "./names.js";
 import { parseScenarios } from "./scenario-list.js";
 

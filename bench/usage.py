@@ -9,8 +9,9 @@ CPU time each tree used between the window's start and end off them by linear in
 
 Each process has a role, from its command line (see `role`): a browser's processes by what they do,
 and every other process as the `DRIVER`. A tree with a browser in it counts the browser's processes
-only, and says what each role used; a browser lane's driver is Node, which runs Playwright and
-serves the page, test harness rather than what the browser costs.
+only, and says what each role used; a browser lane's driver is Node.js, which runs Playwright and
+serves the page, test harness rather than what the browser costs. A tree without one counts every
+process, so the Node.js client and server count as the other native ones do.
 """
 
 from __future__ import annotations

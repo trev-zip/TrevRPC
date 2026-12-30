@@ -1284,8 +1284,8 @@ class TableTest(unittest.TestCase):
         self.assertEqual("structured", args.payload)
         self.assertEqual("all", args.baseline_pairs)
         matrix = run.build_matrix(args)
-        languages = ("go", "rust", "erlang", "python", "swift")
-        servers = ("go", "rust", "erlang")
+        languages = ("go", "rust", "erlang", "python", "swift", "node")
+        servers = ("go", "rust", "erlang", "node")
         # Four calls at one size with one and 64 workers, for TrevRPC over both transports.
         for client in languages:
             for server in servers:
@@ -1312,16 +1312,21 @@ class TableTest(unittest.TestCase):
         self.assertEqual([], matrix.cells("chromium", "go", "webtransport", None))
         self.assertEqual([], matrix.cells("chromium", "connect-go", "json", None))
 
-    def test_tables_run_the_erlang_client_against_its_own_server(self) -> None:
-        def cells(table: str) -> dict[str, int]:
+    def test_tables_run_the_erlang_and_node_clients_against_their_own_servers(self) -> None:
+        for runtime in ("erlang", "node"):
+            with self.subTest(runtime=runtime):
+                self.check_own_server_tables(runtime)
+
+    def check_own_server_tables(self, runtime: str) -> None:
+        def cells(table: str, server: str = runtime) -> dict[str, int]:
             args = run.parse_args(
-                ["--table", table, "--server", "erlang=erlang", "--client", "erlang=erlang",
-                 "--baseline", "go=baseline"]
+                ["--table", table, "--server", f"{runtime}={runtime}",
+                 "--client", f"{runtime}={runtime}", "--baseline", "go=baseline"]
             )  # fmt: skip
             matrix = run.build_matrix(args)
             return {
                 transport: sum(
-                    len(matrix.cells("erlang", "erlang", transport, profile))
+                    len(matrix.cells(runtime, server, transport, profile))
                     for profile in args.netem or [None]
                 )
                 for transport in run.NATIVE_TRANSPORTS
@@ -1336,6 +1341,7 @@ class TableTest(unittest.TestCase):
         self.assertEqual({"quic": 12, "tcp": 0}, cells("live"))
         self.assertEqual({"quic": 9, "tcp": 0}, cells("video"))
         self.assertEqual({"quic": 6, "tcp": 0}, cells("first-call"))
+        self.assertEqual({"quic": 0, "tcp": 0}, cells("comparison", "go"))
 
     def test_tables_run_the_python_and_swift_clients_against_the_go_server(self) -> None:
         def cells(client: str, table: str, server: str) -> dict[str, int]:
@@ -1677,6 +1683,23 @@ class AndroidClientTest(unittest.TestCase):
         self.assertTrue(tables.refused(replace(cell, compression="stream")))
         self.assertTrue(tables.refused(replace(cell, connections=2)))
 
+    def test_tables_resume_sessions_on_node_with_as_many_workers_as_it_keeps_sessions_of(
+        self,
+    ) -> None:
+        cell = tables.Cell(
+            client="node", server="node", transport="quic", scenario="first-call-early",
+            payload="repeat", compression="none", size=64, metadata_size=0, metadata_scope="call",
+            concurrency=16, connections=1, rate=None, validation=None, netem=None,
+        )  # fmt: skip
+
+        self.assertFalse(tables.refused(cell))
+        self.assertTrue(tables.refused(replace(cell, concurrency=17)))
+        self.assertTrue(
+            tables.refused(replace(cell, scenario="first-call-resumed", concurrency=64))
+        )
+        self.assertFalse(tables.refused(replace(cell, scenario="first-call", concurrency=64)))
+        self.assertFalse(tables.refused(replace(cell, client="rust", concurrency=64)))
+
     def test_tables_run_stream_zstd_only_on_clients_with_field_compression(self) -> None:
         # For any other client, stream-zstd would run the stream mode again under its label.
         cell = tables.Cell(
@@ -1720,7 +1743,7 @@ class AndroidClientTest(unittest.TestCase):
         )  # fmt: skip
 
         self.assertFalse(tables.refused(cell))
-        for client in ("go", "rust", "erlang", "python", "swift", "chromium", "firefox"):
+        for client in ("go", "rust", "erlang", "python", "swift", "node", "chromium", "firefox"):
             with self.subTest(client=client):
                 self.assertFalse(tables.refused(replace(cell, client=client)))
         # A client that does not check requests itself runs only the server's checks.

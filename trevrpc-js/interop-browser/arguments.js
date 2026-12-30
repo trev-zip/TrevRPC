@@ -1,6 +1,7 @@
-// What the commands of trevrpc-interop-browser share to read their arguments. A parser throws
+// What the commands of trevrpc-interop-browser and trevrpc-interop-js share to read their arguments. A parser throws
 // UsageError rather than exiting, so that the tests can call it in-process, and cli.js prints the
 // command's usage and exits with status 2.
+import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 
 /** Arguments that do not describe a run: the command prints message with its usage. */
@@ -25,4 +26,9 @@ export function parseCertHash(hex) {
     );
   }
   return [...Buffer.from(hex, "hex")];
+}
+
+/** The dictionary in file, in base64 as interopCompression() takes it, or undefined without one. */
+export async function readDictionary(file) {
+  return file === undefined ? undefined : (await readFile(file)).toString("base64");
 }

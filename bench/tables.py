@@ -2,8 +2,8 @@
 
 A table names its options, which become the defaults of the command line (explicit flags still
 win), and a filter over the cells those options span. Tables refer to the packaged servers and
-clients by name: `go` and `rust` run against their own server only, `python` and `swift`, which
-have no server, against the Go server (but in `pairs`, which runs every client against every
+clients by name: `go`, `rust` and `node` run against their own server only, `python` and `swift`,
+which have no server, against the Go server (but in `pairs`, which runs every client against every
 server), and each language's baseline clients and servers are named
 after the protocol and the language, as `grpc-go`, `connect-rust`, `rest-h1-erlang` or
 `grpc-python` (see `baseline_client`). Browsers are clients named after themselves, such as
@@ -126,6 +126,7 @@ CLIENT_VALIDATION_CLIENTS = (
     "erlang",
     "python",
     "swift",
+    "node",
     "android",
     "chromium",
     "firefox",
@@ -138,7 +139,7 @@ STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 # The clients whose load client has the stream-zstd mode, which turns off the field compression that
 # every runtime implements: Swift's does not have it, and runs the stream mode with field
 # compression only.
-FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang")
+FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang", "node")
 
 # The scenarios that open a new connection for every call (see README.md's First calls), and the
 # clients that run them: the TrevRPC clients that send 0-RTT early data, and the Go and Rust
@@ -150,6 +151,7 @@ FIRST_CALL_CLIENTS = (
     "rust",
     "erlang",
     "python",
+    "node",
     "grpc-go",
     "connect-go",
     "rest-go",
@@ -159,6 +161,9 @@ FIRST_CALL_CLIENTS = (
     "rest-rust",
     "rest-h1-rust",
 )
+# The most workers the Node.js client resumes sessions with, each its own: its runtime keeps the
+# sessions of 16 trusts (see README.md's First calls).
+NODE_RESUMED_WORKERS = 16
 
 
 def runs(cell: Cell) -> bool:
@@ -170,11 +175,11 @@ def refused(cell: Cell) -> bool:
     """The cells a client or a server refuses, which no table runs: only the clients of
     CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
     BASELINE_CLIENTS and the baseline servers those of BASELINE_SERVERS, each compressing only
-    with its modes, only the clients of
-    FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of FIRST_CALL_CLIENTS run the first-call
-    scenarios, the structured payload runs only in STRUCTURED_SCENARIOS, and the Android client
-    runs only ANDROID_SCENARIOS, over one connection, with the repeat or structured payload and
-    without compression (see README.md)."""
+    with its modes, only the clients of FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of
+    FIRST_CALL_CLIENTS run the first-call scenarios, and the Node.js client the resumed ones with at
+    most NODE_RESUMED_WORKERS, the structured payload runs only in STRUCTURED_SCENARIOS, and the
+    Android client runs only ANDROID_SCENARIOS, over one connection, with the repeat or structured
+    payload and without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
         return True
     if baseline(cell.client) is not None and (
@@ -190,6 +195,12 @@ def refused(cell: Cell) -> bool:
     if cell.compression == "stream-zstd" and cell.client not in FIELD_COMPRESSION_CLIENTS:
         return True
     if cell.scenario in FIRST_CALL_SCENARIOS and cell.client not in FIRST_CALL_CLIENTS:
+        return True
+    if (
+        cell.client == "node"
+        and cell.scenario in FIRST_CALL_SCENARIOS[1:]
+        and cell.concurrency > NODE_RESUMED_WORKERS
+    ):
         return True
     if cell.payload == "structured" and cell.scenario not in STRUCTURED_SCENARIOS:
         return True

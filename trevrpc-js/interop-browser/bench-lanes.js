@@ -32,8 +32,17 @@ export const ValidationScenarios = Object.freeze(["validation-unary", "validatio
 export const ValidationRuleSets = Object.freeze(["none", "standard", "cel"]);
 /** The values of --client-validation. */
 export const ClientValidations = Object.freeze(["off", "on"]);
-/** What the TrevRPC lanes run, without compression. */
-const TrevRpcScenarios = Object.freeze([
+/** The scenarios whose messages may travel as datagrams, which the browsers do not run. */
+export const UnreliableScenarios = Object.freeze([
+  "unreliable-server-stream",
+  "unreliable-client-stream",
+]);
+/** The scenarios whose bulk call shares each connection with the paced ones. */
+export const BulkScenarios = Object.freeze(["paced-bulk", "paced-background"]);
+/** The scenarios that send at a fixed rate, which the browsers do not run. */
+export const PacedScenarios = Object.freeze(["paced", "unreliable-paced", ...BulkScenarios]);
+/** What a TrevRPC channel runs in browsers and Node.js alike, without compression. */
+export const TrevRpcScenarios = Object.freeze([
   ...EchoScenarios,
   ...BurstScenarios,
   ...ValidationScenarios,
@@ -65,13 +74,21 @@ export const Payloads = Object.freeze(["repeat", "records", "structured"]);
 export const StructuredScenarios = EchoScenarios;
 
 /**
- * The compression modes of bench/README.md, which only the TrevRPC lanes have: whether a mode
- * uses the trained dictionary, and whether it calls CompressedEcho to stream-compress. Modes other
- * than none run the scenarios in which every message differs.
+ * The compression modes of bench/README.md that TrevRPC has: whether a mode uses the trained
+ * dictionary, whether it calls CompressedEcho to stream-compress, and whether it does so without
+ * field compression. Modes other than none run only the scenarios in which every message differs.
  */
 export const Compressions = Object.freeze({
-  none: { scenarios: TrevRpcScenarios },
+  none: {},
   dictionary: { scenarios: CompressedScenarios, dictionary: true },
   stream: { scenarios: CompressedScenarios, stream: true },
+  "stream-zstd": { scenarios: CompressedScenarios, stream: true, zstdOnly: true },
   "stream-dictionary": { scenarios: CompressedScenarios, dictionary: true, stream: true },
 });
+/** The modes the browsers run. */
+export const BrowserCompressions = Object.freeze([
+  "none",
+  "dictionary",
+  "stream",
+  "stream-dictionary",
+]);

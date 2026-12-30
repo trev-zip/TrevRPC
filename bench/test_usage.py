@@ -57,6 +57,14 @@ class FakeProc:
 
 # The command lines of a Chromium browser lane's processes, as Playwright starts them.
 NODE = ["/nix/store/x-nodejs/bin/node", "/nix/store/x-trevrpc-js/interop-browser/bench-cli.js"]
+# The Node.js client's and server's.
+NODE_CLIENT = [
+    NODE[0],
+    "/nix/store/x-interop-node/interop-node/cli.js",
+    "bench",
+    "--payload=repeat",
+]
+NODE_SERVER = [NODE[0], "/nix/store/x-interop-node/interop-node/cli.js", "server"]
 CHROME = "/nix/store/x-playwright-browsers/chromium-1200/chrome-linux/chrome"
 BROWSER = [CHROME, "--disable-field-trial-config", "--headless", "--remote-debugging-pipe"]
 RENDERER = [CHROME, "--type=renderer", "--enable-crash-reporter", "--lang=en-US"]
@@ -328,6 +336,28 @@ class SamplerTest(unittest.TestCase):
         self.assertAlmostEqual(3.0, client.user)
         self.assertEqual({}, client.processes)
         self.assertNotIn("processes", client.record(1))
+
+    def test_the_node_client_and_server_count_as_native_ones(self) -> None:
+        fake = self.fake
+        mib = 1 << 20
+        fake.set(10, 1, user=5, argv=NODE_SERVER)
+        with self.sampler:
+            fake.set(20, 1, argv=NODE_CLIENT)
+            self.sampler.watch(20)
+            fake.set(10, 1, user=7, system=1, rss=30 * mib, argv=NODE_SERVER)
+            fake.set(20, 1, user=3, system=0.5, rss=50 * mib, peak=60 * mib, argv=NODE_CLIENT)
+            self.at(1001)
+
+        client, server = self.sampler.window(1000, 1001)
+        assert client is not None and server is not None
+        # Node.js is the client itself here, not the driver of a browser.
+        self.assertAlmostEqual(3.0, client.user)
+        self.assertAlmostEqual(0.5, client.system)
+        self.assertEqual(60 * mib, client.peak_rss)
+        self.assertAlmostEqual(2.0, server.user)
+        self.assertAlmostEqual(1.0, server.system)
+        for measured in (client, server):
+            self.assertNotIn("processes", measured.record(1))
 
     def test_a_process_keeps_its_cpu_time_in_the_role_it_takes(self) -> None:
         fake = self.fake
