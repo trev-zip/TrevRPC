@@ -17,9 +17,15 @@ type
     ## `system` module already.
     client: Client
     handle: uint64
-    connected: bool
+    current: ChannelState
     ended: Option[Status]
     changed: AsyncEvent
+
+  ChannelState* = object ## Whether a channel has a connection.
+    connected*: bool
+    generation*: uint64
+      ## Counts its connections: 1 for the first, and more whenever it has another. So two states also
+      ## differ if a connection was lost and replaced between them.
 
   Wire* = object ## What the open QUIC connections of a channel carried.
     bytesSent*, bytesReceived*: uint64 ## Of the payloads of UDP packets.
@@ -41,7 +47,7 @@ type
 # Events.
 
 proc finish(channel: RpcChannel, status: Status) =
-  channel.connected = false
+  channel.current.connected = false
   channel.ended = some(status)
   channel.changed.fire()
 
@@ -52,7 +58,9 @@ proc handle(queue: EventQueue, event: Event) =
   case event.raw.kind
   of evChannelConnected, evChannelDisconnected:
     client.channels.withValue(handle, channel):
-      channel.connected = event.raw.kind == evChannelConnected
+      channel.current.connected = event.raw.kind == evChannelConnected
+      if channel.current.connected:
+        inc channel.current.generation
       channel.changed.fire()
   of evChannelSession:
     client.channels.withValue(handle, channel):
@@ -142,15 +150,22 @@ proc startConnect(
   # Its events are only handled once this returned to the event loop.
   client.channels[result.handle] = result
 
+proc change(
+    channel: RpcChannel
+): Future[void] {.async: (raises: [CancelledError], raw: true).} =
+  ## Waits for the next event of the channel. Several may wait at once, each for something else, so
+  ## that they have to check whether it happened, and wait again if not.
+  channel.changed.clear()
+  channel.changed.wait()
+
 proc connect*(
     client: Client, url: string, options = ChannelOptions()
 ): Future[RpcChannel] {.async: (raises: [CancelledError, RpcError]).} =
   ## Connects to `https://host:port`.
   let channel = client.startConnect(url, options)
   try:
-    while not channel.connected and channel.ended.isNone:
-      channel.changed.clear()
-      await channel.changed.wait()
+    while not channel.current.connected and channel.ended.isNone:
+      await channel.change()
   except CancelledError as error:
     if not client.raw.isNil:
       discard trevrpc_channel_close(client.raw, channel.handle)
@@ -164,13 +179,38 @@ proc close*(channel: RpcChannel) {.async: (raises: [CancelledError]).} =
   if not channel.client.raw.isNil:
     discard trevrpc_channel_close(channel.client.raw, channel.handle)
   while channel.ended.isNone:
-    channel.changed.clear()
-    await channel.changed.wait()
+    await channel.change()
 
 proc isConnected*(channel: RpcChannel): bool =
   ## Whether the channel has a connection now. Without one, a call has it try to connect at once, and
   ## fails if that attempt does.
-  channel.connected
+  channel.current.connected
+
+proc state*(channel: RpcChannel): ChannelState =
+  ## The latest state, which `nextState` waits for a change of.
+  channel.current
+
+proc nextState*(
+    channel: RpcChannel, last: ChannelState
+): Future[ChannelState] {.async: (raises: [CancelledError, RpcError]).} =
+  ## Waits until the state is another than `last`, and returns the latest, at once if it changed
+  ## before. Fails as `Cancelled` once the channel is closed.
+  while true:
+    if channel.ended.isSome:
+      raise newRpcError(Cancelled, ChannelClosed)
+    if channel.current != last:
+      return channel.current
+    await channel.change()
+
+proc waitUntilConnected*(
+    channel: RpcChannel
+) {.async: (raises: [CancelledError, RpcError]).} =
+  ## Waits until the channel has a connection, which it may have already. It reconnects by itself,
+  ## with growing pauses, and this does not make it try sooner. Fails as `Cancelled` once the
+  ## channel is closed.
+  var state = channel.state
+  while not state.connected:
+    state = await channel.nextState(state)
 
 proc setMetadata*(channel: RpcChannel, metadata: Metadata) {.raises: [RpcError].} =
   ## Replaces the metadata that joins every call, for the calls that start from now on.
@@ -233,8 +273,7 @@ proc session*(
     if found != resWouldBlock:
       found.check(ChannelClosed)
       return newSession(raw)
-    channel.changed.clear()
-    await channel.changed.wait()
+    await channel.change()
 
 # Calls.
 

@@ -99,10 +99,10 @@ proc settingsCode(generator: Generator, rpc: Method, fullName: string): string =
 
 const libraryTypes = [
   "BidirectionalMethod", "Call", "CallFinish", "CallInfo", "CallOptions",
-  "ChannelOptions", "Client", "ClientStreamingMethod", "CongestionControl",
-  "ConnectionStats", "Delivery", "DevelopmentCertificate", "Dictionary",
-  "DictionaryViews", "ErrorHandler", "MessageOptions", "MessageStream", "Metadata",
-  "MethodKind", "MethodOptions", "Priority", "ProtobufError", "RequestCall",
+  "ChannelOptions", "ChannelState", "Client", "ClientStreamingMethod",
+  "CongestionControl", "ConnectionStats", "Delivery", "DevelopmentCertificate",
+  "Dictionary", "DictionaryViews", "ErrorHandler", "MessageOptions", "MessageStream",
+  "Metadata", "MethodKind", "MethodOptions", "Priority", "ProtobufError", "RequestCall",
   "RequestStream", "RequestsReceived", "Response", "ResponseCall", "ResponseStream",
   "RpcChannel", "RpcError", "RpcMethod", "SendResult", "Server", "ServerCall",
   "ServerOptions", "ServerStreamingMethod", "Session", "Status", "StatusCode",

@@ -73,6 +73,19 @@ waitFor main()
 
 The calls take `CallOptions` too, for metadata and a timeout. The response of a client-streaming method is what `receive` returns after `finish`.
 
+A channel that lost its connection connects again by itself. `waitUntilConnected` waits for that. `nextState` waits until the state is another than the last one that the program saw, so that no change is missed between two waits. Both fail as `Cancelled` once the channel is closed:
+
+```nim
+proc watch(channel: RpcChannel) {.async: (raises: [CancelledError]).} =
+  var state = channel.state
+  try:
+    while true:
+      echo if state.connected: "online" else: "offline"
+      state = await channel.nextState(state)
+  except RpcError:
+    echo "closed"
+```
+
 ## Server
 
 ```nim

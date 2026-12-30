@@ -293,6 +293,123 @@ proc connect(
     ),
   )
 
+proc testReadiness(certificate: DevelopmentCertificate) {.async.} =
+  ## Whoever waits for a channel hears that it lost its connection, has another, and is closed.
+  let
+    client = newClient()
+    seen = Seen()
+  var options = ServerOptions(address: "127.0.0.1", developmentCertificate: certificate)
+  let first = newTestServer(seen, options)
+  await first.start()
+  # The next one is where the channel looks for it.
+  options.port = first.port
+  let second = newTestServer(seen, options)
+
+  let channel = await client.connect(first, certificate)
+  await channel.waitUntilConnected()
+  let
+    initial = ChannelState(connected: true, generation: 1)
+    lost = ChannelState(connected: false, generation: 1)
+    replaced = ChannelState(connected: true, generation: 2)
+  doAssert channel.state == initial and channel.isConnected
+
+  var states: seq[ChannelState]
+  proc watch() {.async.} =
+    var state = channel.state
+    try:
+      while true:
+        states.add state
+        state = await channel.nextState(state)
+    except RpcError as error:
+      doAssert error.status.code == Cancelled, error.msg
+
+  let
+    watching = watch()
+    losing = [channel.nextState(initial), channel.nextState(initial)]
+    given = channel.nextState(initial)
+  await given.cancelAndWait()
+  doAssert given.cancelled and not losing[0].finished
+  await first.stop()
+  for waiting in losing:
+    doAssert (await waiting) == lost
+  doAssert channel.state == lost and not channel.isConnected
+
+  let
+    connecting = [channel.waitUntilConnected(), channel.waitUntilConnected()]
+    abandoned = channel.waitUntilConnected()
+  await abandoned.cancelAndWait()
+  doAssert abandoned.cancelled and not connecting[0].finished
+  await second.start()
+  for waiting in connecting:
+    await waiting
+  doAssert channel.state == replaced
+  # It was connected before too, but not as it is now.
+  doAssert (await channel.nextState(initial)) == replaced
+  doAssert (await channel.unary(Echo, bytes("again"))).body == bytes("again")
+
+  let closing = channel.nextState(replaced)
+  await channel.close()
+  discard expectError(Cancelled, await closing)
+  await watching
+  doAssert states == @[initial, lost, replaced], $states
+  # It has another state than then, but it is over.
+  discard expectError(Cancelled, await channel.nextState(replaced))
+  discard expectError(
+    Cancelled,
+    block:
+      await channel.waitUntilConnected()
+      0,
+  )
+
+  # So does closing the client.
+  let
+    other = await client.connect(second, certificate)
+    ending = other.nextState(other.state)
+  await client.close()
+  discard expectError(Cancelled, await ending)
+  await second.stop()
+
+proc testReplaced(certificate: DevelopmentCertificate) {.async.} =
+  ## A connection that got calls early gives way to the one that a server answers, over TCP here, as
+  ## nobody answers over UDP.
+  proc ignore(
+      transport: DatagramTransport, remote: TransportAddress
+  ) {.async: (raises: []).} =
+    discard
+
+  let
+    client = newClient()
+    server = newTestServer(
+      Seen(),
+      ServerOptions(
+        address: "127.0.0.1", developmentCertificate: certificate, earlyData: true
+      ),
+    )
+    silent = newDatagramTransport(ignore, local = initTAddress("127.0.0.1:0"))
+  await server.start()
+  let
+    earlier = await client.connect(server, certificate)
+    channel = await client.connect(
+      "https://127.0.0.1:" & $silent.localAddress.port,
+      ChannelOptions(
+        rootCertificates: certificate.pem,
+        onlyRootCertificates: true,
+        tcpHost: "127.0.0.1",
+        tcpPort: server.tcpPort,
+        earlyData: true,
+        session: await earlier.session(),
+      ),
+    )
+  var state = channel.state
+  while state != ChannelState(connected: true, generation: 2):
+    doAssert state.generation == 1, $state
+    state = await channel.nextState(state)
+  doAssert channel.stats.transport == some(Qmux)
+  doAssert (await channel.unary(Echo, bytes("answered"))).body == bytes("answered")
+  await client.close()
+  await server.stop()
+  await silent.closeWait()
+
 proc testStart(certificate: DevelopmentCertificate, port: uint16) {.async.} =
   template startFails(expected: StatusCode, server: Server): string =
     var message: string
@@ -678,6 +795,8 @@ proc main() {.async.} =
     await testStart(certificate, server.port)
     await client.testStop(server, certificate, seen)
     seen.errors.setLen(0)
+  await testReadiness(certificate)
+  await testReplaced(certificate)
   await client.testKept(certificate)
   await client.testInterceptors(certificate)
   await testStops(certificate)

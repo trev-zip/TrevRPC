@@ -713,6 +713,22 @@ impl Drop for End {
     }
 }
 
+/// What there is to say of a channel that had the connection `before` and has `now`, each by its
+/// generation.
+const fn changes(before: Option<u64>, now: Option<u64>) -> &'static [TrevrpcEventKind] {
+    match (before, now) {
+        // One that got calls early gives way to another that a server answered, or it was lost and
+        // replaced before this looked.
+        (Some(before), Some(now)) if before != now => &[
+            TrevrpcEventKind::ChannelDisconnected,
+            TrevrpcEventKind::ChannelConnected,
+        ],
+        (Some(_), None) => &[TrevrpcEventKind::ChannelDisconnected],
+        (None, Some(_)) => &[TrevrpcEventKind::ChannelConnected],
+        (Some(_), Some(_)) | (None, None) => &[],
+    }
+}
+
 /// Connects a channel, and then says when it loses its connection and has one again, until it is
 /// closed.
 async fn run_channel(options: ConnectOptions, sessions: Arc<Sessions<Later>>, mut end: End) {
@@ -740,24 +756,19 @@ async fn run_channel(options: ConnectOptions, sessions: Arc<Sessions<Later>>, mu
         entry.channel = Some(channel);
     }
     end.push(TrevrpcEventKind::ChannelConnected);
-    let mut ready = true;
+    // The first is generation 1, which may be over by now.
+    let mut connection = Some(1);
     loop {
-        // A connection that is lost and replaced in between goes unnoticed, as it is of no use to
-        // hear of a loss that is over.
-        let phase = states.borrow_and_update().phase();
+        let state = *states.borrow_and_update();
         // The application closed it, which aborts this task.
-        if phase == ChannelPhase::Closed {
+        if state.phase() == ChannelPhase::Closed {
             break;
         }
-        let now = phase == ChannelPhase::Ready;
-        if now != ready {
-            ready = now;
-            end.push(if ready {
-                TrevrpcEventKind::ChannelConnected
-            } else {
-                TrevrpcEventKind::ChannelDisconnected
-            });
+        let now = state.is_ready().then(|| state.generation());
+        for &kind in changes(connection, now) {
+            end.push(kind);
         }
+        connection = now;
         if states.changed().await.is_err() {
             break;
         }
@@ -809,6 +820,19 @@ async fn run_unary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_that_replaces_another_is_said() {
+        use TrevrpcEventKind::{ChannelConnected, ChannelDisconnected};
+        assert_eq!(changes(Some(1), Some(1)), []);
+        assert_eq!(changes(Some(1), None), [ChannelDisconnected]);
+        assert_eq!(changes(None, None), []);
+        assert_eq!(changes(None, Some(2)), [ChannelConnected]);
+        assert_eq!(
+            changes(Some(1), Some(2)),
+            [ChannelDisconnected, ChannelConnected]
+        );
+    }
 
     /// A call that says by itself what happens next, of a stream that never does anything.
     fn call(runtime: &tokio::runtime::Runtime, events: &Arc<EventQueue>) -> Streaming {
