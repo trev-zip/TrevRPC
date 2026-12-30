@@ -9,7 +9,7 @@ import { codecsOf } from "../codecs.js";
 import { checkFrameLength, marshalMessage, unmarshalMessage } from "../framing.js";
 import { interceptorList, runFinishes } from "../interceptor.js";
 import { DefaultMaxFrameSize } from "../limits.js";
-import { kindName, methodPath, methodSettings } from "../method-options.js";
+import { Delivery, kindName, methodPath, methodSettings } from "../method-options.js";
 import {
   Code,
   TrevRpcError,
@@ -28,6 +28,7 @@ import { AuthorizationContext, CallContext, addressOf } from "./context.js";
 import { HttpExchange } from "./http.js";
 import { Incoming } from "./incoming.js";
 import { Forever, hold, release } from "./keep-alive.js";
+import { Outgoing } from "./outgoing.js";
 import { methodOptions } from "./session.js";
 import { Turns } from "./turns.js";
 import { marshalStatus } from "./wire.js";
@@ -516,7 +517,7 @@ export class Server {
   /** A call arrived, which `authorization` accepted if that kept something for its handler. */
   call(arrived, authorization) {
     const route = this.#routes[arrived.route];
-    const context = new CallContext(this.#bridge.native, route, arrived, authorization?.take());
+    const context = new CallContext(this.#bridge, route, arrived, authorization?.take());
     const call = new ServerCall(this.#bridge, route, context, arrived, {
       maxFrameSize: this.#maxFrameSize,
       onError: (error) => this.#report(error, context),
@@ -771,6 +772,8 @@ class ServerCall {
   #onError;
   /** The requests of a method that streams them. */
   #incoming;
+  /** The responses of a method that streams them. */
+  #outgoing;
   /** The iterator over the responses of a method that streams them, once it has one. */
   #responses;
   /** Settles once `#responses` ran its finally blocks, after the call was given up. */
@@ -791,6 +794,10 @@ class ServerCall {
     this.#onError = onError;
     if (route.settings.streamsRequest) {
       this.#incoming = new Incoming(bridge.native, id, (body) => this.#decode(body));
+    }
+    if (route.settings.streamsResponse) {
+      const isReliable = route.settings.responseDelivery === Delivery.Reliable;
+      this.#outgoing = new Outgoing(bridge.outbox, id, isReliable);
     }
   }
 
@@ -883,7 +890,7 @@ class ServerCall {
       let wait;
       try {
         // Sending it fails too, such as for headers that are too large together.
-        wait = this.#respond(this.#encode(value));
+        wait = this.#respond(value);
       } catch (error) {
         void this.#leave();
         throw error;
@@ -912,19 +919,19 @@ class ServerCall {
   }
 
   /** Sends a response message; returns what to await before the next one, if anything. */
-  #respond(body) {
+  #respond(message) {
+    const { responseType, responseCodec } = this.#route;
+    let size;
+    try {
+      size = this.#bridge.outbox.encode(responseType, message, undefined, responseCodec);
+    } catch (error) {
+      throw this.#notEncoded(error);
+    }
+    checkFrameLength(size, this.#maxFrameSize);
     const context = this.#context;
     context.startResponse();
-    const options = context.messageOptions;
-    const sent = this.#native.respond(
-      this.#id,
-      body,
-      options !== undefined,
-      options?.group ?? 0,
-      options?.layer ?? 0,
-      options?.urgency ?? -1,
-    );
-    const turn = sent === Sent.Closed ? undefined : this.#turns.taken(body.byteLength);
+    const sent = this.#outgoing.send(context.messageOptions);
+    const turn = sent === Sent.Closed ? undefined : this.#turns.taken(size);
     if (sent === Sent.Done) {
       return turn;
     }
@@ -942,16 +949,22 @@ class ServerCall {
     return message;
   }
 
+  /** Encodes the response of a call that has a single one. */
   #encode(message) {
     const { responseType, responseCodec } = this.#route;
     let body;
     try {
       body = marshalMessage(responseType, message, undefined, responseCodec);
     } catch (error) {
-      throw internalMistake(this.#route, `returned no ${responseType.typeName}`, error);
+      throw this.#notEncoded(error);
     }
     checkFrameLength(body.byteLength, this.#maxFrameSize);
     return body;
+  }
+
+  #notEncoded(error) {
+    const { responseType } = this.#route;
+    return internalMistake(this.#route, `returned no ${responseType.typeName}`, error);
   }
 
   #end() {
@@ -962,6 +975,7 @@ class ServerCall {
   #succeed(body) {
     this.#end();
     const context = this.#context;
+    this.#bridge.outbox.flush();
     this.#native.succeed(this.#id, body, context.takeHeaders(), context.trailers);
   }
 
@@ -970,6 +984,7 @@ class ServerCall {
       return;
     }
     this.#end();
+    this.#bridge.outbox.flush();
     this.#native.fail(this.#id, encodeStatus(error, this.#onError));
   }
 

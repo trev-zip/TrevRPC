@@ -3,7 +3,7 @@
 // it is a call engine (see call-engine.js).
 import { deferred } from "../async.js";
 import { EarlyOk, checkTimeout } from "../call.js";
-import { checkFrameLength, marshalMessage, unmarshalMessage } from "../framing.js";
+import { checkFrameLength, unmarshalMessage } from "../framing.js";
 import { checkMessageOptions, supersedeSelection } from "../message-options.js";
 import { Delivery } from "../method-options.js";
 import { checkPriority } from "../priority.js";
@@ -18,6 +18,7 @@ import { iterateCall, sendEach } from "../streaming.js";
 import { Sent, checked, nativeBridge } from "./bridge.js";
 import { Incoming } from "./incoming.js";
 import { hold, release } from "./keep-alive.js";
+import { Outgoing } from "./outgoing.js";
 import { Turns } from "./turns.js";
 import { marshalMetadata, priorityCode, unmarshalMetadata } from "./wire.js";
 
@@ -123,6 +124,7 @@ export class NativeSession {
     }
     this.#isClosed = true;
     this.#bridge.forget(this.#id);
+    this.#bridge.outbox.flush();
     void this.#bridge.operation((operation) => this.#channel.close(operation));
   }
 
@@ -273,6 +275,7 @@ class NativeCall {
   /** Cancels the call unless it ended: `reason` fails it, as it is if it is a TrevRpcError. */
   cancel(reason) {
     if (!this.settled) {
+      this.#bridge.outbox.flush();
       this.#bridge.native.cancel(this.id);
       this.fail(reason instanceof TrevRpcError ? reason : cancelled("RPC cancelled", reason));
     }
@@ -337,6 +340,7 @@ class StreamingCall extends NativeCall {
   #onResponseHeaders;
   #onResponseMetadata;
   #incoming;
+  #outgoing;
   /** Adds up with the addon's clock to `performance.now()`, for a call that records arrivals. */
   #clock;
   /** The response headers, once known. */
@@ -369,6 +373,8 @@ class StreamingCall extends NativeCall {
     // The headers are the first part of the response that the addon counts.
     const awaits = idles ? (message) => this.#awaits(message + 1) : undefined;
     this.#incoming = new Incoming(bridge.native, this.id, (body) => this.#decode(body), awaits);
+    const isReliable = rpc.settings.requestDelivery === Delivery.Reliable;
+    this.#outgoing = new Outgoing(bridge.outbox, this.id, isReliable);
     this.status.catch(() => {});
     if (options.signal?.aborted) {
       this.cancel(options.signal.reason);
@@ -401,21 +407,13 @@ class StreamingCall extends NativeCall {
   async send(message, options) {
     const tag = checkMessageOptions(options);
     const { requestType, validate, requestCodec } = this.#rpc;
-    const body = marshalMessage(requestType, message, validate, requestCodec);
-    checkFrameLength(body.byteLength, this.#maxFrameSize);
+    const size = this.bridge.outbox.encode(requestType, message, validate, requestCodec);
+    checkFrameLength(size, this.#maxFrameSize);
     if (this.#sendClosed) {
       throw failedPrecondition("request stream is closed");
     }
-    const sent = this.settled
-      ? Sent.Closed
-      : this.bridge.native.send(
-          this.id,
-          body,
-          tag?.group ?? 0,
-          tag?.layer ?? 0,
-          tag?.urgency ?? -1,
-        );
-    const turn = sent === Sent.Closed ? undefined : this.#turns.taken(body.byteLength);
+    const sent = this.settled ? Sent.Closed : this.#outgoing.send(tag);
+    const turn = sent === Sent.Closed ? undefined : this.#turns.taken(size);
     let isOpen = sent === Sent.Done;
     if (sent === Sent.Wait) {
       this.#room ??= deferred();
@@ -461,6 +459,7 @@ class StreamingCall extends NativeCall {
     if (!this.#sendClosed) {
       this.#sendClosed = true;
       if (!this.settled) {
+        this.bridge.outbox.flush();
         this.bridge.native.finish(this.id);
       }
     }
@@ -472,6 +471,7 @@ class StreamingCall extends NativeCall {
   supersedeRequests(...filters) {
     const { beforeGroup, fromLayer } = supersedeSelection(filters);
     if (!this.settled) {
+      this.bridge.outbox.flush();
       this.bridge.native.supersede(this.id, filters.length === 0, beforeGroup, fromLayer);
     }
   }
@@ -482,6 +482,7 @@ class StreamingCall extends NativeCall {
       throw invalidArgument("setPriority needs a priority");
     }
     if (!this.settled && !this.#sendClosed) {
+      this.bridge.outbox.flush();
       this.bridge.native.setPriority(this.id, priorityCode(checkedPriority));
     }
   }
@@ -543,10 +544,7 @@ class StreamingCall extends NativeCall {
     try {
       return unmarshalMessage(this.#rpc.responseType, body, this.#rpc.responseCodec);
     } catch (error) {
-      if (!this.settled) {
-        this.bridge.native.cancel(this.id);
-        this.fail(error);
-      }
+      this.cancel(error);
       throw error;
     }
   }

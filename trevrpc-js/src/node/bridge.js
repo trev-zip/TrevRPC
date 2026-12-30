@@ -6,11 +6,12 @@ import { createRequire } from "node:module";
 
 import { cancelled, failedPrecondition, invalidArgument } from "../status.js";
 import { hold, release } from "./keep-alive.js";
+import { Outbox } from "./outbox.js";
 import { applyRuntimeLog, configureRuntimeLog, runtimeLogged } from "./runtime-log.js";
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 9;
+const Abi = 10;
 
 const utf8 = new TextDecoder();
 
@@ -89,6 +90,8 @@ class Bridge {
   addon;
   /** The addon's half of the bridge. */
   native;
+  /** The messages on their way to it. */
+  outbox;
   /**
    * What events are about, by ID: the operations and calls this side started, numbered from one up,
    * and the calls that arrived at its servers, numbered from minus one down.
@@ -101,6 +104,7 @@ class Bridge {
   constructor(addon) {
     this.addon = addon;
     this.native = new addon.Bridge(() => this.#deliver());
+    this.outbox = new Outbox(this.native);
     applyRuntimeLog(this.native);
   }
 

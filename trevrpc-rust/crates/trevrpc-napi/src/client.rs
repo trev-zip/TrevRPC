@@ -851,13 +851,21 @@ impl Stream {
         self.close(&mut lock(&self.requests));
     }
 
-    pub fn send(self: &Arc<Self>, body: Vec<u8>, options: MessageOptions) -> u8 {
+    /// Sends `messages`, in order. Returns one of `sent`, for the last of them.
+    pub fn send(
+        self: &Arc<Self>,
+        messages: impl IntoIterator<Item = (Vec<u8>, Option<MessageOptions>)>,
+    ) -> u8 {
         let mut requests = lock(&self.requests);
         if requests.finish || matches!(requests.phase, Phase::Closed) {
             return sent::CLOSED;
         }
-        requests.bytes = requests.bytes.saturating_add(body.len());
-        requests.messages.push_back((body, options));
+        for (body, options) in messages {
+            requests.bytes = requests.bytes.saturating_add(body.len());
+            requests
+                .messages
+                .push_back((body, options.unwrap_or_default()));
+        }
         self.advance(&mut requests);
         let full = match requests.phase {
             Phase::Open(_) => false,

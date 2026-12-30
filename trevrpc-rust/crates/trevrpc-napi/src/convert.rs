@@ -87,6 +87,16 @@ pub fn bytes_size(value: f64) -> Result<usize> {
     whole(value).ok_or_else(|| invalid("not a size in bytes"))
 }
 
+/// The number of a call among other numbers, which are floating-point ones.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "calls are numbered with whole numbers far below 2^53"
+)]
+pub const fn call_id(value: f64) -> i64 {
+    value as i64
+}
+
 /// A priority as its urgency, plus eight if it is incremental.
 pub const fn priority(code: u8) -> Priority {
     Priority::new(code & 7, code & 8 != 0)

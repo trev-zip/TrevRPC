@@ -739,55 +739,58 @@ test("a deadline ends the call on both sides", async (t) => {
   await assert.rejects(echo.unary({}, { timeoutMs: -1 }), failsWith(Code.InvalidArgument));
 });
 
-test("a handler that is ahead of its client waits, and so does a client ahead of its server", async (t) => {
-  const message = "x".repeat(32 * 1024);
-  let yielded = 0;
-  const release = Promise.withResolvers();
-  const echo = await echoClient(t, {
-    async *serverStream({ count }) {
-      for (; yielded < count; yielded += 1) {
-        yield { message, index: yielded };
-      }
-    },
-    async clientStream(requests) {
-      await release.promise;
-      let index = 0;
-      for await (const _ of requests) {
-        index += 1;
-      }
-      return { index };
-    },
-  });
-  const count = 3000;
-  const settled = async (value) => {
-    let last;
-    do {
-      last = value();
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    } while (value() !== last);
-    return last;
-  };
-  const stream = await echo.serverStream({ count });
-  assert.ok((await settled(() => yielded)) < count, "the handler was never held back");
-  let received = 0;
-  for await (const { index } of stream) {
-    assert.equal(index, received);
-    received += 1;
-  }
-  assert.equal(received, count);
-
-  const upload = await echo.clientStream();
-  let sent = 0;
-  const sending = (async () => {
-    for (; sent < count; sent += 1) {
-      await upload.send({ message });
+// The smaller ones cross into the addon together.
+for (const size of [4, 32]) {
+  test(`a handler that is ahead of its client waits, and so does a client ahead of its server, with ${size} KiB`, async (t) => {
+    const message = "x".repeat(size * 1024);
+    let yielded = 0;
+    const release = Promise.withResolvers();
+    const echo = await echoClient(t, {
+      async *serverStream({ count }) {
+        for (; yielded < count; yielded += 1) {
+          yield { message, index: yielded };
+        }
+      },
+      async clientStream(requests) {
+        await release.promise;
+        let index = 0;
+        for await (const _ of requests) {
+          index += 1;
+        }
+        return { index };
+      },
+    });
+    const count = 96_000 / size;
+    const settled = async (value) => {
+      let last;
+      do {
+        last = value();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      } while (value() !== last);
+      return last;
+    };
+    const stream = await echo.serverStream({ count });
+    assert.ok((await settled(() => yielded)) < count, "the handler was never held back");
+    let received = 0;
+    for await (const { index } of stream) {
+      assert.equal(index, received);
+      received += 1;
     }
-  })();
-  assert.ok((await settled(() => sent)) < count, "the client was never held back");
-  release.resolve();
-  await sending;
-  assert.equal((await upload.closeAndRecv()).index, count);
-});
+    assert.equal(received, count);
+
+    const upload = await echo.clientStream();
+    let sent = 0;
+    const sending = (async () => {
+      for (; sent < count; sent += 1) {
+        await upload.send({ message });
+      }
+    })();
+    assert.ok((await settled(() => sent)) < count, "the client was never held back");
+    release.resolve();
+    await sending;
+    assert.equal((await upload.closeAndRecv()).index, count);
+  });
+}
 
 test("sends fail with the status a server ends the call with, even unread", async (t) => {
   const echo = await echoClient(t, {

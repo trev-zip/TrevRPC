@@ -412,11 +412,22 @@ impl<H> ServerCall<H> {
 
     /// Sends a response message, which is taken unless the call is over.
     pub fn respond(&self, body: Vec<u8>, options: Option<MessageOptions>) -> Responded {
+        self.respond_all(std::iter::once((body, options)))
+    }
+
+    /// Sends response messages in one go, all of which are taken unless the call is over, however
+    /// many the limit allows: what it says of the last is what [`Self::respond`] says.
+    pub fn respond_all(
+        &self,
+        messages: impl IntoIterator<Item = (Vec<u8>, Option<MessageOptions>)>,
+    ) -> Responded {
         self.change(|state| {
             if state.closed || state.ended {
                 return Responded::Closed;
             }
-            state.push(body, options);
+            for (body, options) in messages {
+                state.push(body, options);
+            }
             if state.is_full(self.limit) {
                 state.waiting = true;
                 Responded::Wait

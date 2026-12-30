@@ -610,6 +610,8 @@ What differs from browsers:
 
 An idle channel does not keep the process running, not even while it reconnects; calls in flight, `connect()` and `waitUntilReady()` until they settle, and servers do. `TREVRPC_WORKER_THREADS` sets how many threads carry the connections of a process, 2 by default. Worker threads can use the package, each with channels and servers of its own; they share those threads.
 
+Streamed messages that a client or server sends within 0.1 ms of each other, on any calls, cross to those threads together, which is several times faster for small ones than one by one. The first of them goes at once, and the others once the code that runs now is done, before the event loop goes on to its next callback. So a send that settled may not have left the thread yet: code that blocks the thread right after a burst of sends, such as `execSync()`, holds the last of them back until it is done. A message of 16 KiB or more, one with `MessageOptions`, and those of [droppable and unreliable methods](#message-streams) always go at once.
+
 ### Server
 
 `createServer()` from `trevrpc/server` returns a server for the same service descriptors. It serves every transport of the Rust server on one UDP and one TCP port: native QUIC and QMux over TLS always, and browsers and HTTP when they are enabled.

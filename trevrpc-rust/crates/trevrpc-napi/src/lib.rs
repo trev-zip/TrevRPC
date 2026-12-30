@@ -4,7 +4,8 @@
 //! Everything runs on tokio's threads, which never touch JavaScript. What happens there reaches it
 //! through a queue of events, of which one wakes the event loop for however many are queued.
 //! Messages stay JavaScript's: they cross as encoded protobuf, copied once each way, but for small
-//! ones on the way to JavaScript, which are first gathered in a buffer that they share.
+//! ones on the way to JavaScript, which are first gathered in a buffer that they share. JavaScript
+//! encodes the small ones that it streams into one buffer too, and sends several at a time.
 //! `trevrpc-js/src/node/bridge.js` is the other half, and nothing else uses the addon.
 #![allow(
     clippy::missing_errors_doc,
@@ -37,6 +38,7 @@ use std::time::Instant;
 
 use napi::bindgen_prelude::{ArrayBuffer, Env, Float64ArraySlice, Function, Result};
 use napi_derive::napi;
+use trevrpc::MessageOptions;
 use trevrpc_binding::Responded;
 
 use crate::client::{Running, Stream, Streams, sent};
@@ -48,7 +50,7 @@ use crate::server::ServerCall;
 /// The version of what bridge.js and the addon expect of each other. It goes up with every change to
 /// it, so that a pair of different releases fails when it loads.
 #[napi]
-pub const ABI: u32 = 9;
+pub const ABI: u32 = 10;
 
 /// What a server's handler asks about its call.
 #[napi(object, object_from_js = false)]
@@ -121,6 +123,25 @@ impl Bridge {
     fn request(&self, id: i64) -> Option<Arc<http::Exchange>> {
         lock(&self.requests).get(&id).cloned()
     }
+
+    /// Sends messages of one call, in order. Returns one of `sent`, for the last of them.
+    fn send_run(
+        &self,
+        id: i64,
+        messages: impl IntoIterator<Item = (Vec<u8>, Option<MessageOptions>)>,
+    ) -> u8 {
+        if id > 0 {
+            return self
+                .stream(id)
+                .map_or(sent::CLOSED, |stream| stream.send(messages));
+        }
+        self.call(id)
+            .map_or(sent::CLOSED, |call| match call.respond_all(messages) {
+                Responded::Taken => sent::DONE,
+                Responded::Wait => sent::WAIT,
+                Responded::Closed => sent::CLOSED,
+            })
+    }
 }
 
 #[napi]
@@ -180,12 +201,57 @@ impl Bridge {
         }
     }
 
-    /// Sends a request message of a client's call. Returns one of `sent`.
+    /// Sends a message of a call, with options if it is `tagged`. Returns one of `sent`.
     #[napi]
-    pub fn send(&self, id: i64, body: &[u8], group: i64, layer: u8, urgency: i32) -> u8 {
-        self.stream(id).map_or(sent::CLOSED, |stream| {
-            stream.send(body.to_vec(), message_options(group, layer, urgency))
-        })
+    pub fn send(
+        &self,
+        id: i64,
+        body: &[u8],
+        tagged: bool,
+        group: i64,
+        layer: u8,
+        urgency: i32,
+    ) -> u8 {
+        let options = tagged.then(|| message_options(group, layer, urgency));
+        self.send_run(id, std::iter::once((body.to_vec(), options)))
+    }
+
+    /// Sends messages of any calls, without options, in this order. The first `count` pairs of
+    /// `words` are the call and the length of each, and `bodies` begins with their bodies, one after
+    /// the other. Returns the number of the last message of each run of one call's that did not end
+    /// with `sent::DONE`, if there is any.
+    #[napi]
+    pub fn send_gathered(
+        &self,
+        words: &[f64],
+        count: u32,
+        bodies: &[u8],
+    ) -> Result<Option<Vec<u32>>> {
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        let messages = words
+            .as_chunks()
+            .0
+            .get(..count)
+            .ok_or_else(|| invalid("fewer messages than their count"))?;
+        let mut rest = bodies;
+        let mut last = 0_u32;
+        let mut full = Vec::new();
+        for run in messages.chunk_by(|[one, _], [next, _]| one.to_bits() == next.to_bits()) {
+            let mut bodies = Vec::with_capacity(run.len());
+            for &[_, length] in run {
+                let (body, after) = rest
+                    .split_at_checked(convert::bytes_size(length)?)
+                    .ok_or_else(|| invalid("fewer bytes than the messages have"))?;
+                bodies.push((body.to_vec(), None));
+                rest = after;
+                last = last.saturating_add(1);
+            }
+            let id = run.first().map_or(0, |&[id, _]| convert::call_id(id));
+            if self.send_run(id, bodies) != sent::DONE {
+                full.push(last.saturating_sub(1));
+            }
+        }
+        Ok((!full.is_empty()).then_some(full))
     }
 
     /// Ends the requests of a client's call.
@@ -278,28 +344,6 @@ impl Bridge {
         if let Some(session) = session {
             session.answer(admitted);
         }
-    }
-
-    /// Sends a response message of a server's call, with options if it `tagged`. Returns one of
-    /// `sent`.
-    #[napi]
-    pub fn respond(
-        &self,
-        id: i64,
-        body: &[u8],
-        tagged: bool,
-        group: i64,
-        layer: u8,
-        urgency: i32,
-    ) -> u8 {
-        let options = tagged.then(|| message_options(group, layer, urgency));
-        self.call(id).map_or(sent::CLOSED, |call| {
-            match call.respond(body.to_vec(), options) {
-                Responded::Taken => sent::DONE,
-                Responded::Wait => sent::WAIT,
-                Responded::Closed => sent::CLOSED,
-            }
-        })
     }
 
     /// Sets response headers of a server's call, given as `RpcHeaders`, and lets them go out.

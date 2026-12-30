@@ -1,7 +1,7 @@
 //! Servers, whose handlers run in JavaScript.
 //!
 //! A call goes to JavaScript as an event with its request message, or with the messages of its
-//! request stream as they arrive, and JavaScript answers with `respond`, `succeed` and `fail`, of
+//! request stream as they arrive, and JavaScript answers with `send`, `succeed` and `fail`, of
 //! which the last two release the call. A call that ends before its handler does is cancelled in
 //! JavaScript, which asks about it a last time and releases it then: a handler that goes on anyway
 //! must not keep the connection. JavaScript counts such a handler against the limit of concurrent

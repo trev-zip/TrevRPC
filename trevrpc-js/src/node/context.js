@@ -140,6 +140,7 @@ export class AuthorizationContext extends ArrivedContext {
 /** The context of a call that has a handler. ServerCall in server.js drives it. */
 export class CallContext extends ArrivedContext {
   #native;
+  #outbox;
   #id;
   #headers;
   #headersSent = false;
@@ -151,9 +152,10 @@ export class CallContext extends ArrivedContext {
   /** What the addon knew about the call when it was cancelled. */
   #lastInfo;
 
-  constructor(native, method, arrived, values) {
+  constructor({ native, outbox }, method, arrived, values) {
     super(method, arrived, values);
     this.#native = native;
+    this.#outbox = outbox;
     this.#id = arrived.id;
   }
 
@@ -208,6 +210,7 @@ export class CallContext extends ArrivedContext {
     if (checkedPriority === undefined) {
       throw invalidArgument("setPriority needs a priority");
     }
+    this.#outbox.flush();
     this.#native.setPriority(this.#id, priorityCode(checkedPriority));
   }
 
@@ -217,6 +220,7 @@ export class CallContext extends ArrivedContext {
 
   supersedeResponses(...filters) {
     const { beforeGroup, fromLayer } = supersedeSelection(filters);
+    this.#outbox.flush();
     this.#native.supersede(this.#id, filters.length === 0, beforeGroup, fromLayer);
   }
 
