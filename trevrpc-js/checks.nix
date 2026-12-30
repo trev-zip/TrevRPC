@@ -7,13 +7,10 @@
   pkgs,
   playwright-driver,
   runCommand,
-  stdenv,
   typescript,
-  self,
+  packages,
 }:
 let
-  packages = self.packages.${stdenv.hostPlatform.system};
-
   # A package's derivation as a consumer gets it whose nixpkgs has another Playwright, or null if it
   # doesn't evaluate. Its own files take what they need from callPackage, so that has to give them
   # the other one too.

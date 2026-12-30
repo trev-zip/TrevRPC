@@ -2,11 +2,9 @@
 {
   golangci-lint,
   lib,
-  stdenv,
-  self,
+  packages,
 }:
 let
-  packages = self.packages.${stdenv.hostPlatform.system};
   modules = {
     "" = packages.trevrpc-go;
     qmux- = packages.trevrpc-go-qmux;

@@ -5,13 +5,10 @@
   protobuf,
   pyrefly,
   python314,
-  self,
-  stdenv,
+  packages,
   uv,
 }:
 let
-  packages = self.packages.${stdenv.hostPlatform.system};
-
   # The locked dependencies of the runtime and of the plugin, for pyrefly and the generators.
   runtimeEnv = trev.libs.mkUvEnv {
     src = ./.;

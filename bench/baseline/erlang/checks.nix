@@ -1,11 +1,10 @@
 # The grpcbox and REST baselines' checks, which the flake names trevrpc-bench-baseline-erlang-<name>.
 {
   erlfmt,
-  stdenv,
-  self,
+  packages,
 }:
 let
-  package = self.packages.${stdenv.hostPlatform.system}.trevrpc-bench-baseline-erlang;
+  package = packages.trevrpc-bench-baseline-erlang;
 in
 {
   # xref, Dialyzer, ELP's lint and the tests, on the application's source (see

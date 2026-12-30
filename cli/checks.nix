@@ -4,11 +4,9 @@
   clippy,
   lib,
   rustfmt,
-  stdenv,
-  self,
+  packages,
 }:
 let
-  packages = self.packages.${stdenv.hostPlatform.system};
   package = packages.trevrpc-cli;
 
   # TrevRPC's plugins, which trevrpc runs: the test of each on its corpus, the variable that names

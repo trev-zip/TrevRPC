@@ -2,10 +2,10 @@
 {
   lib,
   pkgs,
-  self,
+  packages,
 }:
 let
-  web = self.packages.${pkgs.stdenv.hostPlatform.system}.trevrpc-web;
+  web = packages.trevrpc-web;
 in
 {
   lint = {

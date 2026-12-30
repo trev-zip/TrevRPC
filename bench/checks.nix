@@ -15,10 +15,10 @@
   stdenv,
   jq,
   runCommand,
-  self,
+  packages,
 }:
 let
-  inherit (self.packages.${stdenv.hostPlatform.system}) trevrpc-bench;
+  inherit (packages) trevrpc-bench;
   trevrpc = trevrpc-bench.override { baselines = false; };
   baselines = trevrpc-bench.override { trevrpc = false; };
 

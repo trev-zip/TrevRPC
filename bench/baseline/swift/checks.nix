@@ -3,11 +3,9 @@
   jq,
   openssl,
   protobuf,
-  self,
-  stdenv,
+  packages,
 }:
 let
-  packages = self.packages.${stdenv.hostPlatform.system};
   package = packages.trevrpc-bench-baseline-swift;
 in
 {

@@ -9,10 +9,9 @@
   protobuf,
   python3,
   stdenv,
-  self,
+  packages,
 }:
 let
-  packages = self.packages.${stdenv.hostPlatform.system};
   # trevrpc/options.proto, which the Elixir fixture's proto imports.
   trevrpcProto = ../proto;
   # The tests of a rebar3 package, with its xref, Dialyzer and ELP runs (see ./rebar3-checks.nix),

@@ -2,8 +2,7 @@
 # tests.
 {
   ktlint,
-  stdenv,
-  self,
+  packages,
 }:
 {
   # ktlint needs none of the dependencies, so it reads the sources instead of the package.
@@ -20,8 +19,8 @@
   # The android workflow runs those that have them on an emulator. The check
   # leaves out the runner, whose emulator SDK has a system image that takes minutes to unpack after
   # every nixpkgs update.
-  interop-android = self.packages.${stdenv.hostPlatform.system}.trevrpc-kotlin.interopAndroidApks;
+  interop-android = packages.trevrpc-kotlin.interopAndroidApks;
 
   # The load benchmark's Android client: the same APKs, wrapped with adb.
-  bench-android = self.packages.${stdenv.hostPlatform.system}.trevrpc-kotlin.benchAndroid;
+  bench-android = packages.trevrpc-kotlin.benchAndroid;
 }

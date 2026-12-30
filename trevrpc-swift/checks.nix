@@ -2,12 +2,8 @@
 {
   callPackage,
   protobuf,
-  self,
-  stdenv,
+  packages,
 }:
-let
-  packages = self.packages.${stdenv.hostPlatform.system};
-in
 {
   # The tests, on the package's source and dependency artifacts. A check of its own, so that what
   # needs only the executables doesn't wait for them.

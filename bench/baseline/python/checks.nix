@@ -3,11 +3,9 @@
 {
   openssl,
   pyrefly,
-  self,
-  stdenv,
+  packages,
 }:
 let
-  packages = self.packages.${stdenv.hostPlatform.system};
   package = packages.trevrpc-bench-baseline-python;
   inherit (package) env gen;
 in

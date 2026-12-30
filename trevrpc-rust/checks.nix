@@ -4,11 +4,10 @@
   dotnetCorePackages,
   dotnet-sdk_11,
   rustfmt,
-  stdenv,
-  self,
+  packages,
 }:
 let
-  package = self.packages.${stdenv.hostPlatform.system}.trevrpc-rust;
+  package = packages.trevrpc-rust;
 
   # .NET Standard's reference assemblies, which the SDK otherwise downloads.
   netstandard = dotnetCorePackages.fetchNupkg {

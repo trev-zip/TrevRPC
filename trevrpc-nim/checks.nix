@@ -2,12 +2,8 @@
 {
   callPackage,
   nph,
-  self,
-  stdenv,
+  packages,
 }:
-let
-  packages = self.packages.${stdenv.hostPlatform.system};
-in
 {
   # In the package's build environment, whose config.nims has chronos on Nim's path. The configure
   # phase adds to that file, so nph checks the source as it is in $src.

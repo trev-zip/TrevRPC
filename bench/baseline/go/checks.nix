@@ -1,11 +1,10 @@
 # The baselines' checks, which the flake names trevrpc-bench-baseline-go-<name>.
 {
   golangci-lint,
-  stdenv,
-  self,
+  packages,
 }:
 let
-  package = self.packages.${stdenv.hostPlatform.system}.trevrpc-bench-baseline-go;
+  package = packages.trevrpc-bench-baseline-go;
 in
 {
   lint = {

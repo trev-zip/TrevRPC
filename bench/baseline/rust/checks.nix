@@ -2,11 +2,10 @@
 {
   clippy,
   rustfmt,
-  stdenv,
-  self,
+  packages,
 }:
 let
-  package = self.packages.${stdenv.hostPlatform.system}.trevrpc-bench-baseline-rust;
+  package = packages.trevrpc-bench-baseline-rust;
 in
 {
   # The unit and smoke tests, on the package's source and dependency artifacts.

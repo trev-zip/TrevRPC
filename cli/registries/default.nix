@@ -11,12 +11,11 @@
   nodejs_26,
   procps,
   python3,
+  # Has the build for each platform, by triple.
   trevrpc-cli,
   # Whether to package the executable of every platform, as a release does, or only trevrpc-cli's own,
   # as the one for this platform, which is what the checks test.
   cross ? true,
-  # Has trevrpc-cli's build for each platform, by triple, with cross.
-  crossBuilds ? { },
   licenseFile,
 }:
 let
@@ -35,7 +34,7 @@ let
       (
         target:
         let
-          build = if cross then crossBuilds.${target.triple} else trevrpc-cli;
+          build = if cross then trevrpc-cli.${target.triple} else trevrpc-cli;
         in
         target
         // {
@@ -47,7 +46,7 @@ let
       (
         lib.filter (target: cross || target.platform == "linux-x64") (
           import ./targets.nix {
-            inherit (crossBuilds.arm64-apple-darwin.stdenv.hostPlatform) darwinMinVersion;
+            inherit (trevrpc-cli.arm64-apple-darwin.stdenv.hostPlatform) darwinMinVersion;
           }
         )
       );
