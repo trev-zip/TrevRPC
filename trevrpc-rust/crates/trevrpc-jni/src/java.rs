@@ -1,8 +1,10 @@
 //! Calls into Kotlin, and what crosses over to it.
 
+use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
+use jni::errors::jni_error_code_to_result;
 use jni::objects::{Global, JByteArray, JMethodID, JObject, JObjectArray, JString};
 use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jobject, jvalue};
@@ -51,6 +53,44 @@ pub fn load(env: &mut Env<'_>) -> jni::errors::Result<()> {
     Ok(())
 }
 
+/// Detaches a thread that [`attach`] attached, as the thread ends. Android ends the process of one that
+/// is still attached then.
+struct Attached;
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        if let Ok(vm) = JavaVM::singleton() {
+            let vm = vm.get_raw();
+            // SAFETY: the JVM's functions stay valid. Nothing on this thread uses the JVM any more.
+            unsafe { ((**vm).v1_4.DetachCurrentThread)(vm) };
+        }
+    }
+}
+
+thread_local! {
+    static ATTACHED: Attached = const { Attached };
+}
+
+/// Attaches this thread to the JVM until it ends, unless it is attached.
+///
+/// It becomes a daemon, as the threads of the runtime never end, and the JVM waits for all others
+/// before it exits. `jni` only attaches others, since a daemon can call into a JVM that is gone. That
+/// is safe here: `HotSpot` stops a daemon at its next call once it exits, and says that the thread is
+/// detached when it is gone. `System.exit` waits for no thread, daemon or not, and relies on the same.
+fn attach(vm: &JavaVM) -> jni::errors::Result<()> {
+    if vm.is_thread_attached()? {
+        return Ok(());
+    }
+    let vm = vm.get_raw();
+    let mut env = null_mut();
+    // SAFETY: the JVM's functions stay valid, and it takes no arguments for null.
+    let code = unsafe { ((**vm).v1_4.AttachCurrentThreadAsDaemon)(vm, &raw mut env, null_mut()) };
+    jni_error_code_to_result(code)?;
+    // The first access is what has it dropped at the end of the thread.
+    ATTACHED.with(|_| ());
+    Ok(())
+}
+
 /// Runs `call` with the JVM. The thread stays attached to it, so only its first call pays for that.
 fn attached<T>(
     call: impl FnOnce(&mut Env<'_>, &Methods) -> jni::errors::Result<T>,
@@ -58,7 +98,9 @@ fn attached<T>(
     let methods = METHODS
         .get()
         .ok_or(jni::errors::Error::UninitializedJavaVM)?;
-    JavaVM::singleton()?.attach_current_thread(|env| {
+    let vm = JavaVM::singleton()?;
+    attach(&vm)?;
+    vm.attach_current_thread(|env| {
         let result = call(env, methods);
         if result.is_err() && env.exception_check() {
             // Kotlin's callbacks do not throw, but the JVM can run out of memory.
@@ -93,7 +135,7 @@ fn unary_args(
     env: &mut Env<'_>,
     result: Result<ResponseEnvelope<Bytes>, Status>,
 ) -> jni::errors::Result<[jvalue; 4]> {
-    let null = std::ptr::null_mut();
+    let null = null_mut();
     let args = match result {
         Ok(response) => {
             let (body, headers, trailers) = response.into_parts();
@@ -118,7 +160,7 @@ pub fn finished(callback: &Global<JObject<'static>>, failure: Option<&Status>) {
     let _ = attached(|env, methods| {
         let failure = match failure {
             Some(failure) => status(env, failure)?.into_raw(),
-            None => std::ptr::null_mut(),
+            None => null_mut(),
         };
         // SAFETY: the method takes one object, and returns nothing.
         unsafe {
@@ -181,7 +223,7 @@ pub fn entries<'local>(
 /// As [`entries`], or null when there are none.
 fn pairs(env: &mut Env<'_>, metadata: &Metadata) -> jni::errors::Result<jobject> {
     if metadata.is_empty() {
-        return Ok(std::ptr::null_mut());
+        return Ok(null_mut());
     }
     entries(env, metadata).map(JObjectArray::into_raw)
 }

@@ -228,7 +228,9 @@ stdenvNoCC.mkDerivation (final: {
   postCheck = ''
     python3 -I -m unittest discover -s interop-android
     # The tests that call a server skip without one, which must not pass here.
-    grep -q '<testsuite .* skipped="0"' core/build/test-results/test/TEST-zip.trev.trevrpc.RpcChannelTest.xml
+    for test in RpcChannelTest ExitTest; do
+      grep -q '<testsuite .* skipped="0"' "core/build/test-results/test/TEST-zip.trev.trevrpc.$test.xml"
+    done
   '';
 
   installPhase = ''

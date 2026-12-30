@@ -46,6 +46,9 @@ internal object Echo {
     ) = Method("/test.Echo/$name", kind, text, text)
 }
 
+internal fun readCertificate(file: File) =
+    file.inputStream().use { CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate }
+
 /** The server that the tests of [RpcChannel] call. */
 internal class TestServer : AutoCloseable {
     private val directory =
@@ -54,6 +57,7 @@ internal class TestServer : AutoCloseable {
             .toFile()
     private val process: Process
     private val output: BufferedReader
+    val certificateFile = File(directory, "certificate")
     val certificate: X509Certificate
     val quicPort: Int
     val tcpPort: Int
@@ -63,15 +67,14 @@ internal class TestServer : AutoCloseable {
         assumeTrue(command != null && System.getProperty("zip.trev.trevrpc.library") != null) {
             "set TREVRPC_JNI_LIBRARY and TREVRPC_TEST_SERVER (see README.md)"
         }
-        val file = File(directory, "certificate")
-        process = ProcessBuilder(command, file.path).redirectError(ProcessBuilder.Redirect.INHERIT).start()
+        process = ProcessBuilder(command, certificateFile.path).redirectError(ProcessBuilder.Redirect.INHERIT).start()
         output = process.inputStream.bufferedReader()
         val ports = checkNotNull(output.readLine()) { "the test server did not start" }
 
         fun port(name: String) = checkNotNull(Regex("\"$name\": ?(\\d+)").find(ports)) { ports }.groupValues[1].toInt()
         quicPort = port("quic")
         tcpPort = port("tcp")
-        certificate = file.inputStream().use { CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate }
+        certificate = readCertificate(certificateFile)
     }
 
     fun options(transport: TransportPolicy = TransportPolicy.QUIC) =
