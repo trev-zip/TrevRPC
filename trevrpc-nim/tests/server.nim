@@ -400,6 +400,178 @@ proc testKept(client: Client, certificate: DevelopmentCertificate) {.async.} =
       await stopping
     await channel.close()
 
+type
+  UserName = distinct string
+
+  Watched = ref object ## What the server of `testInterceptors` did.
+    log: seq[string] ## The interceptors and handlers that ran, and how calls ended.
+    trailers: Metadata ## Of the last call that ended.
+    seen: Seen
+    chat: StreamingCall ## The one that its own handler cancels.
+
+proc newWatchedServer(watched: Watched, certificate: DevelopmentCertificate): Server =
+  let server =
+    newServer(ServerOptions(address: "127.0.0.1", developmentCertificate: certificate))
+  result = server
+  server.onError = proc(call: ServerCall, error: ref CatchableError) =
+    watched.seen.errors.add error.msg
+
+  server.addInterceptor do(call: ServerCall) -> Future[CallFinish] {.async.}:
+    watched.log.add "outer " & call.rpcMethod.path
+    return proc(status: Status) =
+      watched.log.add "outer " & $status.code & " " & status.message
+      watched.trailers = status.metadata
+
+  # Without a finish function.
+  server.addInterceptor do(call: ServerCall) {.async.}:
+    doAssert call.value(UserName).isNone and call.value(string).isNone
+    for (key, value) in call.metadata:
+      case key
+      of "user":
+        call.setValue("nobody")
+        call.setValue(UserName("nobody"))
+        call.setValue(UserName(value.text))
+      of "refuse":
+        raise newRpcError(Unauthenticated, "who are you?")
+      of "crash":
+        raise newException(ValueError, "a secret")
+      of "wait":
+        await watched.seen.wait()
+      of "swallow":
+        try:
+          await watched.seen.wait()
+        except CancelledError:
+          discard
+      else:
+        discard
+
+  server.addInterceptor do(call: ServerCall) -> Future[CallFinish] {.
+    async: (raises: [])
+  .}:
+    watched.log.add "inner"
+    if call.rpcMethod.kind == Unary:
+      return proc(status: Status) =
+        doAssert call.rpcMethod == Echo or call.rpcMethod == Crash
+        watched.log.add "inner " & $status.code
+
+  server.handle(Echo) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    watched.log.add "handler"
+    call.setTrailers(@[("set", bytes("trailer"))])
+    if call.request == bytes("wait"):
+      await watched.seen.wait()
+    let user = call.value(UserName).get(UserName("")).string
+    return bytes(user & " " & call.value(string).get(""))
+
+  server.handle(Crash) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    call.setTrailers(@[("no spaces", bytes("value"))])
+
+  server.handle(Chat) do(call: ServerCall) {.async.}:
+    watched.log.add "handler"
+    discard await call.receive()
+    watched.chat.cancel()
+    # Without a turn of the event loop, so that nobody here heard yet how the call ended.
+    while call.trySend(bytes("more")) != Ended:
+      os.sleep(1)
+
+proc testInterceptors(client: Client, certificate: DevelopmentCertificate) {.async.} =
+  let
+    watched = Watched(seen: Seen())
+    seen = watched.seen
+    server = newWatchedServer(watched, certificate)
+  await server.start()
+  let channel = await client.connect(server, certificate)
+
+  template expectLog(expected: varargs[string]) =
+    ## What the calls since the last time did, the last of which may only be ending.
+    await until(
+      proc(): bool =
+        watched.log.len >= expected.len
+    )
+    doAssert watched.log == @expected, $watched.log
+    watched.log.setLen(0)
+
+  proc with(key: string, value = ""): CallOptions =
+    CallOptions(metadata: @[(key, bytes(value))])
+
+  # In order, and backwards once the call ended.
+  let response = await channel.unary(Echo, @[], with("user", "nim"))
+  doAssert response.body.text == "nim nobody"
+  expectLog("outer /test.v1.Test/Echo", "inner", "handler", "inner Ok", "outer Ok ")
+  doAssert watched.trailers == @[("set", bytes("trailer"))]
+  # The values are of one call.
+  doAssert (await channel.unary(Echo, @[])).body.text == " "
+  watched.log.setLen(0)
+
+  # One that raises ends the call, for which neither later ones nor the handler run.
+  let refused =
+    expectError(Unauthenticated, await channel.unary(Echo, @[], with("refuse")))
+  doAssert refused.message == "who are you?"
+  expectLog("outer /test.v1.Test/Echo", "outer Unauthenticated who are you?")
+  let crashed = expectError(Internal, await channel.unary(Echo, @[], with("crash")))
+  doAssert "secret" notin crashed.message
+  doAssert seen.errors.len == 1 and seen.errors[0].startsWith("a secret"), $seen.errors
+  expectLog("outer /test.v1.Test/Echo", "outer Internal the handler failed")
+
+  # What the client gets, not what the handler returned.
+  discard expectError(Internal, await channel.unary(Crash, @[]))
+  expectLog(
+    "outer /test.v1.Test/Crash", "inner", "inner Internal",
+    "outer Internal the handler set invalid metadata",
+  )
+
+  # They do not see calls of what the server does not have.
+  discard expectError(Unimplemented, await channel.unary(Missing, @[]))
+  expectLog()
+
+  # A call that ends while one waits, also if that returns nonetheless.
+  for how in ["wait", "swallow"]:
+    let waiting = channel.unary(Echo, @[], with(how))
+    await until(
+      proc(): bool =
+        seen.waiting == 1
+    )
+    await waiting.cancelAndWait()
+    expectLog(
+      "outer /test.v1.Test/Echo", "outer Cancelled the client cancelled the call"
+    )
+    doAssert seen.waiting == 0
+
+  # A call that ends while its handler waits, which is done before.
+  let slow = channel.unary(Echo, bytes("wait"))
+  await until(
+    proc(): bool =
+      seen.waiting == 1
+  )
+  await slow.cancelAndWait()
+  expectLog(
+    "outer /test.v1.Test/Echo", "inner", "handler", "inner Cancelled",
+    "outer Cancelled the client cancelled the call",
+  )
+  doAssert seen.waiting == 0
+
+  # One that ended before its handler returned, which did not hear of it.
+  watched.chat = channel.stream(Chat)
+  doAssert await watched.chat.send(bytes("hi"))
+  expectLog(
+    "outer /test.v1.Test/Chat", "inner", "handler",
+    "outer Cancelled the client cancelled the call",
+  )
+
+  # Stopping waits for all of them.
+  let stopped = channel.unary(Echo, bytes("wait"))
+  await until(
+    proc(): bool =
+      seen.waiting == 1
+  )
+  await server.stop()
+  doAssert watched.log ==
+    @[
+      "outer /test.v1.Test/Echo", "inner", "handler", "inner Unavailable",
+      "outer Unavailable the server stops",
+    ], $watched.log
+  await stopped.cancelAndWait()
+  await channel.close()
+
 proc testStops(certificate: DevelopmentCertificate) {.async.} =
   ## Whoever asks last wins, however stops and starts overlap.
   let server =
@@ -507,6 +679,7 @@ proc main() {.async.} =
     await client.testStop(server, certificate, seen)
     seen.errors.setLen(0)
   await client.testKept(certificate)
+  await client.testInterceptors(certificate)
   await testStops(certificate)
   await client.close()
   echo "ok"

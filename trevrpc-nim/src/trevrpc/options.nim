@@ -141,6 +141,7 @@ type
   RpcMethod* = object
     ## A method. Make it once, such as in a global `let`, which any thread may use: it is never freed.
     raw*: ptr FfiMethod ## Private.
+    name: cstring ## Its path, never freed either.
     kind*: MethodKind
     priority*: Option[Priority]
 
@@ -184,6 +185,13 @@ proc view*(metadata: Metadata): seq[FfiMetadata] =
       key: metadata[index].key.view, value: metadata[index].value.view
     )
 
+proc keep(text: string): cstring =
+  ## A copy that is never freed. Unlike a string, any thread may use it.
+  let kept = cast[ptr UncheckedArray[char]](allocShared0(text.len + 1))
+  for index, character in text:
+    kept[index] = character
+  cast[cstring](kept)
+
 proc newMethod*(
     path: string,
     kind: MethodKind,
@@ -206,6 +214,10 @@ proc newMethod*(
     compress_response_stream: uint32(options.compressResponseStream),
     early_data: uint32(options.earlyData),
   )
-  result = RpcMethod(kind: kind, priority: options.priority)
+  result = RpcMethod(name: path.keep, kind: kind, priority: options.priority)
   let made = trevrpc_method_new(addr native, addr result.raw)
   doAssert made == resOk, "not a method: " & path
+
+proc path*(rpcMethod: RpcMethod): string =
+  ## As in `/package.Service/Method`.
+  $rpcMethod.name

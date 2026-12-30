@@ -108,6 +108,30 @@ A handler is an async proc. It returns the response of a unary or client-streami
 
 The `raw` of a streaming handler's call is its `ServerCall`, with the metadata and the rest.
 
+### Interceptors
+
+An interceptor is an async proc that runs before the handler of every call, for what each call needs, such as checking a token or a log line:
+
+```nim
+type User = object
+  name: string
+
+server.addInterceptor do(call: ServerCall) -> Future[CallFinish] {.async.}:
+  let
+    path = call.rpcMethod.path
+    started = Moment.now()
+  return proc(status: Status) =
+    echo path, " ", status.code, " ", Moment.now() - started
+
+server.addInterceptor do(call: ServerCall) {.async.}:
+  call.setValue(User(name: await authenticate(call.metadata)))
+```
+
+- They run in the order in which they were added. One that raises fails the call, as a handler does, and neither the later ones nor the handler run.
+- `setValue` passes something on, of which a call has one of each type: here `call.value(User)` is a `some` in later interceptors and the handler.
+- The `CallFinish` that one may return is called once, when the call is over and its handler is done, the last interceptor's first. Its `status` is what the client got, or why the call ended before: the client cancelled it (`Cancelled`) or is gone (`Unavailable`), its deadline passed (`DeadlineExceeded`), or the server stops (`Unavailable`). `info` and `stats` of the call are gone by then, so ask for them in the interceptor.
+- They leave the messages of a call to its handler, and see no calls of methods that the server does not have, which fail as `Unimplemented` whoever asks.
+
 ## Failures
 
 An `RpcError` has the `status` that a call failed with. `status.findDetails(BadRequest)` gives its details that are messages of a type, which a server adds with `newDetail`. `status.retryDelay` says how long the server asks to wait before another try, which it does with `newRetryInfo`.
@@ -177,7 +201,7 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-A server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, validation, and answering HTTP requests that are no calls, as a server of web pages does. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+An authorizer, which runs before it is known whether a method exists, metrics, a rate limit, a server whose handlers run on several threads, for which the C ABI is ready, a generator for the `trevrpc` command, validation, and answering HTTP requests that are no calls, as a server of web pages does. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 

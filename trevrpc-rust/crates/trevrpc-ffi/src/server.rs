@@ -755,8 +755,9 @@ pub unsafe extern "C" fn trevrpc_call_send_headers(
 }
 
 /// Ends a call to a server, after the responses it took, and releases its handle: no event of the call
-/// follows, also when this returns `ENDED` because the call ended before. `end` may be null for a
-/// success without a message or metadata.
+/// follows. Returns `ENDED` when the call ended before. Its `CALL_ENDED` event, which says how, then
+/// still follows unless it came already, and releases the handle. `end` may be null for a success
+/// without a message or metadata.
 ///
 /// # Safety
 ///

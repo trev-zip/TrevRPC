@@ -17,9 +17,10 @@ export
   certificates.newDevelopmentCertificate, certificates.pem
 export events.ConnectionStats
 export
-  server.CallInfo, server.ErrorHandler, server.Server, server.ServerCall, server.handle,
-  server.RequestsReceived, server.info, server.join, server.newServer, server.port,
-  server.requestsReceived, server.sendHeaders, server.setCertificate,
+  server.CallFinish, server.CallInfo, server.ErrorHandler, server.Server,
+  server.ServerCall, server.addInterceptor, server.handle, server.setValue,
+  server.value, server.RequestsReceived, server.info, server.join, server.newServer,
+  server.port, server.requestsReceived, server.sendHeaders, server.setCertificate,
   server.setTrailers, server.start, server.stats, server.stop, server.tcpPort
 
 export importing.importProto, importing.importServicesFor, typed

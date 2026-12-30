@@ -98,15 +98,16 @@ proc settingsCode(generator: Generator, rpc: Method, fullName: string): string =
   "MethodOptions(" & fields.join(", ") & ")"
 
 const libraryTypes = [
-  "BidirectionalMethod", "Call", "CallInfo", "CallOptions", "ChannelOptions", "Client",
-  "ClientStreamingMethod", "CongestionControl", "ConnectionStats", "Delivery",
-  "DevelopmentCertificate", "Dictionary", "DictionaryViews", "ErrorHandler",
-  "MessageOptions", "MessageStream", "Metadata", "MethodKind", "MethodOptions",
-  "Priority", "ProtobufError", "RequestCall", "RequestStream", "RequestsReceived",
-  "Response", "ResponseCall", "ResponseStream", "RpcChannel", "RpcError", "RpcMethod",
-  "SendResult", "Server", "ServerCall", "ServerOptions", "ServerStreamingMethod",
-  "Session", "Status", "StatusCode", "StatusDetail", "StreamingCall", "TimedMessage",
-  "Transport", "UnaryMethod", "UnaryResponse", "UnknownFields", "Wire",
+  "BidirectionalMethod", "Call", "CallFinish", "CallInfo", "CallOptions",
+  "ChannelOptions", "Client", "ClientStreamingMethod", "CongestionControl",
+  "ConnectionStats", "Delivery", "DevelopmentCertificate", "Dictionary",
+  "DictionaryViews", "ErrorHandler", "MessageOptions", "MessageStream", "Metadata",
+  "MethodKind", "MethodOptions", "Priority", "ProtobufError", "RequestCall",
+  "RequestStream", "RequestsReceived", "Response", "ResponseCall", "ResponseStream",
+  "RpcChannel", "RpcError", "RpcMethod", "SendResult", "Server", "ServerCall",
+  "ServerOptions", "ServerStreamingMethod", "Session", "Status", "StatusCode",
+  "StatusDetail", "StreamingCall", "TimedMessage", "Transport", "UnaryMethod",
+  "UnaryResponse", "UnknownFields", "Wire",
 ] ## What a program that imports `trevrpc` has already.
 
 proc splitReference(generator: Generator, fullName: string): (string, string) =

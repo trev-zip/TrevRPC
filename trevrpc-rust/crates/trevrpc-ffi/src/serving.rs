@@ -172,8 +172,8 @@ impl Queue {
         }
     }
 
-    /// Ends a call to a server, of which nothing more is heard. `end` is what it ends with, and the
-    /// metadata that follows a success.
+    /// Ends a call to a server, of which nothing more is heard, unless it ended before: then its last
+    /// event says how. `end` is what it ends with, and the metadata that follows a success.
     pub fn answer(
         &self,
         id: u64,
@@ -194,15 +194,16 @@ impl Queue {
             }
             Ok(Ok(call.has_one_response().then_some(body)))
         })?;
-        let Some(Call::Incoming(call)) = lock(&self.shared.handles).calls.remove(&id) else {
-            // Another thread was first.
-            return Err(TrevrpcResult::Ended);
+        let ended = {
+            // Held until the call is released, so that no event of it is taken in between.
+            let mut handles = lock(&self.shared.handles);
+            match handles.calls.get(&id) {
+                Some(Call::Incoming(call)) if call.call.end(end) => handles.calls.remove(&id),
+                // The runtime or another thread was first.
+                _ => None,
+            }
         };
-        if call.call.end(end) {
-            Ok(())
-        } else {
-            Err(TrevrpcResult::Ended)
-        }
+        ended.map(drop).ok_or(TrevrpcResult::Ended)
     }
 }
 
@@ -630,5 +631,34 @@ mod tests {
             [(TrevrpcEventKind::CallEnded, Bytes::new())]
         );
         assert!(lock(&queue.shared.handles).calls.is_empty());
+    }
+
+    #[test]
+    fn a_call_that_ended_before_its_answer_still_says_how() {
+        let runtime = Runtime::new(1).expect("a runtime");
+        let (queue, dispatched) = received(&runtime);
+        let event = queue.poll(1, Duration::ZERO).pop().expect("the call");
+        drop(dispatched);
+        let answer = || queue.answer(event.handle, Ok((Vec::new(), Metadata::new())));
+        assert_eq!(answer(), Err(TrevrpcResult::Ended));
+        assert_eq!(
+            events(&queue),
+            [(TrevrpcEventKind::CallEnded, Bytes::new())]
+        );
+        assert!(lock(&queue.shared.handles).calls.is_empty());
+        assert_eq!(answer(), Err(TrevrpcResult::Ended));
+        assert_eq!(events(&queue), [], "it is said once");
+    }
+
+    #[test]
+    fn nothing_is_heard_of_a_call_after_its_answer() {
+        let runtime = Runtime::new(1).expect("a runtime");
+        let (queue, dispatched) = received(&runtime);
+        let event = queue.poll(1, Duration::ZERO).pop().expect("the call");
+        let answer = queue.answer(event.handle, Ok((Vec::new(), Metadata::new())));
+        assert_eq!(answer, Ok(()));
+        drop(dispatched);
+        assert!(lock(&queue.shared.handles).calls.is_empty());
+        assert_eq!(events(&queue), []);
     }
 }

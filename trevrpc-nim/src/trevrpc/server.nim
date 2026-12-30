@@ -13,7 +13,17 @@ type
     request*: seq[byte]
       ## The encoded request message of a unary or server-streaming call.
     metadata*: Metadata ## What the client sent with the call.
+    rpcMethod*: RpcMethod ## The method that it is a call of.
     trailers: Metadata
+    values: seq[RootRef] ## A `Value` of each type.
+    finishes: seq[CallFinish]
+    handled: bool ## Whether its handler is done.
+
+  Value[T] = ref object of RootObj
+    value: T
+
+  CallFinish* = proc(status: Status) {.gcsafe, raises: [].}
+    ## Hears how a call ended, once it is over and its handler is done. An interceptor returns it.
 
   CallInfo* = object ## What is known of a call.
     transport*: Transport
@@ -38,6 +48,10 @@ type
     gcsafe, raises: []
   .}
 
+  Interceptor = proc(call: ServerCall): Future[CallFinish].Raising([CatchableError]) {.
+    gcsafe, raises: []
+  .}
+
   Route = object
     rpcMethod: RpcMethod
     handler: Handler
@@ -55,6 +69,7 @@ type
   Server* = ref object of CallQueue ## Takes calls. Register its handlers before `start`.
     options: ServerOptions
     routes: seq[Route]
+    interceptors: seq[Interceptor]
     running: Table[uint64, Future[void].Raising([])] ## The handlers.
     id: uint64
     run: Run ## The last one, or the one that the next start begins.
@@ -62,8 +77,8 @@ type
     stops: uint64 ## How often `stop` was called.
     udpPort, tcpPort: uint16
     onError*: ErrorHandler
-      ## Hears what a handler raised that was no `RpcError`, of which the client only hears that the
-      ## handler failed. By default it goes to the standard error output.
+      ## Hears what a handler or an interceptor raised that was no `RpcError`, of which the client only
+      ## hears that the handler failed. By default it goes to the standard error output.
 
 const CallOver = "the call is over"
 
@@ -97,7 +112,53 @@ proc handle*[F](
 
   server.routes.add Route(rpcMethod: rpcMethod, handler: respond)
 
+proc addInterceptor*[F](
+    server: Server, interceptor: proc(call: ServerCall): F {.gcsafe, raises: [].}
+) =
+  ## Has `interceptor`, an async proc, run before the handler of every call, after those that were
+  ## added earlier. It can wait, pass on what it found with `setValue`, and fail the call by raising, as
+  ## a handler does. Then neither the later ones nor the handler run. It may return a `CallFinish`,
+  ## which is called once when the call ended, however it did, and before those of earlier interceptors.
+  ##
+  ## An interceptor leaves the messages of the call to the handler. It does not see calls of methods
+  ## that the server does not have. As a handler, it is cancelled when the call ends before.
+  doAssert server.raw.isNil, "the server was started already"
+  const finishes = compiles:
+    let finish: CallFinish = waitFor interceptor(default(ServerCall))
+
+  proc intercept(
+      call: ServerCall
+  ): Future[CallFinish] {.async: (raises: [CatchableError]).} =
+    when finishes:
+      return await interceptor(call)
+    else:
+      await interceptor(call)
+
+  server.interceptors.add intercept
+
 # Calls.
+
+proc setValue*[T](call: ServerCall, value: T) =
+  ## Passes something on to later interceptors and the handler, such as the user that a token is of. A
+  ## call has one value of each type, which this replaces.
+  for kept in call.values:
+    if kept of Value[T]:
+      Value[T](kept).value = value
+      return
+  call.values.add Value[T](value: value)
+
+proc value*[T](call: ServerCall, _: typedesc[T]): Option[T] =
+  ## The value of this type that an interceptor set, if one did.
+  for kept in call.values:
+    if kept of Value[T]:
+      return some(Value[T](kept).value)
+
+proc conclude(call: ServerCall) =
+  ## Says how the call ended, once that is known and its handler is done.
+  if not call.handled or call.ended.isNone:
+    return
+  while call.finishes.len > 0:
+    call.finishes.pop()(call.ended.get)
 
 proc report(server: Server, call: ServerCall, error: ref CatchableError) =
   if not server.onError.isNil:
@@ -111,12 +172,13 @@ proc report(server: Server, call: ServerCall, error: ref CatchableError) =
 proc finish(server: Server, call: ServerCall, status: Status, response: seq[byte]) =
   ## Ends the call as its handler did, unless it ended before.
   server.running.del(call.handle)
+  call.handled = true
   if call.ended.isSome:
+    call.conclude()
     return
-  server.calls.del(call.handle)
-  let
-    metadata = status.metadata & call.trailers
-    trailers = metadata.view
+  var status = status
+  status.metadata.add call.trailers
+  let trailers = status.metadata.view
   var details = newSeqOfCap[FfiMetadata](status.details.len)
   for index in 0 ..< status.details.len:
     details.add FfiMetadata(
@@ -131,11 +193,17 @@ proc finish(server: Server, call: ServerCall, status: Status, response: seq[byte
     details: details.first,
     details_len: csize_t(details.len),
   )
-  if trevrpc_call_end(server.raw, call.handle, addr native) == resInvalidArgument:
-    let reason = "the handler set invalid metadata"
-    native = FfiCallEnd(code: uint32(Internal.ord), text: reason.view)
-    discard trevrpc_call_end(server.raw, call.handle, addr native)
+  var ended = trevrpc_call_end(server.raw, call.handle, addr native)
+  if ended == resInvalidArgument:
+    status = Status(code: Internal, message: "the handler set invalid metadata")
+    native = FfiCallEnd(code: uint32(status.code.ord), text: status.message.view)
+    ended = trevrpc_call_end(server.raw, call.handle, addr native)
+  if ended == resEnded:
+    # Its last event is on the way, which says how.
+    return
+  server.calls.del(call.handle)
   call.over(status)
+  call.conclude()
 
 proc answer(
     server: Server, call: ServerCall, handler: Handler
@@ -144,7 +212,15 @@ proc answer(
     status = Status()
     response: seq[byte]
   try:
-    response = await handler(call)
+    for interceptor in server.interceptors:
+      let finish = await interceptor(call)
+      if not finish.isNil:
+        call.finishes.add finish
+      # One that was cancelled may still return.
+      if call.ended.isSome:
+        break
+    if call.ended.isNone:
+      response = await handler(call)
   except CancelledError:
     status = Status(code: Cancelled, message: "the handler was cancelled")
   except RpcError as error:
@@ -160,7 +236,11 @@ proc received(server: Server, event: Event) =
   let
     handle = event.raw.handle
     route = server.routes[int(event.raw.user_data)]
-    call = ServerCall(request: event.raw.message.copy, metadata: event.headers)
+    call = ServerCall(
+      request: event.raw.message.copy,
+      metadata: event.headers,
+      rpcMethod: route.rpcMethod,
+    )
   call.init(server)
   call.handle = handle
   if route.rpcMethod.kind in {Unary, ServerStreaming}:
@@ -192,6 +272,7 @@ proc handle(queue: EventQueue, event: Event) =
       server.running.withValue(event.raw.handle, handling):
         handling[].cancelSoon()
       call.over(event.status)
+      ServerCall(call).conclude()
   else:
     server.handleCall(event)
 
@@ -345,7 +426,12 @@ proc stopOnce(server: Server) {.async: (raises: []).} =
     for handling in running:
       await handling.cancelAndWait()
   await server.closeQueue()
-  server.overAll(Status(code: Cancelled, message: "the server was stopped"))
+  var left: seq[ServerCall]
+  for call in server.calls.values:
+    left.add ServerCall(call)
+  server.overAll(Status(code: Unavailable, message: "the server stops"))
+  for call in left:
+    call.conclude()
   server.stopping = nil
 
 proc stop(server: Server, run: Run) {.async: (raises: []).} =
