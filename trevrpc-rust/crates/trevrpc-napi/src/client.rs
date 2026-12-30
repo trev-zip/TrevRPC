@@ -27,6 +27,7 @@ use trevrpc_binding::Wire;
 use crate::Bridge;
 use crate::convert::{
     self, CompressionOptions, Stats, bytes_size, count, delivery, intern, invalid, thrown, timeout,
+    timeout_option, whole,
 };
 use crate::events::{Event, Queue};
 use crate::flow::{Credit, poll_stream};
@@ -149,8 +150,16 @@ pub struct ChannelOptions {
     pub server_name: Option<String>,
     /// Whether to connect over `QMux` over TLS instead of QUIC.
     pub qmux: bool,
-    /// The IP address and port of the server's TCP listener, unless it is the URL's.
+    /// The `host:port` of the server's TCP listener, unless it is the URL's.
     pub tcp_address: Option<String>,
+    /// How long an attempt to connect may take, in milliseconds like the other timeouts.
+    pub connect_timeout: Option<f64>,
+    /// How long the server may stay silent; zero leaves it to the server.
+    pub idle_timeout: Option<f64>,
+    /// How long data sent over TCP may stay unacknowledged; zero leaves it to the kernel.
+    pub tcp_user_timeout: Option<f64>,
+    pub min_quic_connections: Option<f64>,
+    pub max_quic_connections: Option<f64>,
     pub max_frame_size: Option<f64>,
     pub early_data: bool,
     /// Certificates to trust, in PEM or DER, instead of Mozilla's roots, or with them.
@@ -210,13 +219,48 @@ impl ChannelOptions {
             config = config.with_stream_compression_memory(bytes_size(bytes)?);
         }
         if let Some(address) = &self.tcp_address {
-            let address = address
-                .parse()
-                .map_err(|_| invalid("tcpAddress must be an IP address and a port"))?;
-            config = config.with_tcp_addr(address);
+            let (host, port) = host_and_port(address)
+                .ok_or_else(|| invalid(format!("tcpAddress {address:?} is not host:port")))?;
+            config = config.with_tcp_host(host, port);
+        }
+        if let Some(timeout) = self.connect_timeout.and_then(timeout_option) {
+            config = config.with_connect_timeout(timeout);
+        }
+        if let Some(milliseconds) = self.idle_timeout {
+            // One that is no duration is too long for a connection too, which says so.
+            let timeout = timeout(Some(milliseconds)).unwrap_or(Duration::MAX);
+            config = config.with_idle_timeout(timeout);
+        }
+        if let Some(timeout) = self.tcp_user_timeout {
+            config = config.with_tcp_user_timeout(timeout_option(timeout));
+        }
+        if let Some(value) = self.min_quic_connections {
+            config = config.with_min_quic_connections(connections(value, "minQuicConnections")?);
+        }
+        if let Some(value) = self.max_quic_connections {
+            config = config.with_max_quic_connections(connections(value, "maxQuicConnections")?);
         }
         Ok(config)
     }
+}
+
+/// The host and port of `host:port`, whose host has brackets if it is an IPv6 address.
+fn host_and_port(address: &str) -> Option<(&str, u16)> {
+    let (host, port) = address.rsplit_once(':')?;
+    let port = port.parse().ok().filter(|&port| port != 0)?;
+    let host = match host.strip_prefix('[') {
+        Some(host) => host.strip_suffix(']')?,
+        None if host.contains(':') => return None,
+        None => host,
+    };
+    (!host.is_empty()).then_some((host, port))
+}
+
+/// A number of QUIC connections, of which there is always one.
+fn connections(value: f64, name: &str) -> Result<usize> {
+    whole(value)
+        .filter(|&connections| connections > 0)
+        .ok_or_else(|| invalid(format!("{name} must be a whole number above zero")))
 }
 
 /// How long a channel waits before it reconnects, which is longer than it lives: [`watch`] closes it
@@ -307,9 +351,13 @@ impl NativeChannel {
     /// Throws what is wrong with `options`, as connecting with them does.
     #[napi]
     pub fn check(mut options: ChannelOptions) -> Result<()> {
-        options.trust().config().map_err(|status| thrown(&status))?;
+        let configs = options.trust().config().map_err(|status| thrown(&status))?;
         let _ = Channel::builder(&options.url).map_err(|error| thrown(&error.into_status()))?;
-        options.config().map(drop)
+        options
+            .config()?
+            .quic_config(configs.quic)
+            .map(drop)
+            .map_err(|error| thrown(&error.into_status()))
     }
 
     /// Connects, and ends operation `id`. Cancelling it gives up.

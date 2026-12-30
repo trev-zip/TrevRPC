@@ -349,6 +349,118 @@ test("aborting the signal abandons the initial connection", async () => {
   assert.equal(sessions.length, 1, "an aborted signal must not start a session");
 });
 
+/** Whether `error` is that of an attempt that took longer than `timeoutMs`. */
+const timedOutAfter = (timeoutMs) => (error) =>
+  error.code === Code.Unavailable &&
+  error.statusMessage === `transport unavailable: connecting timed out after ${timeoutMs} ms` &&
+  error.cause.statusMessage.endsWith("the WebTransport session was not ready");
+
+test("the connect timeout bounds the first attempt, and is 10 seconds by default", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [connectTimeoutMs, timeoutMs] of [
+    [undefined, 10_000],
+    [250, 250],
+  ]) {
+    const { WebTransport, sessions } = fakeWebTransport();
+    const connecting = connect("https://example.test/trevrpc", {
+      transports: WebTransportOnly,
+      WebTransport,
+      connectTimeoutMs,
+    });
+    const rejected = assert.rejects(connecting, timedOutAfter(timeoutMs));
+    t.mock.timers.tick(timeoutMs - 1);
+    assert.equal(sessions[0].closeCalls.length, 0);
+    t.mock.timers.tick(1);
+    await rejected;
+    assert.ok(sessions[0].closeCalls.length >= 1, "the abandoned session is closed");
+  }
+});
+
+test("the connect timeout bounds each attempt of a channel that reconnects", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { WebTransport, sessions } = fakeWebTransport();
+  const changes = [];
+  const channel = createChannel("https://example.test/trevrpc", {
+    transports: WebTransportOnly,
+    WebTransport,
+    connectTimeoutMs: 1_000,
+    onStateChange: (change) => changes.push(change),
+  });
+  const waiting = assert.rejects(createClient(Echo, channel).unary({}), timedOutAfter(1_000));
+  for (const attempt of [1, 2]) {
+    t.mock.timers.tick(1_000);
+    await turn(5);
+    assert.equal(sessions.length, attempt);
+    assert.equal(channel.state, "reconnecting");
+    assert.equal(changes.at(-1).attempt, attempt);
+    assert.ok(timedOutAfter(1_000)(changes.at(-1).error));
+    t.mock.timers.tick(changes.at(-1).delayMs + 1);
+    await turn(5);
+  }
+  await waiting;
+  assert.equal(sessions.length, 3);
+  sessions[2].becomeReady();
+  await turn(5);
+  assert.equal(channel.state, "ready");
+  // It bounds the attempt, not the session.
+  t.mock.timers.tick(10_000);
+  await turn(5);
+  assert.equal(channel.state, "ready");
+  assert.equal(sessions[2].closeCalls.length, 0);
+  channel.close();
+});
+
+test("the connect timeout covers both transports, and zero turns it off", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const WebSocket = class {
+    addEventListener() {}
+    close() {}
+  };
+  const { WebTransport, sessions } = fakeWebTransport();
+  const connecting = connect("https://example.test/trevrpc", {
+    WebTransport,
+    WebSocket,
+    connectTimeoutMs: 1_000,
+  });
+  const rejected = assert.rejects(
+    connecting,
+    (error) => error.code === Code.Unavailable && error.message.endsWith("timed out after 1000 ms"),
+  );
+  t.mock.timers.tick(300);
+  t.mock.timers.tick(700);
+  await rejected;
+  assert.ok(sessions[0].closeCalls.length >= 1);
+
+  const unbounded = connect("https://example.test/trevrpc", {
+    transports: WebTransportOnly,
+    WebTransport,
+    connectTimeoutMs: 0,
+  });
+  t.mock.timers.tick(24 * 3_600_000);
+  await turn(5);
+  sessions[1].becomeReady();
+  (await unbounded).close();
+});
+
+test("the connect timeout does not count the wait for compression settings", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { WebTransport, sessions } = fakeWebTransport();
+  const settings = deferred();
+  const connecting = connect("https://example.test/trevrpc", {
+    transports: WebTransportOnly,
+    WebTransport,
+    connectTimeoutMs: 1_000,
+    compression: settings.promise,
+  });
+  sessions[0].becomeReady();
+  await turn(5);
+  t.mock.timers.tick(5_000);
+  settings.resolve(compression);
+  const channel = await connecting;
+  assert.equal(sessions[0].closeCalls.length, 0);
+  channel.close();
+});
+
 test("the channel reconnects after its session is lost", async () => {
   const { WebTransport, sessions } = fakeWebTransport();
   const changes = [];
@@ -658,6 +770,19 @@ test("createChannel throws on invalid options without starting a session", () =>
       }),
     (error) => error.code === Code.InvalidArgument,
   );
+  for (const connectTimeoutMs of [-1, Number.NaN, Infinity, "1000"]) {
+    assert.throws(
+      () =>
+        createChannel("https://example.test/trevrpc", {
+          transports: WebTransportOnly,
+          WebTransport,
+          connectTimeoutMs,
+        }),
+      (error) =>
+        error.code === Code.InvalidArgument &&
+        error.statusMessage.startsWith("connectTimeoutMs must"),
+    );
+  }
   assert.equal(sessions.length, 0);
 });
 

@@ -85,6 +85,12 @@ const channel = await connect(`https://localhost:${port}`, {
   serverCertificateHashes: server.developmentCertificate?.hashes ?? [],
   earlyData: true,
   congestionController: "cubic",
+  tcpAddress: `localhost:${tcpPort}`,
+  connectTimeoutMs: 10_000,
+  idleTimeoutMs: 30_000,
+  tcpUserTimeoutMs: 30_000,
+  minQuicConnections: 1,
+  maxQuicConnections: 4,
 });
 // @ts-expect-error a congestion controller that QUIC connections do not have
 createServer({ congestionController: "reno" });

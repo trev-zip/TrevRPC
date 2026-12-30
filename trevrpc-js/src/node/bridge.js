@@ -9,7 +9,7 @@ import { hold, release } from "./keep-alive.js";
 import { unmarshalMetadata, unmarshalStatus } from "./wire.js";
 
 /** The version of the addon's interface, which must be the one this module was written for. */
-const Abi = 4;
+const Abi = 5;
 
 const utf8 = new TextDecoder();
 

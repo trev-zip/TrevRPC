@@ -1,4 +1,5 @@
 // What the tests of Node.js share: servers with a development certificate, and channels to them.
+import { createSocket } from "node:dgram";
 import { once } from "node:events";
 
 import { Echo } from "../../build/interop/gen/interop_pb.js";
@@ -59,6 +60,50 @@ export async function dial(t, { url, tls, tcpPort }, options = {}) {
   });
   t.after(() => channel.close());
   return channel;
+}
+
+/**
+ * Relays QUIC to `port` of the loopback interface until the test ends. While `isBlocked` is true, as
+ * it is from the start without a port, it drops it, as if the server had vanished. `url` is the way
+ * through it, and `connections` has the IDs that clients gave their connections.
+ */
+export async function relay(t, port) {
+  const front = createSocket("udp4");
+  const relayed = { isBlocked: port === undefined, connections: new Set() };
+  /** The sockets towards the server, by the port of the client. */
+  const backs = new Map();
+  front.on("message", (packet, client) => {
+    if (packet[0] >= 0x80) {
+      // A long header: the version, and then both connection IDs, each after its length.
+      const source = 6 + packet[5];
+      const id = packet.subarray(source + 1, source + 1 + packet[source]);
+      relayed.connections.add(id.toString("hex"));
+    }
+    if (relayed.isBlocked) {
+      return;
+    }
+    let back = backs.get(client.port);
+    if (back === undefined) {
+      back = createSocket("udp4");
+      back.on("message", (answer) => {
+        if (!relayed.isBlocked) {
+          front.send(answer, client.port, client.address);
+        }
+      });
+      backs.set(client.port, back);
+    }
+    back.send(packet, port, "127.0.0.1");
+  });
+  front.bind(0, "127.0.0.1");
+  await once(front, "listening");
+  t.after(() => {
+    front.close();
+    for (const back of backs.values()) {
+      back.close();
+    }
+  });
+  relayed.url = `https://127.0.0.1:${front.address().port}`;
+  return relayed;
 }
 
 /** An Echo client of a server with `handlers`. */

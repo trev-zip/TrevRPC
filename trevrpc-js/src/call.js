@@ -1292,9 +1292,9 @@ function timeoutField({ timeoutMs }) {
   return { timeoutNanos: nanos === 0n ? 1n : nanos };
 }
 
-/** Throws InvalidArgument unless `timeoutMs` is a timeout. */
-export function checkTimeout(timeoutMs) {
+/** Throws InvalidArgument unless `timeoutMs` is a timeout, which the message calls `name`. */
+export function checkTimeout(timeoutMs, name = "RPC timeout") {
   if (!(timeoutMs >= 0 && Number.isFinite(timeoutMs))) {
-    throw invalidArgument("RPC timeout must be a non-negative finite number of milliseconds");
+    throw invalidArgument(`${name} must be a non-negative finite number of milliseconds`);
   }
 }

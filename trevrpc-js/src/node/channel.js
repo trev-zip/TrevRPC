@@ -7,13 +7,14 @@ import { byteView } from "../bytes.js";
 import { CallEngine } from "../call-engine.js";
 import { MaxTimerDelayMs, checkTimeout } from "../call.js";
 import { certificateHashesUrl, fetchServerCertificateHashes } from "../certificate-hashes.js";
-import { Channel as BaseChannel, Transports, WithSession } from "../channel.js";
+import { Channel as BaseChannel, Transports, WithSession, connectTimeoutMs } from "../channel.js";
 import { TrevRpcError, cancelled, deadlineExceeded, invalidArgument } from "../status.js";
 import { checked, nativeBridge } from "./bridge.js";
 import { held } from "./keep-alive.js";
 import { NativeSession, connectSession } from "./session.js";
 
 const NativeTransports = Object.freeze(["quic", "qmux"]);
+const DefaultIdleTimeoutMs = 30_000;
 
 /**
  * A connection to a TrevRPC server that reconnects in the background after it is lost: native QUIC,
@@ -76,6 +77,7 @@ export class Channel extends BaseChannel {
     return {
       candidates: { ...candidates, quic: native(false), qmux: native(true) },
       preferred: NativeTransports,
+      compressionFirst: true,
     };
   }
 
@@ -146,12 +148,22 @@ function nativeOptions(url, options) {
   if ((cert === undefined) !== (key === undefined)) {
     throw invalidArgument("tls.cert and tls.key go together");
   }
+  const { idleTimeoutMs = DefaultIdleTimeoutMs, tcpUserTimeoutMs = idleTimeoutMs } = options;
+  checkTimeout(idleTimeoutMs, "idleTimeoutMs");
+  checkTimeout(tcpUserTimeoutMs, "tcpUserTimeoutMs");
   // An IP address in brackets is none to the addon.
   const name = serverName ?? hostname.replace(/^\[(.*)\]$/u, "$1");
   return {
     url: `https://${host}`,
     serverName: name,
     tcpAddress,
+    // The base class bounds the attempts. The addon also bounds what goes on of one after it
+    // returned a connection that takes early data, before the server answered.
+    connectTimeout: connectTimeoutMs(options),
+    idleTimeout: idleTimeoutMs,
+    tcpUserTimeout: tcpUserTimeoutMs,
+    minQuicConnections: options.minQuicConnections,
+    maxQuicConnections: options.maxQuicConnections,
     maxFrameSize: options.maxFrameSize,
     earlyData: options.earlyData === true,
     ca: ca === undefined ? extraCertificates() : bytesList(ca),

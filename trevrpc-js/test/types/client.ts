@@ -43,6 +43,7 @@ const channel = await connect("https://localhost:4433/trevrpc", {
   webSocketUrl: "wss://localhost:4433/trevrpc",
   fallbackDelayMs: 300,
   reprobeIntervalMs: 300_000,
+  connectTimeoutMs: 10_000,
   onStateChange(change: ChannelStateChange) {
     change.state satisfies "connecting" | "ready" | "reconnecting" | "closed";
     change.transport satisfies "webtransport" | "websocket" | "quic" | "qmux" | undefined;

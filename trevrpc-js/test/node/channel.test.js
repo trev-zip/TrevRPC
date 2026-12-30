@@ -12,7 +12,16 @@ import { rolldown } from "rolldown";
 import { nativeBridge } from "../../src/node/bridge.js";
 import { Code, TrevRpcError, connect, createChannel, createClient } from "../../src/node/index.js";
 import { createServer } from "../../src/node/server.js";
-import { Echo, aborted, dial, echo as handlers, echoClient, serve, until } from "./support.js";
+import {
+  Echo,
+  aborted,
+  dial,
+  echo as handlers,
+  echoClient,
+  relay,
+  serve,
+  until,
+} from "./support.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const failsWith = (code) => (error) => error instanceof TrevRpcError && error.code === code;
@@ -72,6 +81,134 @@ test("a channel falls back to QMux over TLS where UDP does not get through", asy
   // Nothing listens on this UDP port, but the server does on this TCP port.
   const channel = await dial(t, { url: "https://127.0.0.1:24999", tls, tcpPort });
   assert.equal(channel.transport, "qmux");
+});
+
+test("tcpAddress takes a host name, an IP address, and nothing else", async (t) => {
+  const { tls, tcpPort } = await serve(t);
+  // Nothing listens on the port of the URL.
+  const url = "https://127.0.0.1:24999";
+  const transports = ["qmux"];
+  for (const host of ["localhost", "127.0.0.1"]) {
+    const channel = await connect(url, { tls, transports, tcpAddress: `${host}:${tcpPort}` });
+    const reply = await createClient(Echo, channel).unary({ message: host });
+    assert.equal(reply.message, host);
+    channel.close();
+  }
+  for (const tcpAddress of ["localhost", ":1", "[]:1", "[::1]", "::1:1", "a:0", "a:65536", "a:b"]) {
+    assert.throws(
+      () => createChannel(url, { transports, tcpAddress }),
+      (error) =>
+        failsWith(Code.InvalidArgument)(error) &&
+        error.statusMessage === `tcpAddress "${tcpAddress}" is not host:port`,
+    );
+  }
+});
+
+test("the connect timeout ends each attempt to reach a server that does not answer", async (t) => {
+  const server = await relay(t);
+  const isTimeout = (error) =>
+    failsWith(Code.Unavailable)(error) && /timed out after 50 ?ms$/.test(error.statusMessage);
+  const options = { transports: ["quic"], connectTimeoutMs: 50 };
+  await assert.rejects(connect(server.url, options), isTimeout);
+  const attempts = [];
+  const channel = createChannel(server.url, {
+    ...options,
+    onStateChange: ({ attempt, error }) => attempts.push([attempt, isTimeout(error)]),
+  });
+  t.after(() => channel.close());
+  await until(() => attempts.length === 2, "the second attempt to reconnect");
+  assert.deepEqual(attempts, [
+    [1, true],
+    [2, true],
+  ]);
+});
+
+test("the connect timeout does not count the wait for compression settings", async (t) => {
+  const { url } = await relay(t);
+  const connects = t.mock.method(nativeBridge().addon.NativeChannel.prototype, "connect").mock;
+  const settings = Promise.withResolvers();
+  const connecting = connect(url, {
+    transports: ["quic"],
+    connectTimeoutMs: 50,
+    compression: settings.promise,
+  });
+  const connected = assert.rejects(connecting, failsWith(Code.Unavailable));
+  // Longer than the timeout.
+  const early = await Promise.race([connected.then(() => "failed"), sleep(100, "waits")]);
+  assert.equal(early, "waits");
+  assert.equal(connects.callCount(), 0);
+  settings.resolve(undefined);
+  await connected;
+  assert.equal(connects.callCount(), 1);
+});
+
+test("the idle timeout keeps a quiet connection open, and ends one to a server that vanished", async (t) => {
+  const { port, tls } = await serve(t);
+  const server = await relay(t, port);
+  const idleTimeoutMs = 2_500;
+  const channel = await dial(t, { url: server.url, tls }, { transports: ["quic"], idleTimeoutMs });
+  await createClient(Echo, channel).unary({});
+  // Only the keep-alives of the client get it through this: the server's are 15 seconds apart.
+  await sleep(idleTimeoutMs + 500);
+  assert.equal(channel.state, "ready");
+  assert.equal(server.connections.size, 1);
+  server.isBlocked = true;
+  // By default it takes 30 seconds.
+  await until(() => channel.state === "reconnecting", "the end of the connection");
+});
+
+test("a channel keeps its minimum of QUIC connections, and the addon gets the maximum", async (t) => {
+  const { port, tls } = await serve(t);
+  const connects = t.mock.method(nativeBridge().addon.NativeChannel.prototype, "connect").mock;
+  const server = await relay(t, port);
+  const options = { transports: ["quic"], minQuicConnections: 3, maxQuicConnections: 4 };
+  await dial(t, { url: server.url, tls }, options);
+  assert.equal(server.connections.size, 3);
+  // When a channel dials more depends on round trip times; trevrpc-rust tests that with its own.
+  const [{ arguments: passed }] = connects.calls;
+  assert.deepEqual([passed[1].minQuicConnections, passed[1].maxQuicConnections], [3, 4]);
+});
+
+test("the timeouts of a channel have the defaults of the other clients", async (t) => {
+  const { url, tls } = await serve(t);
+  const { NativeChannel } = nativeBridge().addon;
+  const connects = t.mock.method(NativeChannel.prototype, "connect").mock;
+  const timeouts = async (options) => {
+    const channel = await connect(url, { tls, transports: ["quic"], ...options });
+    channel.close();
+    const { connectTimeout, idleTimeout, tcpUserTimeout } = connects.calls.at(-1).arguments[1];
+    return { connectTimeout, idleTimeout, tcpUserTimeout };
+  };
+  assert.deepEqual(await timeouts({}), {
+    connectTimeout: 10_000,
+    idleTimeout: 30_000,
+    tcpUserTimeout: 30_000,
+  });
+  assert.deepEqual(await timeouts({ connectTimeoutMs: 0, idleTimeoutMs: 0 }), {
+    connectTimeout: undefined,
+    idleTimeout: 0,
+    tcpUserTimeout: 0,
+  });
+  assert.deepEqual(await timeouts({ idleTimeoutMs: 5_000, tcpUserTimeoutMs: 7_000 }), {
+    connectTimeout: 10_000,
+    idleTimeout: 5_000,
+    tcpUserTimeout: 7_000,
+  });
+});
+
+test("invalid channel options are InvalidArgument, before anything connects", () => {
+  for (const [options, message] of [
+    [{ idleTimeoutMs: -1 }, /^idleTimeoutMs must/],
+    [{ idleTimeoutMs: Number.MAX_VALUE }, /idle timeout is too long/],
+    [{ tcpUserTimeoutMs: Number.NaN }, /^tcpUserTimeoutMs must/],
+    [{ minQuicConnections: 0 }, /^minQuicConnections must/],
+    [{ maxQuicConnections: 1.5 }, /^maxQuicConnections must/],
+  ]) {
+    assert.throws(
+      () => createChannel("https://127.0.0.1:24998", options),
+      (error) => failsWith(Code.InvalidArgument)(error) && message.test(error.statusMessage),
+    );
+  }
 });
 
 test("a channel reconnects when the server comes back", async (t) => {
@@ -611,6 +748,16 @@ test("an idle channel does not keep the process running, and a call does", async
     createClient(Echo, channel).unary({}).then(({ message }) => console.log(message));
   `);
   assert.deepEqual([code, output.trim()], [0, "late"]);
+});
+
+test("an attempt to connect that nobody waits for does not keep the process running", async (t) => {
+  const { url } = await relay(t);
+  const { code, output } = await run(`
+    import { createChannel } from "trevrpc/client";
+    const channel = createChannel("${url}", { transports: ["quic"], connectTimeoutMs: 60_000 });
+    process.on("exit", () => console.log(channel.state));
+  `);
+  assert.deepEqual([code, output.trim()], [0, "connecting"]);
 });
 
 test("a worker that ends takes its calls with it", async (t) => {

@@ -58,7 +58,7 @@ pub fn timeout(milliseconds: Option<f64>) -> Option<Duration> {
     milliseconds.and_then(|timeout| Duration::try_from_secs_f64(timeout.max(0.0) / 1000.0).ok())
 }
 
-/// A timeout option of a server, whose zero turns it off.
+/// A timeout option, whose zero turns it off.
 pub fn timeout_option(milliseconds: f64) -> Option<Duration> {
     timeout(Some(milliseconds)).filter(|timeout| !timeout.is_zero())
 }
@@ -68,7 +68,8 @@ pub fn limit(value: u32) -> Option<usize> {
     usize::try_from(value).ok().filter(|&limit| limit != 0)
 }
 
-pub fn bytes_size(value: f64) -> Result<usize> {
+/// `value` if it is a whole number that is not absurdly large.
+pub fn whole(value: f64) -> Option<usize> {
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
@@ -76,10 +77,14 @@ pub fn bytes_size(value: f64) -> Result<usize> {
         reason = "the value is a whole number in range"
     )]
     if value >= 0.0 && value <= f64::from(u32::MAX) * 1024.0 && value.fract() == 0.0 {
-        Ok(value as usize)
+        Some(value as usize)
     } else {
-        Err(invalid("not a size in bytes"))
+        None
     }
+}
+
+pub fn bytes_size(value: f64) -> Result<usize> {
+    whole(value).ok_or_else(|| invalid("not a size in bytes"))
 }
 
 /// A priority as its urgency, plus eight if it is incremental.

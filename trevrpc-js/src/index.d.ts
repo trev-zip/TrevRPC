@@ -903,6 +903,13 @@ export interface ConnectOptions {
   fallbackDelayMs?: number;
   /** How long reconnects keep using WebSocket after it won, before trying WebTransport again. */
   reprobeIntervalMs?: number;
+  /**
+   * How long each attempt to connect may take, the first and every reconnect, over all transports it
+   * tries: 10 seconds by default. One that takes longer fails with `Code.Unavailable`, and a channel
+   * that reconnects makes the next. The wait for a promise of `compression` settings does not
+   * count. 0 leaves it to the transports.
+   */
+  connectTimeoutMs?: number;
   /** WebSocket implementation to use instead of the global one. */
   WebSocket?: new (url: string | URL, protocols?: string | string[]) => WebSocket;
   allowPooling?: boolean;
@@ -983,18 +990,49 @@ export interface ConnectOptions {
    * client's own; see `CallInterceptor`.
    */
   interceptors?: readonly CallInterceptor[];
-  /** Cancels the initial connection attempt of `connect()` only; `createChannel()` ignores it. */
+  /**
+   * Cancels the initial connection attempt of `connect()` only; `createChannel()` ignores it. See
+   * `connectTimeoutMs` for a limit on every attempt.
+   */
   signal?: AbortSignal;
   /** Receives channel state transitions. */
   onStateChange?(change: ChannelStateChange): void;
   /** How the "quic" and "qmux" transports of Node.js verify the server; browsers ignore it. */
   tls?: ClientTlsOptions;
   /**
-   * The IP address and port of the server's TCP listener, such as `"192.0.2.1:4434"`, for the
-   * "qmux" transport of Node.js where they are not those of the URL. Browsers ignore it, as
-   * `webSocketUrl` is theirs.
+   * The `host:port` of the server's TCP listener, such as `"tcp.example.com:4434"`, for the "qmux"
+   * transport of Node.js where it is not that of the URL. The host is a name, which each attempt to
+   * connect resolves again, or an IP address, in brackets for IPv6. The certificate still has to be
+   * for the URL's host, or `tls.serverName`. Browsers ignore it, as `webSocketUrl` is theirs.
    */
   tcpAddress?: string;
+  /**
+   * How long the server may stay silent before the "quic" and "qmux" transports of Node.js give the
+   * connection up, unless the server closes it sooner; 30 seconds by default. The client sends
+   * keep-alives at a third of it, and at least every 10 seconds, so a connection to a server that is
+   * there stays open however quiet its calls are. 0 leaves it to the server, without keep-alives.
+   * Browsers ignore it.
+   */
+  idleTimeoutMs?: number;
+  /**
+   * How long data sent over the "qmux" transport of Node.js may stay unacknowledged before the
+   * kernel drops the connection, so that a server that vanished is noticed while the client goes on
+   * sending: `TCP_USER_TIMEOUT` on Linux and `TCP_RXT_CONNDROPTIME` on macOS, and nothing on
+   * Windows. `idleTimeoutMs` by default; 0 leaves it to the kernel. Browsers ignore it.
+   */
+  tcpUserTimeoutMs?: number;
+  /**
+   * The connections that the "quic" transport of Node.js keeps open from the start and spreads every
+   * call over, whatever the load; 1 by default. Each has a congestion controller of its own, so
+   * several take a larger share of a slow or lossy link than one would. Browsers ignore it.
+   */
+  minQuicConnections?: number;
+  /**
+   * The most connections that the "quic" transport of Node.js spreads its calls over while they keep
+   * one busy, and no fewer than `minQuicConnections`. By default half as many as there are cores, from
+   * one to four; 1 keeps a single connection. Browsers ignore it.
+   */
+  maxQuicConnections?: number;
   /**
    * The largest message the "quic" and "qmux" transports of Node.js take, in bytes, 4 MiB by
    * default, which is also what calls without a `maxFrameSize` of their own take. A call can lower

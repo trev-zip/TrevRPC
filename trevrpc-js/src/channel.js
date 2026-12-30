@@ -1,6 +1,7 @@
 import { QMuxSession } from "@trevrpc/qmux";
 
 import { settledOrAborted, sleep } from "./async.js";
+import { MaxTimerDelayMs, checkTimeout } from "./call.js";
 import { certificateHashesUrl, fetchServerCertificateHashes } from "./certificate-hashes.js";
 import { CompressionPending } from "./compression.js";
 import { ConnectionMetadataSource } from "./connection-metadata.js";
@@ -41,6 +42,7 @@ export const WithSession = Symbol("trevrpc.withSession");
 const DefaultTransports = Object.freeze(["webtransport", "websocket"]);
 const DefaultFallbackDelayMs = 300;
 const DefaultReprobeIntervalMs = 5 * 60_000;
+const DefaultConnectTimeoutMs = 10_000;
 
 /**
  * A session that reconnects in the background after it is lost: WebTransport, or QMux over
@@ -56,6 +58,8 @@ const DefaultReprobeIntervalMs = 5 * 60_000;
  */
 export class Channel {
   #dial;
+  /** Whether sessions connect with the compression settings, so that dialing waits for them. */
+  #compressionFirst;
   #compression;
   /** Settles once the compression settings of a promise are known; undefined after that. */
   #compressionPending;
@@ -112,14 +116,17 @@ export class Channel {
     this.#connectionMetadata = new ConnectionMetadataSource(options.connectionMetadata);
     this.#onStateChange = options.onStateChange;
     // Checked before dialing, so an invalid option never leaves a session behind.
-    this.#dial = sessionDialer(this[Transports](url, options), options);
+    const transports = this[Transports](url, options);
+    this.#dial = withTimeout(sessionDialer(transports, options), connectTimeoutMs(options));
+    this.#compressionFirst = transports.compressionFirst === true;
     this.#setCompression(options.compression);
     this.#connecting = this.#connect(retry);
   }
 
   /**
    * The transports the channel may use, `candidates` by name, each `{ transport, dial(signal) }`,
-   * and the names of the `preferred` ones, best first, without the `transports` option.
+   * and the names of the `preferred` ones, best first, without the `transports` option. With
+   * `compressionFirst`, a dial starts once the compression settings are known.
    */
   [Transports](url, options) {
     const webSocketUrl = options.webSocketUrl ?? defaultWebSocketUrl(url);
@@ -297,9 +304,13 @@ export class Channel {
   /**
    * Dials the next session, then waits for compression settings that are still pending, so that
    * no call starts on the session before they are known. Returns early if the signal aborts; the
-   * caller then closes the session.
+   * caller then closes the session. The connect timeout does not count the wait for the settings,
+   * which says nothing about the server.
    */
   async #dialSession(signal) {
+    if (this.#compressionFirst && this.#compressionPending !== undefined) {
+      await settledOrAborted(this.#compressionPending, signal);
+    }
     const dialed = await this.#dial(signal);
     if (this.#compressionPending !== undefined) {
       await settledOrAborted(this.#compressionPending, signal);
@@ -471,6 +482,47 @@ function sessionDialer({ candidates, preferred }, options) {
     const dialed = await dialRace(primary, fallback, { delayMs, signal });
     fallbackWonAt = dialed.transport === fallback.transport ? Date.now() : null;
     return dialed;
+  };
+}
+
+/** The connect timeout of `options`, or undefined for none, which zero is. */
+export function connectTimeoutMs(options) {
+  const timeoutMs = options.connectTimeoutMs ?? DefaultConnectTimeoutMs;
+  checkTimeout(timeoutMs, "connectTimeoutMs");
+  return timeoutMs > 0 && timeoutMs <= MaxTimerDelayMs ? timeoutMs : undefined;
+}
+
+/** `dial(signal)`, whose every attempt is abandoned with Unavailable once it took `timeoutMs`. */
+function withTimeout(dial, timeoutMs) {
+  if (timeoutMs === undefined) {
+    return dial;
+  }
+  return async (signal) => {
+    const attempt = new AbortController();
+    const abandon = () => attempt.abort(signal.reason);
+    if (signal.aborted) {
+      abandon();
+    }
+    signal.addEventListener("abort", abandon, { once: true });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      attempt.abort();
+    }, timeoutMs);
+    // Whoever waits for the attempt keeps a Node.js process running, not the attempt itself. A
+    // browser's timer is a number.
+    timer.unref?.();
+    try {
+      return await dial(attempt.signal);
+    } catch (error) {
+      // The attempt's own error says how far it got.
+      throw timedOut
+        ? unavailable(`transport unavailable: connecting timed out after ${timeoutMs} ms`, error)
+        : error;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abandon);
+    }
   };
 }
 
