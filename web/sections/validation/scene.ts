@@ -9,6 +9,7 @@ import {
   inset,
   isCompact,
   layoutRows,
+  progressAt,
   mix,
   textWidth,
   type BallStyle,
@@ -78,8 +79,6 @@ export function createValidationScene(): Scene {
   const world = new World();
   let width = 1000;
   let checks = { client: 60, server: 940 };
-  // Where along a link that crosses the stage a point on it is, from 0 to 1.
-  const at = (x: number) => (x + offstage) / (width + 2 * offstage);
   // Pixels a second that messages cross at.
   const speed = () => (width + 2 * offstage) / lanes[0]!.request.latency;
 
@@ -93,7 +92,9 @@ export function createValidationScene(): Scene {
       linger: statusShown,
       // A bad request stops at the first check it meets.
       lossAt: (message) =>
-        message.data.valid ? null : at(row.clientChecks ? checks.client : checks.server),
+        message.data.valid
+          ? null
+          : progressAt(width, row.clientChecks ? checks.client : checks.server),
       onLose: (message) => error.send({ data: message.data }),
       onDeliver: (message) => world.after(0.15, () => response.send({ data: message.data })),
     });

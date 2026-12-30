@@ -29,12 +29,13 @@ buildNpmPackage (final: {
   inherit version;
 
   # The root oxlint config that ours extends lives outside this directory, and so do the wiki pages
-  # whose benchmark figures the site shows, which its tests check them against.
+  # whose figures the site shows, which its tests check them against.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../.oxlintrc.json
       ../wiki/Benchmarks.md
+      ../wiki/Kotlin-Guide.md
       ../wiki/Streaming-Media.md
       ./.
     ];

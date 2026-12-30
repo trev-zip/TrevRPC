@@ -17,6 +17,7 @@ the page.
 | `calls`       | unary, server-streaming, client-streaming and bidirectional calls                                     |
 | `loss`        | the same losses over TCP, which holds up every call, and over QUIC, which holds up one stream         |
 | `fallback`    | a client racing QUIC and the TCP fallback, on an open network and behind a firewall that drops UDP    |
+| `multipath`   | a connection whose Wi-Fi fails going on over mobile data, which sends what was lost again             |
 | `first-call`  | the handshakes before a first call over gRPC, Connect, TrevRPC, and TrevRPC with 0-RTT early data     |
 | `compression` | pipes packed with log records, each as big as its bytes there and back, so smaller ones fit more      |
 | `droppable`   | live frames over a link that congests: a stream's send queue grows, a droppable call drops stale ones |
@@ -29,11 +30,15 @@ the page.
 The page never scrolls sideways. Every animation runs only while it is on screen, and visitors who
 prefer reduced motion get a still frame of it.
 
-The figures the sections show are copied from the wiki's
-[Benchmarks](https://trev.zip/llc/TrevRPC/wiki/Benchmarks) page into
-[`lib/data/benchmarks.ts`](lib/data/benchmarks.ts), with links back to it. Update them together with
-that page (`wiki/Benchmarks.md`) when the benchmarks are run again: its tests fail when a figure is
-no longer in the section of the wiki it links to, or that section is gone.
+The figures the sections show are copied from the wiki into
+[`lib/data/benchmarks.ts`](lib/data/benchmarks.ts), with links back to it. Most are from its
+[Benchmarks](https://trev.zip/llc/TrevRPC/wiki/Benchmarks) page (`wiki/Benchmarks.md`), the ages of
+live frames from [Streaming Media](https://trev.zip/llc/TrevRPC/wiki/Streaming-Media)
+(`wiki/Streaming-Media.md`), and the pause when a phone's Wi-Fi fails from
+[Changing networks](https://trev.zip/llc/TrevRPC/wiki/Kotlin-Guide#changing-networks) in the Kotlin
+guide (`wiki/Kotlin-Guide.md`). Update them together with those pages when they are measured again:
+the tests fail when a figure is no longer in the section of the wiki it links to, or that section is
+gone.
 
 ## animations
 
@@ -91,13 +96,12 @@ import greeter from "./greeter.proto?highlight";
 
 [`vite/highlight.ts`](vite/highlight.ts) highlights it with [Shiki](https://shiki.style/) when the
 site is built, in Catppuccin Latte and Mocha to match the theme, with the colors that are too light
-to read made darker, so the page gets only the tokens
-and none of the highlighter. The language comes from the file's extension: `.proto`, `.go`, `.rs`,
-`.ts`, `.js`, `.kt`, `.py`, `.swift`, `.erl`, `.ex`, `.gleam`, `.toml`, and `.shell` for commands
-to type (`.sh` files are shellchecked as scripts). Add others to `languages` there. Snippets are
-formatted with the rest of the repository by `nix fmt`, but for the `.proto` ones, which put each
-option on its own line to fit a phone, where `buf format` would join them. Lines too long for the
-box wrap under themselves.
+to read made darker, so the page gets only the tokens and none of the highlighter. The language
+comes from the file's extension: `.proto`, `.go`, `.rs`, `.ts`, `.js`, `.kt`, `.kts`, `.py`,
+`.swift`, `.erl`, `.ex`, `.gleam`, `.toml`, and `.shell` for commands to type (`.sh` files are
+shellchecked as scripts). Add others to `languages` there. Snippets are formatted with the rest of
+the repository by `nix fmt`, but for the `.proto` ones, which put each option on its own line to fit
+a phone, where `buf format` would join them. Lines too long for the box wrap under themselves.
 
 ## development
 

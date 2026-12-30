@@ -5,7 +5,7 @@
 - While implementation is in progress, use the focused tests of the runtimes you change, `interop/run.py`, or individual Nix derivation builds. [`CONTRIBUTING.md`](CONTRIBUTING.md#check) has each runtime's test and lint commands.
 - Do not repeatedly run the full `nix flake check` during intermediate implementation or review stages; it is intentionally reserved for the final completion gate. Run it earlier only when diagnosing a specific Nix integration failure that cannot be isolated more narrowly.
 - Once the implementation and focused verification have stabilized, intent-to-add (`git add -N`) every new file so Nix can see it, run `nix fmt`, and run the full `nix flake check` exactly once before considering the task completed, except in these cases:
-  - A change to Markdown files alone needs only `nix fmt`. The website's tests read `wiki/Benchmarks.md` and `wiki/Streaming-Media.md`, so also run `nix build --no-link .#trevrpc-web` after changing those.
+  - A change to Markdown files alone needs only `nix fmt`. The website's tests read `wiki/Benchmarks.md`, `wiki/Kotlin-Guide.md` and `wiki/Streaming-Media.md`, so also run `nix build --no-link .#trevrpc-web` after changing those.
   - When a task spans several pull requests, run the focused tests and linters for each, and leave the full check to CI.
 - `nix flake check` leaves out the packages for other platforms that a release publishes. After changing how those are built, also run `nix build --no-link .#trevrpc-cross`.
 - `nix fmt` must be used for formatting.

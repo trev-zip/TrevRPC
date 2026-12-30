@@ -2,7 +2,15 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { comparisons, compression, datagrams, firstCall, liveFrames, priority } from "./benchmarks";
+import {
+  comparisons,
+  compression,
+  datagrams,
+  failover,
+  firstCall,
+  liveFrames,
+  priority,
+} from "./benchmarks";
 import { wiki } from "./links";
 
 /** A page of the wiki, from wiki/ in the repository. */
@@ -148,5 +156,9 @@ describe("benchmark figures", () => {
     const text = section(liveFrames.source);
     expect(text).toContain(liveFrames.droppableAge);
     expect(text).toContain(liveFrames.streamAge);
+  });
+
+  it("match the wiki for failover", () => {
+    expect(section(failover.source)).toContain(`after ${failover.silent} seconds`);
   });
 });

@@ -16,6 +16,7 @@ export const languages: Record<string, BundledLanguage> = {
   ".ts": "typescript",
   ".js": "javascript",
   ".kt": "kotlin",
+  ".kts": "kotlin",
   ".py": "python",
   ".swift": "swift",
   ".erl": "erlang",

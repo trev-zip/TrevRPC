@@ -14,6 +14,7 @@ import { createFallbackScene } from "./fallback/scene";
 import { createFirstCallScene } from "./first-call/scene";
 import { createHeroScene } from "./hero/scene";
 import { createLossScene } from "./loss/scene";
+import { createMultipathScene } from "./multipath/scene";
 import { createPriorityScene } from "./priority/scene";
 import { recordingStage, type Ball, type DrawnText } from "./recording";
 import { createSpeedScene } from "./speed/scene";
@@ -28,6 +29,7 @@ const scenes: Record<string, () => Scene> = {
   calls: createCallsScene,
   loss: createLossScene,
   fallback: createFallbackScene,
+  multipath: createMultipathScene,
   "first-call": createFirstCallScene,
   compression: createCompressionScene,
   droppable: createDroppableScene,

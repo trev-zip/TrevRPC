@@ -12,6 +12,7 @@ import { Fallback } from "./sections/fallback";
 import { FirstCall } from "./sections/first-call";
 import { Hero } from "./sections/hero";
 import { Loss } from "./sections/loss";
+import { Multipath } from "./sections/multipath";
 import { Priority } from "./sections/priority";
 import { Speed } from "./sections/speed";
 import { Start } from "./sections/start";
@@ -26,6 +27,7 @@ function App() {
         <Calls />
         <Loss />
         <Fallback />
+        <Multipath />
         <FirstCall />
         <Compression />
         <Droppable />

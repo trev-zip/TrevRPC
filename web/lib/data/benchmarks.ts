@@ -1,8 +1,8 @@
 import { wikiPage } from "./links";
 
 /**
- * Measurements the site shows, copied from the Benchmarks page of the wiki (wiki/Benchmarks.md).
- * Update them together with that page when the benchmarks are run again: benchmarks.test.ts fails
+ * Measurements the site shows, copied from the wiki, most from its Benchmarks page
+ * (wiki/Benchmarks.md). Update them together with it when they are measured again: benchmarks.test.ts fails
  * when a figure is no longer in the section of the wiki it links to. The animations run at these
  * rates relative to each other, scaled down so that each message can be seen.
  */
@@ -174,6 +174,15 @@ export const liveFrames = {
   droppableAge: "32-49 ms",
   streamAge: "113 ms to 3.7 s",
   source: wikiPage("Streaming-Media"),
+};
+
+/**
+ * How many seconds a stream paused on a phone before it went on over mobile data, when its Wi-Fi
+ * stayed connected but stopped getting through, with multipath.
+ */
+export const failover = {
+  silent: "0.3 to 0.6",
+  source: wikiPage("Kotlin-Guide", "changing-networks"),
 };
 
 /** Unary calls over a lossy link, for the lost packets section. */

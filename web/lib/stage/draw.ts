@@ -257,6 +257,26 @@ export function across(view: View, to: "server" | "client") {
     : { from: view.width + offstage, to: -offstage };
 }
 
+/** How far along a link that runs `across` a stage `width` wide to the server `x` is, from 0 to 1. */
+export function progressAt(width: number, x: number): number {
+  return (x + offstage) / (width + 2 * offstage);
+}
+
+/** A wall across a pipe at `x`, where messages stop, with what it is under it. */
+export function drawWall(view: View, x: number, y: number, half: number, label: string) {
+  const { ctx, palette } = view;
+  ctx.save();
+  ctx.fillStyle = palette.lost;
+  ctx.fillRect(x - 3, y - half - 6, 6, half * 2 + 12);
+  ctx.restore();
+  drawText(view, label, x, y + half + 22, {
+    align: "center",
+    color: palette.lost,
+    size: isCompact(view) ? 11 : 12,
+    weight: 600,
+  });
+}
+
 /** Where and how a link's messages are drawn. */
 export type LinkDrawing<T> = {
   /** Where messages enter and leave the pipe; `to` is left of `from` for a link running leftwards. */

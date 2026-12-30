@@ -5,9 +5,11 @@ import {
   drawPipe,
   drawRowLabel,
   drawText,
+  drawWall,
   handshake,
   isCompact,
   layoutRows,
+  progressAt,
   type BallStyle,
   type Scene,
 } from "$lib/stage";
@@ -80,7 +82,7 @@ export function createFallbackScene(): Scene {
       const request = world.link<Packet>({
         latency,
         // The firewall drops what QUIC sends on a blocked network.
-        lossAt: () => (udp && blocked ? (wallAt * width + 40) / (width + 80) : null),
+        lossAt: () => (udp && blocked ? progressAt(width, wallAt * width) : null),
         onDeliver: (message) => {
           if (!message.data.handshake) {
             world.after(0.1, () => response.send({ data: { handshake: false } }));
@@ -220,18 +222,7 @@ export function createFallbackScene(): Scene {
 
         if (udp && attempt.blocked) {
           // The firewall that drops UDP.
-          const x = view.width * wallAt;
-          const { ctx } = view;
-          ctx.save();
-          ctx.fillStyle = palette.lost;
-          ctx.fillRect(x - 3, y - layout.half - 6, 6, layout.half * 2 + 12);
-          ctx.restore();
-          drawText(view, "firewall drops UDP", x, y + layout.half + 22, {
-            align: "center",
-            color: palette.lost,
-            size: compact ? 11 : 12,
-            weight: 600,
-          });
+          drawWall(view, view.width * wallAt, y, layout.half, "firewall drops UDP");
         }
       });
       drawEnds(view);
