@@ -69,10 +69,13 @@ nix flake check
 It leaves out the cross builds that a release publishes: the Hex, npm, Maven, PyPI, Swift and Nim packages with a library or executable for each platform, of which it only tests the one for its own. Build those too after changing how they are built, and before a release:
 
 ```sh
-nix build .#trevrpc-cross
+flake-release --build releases.swift        # what the release workflow's swift job publishes
+flake-release --build releases.x86_64-linux # what all of its jobs publish
 ```
 
-In the checks, the libraries that the Erlang, Node.js, Kotlin, Python, Swift and Nim runtimes run on all come from one build of `trevrpc-rust` ([`trevrpc-rust/shared.nix`](trevrpc-rust/shared.nix)), which `checkPackages` in `flake.nix` puts in their place. A release takes them from `trevrpc-erlang-native`, `trevrpc-js-addon`, `trevrpc-kotlin-native`, `trevrpc-py-native`, `trevrpc-swift-native` and `trevrpc-nim-native` instead, which `nix flake check` doesn't build, not even for its own platform. `.#trevrpc-cross` does, so build it after changing one of their `default.nix` too. The packages, such as `.#trevrpc-erlang-interop`, also have the released libraries, which are optimized for longer, so benchmark those.
+[`nix/releases.nix`](nix/releases.nix) lists what each job publishes. A new package goes there too.
+
+In the checks, the libraries that the Erlang, Node.js, Kotlin, Python, Swift and Nim runtimes run on all come from one build of `trevrpc-rust` ([`trevrpc-rust/shared.nix`](trevrpc-rust/shared.nix)), which `checkPackages` in `flake.nix` puts in their place. A release takes them from `trevrpc-erlang-native`, `trevrpc-js-addon`, `trevrpc-kotlin-native`, `trevrpc-py-native`, `trevrpc-swift-native` and `trevrpc-nim-native` instead, which `nix flake check` doesn't build, not even for its own platform. The commands above do, so run them after changing one of their `default.nix` too. The packages, such as `.#trevrpc-erlang-interop`, also have the released libraries, which are optimized for longer, so benchmark those.
 
 The Go, Rust and rebar3 packages only build; their tests run in `test` checks of their own, such as `trevrpc-go-test`, `trevrpc-rust-test` and `trevrpc-erlang-test`, so that the interop and bench checks, which need only the executables, start without waiting for them. To run one:
 

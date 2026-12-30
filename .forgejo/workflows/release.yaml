@@ -18,7 +18,8 @@ concurrency:
 enable-openid-connect: true
 
 # flake-release publishes each package after the packages it depends on (go.mod requires, npm peer
-# dependencies, Cargo dependencies) and skips it if one of them fails.
+# dependencies, Cargo dependencies) and skips it if one of them fails. Each job's packages are its group
+# in nix/releases.nix, which the bump workflow has built before.
 jobs:
   erlang:
     # zizmor: ignore[excessive-permissions]
@@ -34,9 +35,9 @@ jobs:
           fetch_depth: 0
           shell: release
 
-      # The trevrpc_native packages, with trevrpc's library for each platform, go first, with rebar3, to
-      # the trevrpc-nif crate's tag: trevrpc depends on them at its own version (see
-      # trevrpc-erlang/native). All are cross-compiled here.
+      # The trevrpc_native packages, with trevrpc's library for each platform, go out before trevrpc,
+      # which depends on them at its own version (see trevrpc-erlang/native), with rebar3, to the
+      # trevrpc-nif crate's tag. All are cross-compiled here.
       #
       # trevrpc's source has rebar.config and gleam.toml, and its Gleam modules make flake-release
       # publish it with gleam publish, which ships the Gleam binding alongside the runtime.
@@ -45,11 +46,12 @@ jobs:
       # their path dependencies become Hex requirements on. autocert, which only has gleam.toml and
       # depends on none of them, goes out with gleam publish too.
       #
-      # The protoc plugins go out after them: protoc_gen_trevrpc_erlang and
-      # protoc_gen_trevrpc_elixir with rebar3, each with a mix.exs that `mix escript.install hex`
-      # builds its escript with, and protoc_gen_trevrpc_gleam, whose Gleam module Gleam projects run
-      # it with, with gleam publish. The Elixir plugin's _checkouts link and the Gleam plugin's path
-      # dependency on the Erlang plugin become Hex requirements on the version this run publishes.
+      # The protoc plugins depend on none of those: protoc_gen_trevrpc_erlang and
+      # protoc_gen_trevrpc_elixir go out with rebar3, each with a mix.exs that `mix escript.install
+      # hex` builds its escript with, and protoc_gen_trevrpc_gleam, whose Gleam module Gleam projects
+      # run it with, with gleam publish. The Elixir and Gleam plugins go out after the Erlang one: the
+      # former's _checkouts link and the latter's path dependency on it become Hex requirements on the
+      # version this run publishes.
       #
       # hex.pm holds a release published with an API key as a staged release until an owner
       # approves it on the dashboard. HEXPM_STAGED_TIMEOUT makes flake-release wait for that
@@ -66,20 +68,7 @@ jobs:
           HEXPM_TOKEN: ${{ secrets.HEXPM_TOKEN }}
           HEXPM_STAGED_TIMEOUT: 30m
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: |
-            packages.x86_64-linux.trevrpc-erlang-platforms.linux_x86_64
-            packages.x86_64-linux.trevrpc-erlang-platforms.linux_aarch64
-            packages.x86_64-linux.trevrpc-erlang-platforms.linux_musl_x86_64
-            packages.x86_64-linux.trevrpc-erlang-platforms.linux_musl_aarch64
-            packages.x86_64-linux.trevrpc-erlang-platforms.macos_aarch64
-            packages.x86_64-linux.trevrpc-erlang-platforms.windows_x86_64
-            packages.x86_64-linux.trevrpc-erlang
-            packages.x86_64-linux.trevrpc-erlang-otel
-            packages.x86_64-linux.trevrpc-erlang-protovalidate
-            packages.x86_64-linux.trevrpc-erlang-autocert
-            packages.x86_64-linux.trevrpc-erlang-protoc-gen-erlang
-            packages.x86_64-linux.trevrpc-erlang-protoc-gen-gleam
-            packages.x86_64-linux.trevrpc-erlang-protoc-gen-elixir
+          PACKAGES: releases.x86_64-linux.erlang
 
   go:
     # zizmor: ignore[excessive-permissions]
@@ -103,11 +92,7 @@ jobs:
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           PKG_GO_DEV_PUBLISHING: true
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: |
-            packages.x86_64-linux.trevrpc-go
-            packages.x86_64-linux.trevrpc-go-qmux
-            packages.x86_64-linux.trevrpc-go-otel
-            packages.x86_64-linux.trevrpc-go-protovalidate
+          PACKAGES: releases.x86_64-linux.go
 
   js:
     # zizmor: ignore[excessive-permissions]
@@ -134,21 +119,7 @@ jobs:
           # What a package depends on goes first: the addon of each platform, all cross-compiled
           # here, and then @trevrpc/native, @trevrpc/qmux and @trevrpc/zstd, on which trevrpc
           # depends.
-          PACKAGES: |
-            packages.x86_64-linux.trevrpc-js-native.platforms.linux-x64-gnu
-            packages.x86_64-linux.trevrpc-js-native.platforms.linux-x64-musl
-            packages.x86_64-linux.trevrpc-js-native.platforms.linux-arm64-gnu
-            packages.x86_64-linux.trevrpc-js-native.platforms.linux-arm64-musl
-            packages.x86_64-linux.trevrpc-js-native.platforms.win32-x64
-            packages.x86_64-linux.trevrpc-js-native.platforms.darwin-arm64
-            packages.x86_64-linux.trevrpc-js-native
-            packages.x86_64-linux.trevrpc-js-qmux
-            packages.x86_64-linux.trevrpc-js-zstd
-            packages.x86_64-linux.trevrpc-js
-            packages.x86_64-linux.trevrpc-js-effect
-            packages.x86_64-linux.trevrpc-js-protovalidate
-            packages.x86_64-linux.trevrpc-js.protocGen
-            packages.x86_64-linux.trevrpc-js-proto-import
+          PACKAGES: releases.x86_64-linux.js
 
   kotlin:
     # zizmor: ignore[excessive-permissions]
@@ -180,10 +151,7 @@ jobs:
           # protovalidate and protovalidate-javalite, which keep their own versions, go out from their
           # own directories after the core their POMs require; the root's release leaves them out (see
           # ownVersionModules in its build.gradle.kts).
-          PACKAGES: |
-            packages.x86_64-linux.trevrpc-kotlin
-            packages.x86_64-linux.trevrpc-kotlin.protovalidate
-            packages.x86_64-linux.trevrpc-kotlin.protovalidate-javalite
+          PACKAGES: releases.x86_64-linux.kotlin
 
   nim:
     # zizmor: ignore[excessive-permissions]
@@ -222,7 +190,7 @@ jobs:
           GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: packages.x86_64-linux.trevrpc-nim-release
+          PACKAGES: releases.x86_64-linux.nim
 
   python:
     # zizmor: ignore[excessive-permissions]
@@ -250,9 +218,7 @@ jobs:
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: |
-            packages.x86_64-linux.trevrpc-py-wheels
-            packages.x86_64-linux.trevrpc-py.protocGen
+          PACKAGES: releases.x86_64-linux.python
 
   rust:
     # zizmor: ignore[excessive-permissions]
@@ -282,13 +248,7 @@ jobs:
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           CRATES_IO_TOKEN: ${{ secrets.CRATES_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: |
-            packages.x86_64-linux.trevrpc-rust
-            packages.x86_64-linux.trevrpc-rust-otel
-            packages.x86_64-linux.trevrpc-rust-protovalidate
-            packages.x86_64-linux.trevrpc-rust-protoc-gen
-            packages.x86_64-linux.trevrpc-rust-build
-            packages.x86_64-linux.trevrpc-cli-libprotoc
+          PACKAGES: releases.x86_64-linux.rust
 
   swift:
     # zizmor: ignore[excessive-permissions]
@@ -320,7 +280,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           PACKAGE_REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: packages.x86_64-linux.trevrpc-swift-release
+          PACKAGES: releases.x86_64-linux.swift
 
       # SwiftPM and the Swift Package Index need trevrpc-swift/ at the root of a GitHub repository,
       # so the script pushes it to github.com/trev-zip/trevrpc-swift as its own history, with the
@@ -363,17 +323,7 @@ jobs:
           NPMJS_TOKEN: ${{ secrets.NPM_TOKEN }}
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: |
-            packages.x86_64-linux.trevrpc-cli.x86_64-unknown-linux-musl
-            packages.x86_64-linux.trevrpc-cli.aarch64-unknown-linux-musl
-            packages.x86_64-linux.trevrpc-cli.x86_64-w64-mingw32
-            packages.x86_64-linux.trevrpc-cli.arm64-apple-darwin
-            packages.x86_64-linux.trevrpc-cli-npm.linux-x64
-            packages.x86_64-linux.trevrpc-cli-npm.linux-arm64
-            packages.x86_64-linux.trevrpc-cli-npm.win32-x64
-            packages.x86_64-linux.trevrpc-cli-npm.darwin-arm64
-            packages.x86_64-linux.trevrpc-cli-npm
-            packages.x86_64-linux.trevrpc-cli-pypi
+          PACKAGES: releases.x86_64-linux.cli
 
   web:
     # zizmor: ignore[excessive-permissions]
@@ -400,9 +350,7 @@ jobs:
           GIT_TOKEN: ${{ secrets.DOCTOR_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
           DELETE_OLD_RELEASE_ARTIFACTS: 2
-          PACKAGES: |
-            images.x86_64-linux.trevrpc-web.x86_64-unknown-linux-musl
-            images.x86_64-linux.trevrpc-web.aarch64-unknown-linux-musl
+          PACKAGES: releases.x86_64-linux.web
 
   buf:
     # zizmor: ignore[excessive-permissions]

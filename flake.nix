@@ -136,15 +136,18 @@
               # util
               treefmt
               trev.bumper
+              trev.flake-release
               gomod2nix.packages.${system}.default
               jq
               openssl
             ];
           };
 
+          # bumper, and flake-release, which builds what the release will before anything is tagged
           bump = pkgs.mkShell {
             packages = with pkgs; [
               trev.bumper
+              trev.flake-release
             ];
           };
 
@@ -750,58 +753,6 @@
               inherit interopProto;
             };
 
-            # The packages and images for other platforms that a release publishes, each with the checks
-            # of its own build. nix flake check leaves them out, as cross-building them all takes longer than the
-            # rest of it, so build this before a release, or after changing how they are built.
-            trevrpc-cross =
-              let
-                inherit (final)
-                  trevrpc-cli-npm
-                  trevrpc-cli-pypi
-                  trevrpc-erlang-platforms
-                  trevrpc-js-native
-                  trevrpc-kotlin
-                  trevrpc-nim-release
-                  trevrpc-py-wheels
-                  trevrpc-swift-release
-                  ;
-                packages = [
-                  trevrpc-cli-npm
-                  trevrpc-cli-pypi
-                  trevrpc-kotlin
-                  trevrpc-nim-release
-                  trevrpc-py-wheels
-                  trevrpc-swift-release
-                ]
-                ++ pkgs.lib.attrValues trevrpc-js-native.platforms;
-              in
-              pkgs.runCommand "trevrpc-cross"
-                {
-                  passthru.packageCheck = false;
-                  # Their install checks; what they publish is their source.
-                  inherit packages;
-                  meta = {
-                    description = "The packages and images for other platforms that a release publishes";
-                    platforms = [ "x86_64-linux" ];
-                  };
-                }
-                ''
-                  mkdir "$out"
-                  ln -s ${trevrpc-erlang-platforms} "$out/trevrpc-erlang-platforms"
-                  ${pkgs.lib.concatMapStrings (package: ''
-                    ln -s ${package.src} "$out/${package.pname}"
-                  '') packages}
-                  ${pkgs.lib.concatMapStrings
-                    (triple: ''
-                      ln -s ${self.images.${system}.trevrpc-web.${triple}} "$out/trevrpc-web-image-${triple}"
-                    '')
-                    [
-                      "x86_64-unknown-linux-musl"
-                      "aarch64-unknown-linux-musl"
-                    ]
-                  }
-                '';
-
             # web
             # nix run .#trevrpc-web: the website, a static site in web/, with the server that serves
             # it; its files alone are trevrpc-web.site.
@@ -836,6 +787,12 @@
             src = self.packages.${system}.trevrpc-web;
             config.ExposedPorts."${toString self.packages.${system}.trevrpc-web.port}/tcp" = { };
           };
+        };
+
+        # flake-release releases.[...]
+        releases = import ./nix/releases.nix {
+          packages = self.packages.${system};
+          images = self.images.${system};
         };
 
         # nix fmt

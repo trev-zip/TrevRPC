@@ -193,7 +193,7 @@ in
       (previous.passthru or { })
       // {
         inherit targets;
-        # Cross builds, which only a release needs (see trevrpc-cross in the flake). The
+        # Cross builds, which only a release needs (see nix/releases.nix). The
         # trevrpc-erlang-platforms check builds the package of the platform it runs on.
         packageCheck = false;
       }

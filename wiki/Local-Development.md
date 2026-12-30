@@ -86,7 +86,7 @@ Each native client runs three cells per server: `X-to-S` (QUIC), `X-qmux-to-S` (
 nix flake check -L
 ```
 
-This runs every package's tests (Go, Rust, JavaScript, Kotlin, Erlang, Gleam, Python, Swift, Nim) and the `interop` check, which runs `run.py` with every server and native client, and (on Linux) Chromium and Firefox, over every transport lane. On `x86_64-linux` it also builds the Android interop app and test APKs (`trevrpc-kotlin-interop-android`), but not the emulator SDK or its system image, and does not run the emulator. CI runs the emulator in the `android` workflow, Safari in the `safari` workflow, and the Swift client in the iOS Simulator in the `ios` workflow. The cross builds for other platforms that a release publishes are left out too: `nix build .#trevrpc-cross` builds them.
+This runs every package's tests (Go, Rust, JavaScript, Kotlin, Erlang, Gleam, Python, Swift, Nim) and the `interop` check, which runs `run.py` with every server and native client, and (on Linux) Chromium and Firefox, over every transport lane. On `x86_64-linux` it also builds the Android interop app and test APKs (`trevrpc-kotlin-interop-android`), but not the emulator SDK or its system image, and does not run the emulator. CI runs the emulator in the `android` workflow, Safari in the `safari` workflow, and the Swift client in the iOS Simulator in the `ios` workflow. The cross builds for other platforms that a release publishes are left out too: `flake-release --build releases.x86_64-linux`, in the dev shell, builds them.
 
 `nix flake check` is slow, so use focused checks while iterating (`cargo test --workspace`, `go test ./...` in `trevrpc-go`, `npm run check` in `trevrpc-js`, `./gradlew check` in `trevrpc-kotlin`, `rebar3 eunit` in `trevrpc-erlang`, `uv run pytest` in `trevrpc-py`, or a single check such as `nix build .#checks.x86_64-linux.trevrpc-go-test` or `nix build .#checks.x86_64-linux.trevrpc-go-lint`; each runtime's checks are in its `checks.nix`) and run the full check once before finishing.
 
@@ -121,7 +121,7 @@ The Erlang escripts are under each plugin's `_build/default/bin/`. The Python pl
 ```sh
 nix fmt                         # treefmt: rustfmt, golangci-lint fmt, nixfmt, ktlint, buf, ruff, oxfmt, erlfmt, gleam format, swift-format
 nix flake check                 # all checks
-nix build .#trevrpc-cross       # the packages for other platforms that a release publishes
+flake-release --build releases.x86_64-linux # everything that a release publishes, for every platform
 nix build .#trevrpc-rust        # also .#trevrpc-go, .#trevrpc-js, .#trevrpc-kotlin, .#trevrpc-erlang, .#trevrpc-py, .#trevrpc-swift
 nix build .#checks.x86_64-linux.trevrpc-rust-test  # the Go, Rust and rebar3 packages' tests, which their builds don't run
 ```
