@@ -15,14 +15,13 @@ client also has a TCP fallback for networks that block UDP.
 | Nim                   | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
 | Python                | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
 | Swift                 | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
-| Swift (iOS Simulator) | native QUIC       | QMux over TLS       | Go, Rust, Erlang               |
-| Kotlin (Android)      | native QUIC       | QMux over TLS       | Go, Rust, Erlang               |
-| JavaScript (Safari)   | WebTransport      | QMux over WebSocket | Go, Rust, Erlang               |
+| Swift (iOS Simulator) | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| Kotlin (Android)      | native QUIC       | QMux over TLS       | Go, Rust, Erlang, Node.js, Nim |
+| JavaScript (Safari)   | WebTransport      | QMux over WebSocket | Go, Rust, Erlang, Node.js, Nim |
 
 The Node.js server and client, `trevrpc-js` on `trevrpc-rust`, run every scenario over every lane that
 the Rust ones do. Its client runs the scenarios that the browsers do
-(`trevrpc-js/interop-browser/scenarios.js`). The `safari`, `ios` and `android` workflows leave its
-server out.
+(`trevrpc-js/interop-browser/scenarios.js`).
 
 The Erlang runtime serves native QUIC, QMux over TLS, WebTransport and QMux over WebSocket, and calls native QUIC and QMux over TLS, as the Go and Rust
 runtimes do. Browsers reach it over every lane, the app lanes' page coming from its HTTP fallback.
@@ -36,8 +35,7 @@ every scenario.
 The Nim server and client, `trevrpc-nim` on `trevrpc-ffi`, are how interop covers the C ABI. The server
 serves native QUIC, QMux over TLS, WebTransport and QMux over WebSocket, and the app lanes' page, but not
 `validation` (see [Partial runtimes](#partial-runtimes)). The client calls native QUIC and QMux
-over TLS, falling back from one to the other, and runs every scenario. The `safari`, `ios` and
-`android` workflows leave the server out.
+over TLS, falling back from one to the other, and runs every scenario.
 
 The Swift client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario: on Linux in the packaged matrix, and in the iOS Simulator in the `ios` workflow.
@@ -96,7 +94,8 @@ then putting `editions` back in `server_scenarios` of the Erlang server and repl
 client's `unsupported` entry with the scenario.
 
 The other is for the Nim server alone, and its client may skip nothing. It leaves `validation` out
-of its scenarios, since there is no protovalidate for Nim.
+of its scenarios, since there is no protovalidate for Nim. The Android runner applies it with
+`--server-runtime nim`.
 
 Every run that skipped
 anything ends with a summary of the skipped cells and of the passing cells that

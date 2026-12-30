@@ -898,7 +898,17 @@ class Runner:
         applied, if any."""
         m = self.matrix
         profile = "" if netem is None else "-" + re.sub(r"[^A-Za-z0-9.]+", "_", netem)
-        for cell in m.cells(client, server, transport, netem):
+        cells = m.cells(client, server, transport, netem)
+        if cells:
+            # The table comes at the end, and Nix ends a build that says nothing for too long, as a
+            # whole matrix may take on a busy machine.
+            link = "" if netem is None else f" with {netem}"
+            print(
+                f"running {len(cells)} cells of {client} over {transport} to {server}{link}",
+                file=sys.stderr,
+                flush=True,
+            )
+        for cell in cells:
             mode = ["--payload", cell.payload, "--compression", cell.compression]
             if cell.compression in DICTIONARY_COMPRESSIONS and m.dictionary is not None:
                 mode += ["--dictionary", str(m.dictionary)]

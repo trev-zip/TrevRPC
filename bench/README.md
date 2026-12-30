@@ -60,7 +60,8 @@ the measured window, whether its calls failed or stalled, or whose client could 
 connect, runs again up to twice, since on a machine busy with other work a short window may not fit
 a single call, and over a lossy link one burst can hold a TCP handshake past a client's connect
 timeout; every bench client says `could not connect` when connecting fails. A cell that
-fails either way on every attempt still fails. Each retry prints why the run before it failed. Each run's client stderr is kept in `DIR/CELL.log`, and each
+fails either way on every attempt still fails. The runner says on stderr which client, transport and
+server it runs next. Each retry prints why the run before it failed. Each run's client stderr is kept in `DIR/CELL.log`, and each
 retry's in `DIR/CELL-retryN.log`; the baseline client logs the first failed call of each worker,
 the Rust, Erlang and Nim clients how many operations failed with each of the five most frequent
 reasons, and the Erlang client every time a channel loses its connection or gets a new one, with

@@ -162,6 +162,8 @@
             ++ (with self.checkPackages.${system}; [
               trevrpc-erlang-interop
               trevrpc-go-interop
+              trevrpc-js-interop-node
+              trevrpc-nim-interop
               trevrpc-rust
             ]);
             meta.platforms = self.packages.${system}.trevrpc-kotlin.interopAndroid.meta.platforms;
@@ -179,6 +181,8 @@
               trevrpc-erlang-interop
               trevrpc-go-interop
               trevrpc-interop
+              trevrpc-js-interop-node
+              trevrpc-nim-interop
               trevrpc-rust
             ]);
           };

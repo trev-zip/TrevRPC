@@ -13,26 +13,28 @@ set -euo pipefail
 #
 # --server-runtime names the server's runtime, which interop/harness.py
 # exempts from scenarios it cannot run yet: Erlang's server leaves editions out
-# of its scenarios, and the test skips it. Every other skip fails the run, as
-# no --may-skip is given.
+# of its scenarios, and Nim's validation, and the test skips them. Every other
+# skip fails the run, as no --may-skip is given.
 
 output=${OUTPUT:?OUTPUT must name the directory for the results}
 work_dir=${WORK_DIR:?WORK_DIR must name a scratch directory for the AVD}
 
 status=0
-for server in go rust erlang; do
+for named in go=trevrpc-interop-go rust=trevrpc-interop-rust erlang=trevrpc-interop-erlang \
+  node=trevrpc-interop-js nim=trevrpc-interop-nim; do
+  server=${named%%=*}
   for transport in quic tcp; do
     echo "android-to-$server over $transport"
-    timeout --signal=INT --kill-after=2m 20m \
+    timeout --signal=INT --kill-after=2m 15m \
       trevrpc-interop-android \
-      --server-command "trevrpc-interop-$server" \
+      --server-command "${named#*=}" \
       --server-runtime "$server" \
       --transport "$transport" \
       --output "$output/$server/$transport" \
       --work-dir "$work_dir" || {
       code=$?
       if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
-        echo "android-to-$server over $transport timed out after 20 minutes"
+        echo "android-to-$server over $transport timed out after 15 minutes"
       fi
       status=1
     }

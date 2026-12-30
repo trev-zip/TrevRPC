@@ -2004,6 +2004,28 @@ class UsageTest(unittest.TestCase):
         self.assertIn("server_usage", android)
 
 
+class ProgressTest(unittest.TestCase):
+    def test_every_lane_says_that_it_runs_before_it_does(self) -> None:
+        matrix = run.Matrix(["unary", "bidi"], [64], [0], [1, 4], 1, 0.5, 10)
+        runner = run.Runner(matrix, Path("/"))
+        said: list[str] = []
+        stderr = io.StringIO()
+
+        def run_one(*_cell: object) -> None:
+            said.append(stderr.getvalue())
+
+        runner.run_one = run_one  # pyrefly: ignore[bad-assignment, method-assign]
+        with contextlib.redirect_stderr(stderr):
+            runner.run_matrix("go", "rust", ["go"], "quic", [], "delay 10ms")
+            runner.run_matrix("nim", "rust", ["nim"], "quic", [], None)
+            matrix.scenarios.clear()
+            runner.run_matrix("go", "go", ["go"], "quic", [], None)
+        first = "running 4 cells of go over quic to rust with delay 10ms\n"
+        second = "running 4 cells of nim over quic to rust\n"
+        self.assertEqual([first] * 4 + [first + second] * 4, said)
+        self.assertEqual(first + second, stderr.getvalue())
+
+
 class RepeatTest(unittest.TestCase):
     def results(self, *rates: float) -> list[run.Result]:
         return [

@@ -59,9 +59,9 @@ The examples show all four RPC shapes, bearer-token authorization, call deadline
 | Swift                                  | Native QUIC, QMux over TLS, and QUIC-to-QMux fallback | Go, Rust, Erlang, Node.js, Nim | `nix flake check`, `interop/run.py`                                                            |
 | JavaScript on Chromium                 | WebTransport, QMux over WebSocket, and fallback       | Go, Rust, Erlang, Node.js, Nim | `nix flake check` on Linux, `interop/run.py`                                                   |
 | JavaScript on Firefox                  | WebTransport, QMux over WebSocket, and fallback       | Go, Rust, Erlang, Node.js, Nim | `nix flake check` on Linux, `interop/run.py`                                                   |
-| Kotlin on Android                      | Native QUIC and QMux over TLS                         | Go, Rust, Erlang               | Forgejo `android` workflow (emulator with KVM; one job, every server in turn, both transports) |
-| JavaScript on Safari                   | WebTransport, QMux over WebSocket, and fallback       | Go, Rust, Erlang               | Forgejo `safari` workflow (macOS 27; one job, every server in turn)                            |
-| Swift on iOS                           | Native QUIC, QMux over TLS, and QUIC-to-QMux fallback | Go, Rust, Erlang               | Forgejo `ios` workflow (iOS Simulator on macOS 27; one job, every server in turn)              |
+| Kotlin on Android                      | Native QUIC and QMux over TLS                         | Go, Rust, Erlang, Node.js, Nim | Forgejo `android` workflow (emulator with KVM; one job, every server in turn, both transports) |
+| JavaScript on Safari                   | WebTransport, QMux over WebSocket, and fallback       | Go, Rust, Erlang, Node.js, Nim | Forgejo `safari` workflow (macOS 27; one job, every server in turn)                            |
+| Swift on iOS                           | Native QUIC, QMux over TLS, and QUIC-to-QMux fallback | Go, Rust, Erlang, Node.js, Nim | Forgejo `ios` workflow (iOS Simulator on macOS 27; one job, every server in turn)              |
 
 ### `interop/run.py`
 

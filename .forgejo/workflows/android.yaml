@@ -23,7 +23,10 @@ jobs:
     # zizmor: ignore[excessive-permissions]
     name: android
     runs-on: ubuntu-26.04
-    timeout-minutes: 120
+    # Longer than the script gives its ten runs, 17 minutes each, so that a server or emulator that
+    # hangs every run still leaves their diagnostics to upload. Runners end a job after 3 hours by
+    # default. The runs take about 30 minutes in all.
+    timeout-minutes: 180
     env:
       CELL: android
     steps:

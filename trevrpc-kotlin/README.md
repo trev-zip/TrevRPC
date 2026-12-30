@@ -85,7 +85,7 @@ cp -R --no-preserve=mode "$(nix build --no-link --print-out-paths .#trevrpc-kotl
 
 ### Interop tests
 
-`interop-android` is an Android app and instrumented test that generates its client from the shared [`interop/proto/interop.proto`](https://trev.zip/llc/TrevRPC/src/branch/main/interop/proto/interop.proto) and runs every scenario in [`interop/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) from an emulator against a Go, Rust, or Erlang server on the host. It is not published. It needs KVM, so it is built only with `-PtrevrpcAndroidInterop=true` and exposed as `trevrpc-kotlin.interopAndroid` in the flake. The flake check builds only its APKs (`trevrpc-kotlin.interopAndroidApks`); the runner adds the emulator SDK and its system image:
+`interop-android` is an Android app and instrumented test that generates its client from the shared [`interop/proto/interop.proto`](https://trev.zip/llc/TrevRPC/src/branch/main/interop/proto/interop.proto) and runs every scenario in [`interop/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) from an emulator against a Go, Rust, Erlang, Node.js or Nim server on the host. It is not published. It needs KVM, so it is built only with `-PtrevrpcAndroidInterop=true` and exposed as `trevrpc-kotlin.interopAndroid` in the flake. The flake check builds only its APKs (`trevrpc-kotlin.interopAndroidApks`); the runner adds the emulator SDK and its system image:
 
 ```shell
 nix shell .#trevrpc-kotlin.interopAndroid .#trevrpc-go-interop --command \

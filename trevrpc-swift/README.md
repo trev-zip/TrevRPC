@@ -10,8 +10,8 @@ The network side is [TrevRPC's Rust client](https://trev.zip/llc/TrevRPC/src/bra
 links as a static library: connections, TLS, framing, compression, flow control and reconnects run on threads of its
 own, up to four, one per core. The `TREVRPC_WORKER_THREADS` environment variable sets another number before the process
 opens its first channel. Swift keeps the API, the calls and the messages. The interop matrix checks the client
-against the Go, Rust and Erlang servers on Linux, and the weekly `ios` CI workflow runs the same client, built by Xcode,
-in the iOS Simulator.
+against the Go, Rust, Erlang, Node.js and Nim servers on Linux, and the weekly `ios` CI workflow runs the same client,
+built by Xcode, against them in the iOS Simulator.
 
 > **Compatibility:** the TrevRPC runtimes and code generators share one version, and runtimes of the same version
 > are compatible with each other: `trevrpc-swift` 1.14.1 works with `trevrpc-go` 1.14.1, `trevrpc-rust` 1.14.1, and
