@@ -151,9 +151,13 @@ proc testOptions(client: Client, channel: RpcChannel, url, roots: string) {.asyn
   )
   call.setPriority(Priority(urgency: 7, incremental: true))
   doAssert await call.send(message(1), MessageOptions(group: 1, urgency: some(0'u8)))
+  # Larger ones than there are count as the least urgent.
+  call.setPriority(Priority(urgency: 255))
+  doAssert await call.send(message(1), MessageOptions(group: 1, urgency: some(8'u8)))
   call.supersede(beforeGroup = 1)
   call.finish()
-  doAssert (await call.receive()) == some(message(1))
+  for _ in 1 .. 2:
+    doAssert (await call.receive()) == some(message(1))
   doAssert (await call.receive()).isNone
 
   # A channel that trusts nobody but the server, and says so of a dictionary that is none.

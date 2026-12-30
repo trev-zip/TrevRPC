@@ -689,6 +689,48 @@ proc testInterceptors(client: Client, certificate: DevelopmentCertificate) {.asy
   await stopped.cancelAndWait()
   await channel.close()
 
+proc testUrgencies(client: Client, certificate: DevelopmentCertificate) {.async.} =
+  ## Those above 7 count as 7, for a method, a call and one that changes.
+  let
+    Watched = newMethod(
+      "/test.v1.Test/Watched",
+      BidirectionalStreaming,
+      options = MethodOptions(priority: some(Priority(urgency: 8))),
+    )
+    server = newServer(
+      ServerOptions(address: "127.0.0.1", developmentCertificate: certificate)
+    )
+  server.handle(Watched) do(call: ServerCall) {.async.}:
+    while (await call.receive()).isSome:
+      doAssert await call.send(bytes($call.info.priority.get.urgency))
+  await server.start()
+  let
+    channel = await client.connect(server, certificate)
+    options = CallOptions(priority: some(Priority(urgency: 200)), priorityUpdates: true)
+    call = channel.stream(Watched, options = options)
+
+  proc becomes(urgency: string) {.async.} =
+    ## Asks until the server has heard of it.
+    while true:
+      doAssert await call.send(bytes("which?"))
+      if (await call.receive()) == some(bytes(urgency)):
+        break
+
+  await becomes("7").wait(10.seconds)
+  call.setPriority(Priority(urgency: 0))
+  await becomes("0").wait(10.seconds)
+  call.setPriority(Priority(urgency: 255))
+  await becomes("7").wait(10.seconds)
+  call.finish()
+  doAssert (await call.receive()).isNone
+  # A call without one has the method's.
+  let own = channel.stream(Watched)
+  doAssert await own.send(bytes("which?"))
+  doAssert (await own.receive()) == some(bytes("7"))
+  own.cancel()
+  await channel.close()
+  await server.stop()
+
 proc testStops(certificate: DevelopmentCertificate) {.async.} =
   ## Whoever asks last wins, however stops and starts overlap.
   let server =
@@ -799,6 +841,7 @@ proc main() {.async.} =
   await testReplaced(certificate)
   await client.testKept(certificate)
   await client.testInterceptors(certificate)
+  await client.testUrgencies(certificate)
   await testStops(certificate)
   await client.close()
   echo "ok"

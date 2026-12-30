@@ -1,18 +1,16 @@
 """The cells each table of the wiki's Benchmarks page reads, so that `--table NAME` runs only those.
 
-A table names its options, which become the defaults of the command line (explicit flags still
-win), and a filter over the cells those options span. Tables refer to the packaged servers and
-clients by name: `go`, `rust` and `node` run against their own server only, `python` and `swift`,
-which have no server, against the Go server (but in `pairs`, which runs every client against every
-server), and each language's baseline clients and servers are named
-after the protocol and the language, as `grpc-go`, `connect-rust`, `rest-h1-erlang` or
-`grpc-python` (see `baseline_client`). Browsers are clients named after themselves, such as
-`chromium`, whose TrevRPC lanes run against every TrevRPC server and whose fetch lanes run against
-`connect-go`. The Erlang runtime, which the packaged runner leaves out, is `erlang` when named on
-the command line, as is its baseline, and the Android client, which runs on a device against a
-`--remote` server or on an emulator the runner boots, is `android`, with the Go server as its home
-server.
-"""
+A table names its options, which become the defaults of the command line (explicit flags still win),
+and a filter over the cells those options span. Tables refer to the packaged servers and clients by
+name: `go`, `rust`, `node` and `nim` run against their own server only, `python` and `swift`, which
+have no server, against the Go server (but in `pairs`, which runs every client against every
+server), and each language's baseline clients and servers are named after the protocol and the
+language, as `grpc-go`, `connect-rust`, `rest-h1-erlang` or `grpc-python` (see `baseline_client`).
+Browsers are clients named after themselves, such as `chromium`, whose TrevRPC lanes run against
+every TrevRPC server and whose fetch lanes run against `connect-go`. The Erlang runtime, which the
+packaged runner leaves out, is `erlang` when named on the command line, as is its baseline, and the
+Android client, which runs on a device against a `--remote` server or on an emulator the runner
+boots, is `android`, with the Go server as its home server."""
 
 from __future__ import annotations
 
@@ -132,6 +130,11 @@ CLIENT_VALIDATION_CLIENTS = (
     "firefox",
 )
 
+# The scenarios that call ValidationBench, whose requests have rules, and the runtimes without
+# request validation, neither whose client nor whose server runs them.
+VALIDATION_SCENARIOS = ("validation-unary", "validation-client-stream")
+WITHOUT_VALIDATION = ("nim",)
+
 # The scenarios that run the structured payload: the four Echo calls, whose requests and responses
 # carry its records.
 STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
@@ -139,7 +142,7 @@ STRUCTURED_SCENARIOS = ("unary", "server-stream", "client-stream", "bidi")
 # The clients whose load client has the stream-zstd mode, which turns off the field compression that
 # every runtime implements: Swift's does not have it, and runs the stream mode with field
 # compression only.
-FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang", "node")
+FIELD_COMPRESSION_CLIENTS = ("go", "rust", "python", "erlang", "node", "nim")
 
 # The scenarios that open a new connection for every call (see README.md's First calls), and the
 # clients that run them: the TrevRPC clients that send 0-RTT early data, and the Go and Rust
@@ -152,6 +155,7 @@ FIRST_CALL_CLIENTS = (
     "erlang",
     "python",
     "node",
+    "nim",
     "grpc-go",
     "connect-go",
     "rest-go",
@@ -173,7 +177,8 @@ def runs(cell: Cell) -> bool:
 
 def refused(cell: Cell) -> bool:
     """The cells a client or a server refuses, which no table runs: only the clients of
-    CLIENT_VALIDATION_CLIENTS check requests themselves, the baseline clients are those of
+    CLIENT_VALIDATION_CLIENTS check requests themselves, the runtimes of WITHOUT_VALIDATION run no
+    validation scenarios, the baseline clients are those of
     BASELINE_CLIENTS and the baseline servers those of BASELINE_SERVERS, each compressing only
     with its modes, only the clients of FIELD_COMPRESSION_CLIENTS run stream-zstd, only those of
     FIRST_CALL_CLIENTS run the first-call scenarios, and the Node.js client the resumed ones with at
@@ -181,6 +186,10 @@ def refused(cell: Cell) -> bool:
     Android client runs only ANDROID_SCENARIOS, over one connection, with the repeat or structured
     payload and without compression (see README.md)."""
     if cell.client_validation == "on" and cell.client not in CLIENT_VALIDATION_CLIENTS:
+        return True
+    if cell.scenario in VALIDATION_SCENARIOS and (
+        cell.client in WITHOUT_VALIDATION or cell.server in WITHOUT_VALIDATION
+    ):
         return True
     if baseline(cell.client) is not None and (
         cell.client not in BASELINE_CLIENTS

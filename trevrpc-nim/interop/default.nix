@@ -36,7 +36,14 @@ trev.libs.mkNimPackage {
       interop/trevrpc_interop.nim
     runHook postBuild
   '';
-  doCheck = false;
+
+  # Of the benchmark client and the live frames; interop/ and bench/ run the executable.
+  checkPhase = ''
+    runHook preCheck
+    nim c -r -d:release --hints:off --nimcache:build/test-cache -o:build/test_bench \
+      interop/test_bench.nim
+    runHook postCheck
+  '';
 
   installPhase = ''
     runHook preInstall
@@ -56,7 +63,7 @@ trev.libs.mkNimPackage {
 
   meta = {
     mainProgram = "trevrpc-interop-nim";
-    description = "Interop client and server of trevrpc-nim";
+    description = "Interop and benchmark client and server of trevrpc-nim";
     license = lib.licenses.mit;
     platforms = lib.platforms.unix;
   };

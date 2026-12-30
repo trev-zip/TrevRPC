@@ -297,7 +297,7 @@ proc start(
   let priority = if options.priority.isSome: options.priority else: rpcMethod.priority
   if priority.isSome:
     native.has_priority = 1
-    native.urgency = priority.get.urgency
+    native.urgency = priority.get.urgency.urgencyOf
     native.incremental = uint32(priority.get.incremental)
   call.init(client)
   trevrpc_call_start(

@@ -107,7 +107,7 @@ proc trySend*(
   var native = FfiMessageOptions(group: options.group, layer: options.layer)
   if options.urgency.isSome:
     native.has_urgency = 1
-    native.urgency = options.urgency.get
+    native.urgency = options.urgency.get.urgencyOf
   let sent = trevrpc_call_send(call.queue.raw, call.handle, message.view, addr native)
   case sent
   of resOk:
@@ -170,7 +170,10 @@ proc setPriority*(call: Call, priority: Priority) =
   ## to a server.
   if call.isOpen:
     discard trevrpc_call_set_priority(
-      call.queue.raw, call.handle, priority.urgency, uint32(priority.incremental)
+      call.queue.raw,
+      call.handle,
+      priority.urgency.urgencyOf,
+      uint32(priority.incremental),
     )
 
 proc take*(call: Call): bool =

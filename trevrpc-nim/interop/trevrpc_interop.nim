@@ -1,9 +1,11 @@
-## The interop executable of trevrpc-nim, with the `server` and `client` of interop/README.md.
+## The interop executable of trevrpc-nim, with the `server` and `client` of interop/README.md
+## and the `bench` of bench/README.md.
 
 import std/[options, os, strutils, tables]
 import chronos
 import trevrpc
-import ./client, ./server
+import ./[bench, client, flags, server]
+import ./bench/settings
 
 const usage = """
 usage: trevrpc-interop-nim server --cert <cert.pem> --key <key.pem> [--host 127.0.0.1]
@@ -12,31 +14,19 @@ usage: trevrpc-interop-nim server --cert <cert.pem> --key <key.pem> [--host 127.
                                   [--server-name localhost] [--transport quic|tcp|auto]
                                   [--tcp-addr <host:port>] [--expect-transport quic|qmux]
                                   [--dictionary <file>] [--scenarios <name,...>]
-                                  [--early-addr <host:port>]"""
-
-type UsageError = object of CatchableError
-
-proc refuse(message: string) {.noreturn, raises: [UsageError].} =
-  raise newException(UsageError, message)
-
-proc readFlags(
-    arguments: seq[string], known: openArray[string]
-): Table[string, string] =
-  ## `--name value` pairs.
-  var index = 0
-  while index < arguments.len:
-    let name = arguments[index]
-    if not name.startsWith("--") or name[2 .. ^1] notin known:
-      refuse("unknown argument " & name)
-    if index + 1 == arguments.len:
-      refuse(name & " needs a value")
-    result[name[2 .. ^1]] = arguments[index + 1]
-    index += 2
-
-proc required(flags: Table[string, string], name: string): string =
-  if name notin flags:
-    refuse("--" & name & " is required")
-  flags[name]
+                                  [--early-addr <host:port>]
+       trevrpc-interop-nim bench --addr <host:port> --ca <cert.pem> --transport quic|tcp
+                                 --scenario <name> [--tcp-addr <host:port>]
+                                 [--server-name localhost] [--size <bytes>]
+                                 [--concurrency <n>] [--connections <n>]
+                                 [--duration <seconds>] [--warmup <seconds>]
+                                 [--messages <n>] [--rate <n>] [--pause <seconds>]
+                                 [--metadata-size <bytes>]
+                                 [--metadata-scope call|connection]
+                                 [--payload repeat|records|structured]
+                                 [--compression <mode>] [--dictionary <file>]
+                                 [--slow-us <microseconds>] [--timeline-ms <milliseconds>]
+                                 [--min-quic-connections <n>] [--max-quic-connections <n>]"""
 
 proc runServer(arguments: seq[string]) =
   let
@@ -75,7 +65,8 @@ proc runClient(arguments: seq[string]): bool =
     dictionary: flags.getOrDefault("dictionary"),
     earlyAddress: flags.getOrDefault("early-addr"),
   )
-  options.tcpAddress = flags.getOrDefault("tcp-addr", options.address)
+  options.tcpAddress =
+    flags.getOrDefault("tcp-addr", options.address).splitAddress("tcp-addr")
   options.transport =
     case flags.getOrDefault("transport", "quic")
     of "quic":
@@ -111,8 +102,11 @@ try:
   of "client":
     if not runClient(arguments[1 .. ^1]):
       quit(1)
+  of "bench":
+    if not waitFor runBench(readSettings(readFlags(arguments[1 .. ^1], benchFlags))):
+      quit(1)
   else:
-    refuse("the first argument must be server or client")
+    refuse("the first argument must be server, client or bench")
 except UsageError as error:
   stderr.writeLine "trevrpc-interop-nim: ", error.msg, "\n", usage
   quit(2)

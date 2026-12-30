@@ -241,7 +241,7 @@ An authorizer, which runs before it is known whether a method exists, metrics, a
 
 ## Tests
 
-The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
+The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
 `tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, and `tests/bearer.nim` bearer tokens. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 

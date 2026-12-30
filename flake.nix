@@ -665,11 +665,12 @@
             trevrpc-nim = pkgs.callPackage ./trevrpc-nim {
               inherit (final) trevrpc-ffi;
             };
+            # On the library that releases download, which the load benchmarks are to measure.
             trevrpc-nim-interop = pkgs.callPackage ./trevrpc-nim/interop {
-              inherit (final) trevrpc-ffi;
+              trevrpc-ffi = final.trevrpc-nim-native;
             };
-            # Its static library alone, whose cross builds, such as trevrpc-nim-native.x86_64-w64-mingw32,
-            # are what trevrpc-nim downloads.
+            # The static library of trevrpc-ffi alone, whose cross builds, such as
+            # trevrpc-nim-native.x86_64-w64-mingw32, are what trevrpc-nim downloads.
             trevrpc-nim-native = pkgs.callPackage ./trevrpc-rust/crates/trevrpc-ffi {
               inherit licenseFile;
               forNim = true;
@@ -743,6 +744,7 @@
                 trevrpc-go-interop
                 trevrpc-js-interop
                 trevrpc-js-interop-node
+                trevrpc-nim-interop
                 trevrpc-py-interop
                 trevrpc-rust
                 trevrpc-swift

@@ -107,7 +107,7 @@ type
     streamCompressionMemory*: int
 
   Priority* = object ## The rank of a call among those of its connection.
-    urgency*: uint8 ## From 0, the most urgent, to 7.
+    urgency*: uint8 ## From 0, the most urgent, to 7. Larger ones count as 7.
     incremental*: bool ## Whether to share with calls as urgent instead of taking turns.
 
   CallOptions* = object
@@ -121,7 +121,8 @@ type
     ## What a message is, for `supersede`. It matters only to messages on streams of their own.
     group*: uint64 ## The run of messages it belongs to. Groups should increase.
     layer*: uint8 ## How little the other messages need it.
-    urgency*: Option[uint8] ## From 0 to 7, instead of the call's.
+    urgency*: Option[uint8]
+      ## From 0 to 7, instead of the call's. Larger ones count as 7.
 
   MethodKind* = enum
     Unary = 0
@@ -146,6 +147,10 @@ type
     priority*: Option[Priority]
 
 const noLimit* = noBound ## As a limit of a server, that there is none.
+
+proc urgencyOf*(value: uint8): uint32 =
+  ## As the library takes it, which refuses larger ones than the least urgent.
+  uint32(min(value, 7))
 
 proc timeoutMs*(duration: Duration): uint32 =
   ## Rounded up, since zero means none.

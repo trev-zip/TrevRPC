@@ -4,7 +4,7 @@ import std/[json, options, strutils]
 import chronos
 import chronos/threadsync
 import trevrpc
-import ./protos
+import ./[frames, protos]
 
 type
   ServeOptions* = object
@@ -57,7 +57,8 @@ proc echoEach(call: MessageStream[EchoRequest, EchoResponse]) {.async.} =
       message: request.get.message, index: index, records: request.get.records
     )
     for _ in 1 .. max(int(request.get.count), 1):
-      discard await call.send(response)
+      if not await call.send(response):
+        return
     inc index
 
 proc unary(call: ServerCall, request: EchoRequest): Future[EchoResponse] {.async.} =
@@ -88,10 +89,11 @@ proc serverStream(call: ResponseStream[EchoResponse], request: EchoRequest) {.as
       await sleepAsync(2.milliseconds)
     discard await call.send(EchoResponse(message: call.raw.clientPriority, index: 1))
     return
+  var response = EchoResponse(message: request.message, records: request.records)
   for index in 0'u32 ..< request.count:
-    discard await call.send(
-      EchoResponse(message: request.message, index: index, records: request.records)
-    )
+    response.index = index
+    if not await call.send(response):
+      return
   request.failAsAsked()
 
 proc bidi(call: MessageStream[EchoRequest, EchoResponse]) {.async.} =
@@ -142,7 +144,8 @@ proc unreliable(call: MessageStream[EchoRequest, EchoResponse]) {.async.} =
   var received = 0
   while (let request = await call.receive(); request.isSome):
     for index in 0'u32 ..< request.get.count:
-      discard await call.send(EchoResponse(message: request.get.message, index: index))
+      if not await call.send(EchoResponse(message: request.get.message, index: index)):
+        return
     inc received
   call.raw.addTrailers(
     @[
@@ -162,10 +165,11 @@ proc droppable(call: MessageStream[EchoRequest, EchoResponse]) {.async.} =
       )
     var options = MessageOptions(group: request.group, layer: uint8(request.layer))
     if request.urgency.isSome:
-      options.urgency = some(uint8(request.urgency.get))
+      options.urgency = some(uint8(min(request.urgency.get, 7)))
     for index in 0'u32 ..< request.count:
-      discard
-        await call.send(EchoResponse(message: request.message, index: index), options)
+      let response = EchoResponse(message: request.message, index: index)
+      if not await call.send(response, options):
+        return
     inc received
   let streams = call.raw.requestsReceived.messageStreams
   call.raw.addTrailers(
@@ -225,6 +229,7 @@ proc addServices(server: Server) =
   server.handle(DroppableEchoBidi, droppable)
   server.handle(EarlyDataEchoUnary, earlyData)
   server.handle(EditionsEchoUnary, editions)
+  server.addLiveBench()
 
 proc readToEnd(signal: ThreadSignalPtr) {.thread.} =
   ## Fires once the standard input ends.

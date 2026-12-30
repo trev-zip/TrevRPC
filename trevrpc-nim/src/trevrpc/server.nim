@@ -357,7 +357,7 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     var native = FfiRoute(`method`: route.rpcMethod.raw, user_data: uint64(index))
     if route.rpcMethod.priority.isSome:
       native.has_priority = 1
-      native.urgency = route.rpcMethod.priority.get.urgency
+      native.urgency = route.rpcMethod.priority.get.urgency.urgencyOf
       native.incremental = uint32(route.rpcMethod.priority.get.incremental)
     routes.add native
   let

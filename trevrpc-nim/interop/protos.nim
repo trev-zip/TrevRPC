@@ -12,6 +12,7 @@ importProto("unreliable.proto", roots)
 importProto("compressed.proto", roots)
 importProto("early_data.proto", roots)
 importProto("editions.proto", roots)
+importProto("live_bench.proto", roots)
 importProto("validated.proto", roots)
 importProto("buf/validate/validate.proto", roots)
 
@@ -19,7 +20,7 @@ export
   interop_pb, interop_trevrpc, unreliable_trevrpc, compressed_pb, compressed_trevrpc
 export
   early_data_trevrpc, editions_pb, editions_trevrpc, validated_pb, validated_trevrpc
-export validate_pb
+export live_bench_pb, live_bench_trevrpc, validate_pb
 
 proc interopDictionaries*(path: string): seq[Dictionary] {.raises: [IOError].} =
   ## The dictionary at `path` for the messages of Echo, or none without a path.

@@ -284,7 +284,7 @@ second standard rules, and the third the same standard rules and two CEL rules. 
 them as they check `ValidatedEcho`'s, and answer every method as the `ValidatedEcho` method of
 its shape: its unary methods (`Unary`, `StandardUnary`, `CelUnary`) as `ValidatedEcho.Unary`, and
 its client-streaming methods (`ClientStream`, `StandardClientStream`, `CelClientStream`) as
-`ValidatedEcho.ClientStream`. No interop scenario calls it.
+`ValidatedEcho.ClientStream`. No interop scenario calls it. The Nim server, which cannot check requests, does not serve it.
 
 [`proto/editions.proto`](proto/editions.proto) defines `trevrpc.interop.v1.EditionsEcho`, in an
 edition 2024 file, so that every runtime reads and writes the wire format editions give: a string

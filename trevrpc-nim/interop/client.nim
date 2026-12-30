@@ -7,7 +7,8 @@ import ./protos
 
 type
   RunOptions* = object
-    address*, tcpAddress*, earlyAddress*: string ## `host:port`
+    address*, earlyAddress*: string ## `host:port`
+    tcpAddress*: tuple[host: string, port: uint16]
     rootCertificates*, serverName*, dictionary*: string
     transport*: Transport
     expected*: Option[Transport]
@@ -81,16 +82,14 @@ proc connect(
     clients: Clients, address: string, change: Change = nil
 ): Future[RpcChannel] {.async.} =
   ## Another channel as the options say, but for what `change` changes.
-  let
-    options = clients.options
-    tcp = options.tcpAddress.rsplit(':', maxsplit = 1)
+  let options = clients.options
   var settings = ChannelOptions(
     serverName: options.serverName,
     rootCertificates: readFile(options.rootCertificates),
     onlyRootCertificates: true,
     transport: options.transport,
-    tcpHost: tcp[0],
-    tcpPort: uint16(parseUInt(tcp[1])),
+    tcpHost: options.tcpAddress.host,
+    tcpPort: options.tcpAddress.port,
     dictionaries: interopDictionaries(options.dictionary),
   )
   if not change.isNil:
