@@ -22,6 +22,7 @@ mod priority;
 mod quinn_integration;
 mod rate_limit;
 mod remote_addr;
+mod resumption;
 mod session_admission;
 mod tcp_integration;
 mod transport;

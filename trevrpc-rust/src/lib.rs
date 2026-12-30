@@ -61,6 +61,7 @@ mod rate_limit;
 mod request_pump;
 pub mod response;
 mod response_state;
+mod resumption;
 mod retry_info;
 mod serve;
 pub mod server;

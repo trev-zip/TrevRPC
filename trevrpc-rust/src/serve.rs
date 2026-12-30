@@ -67,6 +67,12 @@ impl Server {
     /// while keeping its other settings. It sizes the QUIC stream and connection
     /// windows from the server's [`ServerOptions`], so call it after the options are final.
     ///
+    /// When `tls` asks clients for certificates, the server resumes the session of a client only
+    /// while every certificate that the client sent is valid, by the `time_provider` of `tls`, and
+    /// otherwise does a full handshake. That holds for a `session_storage` and a `ticketer` of your
+    /// own too, which the configuration wraps for it, but not for a configuration that you build
+    /// without this. Clients with raw public keys, which don't expire, go on resuming.
+    ///
     /// Datagrams (the messages of [`crate::Delivery::Unreliable`] directions) are not flow controlled, so the configuration
     /// bounds what the transport buffers for the datagram reader of each connection: 128 KiB,
     /// after which the oldest datagrams are dropped. A server therefore uses at most that much
@@ -90,6 +96,7 @@ impl Server {
         } else {
             0
         };
+        crate::resumption::check_certificates(&mut tls);
         let crypto =
             quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(Error::transport)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));

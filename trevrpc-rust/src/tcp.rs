@@ -356,6 +356,9 @@ impl Server {
     /// certificate authority's connection is closed after the handshake.
     /// [`Server::quic_config`] never offers it, as certificate authorities validate that
     /// challenge over TCP only.
+    ///
+    /// Sessions of clients whose certificates are no longer valid are not resumed, as
+    /// [`Server::quic_config`] has it.
     #[must_use]
     pub fn tcp_tls_config(
         &self,
@@ -379,6 +382,7 @@ impl Server {
         if acme {
             tls.alpn_protocols.push(ACME_TLS_ALPN.to_vec());
         }
+        crate::resumption::check_certificates(&mut tls);
         Arc::new(tls)
     }
 }

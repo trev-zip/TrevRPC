@@ -21,7 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing_subscriber::layer::SubscriberExt as _;
-use trevrpc::client::{CallOptions, Channel, ChannelConfig, ChannelEvent};
+use trevrpc::client::{CallOptions, Channel, ChannelConfig, ChannelEvent, RpcTransport};
 use trevrpc::server::{RequestContext, RouteOptions, Server, ServerOptions};
 use trevrpc::{BoxStream, RpcKind, TransportKind};
 
@@ -29,7 +29,7 @@ use crate::greeter;
 use crate::support::{self, Serving, TestResult};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-const SAFE: &str = "/test.Early/Safe";
+pub const SAFE: &str = "/test.Early/Safe";
 const UNSAFE: &str = "/test.Early/Unsafe";
 /// A server-streaming method that takes early data, which answers with its request twice.
 const WATCH: &str = "/test.Early/Watch";
@@ -38,7 +38,7 @@ const HELD: &str = "call held until the handshake completes";
 
 /// The calls a server's routes ran.
 #[derive(Default)]
-struct Counts {
+pub struct Counts {
     safe: AtomicUsize,
     unsafe_: AtomicUsize,
     watch: AtomicUsize,
@@ -47,7 +47,7 @@ struct Counts {
 }
 
 impl Counts {
-    fn safe(&self) -> usize {
+    pub fn safe(&self) -> usize {
         self.safe.load(Ordering::SeqCst)
     }
 
@@ -68,7 +68,7 @@ impl Counts {
     }
 
     /// What the handlers of `path` saw, `false` before `true`.
-    fn early(&self, path: &str) -> Vec<bool> {
+    pub fn early(&self, path: &str) -> Vec<bool> {
         let mut flags: Vec<bool> = self
             .early
             .lock()
@@ -118,7 +118,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HeldCalls {
 
 /// Waits until `condition` holds, failing the test with `description` if it does not within
 /// [`TEST_TIMEOUT`].
-async fn until(description: &str, condition: impl Fn() -> bool) -> TestResult {
+pub async fn until(description: &str, condition: impl Fn() -> bool) -> TestResult {
     within!(TEST_TIMEOUT, async {
         while !condition() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -130,9 +130,22 @@ async fn until(description: &str, condition: impl Fn() -> bool) -> TestResult {
 
 /// A client session store that counts the session tickets it received.
 #[derive(Debug)]
-struct CountedTickets {
+pub struct CountedTickets {
     store: ClientSessionMemoryCache,
     tickets: AtomicUsize,
+}
+
+impl CountedTickets {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            store: ClientSessionMemoryCache::new(4),
+            tickets: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        self.tickets.load(Ordering::SeqCst)
+    }
 }
 
 impl ClientSessionStore for CountedTickets {
@@ -216,10 +229,7 @@ struct Client {
 
 fn client(cert: &CertificateDer<'static>) -> TestResult<Client> {
     let config = ChannelConfig::new().with_early_data(true);
-    let sessions = Arc::new(CountedTickets {
-        store: ClientSessionMemoryCache::new(4),
-        tickets: AtomicUsize::new(0),
-    });
+    let sessions = CountedTickets::new();
     let mut tls = support::client_tls(cert, &[trevrpc::ALPN])?;
     tls.resumption = Resumption::store(Arc::<CountedTickets>::clone(&sessions));
     let quic = config.quic_config(tls.clone())?;
@@ -240,13 +250,13 @@ async fn connect(addr: SocketAddr, client: &Client) -> TestResult<Channel> {
     )??)
 }
 
-/// Calls `path` on `channel`, marked for early data when `early`.
-async fn call(channel: Channel, path: &'static str, early: bool) -> TestResult {
+/// Calls `path` on `transport`, marked for early data when `early`.
+pub async fn call(transport: impl RpcTransport, path: &'static str, early: bool) -> TestResult {
     let request = greeter::HelloRequest {
         name: path.to_owned(),
     };
     let mut call = trevrpc::client::unary::<_, _, greeter::HelloReply, _>(
-        &channel,
+        &transport,
         path,
         &request,
         CallOptions::default(),
@@ -288,7 +298,7 @@ async fn watch(channel: Channel) -> TestResult {
 }
 
 /// Awaits a call spawned on its own task.
-async fn joined(call: JoinHandle<TestResult>) -> TestResult {
+pub async fn joined(call: JoinHandle<TestResult>) -> TestResult {
     within!(TEST_TIMEOUT, call)??
 }
 
@@ -298,10 +308,7 @@ async fn prime(server: &Serving, client: &Client) -> TestResult {
     let channel = connect(server.udp, client).await?;
     call(channel.clone(), SAFE, true).await?;
     // The session ticket follows the handshake.
-    until("a session ticket", || {
-        client.sessions.tickets.load(Ordering::SeqCst) > 0
-    })
-    .await?;
+    until("a session ticket", || client.sessions.count() > 0).await?;
     channel.close();
     Ok(())
 }
@@ -881,7 +888,7 @@ async fn serve(early_data: bool) -> TestResult<(Serving, Arc<Counts>)> {
 }
 
 /// [`serve`] with a TLS configuration of its own.
-async fn serve_tls(
+pub async fn serve_tls(
     early_data: bool,
     tls: (CertificateDer<'static>, rustls::ServerConfig),
 ) -> TestResult<(Serving, Arc<Counts>)> {
@@ -945,8 +952,8 @@ fn early_data_cannot_go_on_routes_whose_requests_stream() {
 /// that carry Handshake or 1-RTT packets, which complete its handshake, until [`Relay::release`],
 /// and records the others, its Initial and 0-RTT packets, which an attacker can replay. It can hold
 /// back all of the server's datagrams until then too.
-struct Relay {
-    addr: SocketAddr,
+pub struct Relay {
+    pub addr: SocketAddr,
     front: Arc<UdpSocket>,
     back: Arc<UdpSocket>,
     client: Arc<Mutex<Option<SocketAddr>>>,
@@ -960,7 +967,7 @@ struct Relay {
 
 impl Relay {
     /// Starts a relay that forwards the server's datagrams at once.
-    async fn start(server: SocketAddr) -> TestResult<Self> {
+    pub async fn start(server: SocketAddr) -> TestResult<Self> {
         Self::start_with(server, None).await
     }
 
@@ -1052,7 +1059,7 @@ impl Relay {
     }
 
     /// Forwards the datagrams held back so far, and every later one at once.
-    async fn release(&self) {
+    pub async fn release(&self) {
         let mut held = self.held.lock().await;
         for datagram in held.take().unwrap_or_default() {
             let _ = self.back.send(&datagram).await;
