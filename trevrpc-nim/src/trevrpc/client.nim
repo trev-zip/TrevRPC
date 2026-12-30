@@ -85,7 +85,7 @@ proc handle(queue: EventQueue, event: Event) =
 
 proc newClient*(): Client {.raises: [RpcError].} =
   ## A client for this thread. The clients and servers of a process share the library's threads, of
-  ## which there is one, unless the environment variable `TREVRPC_WORKER_THREADS` says otherwise.
+  ## which there are two, unless the environment variable `TREVRPC_WORKER_THREADS` says otherwise.
   result = Client()
   result.open(handle)
 

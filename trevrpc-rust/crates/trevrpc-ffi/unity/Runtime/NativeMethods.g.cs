@@ -37,7 +37,7 @@ namespace TrevRpc.Native
 
         /// <summary>
         ///  Creates a runtime with this many network threads. For 0, they are as many as the environment
-        ///  variable `TREVRPC_WORKER_THREADS` says, or one. Returns null when the system gives it none.
+        ///  variable `TREVRPC_WORKER_THREADS` says, or two. Returns null when the system gives it none.
         /// </summary>
         [DllImport(__DllName, EntryPoint = "trevrpc_runtime_new", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         internal static extern TrevrpcRuntime* trevrpc_runtime_new(uint worker_threads);

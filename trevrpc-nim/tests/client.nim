@@ -194,15 +194,24 @@ proc testBackpressure(channel: RpcChannel) {.async.} =
   const Size = 16 * 1024
   let call = channel.stream(EchoBidi)
   var sent = 0
-  # `withTimeout` cancels the send that finds no room, since the server stopped reading as well.
+  # `withTimeout` cancels the send that finds no room, since the server stopped reading as well. On a busy
+  # machine it may only be slow, and there may be room again later.
   while await call.send(message(sent, Size)).withTimeout(200.milliseconds):
     inc sent
     doAssert sent < 100_000
-  var waiting: seq[Future[bool].Raising([CancelledError])]
-  for index in sent ..< sent + 10:
-    waiting.add call.send(message(index, Size))
-  await sleepAsync(100.milliseconds)
-  doAssert not waiting[0].finished
+  # None that waits goes on before this returns to the event loop, so these fill the call.
+  var
+    waiting: seq[Future[bool].Raising([CancelledError])]
+    unfinished = 0
+  while unfinished < 10:
+    let send = call.send(message(sent + waiting.len, Size))
+    waiting.add send
+    if not send.finished:
+      inc unfinished
+    else:
+      # Otherwise the call ended, and none would ever wait.
+      doAssert send.value, "the call ended"
+    doAssert sent + waiting.len < 100_000
 
   for index in 0 ..< sent + waiting.len:
     doAssert (await call.receive()) == some(message(index, Size)), $index

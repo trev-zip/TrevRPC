@@ -609,7 +609,7 @@ extern "C" {
 uint32_t trevrpc_abi_version(void);
 
 // Creates a runtime with this many network threads. For 0, they are as many as the environment
-// variable `TREVRPC_WORKER_THREADS` says, or one. Returns null when the system gives it none.
+// variable `TREVRPC_WORKER_THREADS` says, or two. Returns null when the system gives it none.
 struct TrevrpcRuntime *trevrpc_runtime_new(uint32_t worker_threads);
 
 // Stops the runtime's threads. Free its queues first: what they start afterwards ends at once.

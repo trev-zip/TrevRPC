@@ -312,7 +312,7 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Model
 
-- **Clients and servers belong to their thread.** The library's threads, which all of the process share, only signal that thread's event loop, which then takes the events. They run no Nim code that touches garbage-collected memory. Methods belong to no thread: make them once, as global `let`s.
+- **Clients and servers belong to their thread.** The library's threads, two that all of the process share unless the environment variable `TREVRPC_WORKER_THREADS` says otherwise, only signal that thread's event loop, which then takes the events. They run no Nim code that touches garbage-collected memory. Methods belong to no thread: make them once, as global `let`s.
 - **Backpressure.** The library reads a call up to 128 messages or 1 MiB ahead of `receive`, and an HTTP request 128 parts or 64 KiB, and `send` waits while the call has no room, for clients and servers alike.
 - **Cancellation.** Cancelling the future of `unary` or `connect` cancels what it does. A cancelled `receive` loses no message, and a cancelled `send` sent none. The handler of a call that ends early, because its client cancelled it or is gone, its deadline passed, a request was refused, such as one that is too large, or the server stops, is cancelled. One that waits in `receive` or `send` may hear of it there first, by an `RpcError` or by false.
 - **Failures** raise an `RpcError`, whose `status` has the code, message, trailing metadata and details.

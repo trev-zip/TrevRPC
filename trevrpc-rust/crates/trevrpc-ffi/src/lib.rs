@@ -1053,13 +1053,17 @@ pub const extern "C" fn trevrpc_abi_version() -> u32 {
     TREVRPC_ABI_VERSION
 }
 
+/// The network threads of a runtime that is not told how many, unless `TREVRPC_WORKER_THREADS` says
+/// otherwise. With many calls at once, one alone is the limit long before an event loop such as Nim's.
+const WORKER_THREADS: usize = 2;
+
 /// Creates a runtime with this many network threads. For 0, they are as many as the environment
-/// variable `TREVRPC_WORKER_THREADS` says, or one. Returns null when the system gives it none.
+/// variable `TREVRPC_WORKER_THREADS` says, or two. Returns null when the system gives it none.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn trevrpc_runtime_new(worker_threads: u32) -> *mut TrevrpcRuntime {
     let threads = || match count(worker_threads) {
-        0 => trevrpc_binding::worker_threads(1),
+        0 => trevrpc_binding::worker_threads(WORKER_THREADS),
         threads => threads,
     };
     match catch_unwind(|| Runtime::new(threads())) {
