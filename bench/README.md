@@ -1035,8 +1035,8 @@ HTTP/2 they would show what `tcp` does.
 - Every worker holds one stream for the whole run, so a run needs one stream
   per worker. TrevRPC servers allow 64 concurrent streams per connection by
   default: 256 workers on one connection fail to open most of theirs, unless
-  the client spreads its calls over several connections, as the Rust, Erlang,
-  Swift, Node.js and Nim channels do over QUIC.
+  the client spreads its calls over several connections, as the channels on
+  the Rust runtime, all but Go's and the browser's, do over QUIC.
 
 The client prints exactly one JSON line to stdout and exits 0, or exits
 non-zero if it could not connect or measure:

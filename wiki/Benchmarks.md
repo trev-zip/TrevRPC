@@ -154,7 +154,7 @@ xychart-beta horizontal
 
 ## About these benchmarks
 
-TrevRPC has two layers of benchmarks: microbenchmarks inside the Go and Rust runtimes, and a load tool that runs the native clients against the servers over QUIC and QMux, next to each language's stock gRPC and Connect libraries as baselines. The Go, Rust and Erlang runtimes and the Python and Swift clients take part in the load tool; the Node.js client and server do too, with figures in [a section of their own](#nodejs); the browser client runs in Chromium, next to plain JSON, connect-web and gRPC-Web ([Browsers](#browsers)); and the Kotlin client runs on Cronet in an Android emulator, over HTTP/3 and HTTP/2 ([Android](#android)).
+TrevRPC has two layers of benchmarks: microbenchmarks inside the Go and Rust runtimes, and a load tool that runs the native clients against the servers over QUIC and QMux, next to each language's stock gRPC and Connect libraries as baselines. The Go, Rust and Erlang runtimes and the Python and Swift clients take part in the load tool; the [Node.js](#nodejs) and [Nim](#nim) clients and servers do too, with figures in sections of their own; the browser client runs in Chromium, next to plain JSON, connect-web and gRPC-Web ([Browsers](#browsers)); and the Kotlin client runs on Cronet in an Android emulator, over HTTP/3 and HTTP/2 ([Android](#android)).
 
 Timings depend on the machine and on whatever else runs on it, so compare results from the same machine only. CI never gates on timings: `nix flake check` runs each benchmark once, and the load tool with a very short matrix, only to keep them working.
 
@@ -219,18 +219,19 @@ nix run .#trevrpc-bench -- --scenarios unary,bidi --sizes 64,4096 --concurrency 
 nix run .#trevrpc-bench -- --table comparison --repeat 3 --tolerance 3
 ```
 
-The load tool uses the interop servers and adds a `bench` subcommand to the Go, Rust, Erlang, Python, Swift and Node.js interop executables, plus a baseline for each of those languages: its stock gRPC and Connect libraries, over HTTP/2 with TLS and their default settings except where a README says otherwise ([`bench/baseline/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/baseline/README.md)). Those are grpc-go and connect-go (`trevrpc-bench-baseline-go`), tonic and connect-rust (`-rust`), grpcbox (`-erlang`), grpcio and connect-py (`-python`), grpc-swift (`-swift`), and grpc-js and connect-node (`-node`), whose figures are under [Node.js](#nodejs); Erlang has no Connect library, and connect-swift does not build on Linux. Every baseline but Node.js's also has [REST](https://trev.zip/llc/TrevRPC/src/branch/main/bench/baseline/README.md#rest): plain JSON with no RPC framework, the way most services that do not use gRPC talk, on each language's usual HTTP stack (`net/http` and `encoding/json`, axum and reqwest, cowboy and gun, httpx, AsyncHTTPClient and Codable), over HTTP/2 on one connection (`rest`) and over HTTP/1.1 with a pool of connections (`rest-h1`), for unary calls and server streams, so that this page's tables have REST columns for those two scenarios only. Every client runs against every server over QUIC and QMux over TLS, and every baseline's clients against every baseline server of their protocol, for every combination of scenario, message size, and concurrency; with `--baseline-pairs home`, which the flake check runs, each baseline's clients run against its own servers only, or Python's and Swift's, which have none, against Go's. The baselines' clients and servers are named after the protocol and the language, as `grpc-go`, `connect-rust` or `rest-h1-erlang`. [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md) is the contract: flags, scenarios, and the JSON output.
+The load tool uses the interop servers and adds a `bench` subcommand to the Go, Rust, Erlang, Python, Swift, Node.js and Nim interop executables, plus a baseline for each of those languages but Nim: its stock gRPC and Connect libraries, over HTTP/2 with TLS and their default settings except where a README says otherwise ([`bench/baseline/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/baseline/README.md)). Those are grpc-go and connect-go (`trevrpc-bench-baseline-go`), tonic and connect-rust (`-rust`), grpcbox (`-erlang`), grpcio and connect-py (`-python`), grpc-swift (`-swift`), and grpc-js and connect-node (`-node`), whose figures are under [Node.js](#nodejs); Erlang has no Connect library, and connect-swift does not build on Linux. Every baseline but Node.js's also has [REST](https://trev.zip/llc/TrevRPC/src/branch/main/bench/baseline/README.md#rest): plain JSON with no RPC framework, the way most services that do not use gRPC talk, on each language's usual HTTP stack (`net/http` and `encoding/json`, axum and reqwest, cowboy and gun, httpx, AsyncHTTPClient and Codable), over HTTP/2 on one connection (`rest`) and over HTTP/1.1 with a pool of connections (`rest-h1`), for unary calls and server streams, so that this page's tables have REST columns for those two scenarios only. Every client runs against every server over QUIC and QMux over TLS, and every baseline's clients against every baseline server of their protocol, for every combination of scenario, message size, and concurrency; with `--baseline-pairs home`, which the flake check runs, each baseline's clients run against its own servers only, or Python's and Swift's, which have none, against Go's. The baselines' clients and servers are named after the protocol and the language, as `grpc-go`, `connect-rust` or `rest-h1-erlang`. [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md) is the contract: flags, scenarios, and the JSON output.
 
-The packaged `trevrpc-bench` runs the Go, Rust and Node.js servers and clients, the Python and Swift clients, and the Go, Rust, Python, Swift and Node.js baselines. The Erlang interop executable and the Erlang baseline are not packaged in, so name every runtime to include them:
+The packaged `trevrpc-bench` runs the Go, Rust, Node.js and Nim servers and clients, the Python and Swift clients, and the Go, Rust, Python, Swift and Node.js baselines. The Erlang interop executable and the Erlang baseline are not packaged in, so name every runtime to include them:
 
 ```sh
 nix shell .#trevrpc-bench .#trevrpc-erlang-interop .#trevrpc-go-interop .#trevrpc-rust .#trevrpc-py-interop .#trevrpc-swift \
-  .#trevrpc-js-interop-node .#trevrpc-bench-baseline-{go,rust,erlang,python,swift,node} --command \
+  .#trevrpc-js-interop-node .#trevrpc-nim-interop .#trevrpc-bench-baseline-{go,rust,erlang,python,swift,node} --command \
   trevrpc-bench --table comparison --repeat 3 --tolerance 3 \
   --server go=trevrpc-interop-go --server rust=trevrpc-interop-rust --server erlang=trevrpc-interop-erlang \
-  --server node=trevrpc-interop-js \
+  --server node=trevrpc-interop-js --server nim=trevrpc-interop-nim \
   --client go=trevrpc-interop-go --client rust=trevrpc-interop-rust --client erlang=trevrpc-interop-erlang \
   --client python=trevrpc-interop-python --client swift=trevrpc-interop-swift --client node=trevrpc-interop-js \
+  --client nim=trevrpc-interop-nim \
   --baseline go=trevrpc-bench-baseline-go --baseline rust=trevrpc-bench-baseline-rust \
   --baseline erlang=trevrpc-bench-baseline-erlang --baseline python=trevrpc-bench-baseline-python \
   --baseline swift=trevrpc-bench-baseline-swift --baseline node=trevrpc-bench-baseline-node \
@@ -261,7 +262,7 @@ The Erlang, Swift and Android clients report no wire bytes.
 | `validation-unary`         | `unary` with a request whose rules `--validation` picks             |
 | `validation-client-stream` | `client-stream` with requests whose rules `--validation` picks      |
 
-`--concurrency` is the number of workers sharing one channel, each with one call or stream in flight. The channel uses one connection, except that the Rust and Erlang clients spread QUIC calls over several once they work them hard enough ([Rust](Rust-Guide.md#several-quic-connections), [Erlang](Erlang-Guide.md#several-quic-connections)). The defaults (64-byte messages, concurrency 1 and 64, 5 s runs after 1 s of warmup) take a few minutes.
+`--concurrency` is the number of workers sharing one channel, each with one call or stream in flight. The channel uses one connection, except that the clients on the Rust runtime (all but Go's and the browser's) spread QUIC calls over several once they work them hard enough ([Rust](Rust-Guide.md#several-quic-connections), [Erlang](Erlang-Guide.md#several-quic-connections)). The defaults (64-byte messages, concurrency 1 and 64, 5 s runs after 1 s of warmup) take a few minutes.
 
 - **Repeats.** `--repeat N` runs each cell up to N times and reports the run with the median messages per second. With `--tolerance PERCENT`, a cell stops repeating once two of its runs agree within that share.
 - **Tables.** `--table NAME` runs only the cells one table on this page reads, with its options: `comparison`, `compression`, `structured`, `structured-compression`, `pairs`, `link`, `lossy`, `metadata`, `datagrams`, `validation`, `burst`, `priority`, `live`, `video`, `browser`, `browser-compression`, `browser-structured`, `browser-lossy`, `access`, `coverage`, or `first-call` (see [`bench/tables.py`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/tables.py)).
@@ -290,13 +291,13 @@ The results on this page come from one machine, the bench host: a dedicated Ryze
 
 The Rust executables, TrevRPC's and the baselines', are built with Cargo's default release profile, which is what an application gets unless it sets its own. Link-time optimization makes both faster, and on unary calls the baselines more so: with fat LTO and one codegen unit, 64-byte unary calls with 64 workers gained 15% over TrevRPC QUIC and 12% over QMux, 24% on tonic, 23% on connect-rust, and 24% (HTTP/2) and 18% (HTTP/1.1) on axum and reqwest. Those gains come from a session of their own on 2026-12-27, at `e9346c3f` ([results](https://trev.zip/llc/TrevRPC/issues/1355)). [Build Profile](Rust-Guide.md#build-profile) in the Rust guide has the settings and what they cost.
 
-Every table is the median of up to three runs (`--table NAME --repeat 3 --tolerance 3`) of TrevRPC at `bf11639c` (`main` after [#1284](https://trev.zip/llc/TrevRPC/pulls/1284), version 1.14.1), from one session on the bench host, from 2026-12-22 04:30 to 2026-12-23 06:52 (26 hours 21 minutes), holding the 7 cores throughout. Six sets of cells come from other sessions: everything under [Node.js](#nodejs), from 2026-12-30; [Every client against every server](#every-client-against-every-server), from one of its own on 2026-12-21 with `main` after [#1279](https://trev.zip/llc/TrevRPC/pulls/1279); the Android client's two builds of [Android and #867](#android-and-867), from 2026-12-06; the validation microbenchmarks of [Request validation](#request-validation), from 2026-11-09; the Rust client's 16 KiB droppable frames at about 3% loss in [Live frames](#live-frames), the median of 16 runs of the same build on 2026-12-23; and the Swift client's rows of [Datagram messages](#datagram-messages) and of the paced messages under [Access networks](#access-networks), measured on 2026-12-23 with a newer Swift client ([Swift](#swift)). The session ran every table first with the Go, Rust and Erlang servers and clients, the Python and Swift clients, each language's gRPC, Connect and REST baselines and Chromium, then the Android client's pass of each table with only the Go server, so that the emulator never ran next to another client's cells. Each language's baselines run in the language's own libraries: grpc-go and connect-go, tonic and connect-rust, grpcbox, grpcio and connect-py, and grpc-swift, with REST on each language's usual HTTP stack. The Swift client is trevrpc-swift at `bf11639c` built on swift-network-evolution 0.9.0 with [apple/swift-network-evolution#421](https://github.com/apple/swift-network-evolution/pull/421), the fix of [#1107](https://trev.zip/llc/TrevRPC/issues/1107), which is merged upstream and unreleased ([Swift](#swift)). Most loopback cells spread under 3% across their runs (93% of those of the native clients and the baselines, 88% of Erlang's), Android's more; lossy links, where a run can hit a burst at the wrong moment, spread far more, over TCP most.
+Every table is the median of up to three runs (`--table NAME --repeat 3 --tolerance 3`) of TrevRPC at `bf11639c` (`main` after [#1284](https://trev.zip/llc/TrevRPC/pulls/1284), version 1.14.1), from one session on the bench host, from 2026-12-22 04:30 to 2026-12-23 06:52 (26 hours 21 minutes), holding the 7 cores throughout. Seven sets of cells come from other sessions: everything under [Node.js](#nodejs) and under [Nim](#nim), both from 2026-12-30; [Every client against every server](#every-client-against-every-server), from one of its own on 2026-12-21 with `main` after [#1279](https://trev.zip/llc/TrevRPC/pulls/1279); the Android client's two builds of [Android and #867](#android-and-867), from 2026-12-06; the validation microbenchmarks of [Request validation](#request-validation), from 2026-11-09; the Rust client's 16 KiB droppable frames at about 3% loss in [Live frames](#live-frames), the median of 16 runs of the same build on 2026-12-23; and the Swift client's rows of [Datagram messages](#datagram-messages) and of the paced messages under [Access networks](#access-networks), measured on 2026-12-23 with a newer Swift client ([Swift](#swift)). The session ran every table first with the Go, Rust and Erlang servers and clients, the Python and Swift clients, each language's gRPC, Connect and REST baselines and Chromium, then the Android client's pass of each table with only the Go server, so that the emulator never ran next to another client's cells. Each language's baselines run in the language's own libraries: grpc-go and connect-go, tonic and connect-rust, grpcbox, grpcio and connect-py, and grpc-swift, with REST on each language's usual HTTP stack. The Swift client is trevrpc-swift at `bf11639c` built on swift-network-evolution 0.9.0 with [apple/swift-network-evolution#421](https://github.com/apple/swift-network-evolution/pull/421), the fix of [#1107](https://trev.zip/llc/TrevRPC/issues/1107), which is merged upstream and unreleased ([Swift](#swift)). Most loopback cells spread under 3% across their runs (93% of those of the native clients and the baselines, 88% of Erlang's), Android's more; lossy links, where a run can hit a burst at the wrong moment, spread far more, over TCP most.
 
 Earlier revisions of this page ran on the same machine with boost on and the benchmark free to use all 16 threads, and before 2026-11-06 on a shared container; and until this one, they counted only operations that started and ended inside the window ([#817](https://trev.zip/llc/TrevRPC/issues/817)), which read cells whose calls take a sizeable part of the window low. So do not compare numbers with older revisions; compare a change by alternating old and new binaries in one session.
 
 ## Comparison with gRPC and Connect
 
-`--table comparison`: loopback on the [bench host](#the-bench-host), in thousands of messages per second, one table per scenario. Each language has up to six columns: its own gRPC, Connect and REST libraries, and TrevRPC over QUIC and QMux, each a client against its home server, which is the language's own, or the Go server for the Python and Swift clients (and Android, below). The gRPC and Connect columns are grpc-go and connect-go for Go, tonic and connect-rust for Rust, grpcbox for Erlang, grpcio and connect-py for Python, and grpc-swift for Swift; the REST columns are plain JSON over HTTP/2 on one connection (`REST`) and over HTTP/1.1 with a pool of up to 64 connections, one per worker (`REST HTTP/1.1`), on `net/http`, axum and reqwest, cowboy and gun, httpx, and AsyncHTTPClient, as [Load benchmarks](#load-benchmarks) describes. Erlang and Swift have no Connect library, and a REST service streams no requests, so `client-stream` and `bidi` have no REST columns. The Android client's columns are under [Android](#android), and Node.js, measured later, has [tables of its own](#nodejs).
+`--table comparison`: loopback on the [bench host](#the-bench-host), in thousands of messages per second, one table per scenario. Each language has up to six columns: its own gRPC, Connect and REST libraries, and TrevRPC over QUIC and QMux, each a client against its home server, which is the language's own, or the Go server for the Python and Swift clients (and Android, below). The gRPC and Connect columns are grpc-go and connect-go for Go, tonic and connect-rust for Rust, grpcbox for Erlang, grpcio and connect-py for Python, and grpc-swift for Swift; the REST columns are plain JSON over HTTP/2 on one connection (`REST`) and over HTTP/1.1 with a pool of up to 64 connections, one per worker (`REST HTTP/1.1`), on `net/http`, axum and reqwest, cowboy and gun, httpx, and AsyncHTTPClient, as [Load benchmarks](#load-benchmarks) describes. Erlang and Swift have no Connect library, and a REST service streams no requests, so `client-stream` and `bidi` have no REST columns. The Android client's columns are under [Android](#android), and [Node.js](#nodejs) and [Nim](#nim), measured later, have tables of their own.
 
 `unary`:
 
@@ -560,6 +561,105 @@ On a link with a 20 ms round trip and burst loss, as in [Lossy links](#lossy-lin
 - **Without loss, flow control holds the libraries back.** Node.js's `http2` gives a connection a window of 64 KiB by default, less than 64 workers have under way, so their unary calls take two round trips and their streams about 20. grpc-js has an option for it: with `grpc-node.flow_control_window` at 1 MiB in the client, its `server-stream` carried 15.2k messages per second, about ten times as many, in a run of 5 s. Its unary calls stayed at 1.5k, as the server's window limits the requests.
 - **With loss, every run of TrevRPC over QUIC beat every run of either library.** At the medians it carries 1.3-1.4 times what the faster of them does at about 1% loss, and 1.8-1.9 times at about 3%.
 - **The lanes over TCP vary widely at about 3% loss,** where a burst can stall the whole connection: QMux's `server-stream` runs range from 114 to 587 messages per second, grpc-js's from 47 to 548 and connect-node's from 16 to 633, so their order there means little. QUIC's stay within 9% of each other.
+
+### Nim
+
+The Nim client and server (`trevrpc-nim`) run on the Rust runtime too, through a C library whose two network threads carry all connections of the process. Handlers, and the encoding and decoding of messages, run on the one thread of the program's event loop. The figures below come from a session of their own on the [bench host](#the-bench-host), on 2026-12-30, at `7f117d3e` (`main` after [#1544](https://trev.zip/llc/TrevRPC/pulls/1544)) with Nim 2.2.12, medians of up to three runs unless said otherwise, which spread by less than 10% without loss, except where noted. The Rust client and server ran in the same session, so compare the figures with each other only. The page has no gRPC baseline for Nim. The cells of `--table comparison`, each client against its own server, in thousands of messages per second:
+
+| Scenario, size, workers    | Nim QUIC | Nim QMux | Rust QUIC | Rust QMux |
+| -------------------------- | -------- | -------- | --------- | --------- |
+| `unary`, 64 B, 1           | 8.4      | 9.3      | 12.2      | 12.6      |
+| `unary`, 64 B, 64          | 126      | 131      | 153       | 166       |
+| `unary`, 4 KiB, 64         | 78       | 91       | 95        | 114       |
+| `server-stream`, 64 B, 1   | 426      | 478      | 607       | 636       |
+| `server-stream`, 64 B, 64  | 2,256    | 2,406    | 5,574     | 6,226     |
+| `server-stream`, 4 KiB, 64 | 314      | 320      | 397       | 313       |
+| `client-stream`, 64 B, 1   | 340      | 405      | 411       | 557       |
+| `client-stream`, 64 B, 64  | 1,693    | 1,752    | 3,773     | 4,448     |
+| `client-stream`, 4 KiB, 64 | 131      | 138      | 162       | 165       |
+| `bidi`, 64 B, 1            | 9.0      | 9.8      | 13.7      | 17.7      |
+| `bidi`, 64 B, 64           | 162      | 126      | 231       | 250       |
+| `bidi`, 4 KiB, 64          | 98       | 70       | 120       | 143       |
+
+- **Calls, round trips and large messages** run at 66-83% of Rust's over QUIC. Over QMux they run at 73-102%, but for `bidi`, at 49-55%.
+- **Many small streamed messages** are where one event loop is the limit: with 64 workers, Nim streams 1.7-2.4 million 64-byte messages per second, 39-45% of what Rust does on several threads.
+
+Microseconds of CPU time per message, client and then server, with 64 workers and 64-byte messages, measured as in [CPU and memory](#cpu-and-memory):
+
+| Scenario        | Nim QUIC    | Nim QMux    | Rust QUIC   | Rust QMux   |
+| --------------- | ----------- | ----------- | ----------- | ----------- |
+| `unary`         | 17.1 / 18.8 | 14.9 / 17.3 | 30.9 / 36.7 | 22.1 / 25.5 |
+| `server-stream` | 1.1 / 1.2   | 1.0 / 1.1   | 1.2 / 1.0   | 0.9 / 0.7   |
+| `client-stream` | 1.5 / 1.6   | 1.4 / 1.4   | 1.6 / 1.6   | 1.1 / 1.3   |
+| `bidi`          | 13.8 / 13.4 | 13.8 / 14.3 | 19.8 / 18.9 | 12.5 / 15.9 |
+
+A Nim process is slower than a Rust one here, but takes no more CPU time over QUIC, save for a server's `server-stream`: it uses 2.2-2.7 cores, where Rust spreads the work over 4.4-6.5. In the cells with 64 workers its client peaks at 16-52 MiB and its server at 13-137 MiB, and Rust's at 26-93 and 36-97 MiB.
+
+With [structured payloads](#structured-payloads), one thread has to encode or decode all of the messages' fields, and falls further behind the more there are in a second. Thousands of messages per second, `--table structured`:
+
+| Scenario, size, workers    | Nim QUIC | Nim QMux | Rust QUIC | Rust QMux |
+| -------------------------- | -------- | -------- | --------- | --------- |
+| `unary`, 1 KiB, 1          | 8.0      | 8.3      | 9.9       | 11.0      |
+| `unary`, 1 KiB, 64         | 109      | 104      | 122       | 134       |
+| `unary`, 4 KiB, 64         | 61       | 62       | 75        | 82        |
+| `server-stream`, 1 KiB, 1  | 276      | 321      | 254       | 241       |
+| `server-stream`, 1 KiB, 64 | 580      | 587      | 1,523     | 1,803     |
+| `server-stream`, 4 KiB, 64 | 174      | 170      | 397       | 451       |
+| `client-stream`, 1 KiB, 1  | 112      | 101      | 108       | 120       |
+| `client-stream`, 1 KiB, 64 | 155      | 124      | 660       | 730       |
+| `client-stream`, 4 KiB, 64 | 30       | 28       | 160       | 184       |
+| `bidi`, 1 KiB, 1           | 8.5      | 9.5      | 11.6      | 14.7      |
+| `bidi`, 1 KiB, 64          | 152      | 98       | 165       | 178       |
+| `bidi`, 4 KiB, 64          | 54       | 51       | 91        | 101       |
+
+With one worker, where Rust's encoding is on one thread as well, Nim streams 84-133% of what Rust does. With 64 it carries 33-44% of Rust's `server-stream` messages and 15-24% of its `client-stream` ones. The runs of `client-stream` with 4 KiB over QUIC spread by 22%.
+
+Against the Rust client and server, in thousands of 64-byte messages per second, over QUIC and then QMux:
+
+| Scenario, workers   | Nim client, Nim server | Nim client, Rust server | Rust client, Nim server | Rust client, Rust server |
+| ------------------- | ---------------------- | ----------------------- | ----------------------- | ------------------------ |
+| `unary`, 1          | 8.4 / 9.3              | 8.8 / 10.2              | 10.5 / 10.9             | 12.2 / 12.6              |
+| `unary`, 64         | 126 / 131              | 93 / 145                | 102 / 113               | 153 / 166                |
+| `server-stream`, 1  | 426 / 478              | 505 / 523               | 481 / 581               | 607 / 636                |
+| `server-stream`, 64 | 2,256 / 2,406          | 2,152 / 2,300           | 2,002 / 2,105           | 5,574 / 6,226            |
+| `client-stream`, 1  | 340 / 405              | 385 / 451               | 374 / 439               | 411 / 557                |
+| `client-stream`, 64 | 1,693 / 1,752          | 1,329 / 1,385           | 1,719 / 1,843           | 3,773 / 4,448            |
+| `bidi`, 1           | 9.0 / 9.8              | 10.9 / 14.3             | 11.2 / 12.7             | 13.7 / 17.7              |
+| `bidi`, 64          | 162 / 126              | 132 / 133               | 124 / 162               | 231 / 250                |
+
+The [first call](#first-calls) on a new connection takes as long as Rust's, within 1 ms: a median of 41.1 ms on a link with a 20 ms round trip and 202.9 ms with 100 ms, and with 0-RTT 21.0 and 102.0 ms. Every call of the 0-RTT cells ran from early data. A resumed session without 0-RTT makes no difference to it.
+
+On a link with a 20 ms round trip and burst loss, as in [Lossy links](#lossy-links), with 64 workers and 1 KiB messages, 10 to a stream, in messages per second:
+
+| Scenario, link                 | Nim QUIC | Nim QMux | Rust QUIC | Rust QMux |
+| ------------------------------ | -------- | -------- | --------- | --------- |
+| `unary`, no loss               | 3.2k     | 3.2k     | 3.2k      | 3.2k      |
+| `unary`, about 1% loss         | 943      | 868      | 963       | 902       |
+| `unary`, about 3% loss         | 589      | 318      | 593       | 504       |
+| `server-stream`, no loss       | 31.7k    | 31.5k    | 31.7k     | 31.7k     |
+| `server-stream`, about 1% loss | 1,204    | 1,098    | 1,262     | 996       |
+| `server-stream`, about 3% loss | 728      | 138      | 760       | 340       |
+
+There the network is the limit, and Nim is within 5% of Rust over QUIC. Over QMux at about 3% loss the three runs of a cell range up to 2.6-fold, so the differences there mean little.
+
+What the server's check of requests costs, as in [Request validation](#request-validation), in thousands of messages per second and the change from no rules, over QUIC, with each client against its own server. Nim ran again for this after the rest of the session, at `eeb05084`, the branch of [#1553](https://trev.zip/llc/TrevRPC/pulls/1553), which was merged as `cfb27915`, with protovalidate-nim 0.1.1:
+
+| Scenario, size, workers    | Nim, no rules | Nim, standard |   Nim, CEL | Rust, no rules | Rust, standard |  Rust, CEL |
+| -------------------------- | ------------: | ------------: | ---------: | -------------: | -------------: | ---------: |
+| `unary`, 64 B, 1           |           8.4 |     8.1 (-3%) |  8.2 (-2%) |           11.2 |    10.1 (-10%) | 8.0 (-29%) |
+| `unary`, 64 B, 64          |           120 |     123 (+2%) |  123 (+2%) |            149 |     129 (-13%) | 100 (-33%) |
+| `unary`, 4 KiB, 1          |           6.5 |     6.5 (-1%) |  6.5 (+1%) |            9.0 |     7.9 (-12%) | 6.5 (-28%) |
+| `unary`, 4 KiB, 64         |            76 |      75 (-1%) |   78 (+2%) |             92 |       84 (-9%) |  70 (-23%) |
+| `client-stream`, 64 B, 1   |           320 |    257 (-20%) | 256 (-20%) |            369 |     168 (-54%) |  53 (-86%) |
+| `client-stream`, 64 B, 64  |         1,266 |    654 (-48%) | 659 (-48%) |          2,784 |   1,159 (-58%) | 436 (-84%) |
+| `client-stream`, 4 KiB, 1  |            57 |      56 (-3%) |   56 (-2%) |             65 |       61 (-7%) |  33 (-49%) |
+| `client-stream`, 4 KiB, 64 |           121 |    109 (-10%) | 109 (-10%) |            160 |      148 (-8%) | 125 (-22%) |
+
+- **CEL rules cost Nim no more than standard ones,** as [protovalidate-nim](https://trev.zip/llc/protovalidate-nim) compiles both to Nim code. Rust evaluates them while it runs, so with them Nim streams 1.5-4.8 times as many 64-byte messages, though without any rules it streams fewer.
+- **A check takes about 0.75 µs** of the event loop for a message of 64 bytes, and 0.5-0.9 µs for one of 4 KiB. That halves the uploads of small messages with 64 workers, and is within the noise for unary calls.
+- **The client's own check** costs up to 10% of the 64-byte uploads, and at most 5% elsewhere.
+
+What [reports of calls](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim#metrics) cost a Nim server, with both `onCallStarted` and `onCallFinished` adding up numbers, medians of five alternating runs with the Rust client and 64-byte messages: 16% of its unary calls over QUIC with 64 workers (103k to 86k per second) and 18% over QMux, 2-4% with one worker, and 2-4% of the messages of a `client-stream`, which has 100 to a call. A server without these procs reports nothing.
 
 ### Android
 
@@ -1096,7 +1196,7 @@ Thousands of messages per second over loopback, 1 KiB, 64 workers:
 
 ## Lossy links
 
-Loopback has no loss and almost no latency, which hides what QUIC is for. `--netem PROFILE` runs the benchmark in a Linux network namespace whose loopback link applies [netem](https://man7.org/linux/man-pages/man8/tc-netem.8.html), such as `--netem 'delay 10ms loss 1%'`, without root. The link has a 1500-byte MTU and segments offloaded super-packets before netem, as a NIC would, so loss applies to each frame. The link of the sessions on this page, but for those of [Congestion control](#congestion-control) and [Node.js](#nodejs), segmented only the super-packets larger than a frame, so a batch of datagrams that fit one was lost or delivered as a whole, such as the two probes the Erlang server sends at a probe timeout ([#1325](https://trev.zip/llc/TrevRPC/issues/1325)). The Erlang server's tail latencies under loss are therefore not comparable with those of later sessions. The link of every session on this page but [Node.js](#nodejs)'s also let some packets overtake others, mostly during the Wi-Fi profiles' episodes and at high rates, for which a sender takes packets for lost that weren't ([#1462](https://trev.zip/llc/TrevRPC/issues/1462)). In the cells compared, that hardly shows: with a link that keeps packets in order, on 2026-12-29, 46 of 48 cells of Go and Rust over QUIC and QMux were within about 5% of the old link's, as medians of three runs, on both Wi-Fi profiles, without loss and at about 1% loss. The other two are over QMux, whose runs vary most: Rust's uploads while roaming were 12% slower, and Go's downloads at about 1% loss 17% faster, where one of the old link's runs had stalled. For [sharing a link](#sharing-a-link), ten groups of Cubic, BBRv3 and TCP flows ended with shares within 3 points of the old link's at the median, but for one of 6 points between Cubic and TCP, whose runs differ by more. Other clients, profiles and tables weren't compared. Netem delays each direction, so `delay 10ms` is a 20 ms round trip. Given more than once, `--netem` runs the matrix once per profile. See [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#network-emulation) for the details.
+Loopback has no loss and almost no latency, which hides what QUIC is for. `--netem PROFILE` runs the benchmark in a Linux network namespace whose loopback link applies [netem](https://man7.org/linux/man-pages/man8/tc-netem.8.html), such as `--netem 'delay 10ms loss 1%'`, without root. The link has a 1500-byte MTU and segments offloaded super-packets before netem, as a NIC would, so loss applies to each frame. The link of the sessions on this page, but for those of [Congestion control](#congestion-control), [Node.js](#nodejs) and [Nim](#nim), segmented only the super-packets larger than a frame, so a batch of datagrams that fit one was lost or delivered as a whole, such as the two probes the Erlang server sends at a probe timeout ([#1325](https://trev.zip/llc/TrevRPC/issues/1325)). The Erlang server's tail latencies under loss are therefore not comparable with those of later sessions. The link of every session on this page but those of [Node.js](#nodejs) and [Nim](#nim) also let some packets overtake others, mostly during the Wi-Fi profiles' episodes and at high rates, for which a sender takes packets for lost that weren't ([#1462](https://trev.zip/llc/TrevRPC/issues/1462)). In the cells compared, that hardly shows: with a link that keeps packets in order, on 2026-12-29, 46 of 48 cells of Go and Rust over QUIC and QMux were within about 5% of the old link's, as medians of three runs, on both Wi-Fi profiles, without loss and at about 1% loss. The other two are over QMux, whose runs vary most: Rust's uploads while roaming were 12% slower, and Go's downloads at about 1% loss 17% faster, where one of the old link's runs had stalled. For [sharing a link](#sharing-a-link), ten groups of Cubic, BBRv3 and TCP flows ended with shares within 3 points of the old link's at the median, but for one of 6 points between Cubic and TCP, whose runs differ by more. Other clients, profiles and tables weren't compared. Netem delays each direction, so `delay 10ms` is a 20 ms round trip. Given more than once, `--netem` runs the matrix once per profile. See [`bench/README.md`](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md#network-emulation) for the details.
 
 ```sh
 nix run .#trevrpc-bench -- --netem 'delay 10ms' --netem 'delay 10ms loss gemodel 1% 20% 60% 0%'
@@ -1776,7 +1876,7 @@ The [bench host](#the-bench-host), medians of up to three runs. Each runtime's c
 
 - **Counted in round trips, TrevRPC's first call takes 2, or 1 with 0-RTT; Connect, tonic and REST take 3, and grpc-go 4.** QUIC sets up the connection and TLS in one round trip, where TCP and then TLS 1.3 take one each, before the call's own round trip, over HTTP/1.1 as over HTTP/2. grpc-go takes a fourth: its connection becomes ready only once the server's HTTP/2 SETTINGS frame has arrived, which the server sends after the handshake completes. So over a 100 ms round trip, a first call with 0-RTT returns in a third of the time Connect's or REST's takes and a quarter of grpc-go's, and without 0-RTT in two thirds and a half of theirs. The p99s are within 2 ms of the medians over the 20 ms round trip, and within 8 ms over 100 ms.
 - **Resuming saves no round trip,** only the certificate and its check: up to 0.7 ms here, with a P-256 certificate from a test CA. 0-RTT is what saves one, and only on a connection that resumes, for methods whose schema opts in, since anyone on the path can replay early data (see [TLS Resumption and 0-RTT](Connection-Lifecycle.md#tls-resumption-and-0-rtt)). In every 0-RTT cell, every call ran from early data, as the server reported it.
-- **Every server answers an early call one round trip after the client's first flight,** sending the response before the client's Finished completes the server's handshake (0.5-RTT data). The Erlang server did not until `trevrpc_quic` 3.4.6: before it, its own 0-RTT cells took as long as its resumed ones, 42.5 ms and 204.2 ms ([#1224](https://trev.zip/llc/TrevRPC/issues/1224)). The Swift, browser and Kotlin clients send no early data (see [Current Limitations](Current-Limitations.md)), and run none of these cells; the Node.js client's are under [Node.js](#nodejs).
+- **Every server answers an early call one round trip after the client's first flight,** sending the response before the client's Finished completes the server's handshake (0.5-RTT data). The Erlang server did not until `trevrpc_quic` 3.4.6: before it, its own 0-RTT cells took as long as its resumed ones, 42.5 ms and 204.2 ms ([#1224](https://trev.zip/llc/TrevRPC/issues/1224)). The Swift, browser and Kotlin clients send no early data (see [Current Limitations](Current-Limitations.md)), and run none of these cells; those of the Node.js and Nim clients are under [Node.js](#nodejs) and [Nim](#nim).
 - **Each client hands the session from one channel to the next,** as an application that keeps a session across runs would: Go and Rust through their TLS library's session store, shared between the worker's channels, and Erlang and Python through the channels' `session` option. A new Erlang channel holds a call made right after it started until its resumed connection takes it, so the call goes with the connection's first flight.
 
 ## Call priority
