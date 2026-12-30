@@ -269,7 +269,7 @@ prost = "0.14.4"
 # platform verifier, which nothing uses (client configurations come from
 # crypto::client_config_builder), and for aws-lc-rs: the crypto provider features pick between that
 # and ring.
-quinn = { package = "trev-quinn", version = "0.1.6", default-features = false, features = [
+quinn = { package = "trev-quinn", version = "0.1.7", default-features = false, features = [
   "bloom",
   "runtime-tokio",
   "rustls",

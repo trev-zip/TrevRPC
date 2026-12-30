@@ -36,7 +36,7 @@ prost = { version = "0.14.4", optional = true }
 # The stable ABI: one wheel per platform for every Python from 3.14 on, as protobuf-py ships.
 pyo3 = { version = "0.30.1", features = ["abi3-py314"] }
 # For the rustls that trevrpc uses.
-quinn = { package = "trev-quinn", version = "0.1.6", default-features = false }
+quinn = { package = "trev-quinn", version = "0.1.7", default-features = false }
 # The system's roots, where OpenSSL's environment variables and paths or the platform have them.
 rustls-native-certs = "0.8.5"
 tokio = { version = "1.48.0", features = ["rt-multi-thread", "sync", "time"] }

@@ -27,7 +27,7 @@ napi = { version = "3.18.0", default-features = false, features = ["napi8"] }
 napi-derive = { version = "3.9.0", default-features = false }
 prost = "0.14.4"
 # For the rustls that trevrpc uses.
-quinn = { package = "trev-quinn", version = "0.1.6", default-features = false }
+quinn = { package = "trev-quinn", version = "0.1.7", default-features = false }
 tokio = { version = "1.48.0", features = ["net", "rt-multi-thread", "sync", "time"] }
 # By path alone: this crate is only ever built from the workspace.
 trevrpc = { path = "../..", features = ["dev-certificate"] }

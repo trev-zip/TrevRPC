@@ -2924,9 +2924,9 @@ dependencies = [
 
 [[package]]
 name = "trev-quinn"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74207e84b08d45dc4f6687cd4afa5abe044d1f659e8a81d877b74539fa0d9826"
+checksum = "0abf24bda5a9477bc77bf4c2aaa01d315454846a917cbf30793f94001eeaa164"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2944,9 +2944,9 @@ dependencies = [
 
 [[package]]
 name = "trev-quinn-proto"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5072cfbd920da479606f5b03a2f67a734be35fdeced8116ff93ec213c2d434fb"
+checksum = "c9bff470db72a46885b84ae92620d626b513405321e74613c4f2b41acb5b04b2"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2968,9 +2968,9 @@ dependencies = [
 
 [[package]]
 name = "trev-quinn-udp"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8417cdaf342475cdbb198edba20dc9d6e1626dc6ac6e2f74a456020c4911c9ed"
+checksum = "daeed465727d37e95995eca5f21fbb4a791ceeb5fdf7cce0ba6220caa169d4b2"
 dependencies = [
  "cfg_aliases",
  "libc",
