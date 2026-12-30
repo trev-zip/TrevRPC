@@ -3,8 +3,10 @@
 use std::net::SocketAddr;
 
 use http::StatusCode;
+use tokio::sync::watch;
 
-use crate::server::{AdmissionHeader, Server};
+use crate::serve::unless_shutting_down;
+use crate::server::{AdmissionAnswer, AdmissionHeader, Server, WebTransportAdmission};
 
 /// The request headers as an admission callback sees them.
 pub fn admission_headers(headers: &http::HeaderMap) -> Vec<AdmissionHeader<'_>> {
@@ -17,32 +19,63 @@ pub fn admission_headers(headers: &http::HeaderMap) -> Vec<AdmissionHeader<'_>> 
         .collect()
 }
 
+/// A browser session request that was not refused: admitted, or waiting for the answer of an
+/// asynchronous admission.
+pub struct Admission(Option<AdmissionAnswer>);
+
+impl Admission {
+    /// Waits until the session is admitted, or returns the status to refuse it with. It does not
+    /// notice a client that leaves meanwhile: the transport does, and drops this then.
+    pub async fn admitted(self, shutdown: &mut watch::Receiver<bool>) -> Result<(), StatusCode> {
+        let Some(answer) = self.0 else {
+            return Ok(());
+        };
+        let answer = tokio::time::timeout(WebTransportAdmission::TIMEOUT, answer);
+        match unless_shutting_down(shutdown, answer).await {
+            Some(Ok(true)) => Ok(()),
+            Some(Ok(false)) => Err(StatusCode::FORBIDDEN),
+            Some(Err(_)) => {
+                tracing::warn!("refused a browser session whose admission took too long");
+                Err(StatusCode::FORBIDDEN)
+            }
+            None => Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+}
+
 /// Validates a browser session request (`WebTransport` or WebSocket) from the client at
 /// `remote_addr` against the shared path and the session admission policy, returning the
-/// rejection status when it is not accepted.
+/// rejection status when it is refused right away.
+#[allow(clippy::too_many_arguments)]
 pub fn validate_webtransport_admission(
     server: &Server,
     remote_addr: SocketAddr,
+    method: &str,
     path: &str,
     authority: Option<&str>,
     origin: Option<&str>,
     secure: bool,
     headers: &[crate::server::AdmissionHeader<'_>],
-) -> Option<StatusCode> {
+) -> Result<Admission, StatusCode> {
     let options = server.options();
     if !options.webtransport_enabled() || path != options.http_path() {
-        return Some(StatusCode::NOT_FOUND);
+        return Err(StatusCode::NOT_FOUND);
     }
     if let Some(admission) = options.webtransport_admission() {
         let request = crate::server::WebTransportAdmissionRequest {
             remote_addr,
+            method,
             path,
             authority,
             origin,
             secure,
             headers,
         };
-        return (!admission.admits(&request)).then_some(StatusCode::FORBIDDEN);
+        return match admission.ask(&request) {
+            Ok(true) => Ok(Admission(None)),
+            Ok(false) => Err(StatusCode::FORBIDDEN),
+            Err(answer) => Ok(Admission(Some(answer))),
+        };
     }
     let allowed_authorities = options.webtransport_allowed_authorities();
     if !allowed_authorities.is_empty()
@@ -52,7 +85,7 @@ pub fn validate_webtransport_admission(
                 .any(|allowed| allowed == authority || allowed == authority_host(authority))
         })
     {
-        return Some(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN);
     }
     if origin.is_some_and(|origin| {
         let origin = parse_origin(origin);
@@ -61,9 +94,9 @@ pub fn validate_webtransport_admission(
             .iter()
             .any(|allowed| origin.is_some() && parse_origin(allowed) == origin)
     }) {
-        return Some(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN);
     }
-    None
+    Ok(Admission(None))
 }
 
 /// Returns the normalized form of an origin serialized as `scheme://host[:port]` (see
@@ -161,9 +194,40 @@ pub fn authority_host(authority: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use http::StatusCode;
+    use tokio::sync::{oneshot, watch};
+    use tokio::time::{Duration, Instant};
 
-    use super::validate_webtransport_admission;
-    use crate::server::{Server, ServerOptions};
+    use super::{Admission, validate_webtransport_admission};
+    use crate::server::{Server, ServerOptions, WebTransportAdmission};
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_that_takes_too_long_refuses() {
+        let (_running, mut shutdown) = watch::channel(false);
+        let mut admit = async |after| {
+            let (alive, mut dropped) = oneshot::channel::<()>();
+            let answer = async move {
+                let _alive = alive;
+                tokio::time::sleep(after).await;
+                true
+            };
+            let started = Instant::now();
+            let admitted = Admission(Some(Box::pin(answer)))
+                .admitted(&mut shutdown)
+                .await;
+            assert_eq!(
+                dropped.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+            (admitted, started.elapsed())
+        };
+        let timeout = WebTransportAdmission::TIMEOUT;
+        let just = timeout.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(admit(just).await, (Ok(()), just));
+        assert_eq!(
+            admit(Duration::MAX).await,
+            (Err(StatusCode::FORBIDDEN), timeout)
+        );
+    }
 
     #[test]
     fn allowed_origins_compare_as_browsers_serialize_them() {
@@ -177,12 +241,14 @@ mod tests {
             validate_webtransport_admission(
                 &server,
                 "127.0.0.1:1".parse().unwrap(),
+                "CONNECT",
                 "/trevrpc",
                 Some("rpc.example"),
                 Some(origin),
                 true,
                 &[],
             )
+            .err()
         };
         assert_eq!(admit("https://app.example"), None);
         assert_eq!(admit("https://APP.example:443"), None);

@@ -25,7 +25,7 @@ pub mod atoms {
         // Results.
         ok, error, eof, more, undefined, wait, closed, cancelled, ended, eaddrinuse, no_certificate,
         // Events.
-        call, cancel, shutdown, authorize, finish, started, finished, admit, certificate, log,
+        call, cancel, shutdown, authorize, finish, started, finished, admit, certificate, log, given_up,
         headers, opened, room, stopped, connected, failed, state, ready, connecting, request, body,
         // Transports.
         quic, qmux, webtransport, websocket, unknown,

@@ -46,6 +46,8 @@ fallback_test_() ->
                 {"shutdown lets requests finish, then cuts off", fun shutdown_test/1},
                 {"the admission decides on sessions", fun admission_test/1},
                 {"browsers are refused without an admission", fun default_admission_test/1},
+                {"shutdown does not wait for an admission", fun waiting_admission_test/1},
+                {"an admission stops with its session", fun given_up_admission_test/1},
                 {"invalid options", fun invalid_test/1}
             ]
         ]
@@ -65,6 +67,7 @@ setup() ->
     Admission = fun
         (#{origin := <<"https://evil.example">>}) -> false;
         (#{origin := <<"https://crash.example">>}) -> error(crash);
+        (#{origin := <<"https://killed.example">>}) -> exit(self(), kill);
         (#{}) -> true
     end,
     Server = start_server(Credentials, #{
@@ -538,6 +541,10 @@ upgrade(Server, Origin) ->
 admission_test(#{server := Server}) ->
     ?assertEqual(403, upgrade(Server, <<"https://evil.example">>)),
     ?assertEqual(403, upgrade(Server, <<"https://crash.example">>)),
+    %% Right away: one that decides nothing is refused after 5 seconds.
+    {Time, Killed} = timer:tc(fun() -> upgrade(Server, <<"https://killed.example">>) end),
+    ?assertEqual(403, Killed),
+    ?assert(Time < 4500000),
     ?assertEqual(101, upgrade(Server, <<"https://app.example">>)).
 
 default_admission_test(#{credentials := Credentials}) ->
@@ -548,6 +555,48 @@ default_admission_test(#{credentials := Credentials}) ->
     after
         trevrpc_server:stop(Server)
     end.
+
+%% A server whose admission tells the test that it runs, and never decides.
+undecided_server(Credentials) ->
+    Test = self(),
+    Admission = fun(#{method := <<"GET">>, protocol := <<"HTTP/1.1">>}) ->
+        Test ! {holding, self()},
+        receive
+            never -> true
+        end
+    end,
+    start_server(Credentials, #{webtransport => true, webtransport_admission => Admission}).
+
+%% An admission does not outlive its session, or a client that asks for sessions
+%% and leaves would have ever more of them run.
+given_up_admission_test(#{credentials := Credentials}) ->
+    Server = undecided_server(Credentials),
+    try
+        Client = spawn(fun() -> upgrade(Server, undefined) end),
+        Admitting = monitor(process, holding()),
+        exit(Client, kill),
+        %% The server gives an admission 5 seconds by itself.
+        receive
+            {'DOWN', Admitting, process, _, _} -> ok
+        after 4000 -> error(still_admitting)
+        end
+    after
+        trevrpc_server:stop(Server)
+    end.
+
+%% The session is refused right away, long before the graceful shutdown
+%% timeout.
+waiting_admission_test(#{credentials := Credentials}) ->
+    Server = undecided_server(Credentials),
+    {_, Refused} = spawn_monitor(fun() -> ?assertEqual(503, upgrade(Server, undefined)) end),
+    Waiting = monitor(process, holding()),
+    {_, Stopped} = spawn_monitor(fun() -> trevrpc_server:stop(Server) end),
+    receive
+        {'DOWN', Refused, process, _, Reason} -> ?assertEqual(normal, Reason)
+    after 5000 -> error(not_refused)
+    end,
+    down(Stopped),
+    down(Waiting).
 
 invalid_test(#{credentials := Credentials}) ->
     Opts = (maps:with([cert, key], Credentials))#{routes => #{}},

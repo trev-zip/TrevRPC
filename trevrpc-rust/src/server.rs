@@ -1024,6 +1024,8 @@ pub struct AdmissionHeader<'a> {
 pub struct WebTransportAdmissionRequest<'a> {
     /// The client's address; see [`RequestContext::remote_addr`].
     pub remote_addr: SocketAddr,
+    /// `CONNECT` for a `WebTransport` session, and `GET` for a WebSocket upgrade.
+    pub method: &'a str,
     pub path: &'a str,
     pub authority: Option<&'a str>,
     pub origin: Option<&'a str>,
@@ -1031,47 +1033,96 @@ pub struct WebTransportAdmissionRequest<'a> {
     pub headers: &'a [AdmissionHeader<'a>],
 }
 
-/// Defines an admission callback type: a shared function of a request type that returns whether
-/// to accept the request.
-macro_rules! admission {
-    ($(#[$meta:meta])* $name:ident, $request:ident) => {
-        $(#[$meta])*
-        #[derive(Clone)]
-        pub struct $name(Arc<dyn for<'a> Fn(&$request<'a>) -> bool + Send + Sync>);
+/// The answer of an asynchronous [`WebTransportAdmission`].
+pub(crate) type AdmissionAnswer = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-        impl $name {
-            /// Wraps `admit`, which returns whether to accept a request. It may capture
-            /// configuration, such as an allowlist.
-            pub fn new<F>(admit: F) -> Self
-            where
-                F: for<'a> Fn(&$request<'a>) -> bool + Send + Sync + 'static,
-            {
-                Self(Arc::new(admit))
-            }
+/// Decides whether to accept a browser session, over `WebTransport` or WebSocket; see
+/// [`ServerOptions::with_webtransport_admission`].
+#[derive(Clone)]
+pub struct WebTransportAdmission(Admit);
 
-            /// Returns whether to accept `request`.
-            #[must_use]
-            pub fn admits(&self, request: &$request<'_>) -> bool {
-                (self.0)(request)
-            }
-        }
-
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(concat!(stringify!($name), "(..)"))
-            }
-        }
-    };
+#[derive(Clone)]
+enum Admit {
+    Now(Arc<dyn for<'a> Fn(&WebTransportAdmissionRequest<'a>) -> bool + Send + Sync>),
+    Later(Arc<dyn for<'a> Fn(&WebTransportAdmissionRequest<'a>) -> AdmissionAnswer + Send + Sync>),
 }
 
-admission!(
-    /// Decides whether to accept a browser session, over `WebTransport` or WebSocket; see
-    /// [`ServerOptions::with_webtransport_admission`].
-    WebTransportAdmission,
-    WebTransportAdmissionRequest
-);
+impl std::fmt::Debug for WebTransportAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebTransportAdmission(..)")
+    }
+}
 
 impl WebTransportAdmission {
+    /// How long the server waits for the answer of an asynchronous admission
+    /// ([`Self::new_async`]) before it refuses the session.
+    pub const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Wraps `admit`, which returns whether to accept a request. It may capture configuration,
+    /// such as an allowlist. It runs on the thread that serves the connection, so one that has to
+    /// wait for something belongs in [`Self::new_async`].
+    pub fn new<F>(admit: F) -> Self
+    where
+        F: for<'a> Fn(&WebTransportAdmissionRequest<'a>) -> bool + Send + Sync + 'static,
+    {
+        Self(Admit::Now(Arc::new(admit)))
+    }
+
+    /// Wraps `admit`, which returns a future of whether to accept a request, such as one that looks
+    /// the origin up in a database. What it needs of the request, it takes before it returns the
+    /// future:
+    ///
+    /// ```
+    /// # async fn is_tenant(_origin: String) -> bool { true }
+    /// use trevrpc::server::WebTransportAdmission;
+    ///
+    /// let admission = WebTransportAdmission::new_async(|request| {
+    ///     let origin = request.origin.map(ToOwned::to_owned);
+    ///     async move {
+    ///         match origin {
+    ///             Some(origin) => is_tenant(origin).await,
+    ///             None => false,
+    ///         }
+    ///     }
+    /// });
+    /// ```
+    ///
+    /// The session waits for the answer without holding a thread, but as a connection of
+    /// [`ServerOptions::max_concurrent_connections`], and the other requests of an HTTP/3
+    /// connection wait with it. The server drops the future, and refuses the session, if it has no
+    /// answer within [`Self::TIMEOUT`], if the client gives the session up, and once the server
+    /// shuts down.
+    pub fn new_async<F, Fut>(admit: F) -> Self
+    where
+        F: for<'a> Fn(&WebTransportAdmissionRequest<'a>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        Self(Admit::Later(Arc::new(move |request| {
+            Box::pin(admit(request))
+        })))
+    }
+
+    /// Returns whether to accept `request`, for an admission that calls another one. An
+    /// asynchronous one cannot answer here, and refuses every request.
+    #[must_use]
+    pub fn admits(&self, request: &WebTransportAdmissionRequest<'_>) -> bool {
+        match &self.0 {
+            Admit::Now(admit) => admit(request),
+            Admit::Later(_) => false,
+        }
+    }
+
+    /// Returns whether to accept `request`, or the future of an asynchronous admission.
+    pub(crate) fn ask(
+        &self,
+        request: &WebTransportAdmissionRequest<'_>,
+    ) -> std::result::Result<bool, AdmissionAnswer> {
+        match &self.0 {
+            Admit::Now(admit) => Ok(admit(request)),
+            Admit::Later(admit) => Err(admit(request)),
+        }
+    }
+
     /// Creates an admission for a server that serves its own web app. It admits:
     ///
     /// - requests without an `Origin` header, which do not come from a web page, so cross-site
@@ -1734,7 +1785,9 @@ impl ServerOptions {
         self
     }
 
-    /// Sets the `WebTransport` admission callback.
+    /// Sets the `WebTransport` admission callback, which may be asynchronous; see
+    /// [`WebTransportAdmission::new_async`]. It replaces the authority and origin allowlists, for
+    /// WebSocket sessions too.
     #[must_use]
     pub fn with_webtransport_admission(
         mut self,
@@ -5918,6 +5971,7 @@ mod tests {
         .unwrap();
         let admits = |origin: Option<&str>, authority: Option<&str>, secure: bool| {
             admission.admits(&super::WebTransportAdmissionRequest {
+                method: "GET",
                 remote_addr: "127.0.0.1:1".parse().unwrap(),
                 path: "/trevrpc",
                 authority,

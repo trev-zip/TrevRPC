@@ -723,11 +723,38 @@ const server = createServer({
 - **Calls that wait for it count** towards `maxConcurrentRequests`.
 - **`bearerToken(metadata)`** reads the token of the `authorization` metadata, and throws `Unauthenticated` if there is none. `metadataAuthorizer(key, value)` accepts calls with one exact metadata value, and `chainAuthorizers(...)` runs several in order, each of which has to accept the call.
 
+#### Browser sessions
+
+`webTransport` serves browsers, over WebTransport and [QMux over WebSocket](TCP-Fallback.md) alike. `true` opens sessions for pages of the server's own origin, and `allowedOrigins` for those of others too, or of all with `"*"`. For a decision that takes more than a list, such as origins that are only known while the server runs, add `admit`, a function that returns whether to open the session, or a promise of it:
+
+```ts
+const server = createServer({
+  tls,
+  webTransport: {
+    allowedOrigins: "*", // admit decides on them
+    async admit({ origin, remoteAddress, signal }) {
+      if (origin === undefined || blocked.has(remoteAddress?.address)) {
+        return false;
+      }
+      return await tenants.hasOrigin(origin, { signal });
+    },
+  },
+});
+```
+
+- **It runs after the origin was found allowed,** so that it can only refuse more than `allowedOrigins`. In [Go, Rust and Erlang](WebTransport.md#admission) the callback replaces the origin check, which `allowedOrigins: "*"` does here: `admit` then has to check the `origin` itself. That check is what keeps other sites from opening sessions in their visitors' browsers.
+- **Only `true` opens the session.** Anything else refuses it, with the same `403` as an origin that is not allowed. If `admit` throws, or returns something that is not a boolean, `onError` gets the error, of any kind and without a context.
+- **It gets** the `method` (`CONNECT` for WebTransport, `GET` for a WebSocket), `authority`, `path`, `origin` (`undefined` for clients that are not browsers), the `headers` as a `Headers` object, `remoteAddress`, and a `signal`.
+- **It cannot tell who the user is** over WebTransport, with which browsers send no cookies. Leave that to the [authorizer](#authorization), which sees the metadata of the calls.
+- **It has 5 seconds.** Then the session is refused, and the [runtime's log](#what-the-runtime-logs) has a warning. The signal aborts at that point, as well as when the client leaves and when the server closes, and `onError` no longer hears of errors. `close()` does not wait for `admit`.
+- **Sessions that wait count** towards `maxConnections`, and an `admit` that goes on without its session does too, until it is done. Pass on the signal, or sessions are refused once that many go on.
+- **A browser can ask twice** to open one channel, over WebTransport and then over WebSocket.
+
 | Option                                                                                           | Meaning                                                                                                                                                                                                                                   |
 | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tls`                                                                                            | `cert` and `key`, in PEM. `server.setCertificate()` replaces them, for a renewed certificate, without closing any connection.                                                                                                             |
 | `developmentCertificate`                                                                         | `true`, or a list of hosts: a self-signed certificate for [local development](WebTransport.md#development-certificates) instead of `tls`. `server.developmentCertificate` has its hashes and PEM.                                         |
-| `webTransport`                                                                                   | Serves browsers: `true` for pages of the server's own origin, `{ allowedOrigins }` for others too, or `"*"` for all.                                                                                                                      |
+| `webTransport`                                                                                   | Serves browsers: `true` for pages of the server's own origin, `{ allowedOrigins, admit }` for [others](#browser-sessions).                                                                                                                |
 | `fetch`                                                                                          | Answers every other HTTP request ([details](HTTP-Fallback.md)), over HTTP/3, HTTP/2 and HTTP/1.1, with a `Response` for a `Request`, so that a web app and its API share a port. Frameworks with a `fetch` handler, such as Hono, fit it. |
 | `authorizer`                                                                                     | Decides [which calls may go on](#authorization).                                                                                                                                                                                          |
 | `metrics`                                                                                        | Hears of [every call that starts and ends](#metrics-and-opentelemetry).                                                                                                                                                                   |
@@ -803,6 +830,7 @@ Some trouble is no call's, and so no handler or `onError` hears of it, such as c
 
 - a PROXY header that is missing or invalid from a [trusted proxy](Operations-Limits-and-Security.md), whose TCP connection or UDP datagrams the server drops;
 - a TCP connection that could not be accepted, a shutdown that ran into `shutdownTimeoutMs`, or a development certificate that could not be renewed;
+- a [browser session](#browser-sessions) refused because `admit` took longer than 5 seconds;
 - UDP receive buffers that are small enough to lose packets, once per process, for clients too: raise `net.core.rmem_max` on Linux;
 - a call that failed as `Internal`, with the message that its client is not told. The console leaves out those of handlers that threw another error than a `TrevRpcError`, of which `onError` heard.
 

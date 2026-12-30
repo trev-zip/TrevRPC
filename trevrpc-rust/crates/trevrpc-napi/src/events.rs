@@ -67,6 +67,15 @@ pub enum Event {
         transport: Option<TransportKind>,
         early_data: bool,
     },
+    /// A server has to admit a browser session. `head` is that of its request, as [`crate::http`]
+    /// encodes it, without the HTTP version.
+    Admit {
+        id: i64,
+        server: i64,
+        head: Vec<u8>,
+        origin: Option<String>,
+        address: SocketAddr,
+    },
     /// A client called a server. `authorization` is the ID of the [`Event::Authorize`] whose answer
     /// kept something for the handler, or zero.
     Call {
@@ -81,7 +90,7 @@ pub enum Event {
         early_data: bool,
     },
     /// A call to a server ended before its handler or authorizer did, or after the authorizer kept
-    /// something for a handler that it does not get to.
+    /// something for a handler that it does not get to. Or a session ended before it was admitted.
     Cancelled { id: i64, reason: Cancelled },
     /// An HTTP request that is no call arrived at a server. `head` is its head, as
     /// [`crate::http`] encodes it.
@@ -412,6 +421,22 @@ impl Batch {
                 self.metadata(metadata);
                 self.address(address);
                 self.origin(timeout, transport, early_data);
+            }
+            Event::Admit {
+                id,
+                server,
+                head,
+                origin,
+                address,
+            } => {
+                self.event(17, id);
+                self.words.push(id_number(server));
+                self.bytes(&head);
+                match origin {
+                    Some(origin) => self.bytes(origin.as_bytes()),
+                    None => self.none(),
+                }
+                self.address(Some(address));
             }
             Event::Call {
                 id,

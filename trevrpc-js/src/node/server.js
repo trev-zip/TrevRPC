@@ -20,6 +20,7 @@ import {
   unavailable,
 } from "../status.js";
 import { requestValidation } from "../validator.js";
+import { Admission } from "./admission.js";
 import { checkAuthorized } from "./authorizer.js";
 import { Sent, checked, nativeBridge, reportUncaught } from "./bridge.js";
 import { bytesOf, nativeCompression } from "./channel.js";
@@ -70,6 +71,7 @@ export class Server {
   #id;
   #development;
   #authorizer;
+  #admit;
   #interceptors;
   #validator;
   #metrics;
@@ -89,6 +91,9 @@ export class Server {
   #maxRunning;
   /** The HTTP requests that `fetch` answers, those that were given up too. */
   #exchanges = 0;
+  /** The sessions that `admit` decides on, those that were given up too, and the most that may be. */
+  #admitting = 0;
+  #maxAdmitting;
   /** Settles once no handler runs, while the stopped server waits for that. */
   #idle;
   /** Settles once the stopped server waited for its handlers; see #handlersDone(). */
@@ -123,10 +128,15 @@ export class Server {
     if (fetch !== undefined && typeof fetch !== "function") {
       throw invalidArgument("fetch must be a function");
     }
+    const admit = options.webTransport?.admit;
+    if (admit !== undefined && typeof admit !== "function") {
+      throw invalidArgument("webTransport.admit must be a function");
+    }
     checkMetrics(metrics);
     this.#bridge = nativeBridge();
     this.#options = options;
     this.#authorizer = authorizer;
+    this.#admit = admit;
     this.#interceptors = interceptorList(interceptors, "interceptors");
     this.#validator = validator;
     this.#metrics = metrics;
@@ -325,6 +335,7 @@ export class Server {
       reportEnds: this.#metrics?.callFinished != null,
       path: options.path,
       allowedOrigins: origins === "*" ? undefined : [...origins],
+      admit: this.#admit !== undefined,
       earlyData: options.earlyData === true,
       multipath: options.multipath !== false,
       congestionController: options.congestionController,
@@ -366,6 +377,7 @@ export class Server {
     }
     this.#id = id;
     this.#maxRunning = this.#native.maxConcurrentRequests ?? Infinity;
+    this.#maxAdmitting = this.#native.maxConnections ?? Infinity;
   }
 
   /** Presents another certificate to the clients that connect from now on, such as a renewed one. */
@@ -413,6 +425,35 @@ export class Server {
   }
 
   // Events, which the bridge calls.
+
+  /** A browser asks for a session, from a page of an origin that is allowed. */
+  admit(id, arrived) {
+    const admission = new Admission(this.#bridge, id, arrived, (error) => this.#report(error));
+    this.#bridge.adopt(id, admission);
+    void this.#decide(admission);
+  }
+
+  /**
+   * Runs `admit` for a session, unless it is busy with as many as there may be connections. Each that
+   * waits has one, which goes with its client, but `admit` goes on until it notices. close() does not
+   * wait for it, as nothing comes of its answer then.
+   */
+  async #decide(admission) {
+    if (this.#admitting >= this.#maxAdmitting) {
+      // Those that were given up along with the arrival of this one may just be ending.
+      await nextTurn();
+      if (this.#admitting >= this.#maxAdmitting) {
+        admission.refuse();
+        return;
+      }
+    }
+    this.#admitting += 1;
+    try {
+      await admission.run(this.#admit);
+    } finally {
+      this.#admitting -= 1;
+    }
+  }
 
   /** A call arrived that has to be authorized, perhaps of a method that the server does not have. */
   authorize(arrived) {

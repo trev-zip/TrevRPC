@@ -101,7 +101,7 @@ The TCP listener shares the connection limit, the request limit, and graceful sh
 
 ## Admission and Security
 
-- **WebSocket sessions pass the same admission as WebTransport sessions.** In Go that is `WebTransportAdmission` (a nil callback rejects everything; `SameOriginAdmission` suits a server that serves its own web app); in Rust it is the WebTransport allowed origins and authorities, or the WebTransport admission callback; in Erlang it is `webtransport_admission`. `AdmissionRequest.Method` is `GET` for a WebSocket upgrade. See [WebTransport](WebTransport.md#admission).
+- **WebSocket sessions pass the same admission as WebTransport sessions.** In Go that is `WebTransportAdmission` (a nil callback rejects everything; `SameOriginAdmission` suits a server that serves its own web app); in Rust it is the WebTransport allowed origins and authorities, or the WebTransport admission callback; in Erlang it is `webtransport_admission`, and in Node.js the `webTransport` option. `AdmissionRequest.Method` is `GET` for a WebSocket upgrade. See [WebTransport](WebTransport.md#admission).
 - The `Origin` check is the defence against cross-site WebSocket hijacking. Always configure it before serving browsers.
 - **Certificates.** `serverCertificateHashes` applies to WebTransport only. The WebSocket fallback needs a certificate the browser already trusts. Native QMux over TLS verifies certificates like native QUIC (`DialOptions.TLSConfig`, a rustls `ClientConfig`, the Python channel's `ca`, `cadata` and `verify` options, Swift's `ChannelOptions.serverName` and `trustRoots`).
 - Go reports `tls_handshake_failed`, `proxy_header_failed`, and the `session_*` [diagnostic phases](Operations-Limits-and-Security.md#metrics-and-diagnostics) for TCP connections.

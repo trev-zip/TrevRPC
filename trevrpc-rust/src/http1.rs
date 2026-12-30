@@ -44,8 +44,10 @@ pub async fn handle_connection<T>(
     let (upgrades, mut pending_upgrade) = mpsc::channel(1);
     let service = {
         let server = server.clone();
+        let shutdown = shutdown.clone();
         service_fn(move |request| {
             let server = server.clone();
+            let shutdown = shutdown.clone();
             let alt_svc = alt_svc.clone();
             let upgrades = upgrades.clone();
             let misdirected = host_check.rejects(&request, remote_addr);
@@ -54,7 +56,8 @@ pub async fn handle_connection<T>(
                     return Ok(empty_response(StatusCode::MISDIRECTED_REQUEST));
                 }
                 Ok::<_, Infallible>(
-                    handle_request(&server, request, remote_addr, alt_svc, &upgrades).await,
+                    handle_request(&server, request, remote_addr, alt_svc, &upgrades, shutdown)
+                        .await,
                 )
             }
         })
@@ -104,6 +107,7 @@ async fn handle_request(
     remote_addr: SocketAddr,
     alt_svc: Option<HeaderValue>,
     upgrades: &mpsc::Sender<OnUpgrade>,
+    shutdown: watch::Receiver<bool>,
 ) -> Response<ResponseBody> {
     let options = server.options();
     if let Some(mut response) =
@@ -124,7 +128,7 @@ async fn handle_request(
         };
     }
     if websocket::is_upgrade(&request) {
-        return websocket::accept(server, request, remote_addr, upgrades);
+        return websocket::accept(server, request, remote_addr, upgrades, shutdown).await;
     }
     // The path serves sessions only, which are WebSocket upgrades of a GET.
     if request.method() == Method::GET {

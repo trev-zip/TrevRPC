@@ -1,14 +1,12 @@
 //! Authorizers in another language.
 //!
-//! Like a call, an authorization has two sides. [`Authorization`] is what the other language answers
-//! through, from any of its threads. The runtime's side waits for the answer, and stays with a call
-//! that was accepted until [`authorized`] takes it for the handler. If it is dropped before that,
-//! [`Asked::gone`] says so: nobody waits for the answer any more, or the call goes no further.
+//! [`Authorization`] is what the other language answers through. The runtime's side of the question
+//! stays with a call that was accepted until [`authorized`] takes it for the handler, so that
+//! [`Asked::gone`] also says if the call goes no further.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Poll, Waker};
 use std::time::Instant;
 
 use trevrpc::Status;
@@ -16,73 +14,11 @@ use trevrpc::server::{
     AuthorizationRequest, Authorizer, CancellationToken, RequestContext, Server,
 };
 
-use crate::{Cancelled, lock};
+use crate::Cancelled;
+use crate::question::{Asked, Question};
 
-/// What the other language was asked with, and how it hears that this was in vain.
-pub trait Asked: Send + Sync + 'static {
-    /// The call ended before it was answered, as `cancelled` says, or was accepted and then ends
-    /// without a handler: its method does not exist, say, or the client has to send it again.
-    /// Whatever was kept for its handler can go. Nothing is said of calls that were refused.
-    fn gone(&self, cancelled: Option<Cancelled>);
-}
-
-/// A call that the other language authorizes.
-pub struct Authorization<A> {
-    asked: A,
-    state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
-    answer: Option<Result<(), Status>>,
-    waker: Option<Waker>,
-    /// Whether the runtime's side is gone, or the call has its handler.
-    closed: bool,
-}
-
-impl<A> Authorization<A> {
-    pub fn new(asked: A) -> Arc<Self> {
-        Arc::new(Self {
-            asked,
-            state: Mutex::default(),
-        })
-    }
-
-    pub const fn asked(&self) -> &A {
-        &self.asked
-    }
-
-    /// Whether nobody waits for the answer any more.
-    pub fn is_closed(&self) -> bool {
-        lock(&self.state).closed
-    }
-
-    /// Accepts the call, or refuses it with a status. Only the first answer counts.
-    pub fn answer(&self, answer: Result<(), Status>) {
-        let waker = {
-            let mut state = lock(&self.state);
-            if state.answer.is_none() {
-                state.answer = Some(answer);
-            }
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    async fn answered(&self) -> Result<(), Status> {
-        std::future::poll_fn(|cx| {
-            let mut state = lock(&self.state);
-            if let Some(answer) = &state.answer {
-                return Poll::Ready(answer.clone());
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
-}
+/// A call that the other language accepts with `Ok`, or refuses with a status.
+pub type Authorization<A> = Question<A, Result<(), Status>>;
 
 /// The runtime's side of an authorization.
 struct Asking<A: Asked> {
@@ -112,17 +48,10 @@ impl<A: Asked> Asking<A> {
 
 impl<A: Asked> Drop for Asking<A> {
     fn drop(&mut self) {
-        let answer = {
-            let mut state = lock(&self.authorization.state);
-            if std::mem::replace(&mut state.closed, true) {
-                return;
-            }
-            state.answer.clone()
-        };
-        match answer {
-            None => self.authorization.asked.gone(Some(self.cancelled())),
-            Some(Ok(())) => self.authorization.asked.gone(None),
-            Some(Err(_)) => {}
+        match self.authorization.close() {
+            Ok(None) => self.authorization.asked().gone(Some(self.cancelled())),
+            Ok(Some(Ok(()))) => self.authorization.asked().gone(None),
+            Ok(Some(Err(_))) | Err(_) => {}
         }
     }
 }
@@ -186,10 +115,7 @@ pub fn authorize<A: Asked>(
 #[must_use]
 pub fn authorized<A: Asked>(context: &RequestContext) -> Option<Arc<Authorization<A>>> {
     let asking = context.extensions().get::<Arc<Asking<A>>>()?;
-    let mut state = lock(&asking.authorization.state);
-    if std::mem::replace(&mut state.closed, true) {
-        return None;
-    }
+    asking.authorization.close().ok()?;
     Some(Arc::clone(&asking.authorization))
 }
 

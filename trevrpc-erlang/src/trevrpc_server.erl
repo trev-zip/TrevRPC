@@ -438,6 +438,8 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     %% What the runtime asks this process for.
     resolver :: certificate_resolver() | undefined,
     admission :: trevrpc_admission:admission(),
+    %% The processes that decide on browser sessions, by their monitors.
+    admitting = #{} :: #{reference() => {pid(), trevrpc_nif:resource()}},
     grace :: non_neg_integer(),
     %% The processes that stop the server, and whether it stopped.
     stopping = [] :: [gen_server:from()],
@@ -963,8 +965,25 @@ handle_info({trevrpc_nif, certificate, Resolution, Hello}, #state{resolver = Res
     _ = spawn(fun() -> resolve(Resolver, Resolution, Hello) end),
     {noreply, State};
 handle_info({trevrpc_nif, admit, Admission, Request}, #state{admission = Admit} = State) ->
-    _ = spawn(fun() -> admit(Admit, Admission, Request) end),
+    {Pid, Monitor} = spawn_monitor(fun() -> admit(Admit, Admission, Request) end),
+    case trevrpc_nif:admission_start(Admission, Pid) of
+        ok -> ok;
+        cancelled -> exit(Pid, kill)
+    end,
+    Admitting = State#state.admitting,
+    {noreply, State#state{admitting = Admitting#{Monitor => {Pid, Admission}}}};
+handle_info({trevrpc_nif, given_up, Pid}, State) ->
+    true = exit(Pid, kill),
     {noreply, State};
+handle_info({'DOWN', Monitor, process, _Pid, _Reason}, #state{admitting = Admitting} = State) ->
+    case maps:take(Monitor, Admitting) of
+        {{_, Admission}, Others} ->
+            %% Refuses the session if the process ended without an answer.
+            ok = trevrpc_nif:admission_reply(Admission, false),
+            {noreply, State#state{admitting = Others}};
+        error ->
+            {noreply, State}
+    end;
 handle_info({trevrpc_nif, stopped, ok}, State) ->
     %% The replies go out once terminate/2 cleaned up.
     {stop, normal, State#state{stopped = true}};
@@ -1033,6 +1052,7 @@ terminate(_Reason, #state{server = Server, grace = Grace, stopped = Stopped} = S
     _ = [Pid ! {drain, self()} || Pid <- Dispatchers],
     ok = await_drained(Dispatchers, erlang:monotonic_time(millisecond) + Grace + 1000),
     _ = [exit(Pid, shutdown) || Pid <- Dispatchers ++ Telemetry],
+    _ = [exit(Pid, kill) || {Pid, _} <- maps:values(State#state.admitting)],
     _ = persistent_term:erase(Key),
     _ = [gen_server:reply(From, ok) || From <- State#state.stopping],
     ok.

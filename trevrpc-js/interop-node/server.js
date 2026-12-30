@@ -45,8 +45,17 @@ export async function runServer(args) {
   const root = values["web-root"];
   const server = createServer({
     tls: { cert: await readFile(values.cert), key: await readFile(values.key) },
-    // Browsers connect from arbitrary origins.
-    webTransport: { allowedOrigins: "*" },
+    webTransport: {
+      // Browsers connect from arbitrary origins.
+      allowedOrigins: "*",
+      // Every session waits for this, which refuses one that it was not told all about.
+      admit: async ({ method, authority, path, origin, headers, remoteAddress }) =>
+        (method === "GET") === headers.has("sec-websocket-key") &&
+        path === "/trevrpc" &&
+        authority !== "" &&
+        origin !== undefined &&
+        remoteAddress !== undefined,
+    },
     earlyData: true,
     compression: await interopCompression(
       dictionary && (await readFile(dictionary)).toString("base64"),

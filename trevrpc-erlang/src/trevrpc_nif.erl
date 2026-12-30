@@ -12,6 +12,7 @@
     server_stop/1,
     server_wait/1,
     admission_reply/2,
+    admission_start/2,
     certificate_reply/2,
     authorization_start/1,
     authorization_reply/2,
@@ -66,6 +67,7 @@
     server_stop/1,
     server_wait/1,
     admission_reply/2,
+    admission_start/2,
     certificate_reply/2,
     authorization_start/1,
     authorization_reply/2,
@@ -180,6 +182,8 @@ server_stop(_Server) -> erlang:nif_error(not_loaded).
 server_wait(_Server) -> erlang:nif_error(not_loaded).
 -spec admission_reply(resource(), boolean()) -> ok.
 admission_reply(_Admission, _Admitted) -> erlang:nif_error(not_loaded).
+-spec admission_start(resource(), pid()) -> ok | cancelled.
+admission_start(_Admission, _Process) -> erlang:nif_error(not_loaded).
 -spec certificate_reply(resource(), {[binary(), ...], binary()} | undefined) ->
     ok | {error, binary()}.
 certificate_reply(_Resolution, _Certificate) -> erlang:nif_error(not_loaded).

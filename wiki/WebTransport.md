@@ -1,6 +1,6 @@
 # WebTransport
 
-WebTransport is the transport for browsers: `trevrpc/client`, of the npm package `trevrpc`, carries the same TrevRPC frames over the browser WebTransport API. Go, Rust and Erlang servers accept it on the same UDP port as native QUIC. Generated services, call options, metadata, deadlines, statuses, and server limits behave the same at the TrevRPC layer.
+WebTransport is the transport for browsers: `trevrpc/client`, of the npm package `trevrpc`, carries the same TrevRPC frames over the browser WebTransport API. Go, Rust, Erlang and Node.js servers accept it on the same UDP port as native QUIC. Generated services, call options, metadata, deadlines, statuses, and server limits behave the same at the TrevRPC layer.
 
 Where WebTransport is missing or UDP is blocked, the same client falls back to QMux over WebSocket on the server's TCP listener; see [TCP Fallback](TCP-Fallback.md). Both browser transports share the server's admission policy.
 
@@ -15,6 +15,7 @@ WebTransport support is transport support only; it does not make TrevRPC compati
 | Go server                                       | Opt-in: `ServerOptions.EnableWebTransport` (WebTransport over HTTP/3, and QMux over WebSocket on the TCP listener)                                         |
 | Rust server                                     | Opt-in: `ServerOptions::with_webtransport_enabled(true)`; admission is checked on every CONNECT and WebSocket upgrade                                      |
 | Erlang server                                   | Opt-in: `webtransport => true`, with `webtransport_admission`; see the [Erlang Guide](Erlang-Guide.md#browsers). Tested with Chromium, Firefox, and Safari |
+| Node.js server                                  | Opt-in: the `webTransport` option of `createServer()`; see the [JavaScript Guide](JavaScript-Guide.md#browser-sessions). It is the Rust server             |
 | Go, Rust, Erlang, Python, Kotlin, Swift clients | None; they use native QUIC                                                                                                                                 |
 
 ## Wire Model
@@ -59,7 +60,8 @@ let options = trevrpc::server::ServerOptions::new()
 
 - The request path must equal `http_path` (default `/trevrpc`), else `404`.
 - WebSocket upgrades on the TCP listener pass the same allowed origins and authorities, or the same admission callback, as WebTransport CONNECT requests.
-- `with_webtransport_admission(Some(admission))` installs a `WebTransportAdmission`. When set, it alone decides and the allow lists are not consulted. `WebTransportAdmission::new(f)` wraps any `Fn(&WebTransportAdmissionRequest) -> bool + Send + Sync` (the request has `remote_addr`, `path`, `authority`, `origin`, `secure`, `headers`), which may capture configuration. `WebTransportAdmission::same_origin(allowed_origins)?` admits like Go's `SameOriginAdmission`: requests without an `Origin`, the server's own origin, and the listed origins.
+- `with_webtransport_admission(Some(admission))` installs a `WebTransportAdmission`. When set, it alone decides and the allow lists are not consulted. `WebTransportAdmission::new(f)` wraps any `Fn(&WebTransportAdmissionRequest) -> bool + Send + Sync` (the request has `remote_addr`, `method`, `path`, `authority`, `origin`, `secure`, `headers`), which may capture configuration. `WebTransportAdmission::same_origin(allowed_origins)?` admits like Go's `SameOriginAdmission`: requests without an `Origin`, the server's own origin, and the listed origins.
+- `WebTransportAdmission::new_async(f)` wraps a function that returns a future of the answer instead, for one that has to look something up. The session waits for it without holding a thread, and counts as a connection meanwhile. After 5 seconds without an answer (`WebTransportAdmission::TIMEOUT`) it is refused with `403`; the future is dropped then, as when the client leaves or the server shuts down.
 - Otherwise, when authorities are configured the authority (or its host) must match, and a present `Origin` must be in the allowed origins (else `403`). Origins compare case-insensitively, with a default port equal to none, and `null` never matches.
 
 The server's own origin is derived from the request's authority, which the browser checks against the certificate. A page that trusts the certificate through `serverCertificateHashes` skips that check, so a same-origin admission also admits a page on another host that resolves to the server and knows the certificate's hash. That hash is not secret, but it changes with each generated development certificate.
@@ -86,6 +88,17 @@ The server's own origin is derived from the request's authority, which the brows
 - The server accepts Chrome's and Firefox's draft, Safari's, and the latest drafts.
 - At shutdown it sends `WT_DRAIN_SESSION`, gives in-flight RPCs the graceful shutdown timeout, then closes the session.
 - Each stream is held to about a window ahead of its RPC, as in the Go and Rust servers: the session returns a stream's credit to the client as its RPC reads, so an RPC that reads slowly holds back its own client and no other.
+
+## Node.js Server
+
+```js
+const server = createServer({
+  tls,
+  webTransport: { allowedOrigins: ["https://app.example.com"] },
+});
+```
+
+`webTransport: true` admits like Go's `SameOriginAdmission()`, `allowedOrigins` adds origins to it or allows all with `"*"`, and `admit` is a function, which may be asynchronous, that decides about the sessions of the origins that are allowed. Unlike the callbacks of the other servers, it does not replace the origin check. See the [JavaScript Guide](JavaScript-Guide.md#browser-sessions). The rest is as in the Rust server.
 
 ## Browser Client
 

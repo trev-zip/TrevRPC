@@ -308,6 +308,45 @@ export interface RateLimitOptions {
  */
 export function createRateLimit(options: RateLimitOptions): ServerInterceptor;
 
+/** What `SessionAdmission` knows about the browser session it decides on. */
+export interface AdmissionRequest {
+  /** `CONNECT` for a WebTransport session, and `GET` for QMux over WebSocket. */
+  readonly method: "CONNECT" | "GET";
+  /** The host, with its port, that the client connects to, or empty if it named none. */
+  readonly authority: string;
+  /** The path of browser sessions, `ServerOptions.path`, without a query. */
+  readonly path: string;
+  /**
+   * The origin of the page, such as `https://app.example.com`, or undefined for a client that sent none,
+   * which is no browser. A client that is no browser can send any.
+   */
+  readonly origin: string | undefined;
+  /**
+   * The headers of the request, of which a page chooses none. Browsers send cookies with a WebSocket, but
+   * never with WebTransport.
+   */
+  readonly headers: Headers;
+  /** The client's address, that of the PROXY header behind a trusted proxy. */
+  readonly remoteAddress: { address: string; port: number } | undefined;
+  /**
+   * Aborts when nobody waits for the answer any more, with a TrevRpcError that says why: the client left
+   * (`Cancelled`), there was no answer for 5 seconds (`DeadlineExceeded`), or the server stops
+   * (`Unavailable`). Pass it to what the decision waits for.
+   */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Decides whether a browser session may open, over WebTransport and QMux over WebSocket alike, after
+ * the origin of its page was found allowed. Only `true` admits it. Anything else, and an error that this
+ * throws, refuses it as an origin that is not allowed is, with the HTTP status 403.
+ *
+ * The session waits for the answer, for 5 seconds at the most, and counts towards `maxConnections`
+ * meanwhile. A decision that goes on after its session was given up still counts until it is done, so
+ * have it heed `signal`.
+ */
+export type SessionAdmission = (request: AdmissionRequest) => boolean | Promise<boolean>;
+
 /** A call that a server was sent, as its metrics hear of it when it starts. */
 export interface StartedCall {
   /** A number that the call has when it finishes too, and no other call of the process. */
@@ -409,8 +448,13 @@ export interface ServerOptions extends ServiceOptions {
    * Serves browsers, over WebTransport and QMux over WebSocket. `true` admits pages of the
    * server's own origin, `allowedOrigins` pages of others too, such as
    * `["http://localhost:5173"]`, and `"*"` every page.
+   *
+   * `admit` then decides about each session of an origin that is allowed, such as by the client's address.
+   * For one that decides on the origins too, because the server only learns them while it runs, set
+   * `allowedOrigins: "*"`: it then has to check the `origin`, which is what keeps other sites from
+   * opening sessions in their visitors' browsers. Who the user is, is for `authorizer` to find out.
    */
-  webTransport?: boolean | { allowedOrigins?: readonly string[] | "*" };
+  webTransport?: boolean | { allowedOrigins?: readonly string[] | "*"; admit?: SessionAdmission };
   /** Authorizes every call before its method is looked up; without one, every call may go on. */
   authorizer?: ServerAuthorizer;
   /** Hears of every call that starts and ends, such as `createServerMetrics()` of `@trevrpc/opentelemetry`. */
@@ -425,7 +469,8 @@ export interface ServerOptions extends ServiceOptions {
   /**
    * Called with each error that a handler, an interceptor, the authorizer or `fetch` threw and that
    * is no TrevRpcError, and with the context that it got unless it was `fetch`. Also called, without a
-   * context, with what `metrics` threw, and if handlers still run when `shutdownTimeoutMs` has passed.
+   * context, with what `metrics` threw, with whatever `webTransport.admit` threw before its session
+   * was given up, and if handlers still run when `shutdownTimeoutMs` has passed.
    * Logs the error with `console.error` by default.
    */
   onError?: (error: unknown, context?: AuthorizationContext) => void;
@@ -454,7 +499,7 @@ export interface ServerOptions extends ServiceOptions {
   congestionController?: CongestionController;
   /** The largest message accepted and sent, in bytes; 4 MiB by default. */
   maxFrameSize?: number;
-  /** 256 by default. */
+  /** 256 by default, browser sessions that wait to be admitted included. */
   maxConnections?: number;
   /** The calls of one connection that run at a time, 64 by default. Others are refused. */
   maxStreamsPerConnection?: number;
@@ -584,9 +629,9 @@ export interface RuntimeLogOptions {
 /**
  * Sets how TrevRPC's runtime logs what no call can report, in place of what was set before: a missing
  * or invalid PROXY header from a trusted proxy, connections that could not be accepted, a shutdown
- * that took too long, calls that failed with an internal error, and as `"debug"` each QUIC or TLS
- * handshake that failed and each connection that opens and closes. Warnings and errors go to the `console`
- * without this.
+ * that took too long, browser sessions that were not admitted in time, calls that failed with an internal
+ * error, and as `"debug"` each QUIC or TLS handshake that failed and each connection that opens and
+ * closes. Warnings and errors go to the `console` without this.
  *
  * It is a setting of the process, for its clients too, as they all share the runtime. Of several
  * threads that use TrevRPC, the last one that called this gets the events, or else the first one.

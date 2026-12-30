@@ -6,16 +6,15 @@ import { Sent } from "./bridge.js";
 import { Incoming } from "./incoming.js";
 import { Turns } from "./turns.js";
 
-/** Header values are bytes, which JavaScript has as code points up to 255. */
-const latin1 = new TextDecoder("latin1");
-
 /** The strings of a request's head; see `encode_head` in the addon. */
-function decodeHead(head) {
-  const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+export function decodeHead(head) {
+  const view = Buffer.from(head.buffer, head.byteOffset, head.byteLength);
   const strings = [];
   for (let at = 0; at < head.byteLength;) {
-    const end = at + 4 + view.getUint32(at, true);
-    strings.push(latin1.decode(head.subarray(at + 4, end)));
+    const end = at + 4 + view.readUInt32LE(at);
+    // Header values are bytes, which JavaScript has as code points up to 255. A TextDecoder would take
+    // "latin1" for windows-1252.
+    strings.push(view.toString("latin1", at + 4, end));
     at = end;
   }
   const [method, authority, path, protocol, ...pairs] = strings;

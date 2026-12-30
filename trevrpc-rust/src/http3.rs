@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use ::h3_quinn::trev_quinn as h3_quinn;
@@ -12,7 +13,7 @@ use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
-use crate::admission::{admission_headers, validate_webtransport_admission};
+use crate::admission::{Admission, admission_headers, validate_webtransport_admission};
 use crate::connection_metadata::ConnectionMetadataStore;
 use crate::datagram::Demux;
 use crate::fallback::{
@@ -95,7 +96,7 @@ pub async fn handle_connection(
                         continue;
                     }
                 };
-                let Some((request, stream)) = request_result else {
+                let Some((request, mut stream)) = request_result else {
                     continue;
                 };
                 if is_webtransport_request(&request) {
@@ -104,7 +105,19 @@ pub async fn handle_connection(
                         reject_h3(stream, StatusCode::MISDIRECTED_REQUEST).await;
                         continue;
                     }
-                    let response_headers = match validate_webtransport_request(&server, &request, remote_addr) {
+                    let admitted = match validate_webtransport_request(&server, &request, remote_addr) {
+                        // The connection's other requests wait too: only the session that this may
+                        // become can take the streams that belong to it.
+                        Ok((admission, headers)) => tokio::select! {
+                            biased;
+                            admitted = admission.admitted(&mut shutdown) => {
+                                admitted.map(|()| headers)
+                            }
+                            () = given_up(&mut stream) => continue,
+                        },
+                        Err(status) => Err(status),
+                    };
+                    let response_headers = match admitted {
                         Ok(headers) => headers,
                         Err(status) => {
                             reject_h3(stream, status).await;
@@ -268,6 +281,19 @@ async fn within_initial_request_timeout<T, E>(
     }
 }
 
+/// Waits until the client gives up a request that was not answered: it resets or ends its side of the
+/// stream, stops the server's, or its connection is gone.
+async fn given_up(stream: &mut H3RequestStream) {
+    std::future::poll_fn(|cx| {
+        if stream.poll_received_reset(cx).is_ready() || stream.poll_stopped(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 async fn reject_h3(mut stream: H3RequestStream, status: StatusCode) {
     if stream.send_response(rejection_head(status)).await.is_ok() {
         let _ = stream.finish().await;
@@ -287,33 +313,36 @@ const WT_PROTOCOL: &str = "wt-protocol";
 /// `WEBTRANSPORT_PROTOCOL` as an RFC 9651 string, the value of `WT-Protocol`.
 const WT_PROTOCOL_VALUE: &str = "\"trevrpc-1\"";
 
-/// Admits a `WebTransport` CONNECT, returning the headers to add to its response, or the status
-/// to reject it with.
+/// Checks a `WebTransport` CONNECT, returning its admission, which may have to wait, and the headers
+/// to add to its response, or the status to reject it with right away.
 fn validate_webtransport_request(
     server: &Server,
     request: &Request<()>,
     remote_addr: SocketAddr,
-) -> std::result::Result<HeaderMap, StatusCode> {
+) -> std::result::Result<(Admission, HeaderMap), StatusCode> {
     let origin = request
         .headers()
         .get(header::ORIGIN)
         .and_then(|origin| origin.to_str().ok());
-    if let Some(status) = validate_webtransport_admission(
+    // Before the admission is asked about a session that this refuses anyway. Another path is refused
+    // for that first.
+    let selected = server.options().claims_path(request.uri().path())
+        && select_webtransport_protocol(request.headers())?;
+    let admission = validate_webtransport_admission(
         server,
         remote_addr,
+        request.method().as_str(),
         request.uri().path(),
         request.uri().authority().map(http::uri::Authority::as_str),
         origin,
         request.uri().scheme_str() == Some("https"),
         &admission_headers(request.headers()),
-    ) {
-        return Err(status);
-    }
+    )?;
     let mut headers = HeaderMap::new();
-    if select_webtransport_protocol(request.headers())? {
+    if selected {
         headers.insert(WT_PROTOCOL, HeaderValue::from_static(WT_PROTOCOL_VALUE));
     }
-    Ok(headers)
+    Ok((admission, headers))
 }
 
 /// Decides whether the CONNECT's offer selects `trevrpc-1`: `Ok(true)` when the client offered

@@ -19,6 +19,7 @@
     reason = "locks are held on purpose for a whole change of state"
 )]
 
+mod admission;
 mod authorize;
 mod backup;
 mod client;
@@ -77,6 +78,7 @@ pub struct Bridge {
     streams: Streams,
     calls: server::Table,
     authorizations: authorize::Table,
+    admissions: admission::Table,
     requests: http::Table,
 }
 
@@ -94,6 +96,9 @@ impl Drop for Bridge {
         }
         for (_, authorization) in lock(&self.authorizations).drain() {
             authorization.answer(Err(gone()));
+        }
+        for (_, session) in lock(&self.admissions).drain() {
+            session.answer(false);
         }
         for (_, request) in lock(&self.requests).drain() {
             request.fail();
@@ -133,6 +138,7 @@ impl Bridge {
             streams: Streams::default(),
             calls: server::Table::default(),
             authorizations: authorize::Table::default(),
+            admissions: admission::Table::default(),
             requests: http::Table::default(),
         })
     }
@@ -250,6 +256,15 @@ impl Bridge {
             authorization.answer(answer);
         }
         Ok(())
+    }
+
+    /// Admits a browser session that a server had to decide on, or refuses it.
+    #[napi]
+    pub fn admit(&self, id: i64, admitted: bool) {
+        let session = lock(&self.admissions).remove(&id);
+        if let Some(session) = session {
+            session.answer(admitted);
+        }
     }
 
     /// Sends a response message of a server's call, with options if it `tagged`. Returns one of

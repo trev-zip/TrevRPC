@@ -4,6 +4,7 @@
     reason = "locks are held on purpose for a whole change of state"
 )]
 
+mod admission;
 mod ahead;
 mod authorize;
 mod channel;
@@ -12,6 +13,7 @@ mod lazy;
 mod log;
 mod method;
 mod networks;
+mod question;
 mod report;
 mod server;
 mod stream;
@@ -22,8 +24,9 @@ mod wire;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+pub use admission::{Admission, admission};
 pub use ahead::{Message, Ready, Taken};
-pub use authorize::{Asked, Authorization, authorize, authorized};
+pub use authorize::{Authorization, authorize, authorized};
 pub use channel::{Closed, Connect, bounded, connected};
 pub use http::{
     Headed, HttpBody, HttpDispatched, HttpExchange, authority as http_authority, http_fallback,
@@ -32,6 +35,7 @@ pub use lazy::LazyChannel;
 pub use log::{LogEvent, forward_log, set_log_level};
 pub use method::Method;
 pub use networks::BackupNetworks;
+pub use question::{Asked, Question};
 pub use report::{End, Report, Reported, ReportedCalls, report_calls};
 pub use server::{
     Cancelled, Dispatched, Handler, Incoming, Limit, Listen, ListenError, Listening, Requests,

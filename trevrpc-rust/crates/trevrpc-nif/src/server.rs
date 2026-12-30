@@ -7,16 +7,15 @@ use std::time::Duration;
 
 use rustler::{Atom, Encoder, Env, Error, LocalPid, Monitor, NifResult, ResourceArc, Term};
 use trevrpc::server::{
-    AddressValidation, RouteOptions, Server, ServerOptions, WebTransportAdmission,
-    WebTransportAdmissionRequest,
+    AddressValidation, RouteOptions, Server, ServerOptions, WebTransportAdmissionRequest,
 };
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{CompressMessages, CompressStream, Delivery, MethodDelivery, RpcKind};
 
-use trevrpc_binding::{Listen, Stop, TcpPort, authorize, listen, route};
+use trevrpc_binding::{Listen, Stop, TcpPort, admission, authorize, listen, route};
 
 use crate::call::{Dispatchers, dispatch};
-use crate::hooks::{Finishes, Telemetry, admission, ask};
+use crate::hooks::{Finishes, Telemetry, ask, ask_admission};
 use crate::http::Fallback;
 use crate::runtime;
 use crate::term::{
@@ -131,7 +130,7 @@ fn register(
 }
 
 /// The options of a server besides its addresses and certificate.
-fn server_options(options: Term<'_>, owner: LocalPid) -> NifResult<ServerOptions> {
+fn server_options(options: Term<'_>, owner: LocalPid, stop: &Stop) -> NifResult<ServerOptions> {
     let mut server = ServerOptions::new().with_compression(compression(options)?);
     if let Some(size) = option(options, atoms::max_frame_size())? {
         server = server.with_max_frame_size(size);
@@ -188,7 +187,9 @@ fn server_options(options: Term<'_>, owner: LocalPid) -> NifResult<ServerOptions
         server = server.with_http_path(text(path)?);
     }
     if option(options, atoms::webtransport_admission())?.unwrap_or(false) {
-        let admission = WebTransportAdmission::new(move |request| admit_session(owner, request));
+        let admission = admission(stop.stopping(), move |request| {
+            Some(ask_admission(owner, |env| encode_admission(env, request)))
+        });
         server = server.with_webtransport_admission(Some(admission));
     }
     Ok(server
@@ -196,25 +197,13 @@ fn server_options(options: Term<'_>, owner: LocalPid) -> NifResult<ServerOptions
         .with_webtransport_enabled(option(options, atoms::webtransport())?.unwrap_or(false)))
 }
 
-fn admit_session(owner: LocalPid, request: &WebTransportAdmissionRequest<'_>) -> bool {
+fn encode_admission<'a>(env: Env<'a>, request: &WebTransportAdmissionRequest<'_>) -> Term<'a> {
     // A WebSocket upgrade over HTTP/1.1 comes here too.
-    let upgrade = request
-        .headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case("upgrade"));
-    let version = if upgrade {
-        ("GET", "HTTP/1.1")
+    let protocol = if request.method == "GET" {
+        "HTTP/1.1"
     } else {
-        ("CONNECT", "HTTP/3.0")
+        "HTTP/3.0"
     };
-    admission::ask(owner, |env| encode_admission(env, version, request))
-}
-
-fn encode_admission<'a>(
-    env: Env<'a>,
-    (method, protocol): (&str, &str),
-    request: &WebTransportAdmissionRequest<'_>,
-) -> Term<'a> {
     let headers = request
         .headers
         .iter()
@@ -229,7 +218,7 @@ fn encode_admission<'a>(
         |value: Option<&str>| optional_term(env, value, |env, value| binary(env, value.as_bytes()));
     (
         (
-            binary(env, method.as_bytes()),
+            binary(env, request.method.as_bytes()),
             binary(env, protocol.as_bytes()),
         ),
         binary(env, request.path.as_bytes()),
@@ -312,7 +301,8 @@ fn server_start<'a>(
         Ok(credentials) => credentials,
         Err(error) => return Ok(env.error_tuple(error)),
     };
-    let mut settings = server_options(options, owner)?;
+    let stop = Stop::default();
+    let mut settings = server_options(options, owner, &stop)?;
     if let Credentials::Development(certificate) = &credentials {
         settings = settings.with_development_certificate(Some(certificate.clone()));
     }
@@ -322,7 +312,6 @@ fn server_start<'a>(
     }
     let mut server = Server::new();
     server.set_options(settings);
-    let stop = Stop::default();
     if option(options, atoms::authorizer())?.unwrap_or(false) {
         let dispatchers = Arc::clone(&dispatchers);
         authorize(&mut server, stop.stopping(), move |request| {

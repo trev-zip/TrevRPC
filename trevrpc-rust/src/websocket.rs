@@ -13,7 +13,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
-use crate::admission::{admission_headers, validate_webtransport_admission};
+use crate::admission::{Admission, admission_headers, validate_webtransport_admission};
 use crate::connection_stats::StatsSource;
 use crate::fallback::{ResponseBody, empty_response};
 use crate::qmux_conn::{MAX_RECORD_SIZE, QmuxConnection, server_config};
@@ -52,13 +52,17 @@ pub fn upgrade_required() -> Response<ResponseBody> {
 /// Answers a WebSocket upgrade request. An admitted upgrade is answered with 101 and handed to
 /// `upgrades`, to run once hyper releases the connection; any other is answered with its
 /// rejection. Both are logged at debug level.
-pub fn accept(
+///
+/// Hyper drops this if the client closes the connection while an asynchronous admission decides,
+/// but waits for it at shutdown, which `shutdown` therefore tells it of.
+pub async fn accept(
     server: &Server,
     request: Request<Incoming>,
     remote_addr: SocketAddr,
     upgrades: &mpsc::Sender<OnUpgrade>,
+    shutdown: watch::Receiver<bool>,
 ) -> Response<ResponseBody> {
-    let response = upgrade_response(server, request, remote_addr, upgrades);
+    let response = upgrade_response(server, request, remote_addr, upgrades, shutdown).await;
     let status = response.status();
     if status == StatusCode::SWITCHING_PROTOCOLS {
         tracing::debug!(%remote_addr, "WebSocket upgrade accepted");
@@ -70,13 +74,18 @@ pub fn accept(
 
 /// The response to a WebSocket upgrade request: `101 Switching Protocols`, with the upgrade
 /// queued on `upgrades`, or the status that rejects it.
-fn upgrade_response(
+async fn upgrade_response(
     server: &Server,
     mut request: Request<Incoming>,
     remote_addr: SocketAddr,
     upgrades: &mpsc::Sender<OnUpgrade>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Response<ResponseBody> {
-    if let Err(status) = admit(server, &request, remote_addr) {
+    let admitted = match admit(server, &request, remote_addr) {
+        Ok(admission) => admission.admitted(&mut shutdown).await,
+        Err(status) => Err(status),
+    };
+    if let Err(status) = admitted {
         return empty_response(status);
     }
     let headers = request.headers();
@@ -115,7 +124,7 @@ fn admit(
     server: &Server,
     request: &Request<Incoming>,
     remote_addr: SocketAddr,
-) -> Result<(), StatusCode> {
+) -> Result<Admission, StatusCode> {
     let headers = request.headers();
     if !header_has_token(headers, &header::SEC_WEBSOCKET_PROTOCOL, SUBPROTOCOL) {
         return Err(StatusCode::BAD_REQUEST);
@@ -129,13 +138,13 @@ fn admit(
     validate_webtransport_admission(
         server,
         remote_addr,
+        request.method().as_str(),
         request.uri().path(),
         authority,
         origin,
         true,
         &admission_headers(headers),
     )
-    .map_or(Ok(()), Err)
 }
 
 /// Serves the `QMux` session of an upgraded WebSocket connection from the client at

@@ -48,7 +48,7 @@ fn dispatch(
     queue.push(Event::Request {
         id,
         server: calls.server,
-        head: encode_head(&parts),
+        head: encode_parts(&parts),
     });
     let dispatched = HttpDispatched::new(Arc::clone(&exchange), Arc::clone(&calls.stopping));
     let task = tokio::spawn(forward_body(exchange, HttpBody::new(body)));
@@ -105,28 +105,45 @@ async fn forward_body(exchange: Arc<Exchange>, mut body: HttpBody) {
 
 /// The head of a request as strings, each after its length in 32 little-endian bits: the method,
 /// the authority, the path with its query, the HTTP version, and the names and values of its headers.
-fn encode_head(parts: &http::request::Parts) -> Vec<u8> {
+pub fn encode_head<'a>(
+    line: [&[u8]; 4],
+    headers: impl Iterator<Item = (&'a str, &'a [u8])>,
+) -> Vec<u8> {
     let mut head = Vec::new();
     let mut add = |string: &[u8]| {
         let length = u32::try_from(string.len()).unwrap_or(u32::MAX);
         head.extend_from_slice(&length.to_le_bytes());
         head.extend_from_slice(string);
     };
-    add(parts.method.as_str().as_bytes());
-    add(http_authority(parts));
-    add(parts
-        .uri
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str)
-        .as_bytes());
-    add(match parts.version {
-        Version::HTTP_3 => b"HTTP/3",
-        Version::HTTP_2 => b"HTTP/2",
-        _ => b"HTTP/1.1",
-    });
-    for (name, value) in &parts.headers {
-        add(name.as_str().as_bytes());
-        add(value.as_bytes());
+    for string in line {
+        add(string);
+    }
+    for (name, value) in headers {
+        add(name.as_bytes());
+        add(value);
     }
     head
+}
+
+fn encode_parts(parts: &http::request::Parts) -> Vec<u8> {
+    encode_head(
+        [
+            parts.method.as_str().as_bytes(),
+            http_authority(parts),
+            parts
+                .uri
+                .path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str)
+                .as_bytes(),
+            match parts.version {
+                Version::HTTP_3 => b"HTTP/3",
+                Version::HTTP_2 => b"HTTP/2",
+                _ => b"HTTP/1.1",
+            },
+        ],
+        parts
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes())),
+    )
 }

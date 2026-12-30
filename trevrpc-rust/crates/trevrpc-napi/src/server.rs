@@ -31,6 +31,7 @@ use trevrpc_binding::{
 };
 
 use crate::Bridge;
+use crate::admission::{self, admit};
 use crate::authorize::{ask, kept};
 use crate::client::{Kind, MethodInfo, MethodOptions};
 use crate::convert::{
@@ -88,6 +89,8 @@ pub struct NativeServerOptions {
     /// The origins whose pages may open browser sessions, besides the server's own, or none for
     /// every origin.
     pub allowed_origins: Option<Vec<String>>,
+    /// Whether JavaScript admits the browser sessions of these origins.
+    pub admit: bool,
     pub early_data: bool,
     pub max_frame_size: Option<f64>,
     pub max_connections: Option<u32>,
@@ -114,7 +117,12 @@ pub struct NativeServerOptions {
     pub congestion_controller: Option<String>,
 }
 
-fn server_options(options: &mut NativeServerOptions) -> Result<ServerOptions> {
+/// `sessions` are those that wait for JavaScript to admit them, which hears of them through `calls`.
+fn server_options(
+    options: &mut NativeServerOptions,
+    calls: &Calls,
+    sessions: admission::Table,
+) -> Result<ServerOptions> {
     let mut server = ServerOptions::new()
         .with_compression(convert::compression(options.compression.take())?)
         .with_field_compression(options.field_compression)
@@ -132,6 +140,11 @@ fn server_options(options: &mut NativeServerOptions) -> Result<ServerOptions> {
             Some(origins) => WebTransportAdmission::same_origin(origins)
                 .map_err(|error| thrown(&error.into_status()))?,
             None => WebTransportAdmission::new(|_| true),
+        };
+        let admission = if options.admit {
+            admit(calls.clone(), sessions, admission)
+        } else {
+            admission
         };
         server = server.with_webtransport_admission(Some(admission));
     }
@@ -243,7 +256,6 @@ impl NativeServer {
         development: Option<&NativeDevelopmentCertificate>,
         methods: Vec<MethodOptions>,
     ) -> Result<Self> {
-        let mut settings = server_options(&mut options)?;
         let stop = Stop::default();
         let calls = Calls {
             queue: Arc::clone(&bridge.queue),
@@ -252,6 +264,7 @@ impl NativeServer {
             server: id,
             stopping: stop.stopping(),
         };
+        let mut settings = server_options(&mut options, &calls, Arc::clone(&bridge.admissions))?;
         let presented = match (identity, development) {
             (Some(identity), _) => Presented::Identity(Arc::new(
                 Identity::new(&identity.cert, &identity.key).map_err(|status| thrown(&status))?,
@@ -375,6 +388,13 @@ impl NativeServer {
         Some(u32::try_from(limit).unwrap_or(u32::MAX))
     }
 
+    /// How many connections may be open at a time, or none for any number.
+    #[napi(getter)]
+    pub fn max_connections(&self) -> Option<u32> {
+        let limit = self.server.options().max_concurrent_connections()?;
+        Some(u32::try_from(limit).unwrap_or(u32::MAX))
+    }
+
     /// How many milliseconds the calls that run have to end once the server stops, or none for any
     /// number.
     #[napi(getter)]
@@ -454,7 +474,7 @@ pub struct Calls {
     pub stopping: Arc<AtomicBool>,
 }
 
-/// An ID that no other call to a server, question about one, or HTTP request has.
+/// An ID that no other call to a server, question about one, browser session, or HTTP request has.
 pub fn next_id() -> i64 {
     static LAST: AtomicI64 = AtomicI64::new(0);
     LAST.fetch_sub(1, Ordering::Relaxed).saturating_sub(1)

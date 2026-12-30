@@ -270,43 +270,77 @@ impl Metrics for Telemetry {
     }
 }
 
-/// Asks a server's process a question with a yes or no answer, from a synchronous callback: the
-/// thread waits, and its other tasks move to another one meanwhile.
-pub mod admission {
-    use std::sync::mpsc;
-    use std::time::Duration;
+/// A browser session that a server's process was asked about.
+pub struct Session {
+    owner: LocalPid,
+    /// The process that decides, which the server's started for it.
+    process: Mutex<Option<LocalPid>>,
+}
 
-    use rustler::{Atom, Encoder, Env, LocalPid, ResourceArc, Term};
-
-    use crate::term::{atoms, send};
-
-    /// How long an admission function has to answer.
-    const TIMEOUT: Duration = Duration::from_secs(5);
-
-    pub struct Admission(mpsc::SyncSender<bool>);
-
-    #[rustler::resource_impl]
-    impl rustler::Resource for Admission {}
-
-    /// Sends `{trevrpc_nif, admit, Admission, Request}` and waits.
-    pub fn ask(owner: LocalPid, request: impl for<'a> FnOnce(Env<'a>) -> Term<'a>) -> bool {
-        let (answer, answered) = mpsc::sync_channel(1);
-        send(owner, |env| {
-            let admission = ResourceArc::new(Admission(answer));
-            (
-                atoms::trevrpc_nif(),
-                atoms::admit(),
-                admission,
-                request(env),
-            )
-                .encode(env)
-        });
-        tokio::task::block_in_place(|| answered.recv_timeout(TIMEOUT)).unwrap_or(false)
+impl Asked for Session {
+    fn gone(&self, _cancelled: Option<Cancelled>) {
+        // A client that asks for sessions and leaves would otherwise have ever more of them run.
+        let process = *lock(&self.process);
+        if let Some(process) = process {
+            send(self.owner, |env| {
+                (atoms::trevrpc_nif(), atoms::given_up(), process).encode(env)
+            });
+        }
     }
+}
 
-    #[rustler::nif]
-    fn admission_reply(admission: ResourceArc<Admission>, admitted: bool) -> Atom {
-        let _ = admission.0.try_send(admitted);
-        atoms::ok()
+/// What the process that decides holds.
+pub struct Admission(Arc<trevrpc_binding::Admission<Session>>);
+
+#[rustler::resource_impl]
+impl rustler::Resource for Admission {}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        // Nothing, unless the process never answered.
+        self.0.answer(false);
     }
+}
+
+/// Sends `{trevrpc_nif, admit, Admission, Request}` to a server's process, for the answer, and
+/// `{trevrpc_nif, given_up, Process}` if nobody waits any more for what `Process` decides.
+pub fn ask_admission(
+    owner: LocalPid,
+    request: impl for<'a> FnOnce(Env<'a>) -> Term<'a>,
+) -> Arc<trevrpc_binding::Admission<Session>> {
+    let asked = trevrpc_binding::Admission::new(Session {
+        owner,
+        process: Mutex::new(None),
+    });
+    send(owner, |env| {
+        let admission = ResourceArc::new(Admission(Arc::clone(&asked)));
+        (
+            atoms::trevrpc_nif(),
+            atoms::admit(),
+            admission,
+            request(env),
+        )
+            .encode(env)
+    });
+    asked
+}
+
+/// Says that `process` decides on a session, unless nobody waits for that any more.
+#[rustler::nif]
+fn admission_start(admission: ResourceArc<Admission>, process: LocalPid) -> Atom {
+    let admission = &admission.0;
+    let mut deciding = lock(&admission.asked().process);
+    // Once it is closed, `gone` looks here for whom to stop, which it finds or has done already.
+    if admission.is_closed() {
+        return atoms::cancelled();
+    }
+    *deciding = Some(process);
+    drop(deciding);
+    atoms::ok()
+}
+
+#[rustler::nif]
+fn admission_reply(admission: ResourceArc<Admission>, admitted: bool) -> Atom {
+    admission.0.answer(admitted);
+    atoms::ok()
 }

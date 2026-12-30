@@ -18,6 +18,7 @@ import {
   type ServerMetrics,
   type StartedCall,
   type ServiceImplementation,
+  type SessionAdmission,
 } from "trevrpc/server";
 
 import { Echo, type EchoRequest, type EchoResponse } from "../../build/interop/gen/interop_pb.js";
@@ -111,9 +112,19 @@ const rateLimit = createRateLimit({
 createRateLimit({ default: perSecond, key: ({ values }) => values.get("user") });
 new TrevRpcError(Code.ResourceExhausted, "busy", {}, { retryDelayMs: 500 });
 
+const admit: SessionAdmission = async ({ method, authority, path, origin, headers, ...rest }) => {
+  const { remoteAddress, signal } = rest;
+  await fetch(`https://${authority}${path}`, { method, signal });
+  return origin === undefined || headers.get("cookie") === remoteAddress?.address;
+};
+const allTenants = { allowedOrigins: "*", admit: () => true } as const;
+createServer({ developmentCertificate: true, webTransport: allTenants });
+// @ts-expect-error an answer that admits nobody
+createServer({ webTransport: { admit: () => {} } });
+
 const server: Server = createServer({
   developmentCertificate: ["localhost"],
-  webTransport: { allowedOrigins: ["http://localhost:5173"] },
+  webTransport: { allowedOrigins: ["http://localhost:5173"], admit },
   authorizer: chainAuthorizers(bearerAuthorizer("token"), authorize),
   interceptors: [authenticate, rateLimit],
   addressValidation: { aboveRate: 1000 },

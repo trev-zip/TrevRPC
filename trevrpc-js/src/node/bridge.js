@@ -305,6 +305,17 @@ class Bridge {
         runtimeLogged(level, { target, message, fields });
         break;
       }
+      case 17: {
+        const server = this.#targets.get(batch.number());
+        const session = {
+          head: batch.bytes(),
+          origin: batch.string(),
+          address: batch.string(),
+          port: batch.number(),
+        };
+        server?.admit(id, session);
+        break;
+      }
       default:
         // An addon of another interface does not load.
         throw new Error(`unknown event ${kind}`);
