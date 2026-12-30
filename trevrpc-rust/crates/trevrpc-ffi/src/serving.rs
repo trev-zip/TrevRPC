@@ -7,15 +7,14 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use quinn::rustls::ServerConfig;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use trevrpc::server::{DevelopmentCertificate, RequestContext, Server, ServerOptions};
+use trevrpc::server::{RequestContext, Server, ServerOptions};
 use trevrpc::{Delivery, MessageOptions, Metadata, Priority, RpcKind, Status};
 use trevrpc_binding::{
-    Authorization, Cancelled, Dispatched, Event as Wait, Handler, Identity, Incoming, Limit,
-    Listen, Message, Method, Ready, Reported, Requests, Responded, ServerCall, Stop, Taken,
-    authorize, authorized, listen, lock, report_calls,
+    Authorization, Cancelled, ClientAuth, Dispatched, Event as Wait, Handler, Identity, Incoming,
+    Limit, Listen, Message, Method, Presented, Ready, Reported, Requests, Responded, ServerCall,
+    Stop, Taken, authorize, authorized, listen, lock, report_calls,
 };
 
 use crate::authorizing::{Question, ask};
@@ -23,23 +22,6 @@ use crate::events::{EventQueue, Item, Waiter};
 use crate::http::{HttpHead, Origin, fallback};
 use crate::queue::{Call, End, Event, Queue, Shared};
 use crate::{TrevrpcEventKind, TrevrpcResult};
-
-/// What a server presents.
-pub enum Presented {
-    Identity(Arc<Identity>),
-    Development(DevelopmentCertificate),
-}
-
-impl Presented {
-    fn config(&self) -> ServerConfig {
-        match self {
-            Self::Identity(identity) => {
-                identity.server_config(&trevrpc_binding::ClientAuth::default())
-            }
-            Self::Development(certificate) => certificate.server_config(),
-        }
-    }
-}
 
 /// A method that a server takes calls of.
 pub struct Route {
@@ -135,13 +117,8 @@ impl Queue {
         let kind = TrevrpcEventKind::ServerStopped;
         let end = End::new(&self.shared, kind, id, options.user_data);
         let (stop, ports) = (Stop::default(), Arc::<OnceLock<Ports>>::default());
-        let identity = match &options.settings {
-            Ok(Settings {
-                presented: Presented::Identity(identity),
-                ..
-            }) => Some(Arc::clone(identity)),
-            _ => None,
-        };
+        let settings = options.settings.as_ref().ok();
+        let identity = settings.and_then(|settings| settings.presented.identity().ok().cloned());
         let running = run(
             options,
             Stopping {
@@ -192,19 +169,45 @@ impl Queue {
         })
     }
 
+    /// What a server presents that can be replaced.
+    fn identity(&self, server: u64) -> Result<Arc<Identity>, TrevrpcResult> {
+        self.with_server(server, |server| {
+            let identity = server.identity.as_ref();
+            identity.cloned().ok_or(TrevrpcResult::InvalidArgument)
+        })
+    }
+
     pub fn set_certificate(
         &self,
         server: u64,
         chain: &[u8],
         key: &[u8],
     ) -> Result<(), TrevrpcResult> {
-        let identity = self.with_server(server, |server| {
-            let identity = server.identity.as_ref();
-            identity.cloned().ok_or(TrevrpcResult::InvalidArgument)
-        })?;
-        identity
+        self.identity(server)?
             .replace(chain, key)
             .map_err(|_| TrevrpcResult::InvalidArgument)
+    }
+
+    pub fn set_challenge(
+        &self,
+        server: u64,
+        name: &str,
+        chain: &[u8],
+        key: &[u8],
+    ) -> Result<(), TrevrpcResult> {
+        let identity = self.identity(server)?;
+        // Where the challenges come, so that they do not fail without a word.
+        if self.ports(server)?.tcp.is_none() {
+            return Err(TrevrpcResult::InvalidArgument);
+        }
+        identity
+            .set_challenge(name, chain, key)
+            .map_err(|_| TrevrpcResult::InvalidArgument)
+    }
+
+    pub fn remove_challenge(&self, server: u64, name: &str) -> Result<(), TrevrpcResult> {
+        self.identity(server)?.remove_challenge(name);
+        Ok(())
     }
 
     /// Runs `body` with a call to a server, which may have ended.
@@ -328,7 +331,7 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
             })
         };
         register(&mut server, options.routes, &turns, &stop.cancels)?;
-        let (quic, tcp) = (presented.config(), presented.config());
+        let [quic, tcp] = presented.configs(&ClientAuth::default());
         let listening = listen(server, quic, tcp, at, stop.requested).await?;
         let _ = ports.set(Ports {
             udp: listening.udp_port,

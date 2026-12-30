@@ -501,6 +501,10 @@ typedef struct TrevrpcServerOptions {
   // The certificate and those that signed it, and the private key, in PEM.
   struct TrevrpcBytes certificate;
   struct TrevrpcBytes private_key;
+  // Nonzero to start also when both are empty, such as for an ACME client to get the first
+  // certificate (see `trevrpc_server_set_challenge`). No client can connect until
+  // `trevrpc_server_set_certificate`.
+  uint32_t certificate_later;
   // Or a certificate for local development, of which the server keeps what it needs.
   const struct TrevrpcDevelopmentCertificate *development_certificate;
   const struct TrevrpcRoute *routes;
@@ -1013,7 +1017,7 @@ enum TrevrpcResult trevrpc_server_ports(const struct TrevrpcQueue *queue,
                                         uint32_t *tcp);
 
 // Has a server present another certificate, in PEM, to the clients that connect from now on, such as
-// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has.
+// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has. The challenges stay.
 //
 // # Safety
 //
@@ -1023,6 +1027,34 @@ enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *que
                                                   uint64_t server,
                                                   struct TrevrpcBytes certificate,
                                                   struct TrevrpcBytes private_key);
+
+// Has a server that listens answer the TLS-ALPN-01 challenges (RFC 8737) of an ACME certificate
+// authority for `server_name`, a DNS name, with this certificate, in PEM, which an ACME client makes.
+// It does so until `trevrpc_server_remove_challenge` or another certificate for the name. Only
+// connections over TCP that offer the protocol of these challenges, `acme-tls/1`, and no other see it.
+//
+// It returns `INVALID_ARGUMENT` also for a server that does not listen on TCP or has a development
+// certificate.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `server_name`, `certificate` and
+// `private_key` are valid.
+enum TrevrpcResult trevrpc_server_set_challenge(const struct TrevrpcQueue *queue,
+                                                uint64_t server,
+                                                struct TrevrpcBytes server_name,
+                                                struct TrevrpcBytes certificate,
+                                                struct TrevrpcBytes private_key);
+
+// Has a server fail the challenges for `server_name` again, as it does for every name that
+// `trevrpc_server_set_challenge` did not name.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `server_name` are valid.
+enum TrevrpcResult trevrpc_server_remove_challenge(const struct TrevrpcQueue *queue,
+                                                   uint64_t server,
+                                                   struct TrevrpcBytes server_name);
 
 // Stops a server, which cancels its calls and HTTP requests, and tells its clients. A `SERVER_STOPPED`
 // event follows once its ports are free.
@@ -1187,7 +1219,7 @@ enum TrevrpcResult trevrpc_server_ports(const struct TrevrpcQueue *queue,
                                         uint32_t *tcp);
 
 // Has a server present another certificate, in PEM, to the clients that connect from now on, such as
-// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has.
+// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has. The challenges stay.
 //
 // # Safety
 //
@@ -1197,6 +1229,34 @@ enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *que
                                                   uint64_t server,
                                                   struct TrevrpcBytes certificate,
                                                   struct TrevrpcBytes private_key);
+
+// Has a server that listens answer the TLS-ALPN-01 challenges (RFC 8737) of an ACME certificate
+// authority for `server_name`, a DNS name, with this certificate, in PEM, which an ACME client makes.
+// It does so until `trevrpc_server_remove_challenge` or another certificate for the name. Only
+// connections over TCP that offer the protocol of these challenges, `acme-tls/1`, and no other see it.
+//
+// It returns `INVALID_ARGUMENT` also for a server that does not listen on TCP or has a development
+// certificate.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `server_name`, `certificate` and
+// `private_key` are valid.
+enum TrevrpcResult trevrpc_server_set_challenge(const struct TrevrpcQueue *queue,
+                                                uint64_t server,
+                                                struct TrevrpcBytes server_name,
+                                                struct TrevrpcBytes certificate,
+                                                struct TrevrpcBytes private_key);
+
+// Has a server fail the challenges for `server_name` again, as it does for every name that
+// `trevrpc_server_set_challenge` did not name.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `server_name` are valid.
+enum TrevrpcResult trevrpc_server_remove_challenge(const struct TrevrpcQueue *queue,
+                                                   uint64_t server,
+                                                   struct TrevrpcBytes server_name);
 
 // Stops a server, which cancels its calls and HTTP requests, and tells its clients. A `SERVER_STOPPED`
 // event follows once its ports are free.

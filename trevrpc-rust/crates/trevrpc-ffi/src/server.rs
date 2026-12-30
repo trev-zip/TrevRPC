@@ -12,9 +12,9 @@ use trevrpc::server::{
 };
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{Code, Detail, Metadata, Priority, Status};
-use trevrpc_binding::{Identity, Listen, Reported, TcpPort};
+use trevrpc_binding::{Identity, Listen, Presented, Reported, TcpPort};
 
-use crate::serving::{Presented, Route, ServeOptions, Settings};
+use crate::serving::{Route, ServeOptions, Settings};
 use crate::{
     TREVRPC_UNKNOWN, TrevrpcBytes, TrevrpcDictionary, TrevrpcMetadata, TrevrpcMethod, TrevrpcQueue,
     TrevrpcResult, TrevrpcStats, address, array, compression, congestion_control, count, free,
@@ -63,6 +63,10 @@ pub struct TrevrpcServerOptions {
     /// The certificate and those that signed it, and the private key, in PEM.
     pub certificate: TrevrpcBytes,
     pub private_key: TrevrpcBytes,
+    /// Nonzero to start also when both are empty, such as for an ACME client to get the first
+    /// certificate (see `trevrpc_server_set_challenge`). No client can connect until
+    /// `trevrpc_server_set_certificate`.
+    pub certificate_later: u32,
     /// Or a certificate for local development, of which the server keeps what it needs.
     pub development_certificate: *const TrevrpcDevelopmentCertificate,
     pub routes: *const TrevrpcRoute,
@@ -420,6 +424,9 @@ unsafe fn serve_options(options: &TrevrpcServerOptions) -> Result<ServeOptions, 
     };
     let presented = match development {
         Some(certificate) => Ok(Presented::Development(certificate.0.clone())),
+        None if options.certificate_later != 0 && certificate.is_empty() && key.is_empty() => {
+            Ok(Presented::Identity(Arc::default()))
+        }
         None if certificate.is_empty() || key.is_empty() => Err(Status::invalid_argument(
             "a server needs a certificate and its private key",
         )),
@@ -603,7 +610,7 @@ pub unsafe extern "C" fn trevrpc_server_ports(
 }
 
 /// Has a server present another certificate, in PEM, to the clients that connect from now on, such as
-/// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has.
+/// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has. The challenges stay.
 ///
 /// # Safety
 ///
@@ -626,6 +633,59 @@ pub unsafe extern "C" fn trevrpc_server_set_certificate(
             )
         };
         queue.set_certificate(server, certificate, key)
+    })
+}
+
+/// Has a server that listens answer the TLS-ALPN-01 challenges (RFC 8737) of an ACME certificate
+/// authority for `server_name`, a DNS name, with this certificate, in PEM, which an ACME client makes.
+/// It does so until `trevrpc_server_remove_challenge` or another certificate for the name. Only
+/// connections over TCP that offer the protocol of these challenges, `acme-tls/1`, and no other see it.
+///
+/// It returns `INVALID_ARGUMENT` also for a server that does not listen on TCP or has a development
+/// certificate.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `server_name`, `certificate` and
+/// `private_key` are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_server_set_challenge(
+    queue: *const TrevrpcQueue,
+    server: u64,
+    server_name: TrevrpcBytes,
+    certificate: TrevrpcBytes,
+    private_key: TrevrpcBytes,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let (queue, name, certificate, key) = unsafe {
+            (
+                queue_ref(queue)?,
+                server_name.to_text()?,
+                certificate.as_slice()?,
+                private_key.as_slice()?,
+            )
+        };
+        queue.set_challenge(server, &name, certificate, key)
+    })
+}
+
+/// Has a server fail the challenges for `server_name` again, as it does for every name that
+/// `trevrpc_server_set_challenge` did not name.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `server_name` are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_server_remove_challenge(
+    queue: *const TrevrpcQueue,
+    server: u64,
+    server_name: TrevrpcBytes,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let (queue, name) = unsafe { (queue_ref(queue)?, server_name.to_text()?) };
+        queue.remove_challenge(server, &name)
     })
 }
 

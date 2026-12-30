@@ -72,6 +72,9 @@ type
     noTcp*: bool
     certificate*, privateKey*: string
       ## The certificate and those that signed it, and its key, in PEM.
+    certificateLater*: bool
+      ## Whether to start also without these, such as for an ACME client to get the first ones (see
+      ## `setAcmeChallenge`). No client can connect until `setCertificate`.
     developmentCertificate*: DevelopmentCertificate ## Instead of those.
     webTransport*: bool
       ## Whether to take calls over WebTransport and WebSocket, for browsers.

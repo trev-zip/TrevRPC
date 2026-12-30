@@ -625,6 +625,7 @@ proc startServing(server: Server) {.raises: [RpcError].} =
     no_tcp: uint32(options.noTcp),
     certificate: options.certificate.view,
     private_key: options.privateKey.view,
+    certificate_later: uint32(options.certificateLater),
     development_certificate: options.developmentCertificate.raw,
     routes: routes.first,
     routes_len: csize_t(routes.len),
@@ -763,11 +764,16 @@ proc tcpPort*(server: Server): uint16 =
   ## The TCP port of a server that was started, or 0 if it has none.
   server.tcpPort
 
+proc checkOwnCertificate(server: Server) {.raises: [RpcError].} =
+  if not server.options.developmentCertificate.isNil:
+    raise newRpcError(FailedPrecondition, "the server has a development certificate")
+
 proc setCertificate*(
     server: Server, certificate, privateKey: string
 ) {.raises: [RpcError].} =
   ## Presents another certificate, in PEM, to the clients that connect from now on, and once the
-  ## server is started again.
+  ## server is started again. A server that is running refuses an invalid one, and keeps the one it has.
+  server.checkOwnCertificate()
   if not server.raw.isNil:
     trevrpc_server_set_certificate(
       server.raw, server.id, certificate.view, privateKey.view
@@ -775,3 +781,33 @@ proc setCertificate*(
       .check("the server is stopped")
   server.options.certificate = certificate
   server.options.privateKey = privateKey
+
+proc setAcmeChallenge*(
+    server: Server, serverName, certificate, privateKey: string
+) {.raises: [RpcError].} =
+  ## Answers the TLS-ALPN-01 challenges (RFC 8737) of an ACME certificate authority for `serverName`
+  ## with this certificate, in PEM, which an ACME client makes, until `removeAcmeChallenge` or until the
+  ## server stops. Only connections that offer the protocol of these challenges, `acme-tls/1`, and no
+  ## other see it. The server must listen on TCP, on port 443 as clients on the internet see it.
+  server.checkOwnCertificate()
+  if server.raw.isNil or not server.run.listening:
+    raise newRpcError(FailedPrecondition, "the server does not listen")
+  if server.tcpPort == 0:
+    raise newRpcError(
+      FailedPrecondition, "challenges come over TCP, where the server does not listen"
+    )
+  let answered = trevrpc_server_set_challenge(
+    server.raw, server.id, serverName.view, certificate.view, privateKey.view
+  )
+  if answered == resInvalidArgument:
+    raise newRpcError(
+      InvalidArgument, "invalid server name, certificate or private key for challenges"
+    )
+  answered.check("the server is stopped")
+
+proc removeAcmeChallenge*(server: Server, serverName: string) {.raises: [RpcError].} =
+  ## Fails the challenges for `serverName` again, as before `setAcmeChallenge`.
+  server.checkOwnCertificate()
+  if not server.raw.isNil:
+    # One that ended answers none.
+    discard trevrpc_server_remove_challenge(server.raw, server.id, serverName.view)

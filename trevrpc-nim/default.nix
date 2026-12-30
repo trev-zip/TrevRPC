@@ -4,6 +4,7 @@
   lib,
   callPackage,
   curl,
+  openssl,
   protobuf,
   trev,
   trevrpc-ffi,
@@ -32,9 +33,10 @@ trev.libs.mkNimPackage (final: {
   nimRelease = false;
   env.TREVRPC_FFI = trevrpc-ffi;
 
-  # The tests import protos, and make HTTP requests.
+  # The tests import protos, make HTTP requests, and make certificates and look at those of servers.
   nativeCheckInputs = [
     curl
+    openssl
     protobuf
   ];
   checkPhase = ''

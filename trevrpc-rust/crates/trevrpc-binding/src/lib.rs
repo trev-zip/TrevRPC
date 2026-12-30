@@ -36,6 +36,8 @@ pub use channel::{Closed, Connect, bounded, connected};
 pub use http::{
     Headed, HttpBody, HttpDispatched, HttpExchange, authority as http_authority, http_fallback,
 };
+#[cfg(feature = "dev-certificate")]
+pub use identity::Presented;
 pub use identity::{
     ACME_TLS_ALPN, Certificates, ClientAuth, Identity, challenge_key, is_acme_challenge,
 };

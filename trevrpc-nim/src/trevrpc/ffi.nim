@@ -152,6 +152,7 @@ type
     address*: FfiBytes
     port*, tcp_port*, no_tcp*: uint32
     certificate*, private_key*: FfiBytes
+    certificate_later*: uint32
     development_certificate*: ptr FfiDevelopmentCertificate
     routes*: ptr FfiRoute
     routes_len*: csize_t
@@ -311,6 +312,18 @@ proc trevrpc_server_ports*(
 
 proc trevrpc_server_set_certificate*(
   queue: ptr FfiQueue, server: uint64, certificate: FfiBytes, private_key: FfiBytes
+): FfiResult
+
+proc trevrpc_server_set_challenge*(
+  queue: ptr FfiQueue,
+  server: uint64,
+  server_name: FfiBytes,
+  certificate: FfiBytes,
+  private_key: FfiBytes,
+): FfiResult
+
+proc trevrpc_server_remove_challenge*(
+  queue: ptr FfiQueue, server: uint64, server_name: FfiBytes
 ): FfiResult
 
 proc trevrpc_server_stop*(queue: ptr FfiQueue, server: uint64): FfiResult

@@ -159,6 +159,98 @@ await ended # Raises why, if the server ended by itself.
 
 `waitSignal` keeps the signal from the thread that calls it, and from those that this thread starts afterwards. So call it before the program starts threads of its own, which would take the signal otherwise, and end the process. The library's threads never do.
 
+### Certificates
+
+`certificate` and `privateKey` of the `ServerOptions` are the certificate, with those that signed it, and its key, in PEM. `server.setCertificate(certificate, privateKey)` replaces them for the clients that connect from now on, such as when they are renewed. The connections that are open go on. If the certificate is invalid, it raises `InvalidArgument`, and the server keeps the one it has. While the server isn't running, only the next `start` finds that out.
+
+#### Certificates from ACME
+
+A server answers the TLS-ALPN-01 challenges of an ACME certificate authority, such as Let's Encrypt, on its TCP port, with the certificates that an ACME client gives it. That can be any client that leaves answering these challenges to others. This one is [dehydrated](https://dehydrated.io), a shell script that runs on its own next to the server. It keeps its files in `/var/lib/myapp/acme`, with this `config`:
+
+```sh
+CHALLENGETYPE="tls-alpn-01"
+HOOK="$BASEDIR/hook.sh"
+```
+
+It runs `hook.sh`, which has to be executable, when there is something to do for the server:
+
+```sh
+#!/bin/sh
+case "$1" in
+deploy_challenge | clean_challenge | deploy_cert | unchanged_cert)
+  echo "$@"
+  read -r _ # Until the server did it.
+  ;;
+esac
+```
+
+The server starts dehydrated, and reads that:
+
+```nim
+import std/[os, strutils]
+import chronos, chronos/asyncproc, trevrpc
+
+const
+  Domain = "api.example.com"
+  Directory = "/var/lib/myapp/acme"
+
+proc updateCertificate(server: Server) {.async.} =
+  ## Gets a certificate if there is none yet, or if it is about to expire.
+  let dehydrated = await startProcess(
+    "dehydrated",
+    arguments =
+      @["--cron", "--accept-terms", "--domain", Domain, "--config", Directory / "config"],
+    options = {AsyncProcessOption.UsePath},
+    stdinHandle = AsyncProcess.Pipe,
+    stdoutHandle = AsyncProcess.Pipe,
+  )
+  try:
+    while not dehydrated.stdoutStream.atEof:
+      let words = splitWhitespace(await dehydrated.stdoutStream.readLine(sep = "\n"))
+      case (if words.len > 0: words[0] else: "")
+      of "deploy_challenge":
+        let file = Directory / "alpn-certs" / words[1]
+        server.setAcmeChallenge(
+          words[1], readFile(file & ".crt.pem"), readFile(file & ".key.pem")
+        )
+      of "clean_challenge":
+        server.removeAcmeChallenge(words[1])
+      of "deploy_cert", "unchanged_cert":
+        server.setCertificate(readFile(words[4]), readFile(words[2]))
+      else:
+        continue # What dehydrated says itself.
+      await dehydrated.stdinStream.write("\n")
+    if (let code = await dehydrated.waitForExit(); code != 0):
+      raise newException(IOError, "dehydrated failed with status " & $code)
+  finally:
+    await dehydrated.closeWait()
+
+proc main() {.async.} =
+  # The certificate authority connects to the server, which may have no certificate yet.
+  var options = ServerOptions(port: 443, certificateLater: true)
+  let stored = Directory / "certs" / Domain
+  if fileExists(stored / "fullchain.pem"):
+    options.certificate = readFile(stored / "fullchain.pem")
+    options.privateKey = readFile(stored / "privkey.pem")
+  let server = newServer(options)
+  await server.start()
+  while true:
+    try:
+      await server.updateCertificate()
+    except CatchableError as error:
+      stderr.writeLine "no new certificate: ", error.msg
+    await sleepAsync(12.hours)
+
+waitFor main()
+```
+
+- **With `certificateLater`,** a server starts without a certificate. Clients can't connect until `setCertificate` was called.
+- **dehydrated keeps the certificate, its key and the account's key** in its directory. The next start takes them from there, so that clients can connect at once, and also if the certificate authority can't be reached then. It renews the certificate in its last 32 days. Let's Encrypt issues only a few certificates a week for the same names, so try your setup with its staging environment first: `CA="letsencrypt-test"` in `config`.
+- **Another ACME client** gives `server.setAcmeChallenge(serverName, certificate, privateKey)` the certificate of [RFC 8737](https://www.rfc-editor.org/rfc/rfc8737#section-3) for a name, in PEM, which only connections that offer the ALPN `acme-tls/1` and nothing else see. `server.removeAcmeChallenge(serverName)` takes it away, as `stop` does with all of them.
+- **`setAcmeChallenge` raises** `FailedPrecondition` until `start` returned, with `noTcp`, and with a `developmentCertificate`, and `InvalidArgument` for a name, certificate or key that is invalid.
+
+See [Certificates from ACME](https://trev.zip/llc/TrevRPC/wiki/Operations-Limits-and-Security#certificates-from-acme) for what the deployment needs, such as port 443.
+
 ### Authorizers
 
 An authorizer is an async proc that decides on every call before the server looks up its method, so that callers it refuses cannot tell which methods there are:
@@ -370,13 +462,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-OpenTelemetry and a server whose handlers run on several threads, for which the C ABI is ready. Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/validation.nim` the checks of requests, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/acme.nim` answers the challenges of an ACME certificate authority, as whom it connects with `openssl`. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/validation.nim` the checks of requests, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

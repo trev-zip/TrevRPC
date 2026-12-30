@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use napi::bindgen_prelude::{Result, Uint8Array};
 use napi_derive::napi;
-use quinn::rustls;
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
 use trevrpc::server::{
@@ -27,7 +26,7 @@ use trevrpc::tcp::IpPrefix;
 use trevrpc::{BoxStream, Delivery, RpcKind, Status};
 use trevrpc_binding::{
     Cancelled, Certificates, ClientAuth, Dispatched, Handler, Identity, Incoming, Limit, Listen,
-    Reported, ReportedCalls, Stop, TcpPort, authorize, listen, report_calls, route,
+    Presented, Reported, ReportedCalls, Stop, TcpPort, authorize, listen, report_calls, route,
 };
 
 use crate::Bridge;
@@ -223,36 +222,6 @@ fn prefixes(prefixes: &[String]) -> Result<Vec<IpPrefix>> {
         .collect()
 }
 
-/// What a server presents.
-#[derive(Clone)]
-enum Presented {
-    Identity(Arc<Identity>),
-    Development(DevelopmentCertificate),
-}
-
-impl Presented {
-    /// The TLS configurations for QUIC and for the TCP listener.
-    fn configs(&self, clients: &ClientAuth) -> [rustls::ServerConfig; 2] {
-        match self {
-            Self::Identity(identity) => [
-                identity.server_config(clients),
-                identity.tcp_server_config(clients),
-            ],
-            Self::Development(certificate) => {
-                [(); 2].map(|()| clients.server_config(Arc::new(certificate.clone())))
-            }
-        }
-    }
-
-    /// The certificates that can be replaced, which a development certificate cannot.
-    fn identity(&self) -> Result<&Identity> {
-        match self {
-            Self::Identity(identity) => Ok(identity),
-            Self::Development(_) => Err(invalid("the server has a development certificate")),
-        }
-    }
-}
-
 /// The certificate chain and private key of a server, in PEM or DER, and those for the clients that
 /// ask for certain server names.
 #[napi(object, object_to_js = false)]
@@ -291,6 +260,14 @@ pub struct NativeServer {
     tcp_proxies: Vec<IpPrefix>,
     stop: Stop,
     reported: ReportedCalls,
+}
+
+impl NativeServer {
+    /// The certificates that JavaScript can replace.
+    fn identity(&self) -> Result<&Identity> {
+        let identity = self.presented.identity();
+        identity.map(Arc::as_ref).map_err(|status| thrown(&status))
+    }
 }
 
 #[napi]
@@ -467,7 +444,7 @@ impl NativeServer {
     /// Presents other certificates to the clients that connect from now on.
     #[napi]
     pub fn set_identity(&self, identity: IdentityOptions) -> Result<()> {
-        let current = self.presented.identity()?;
+        let current = self.identity()?;
         current.present(certificates(&identity)?);
         Ok(())
     }
@@ -476,8 +453,7 @@ impl NativeServer {
     #[napi]
     pub fn set_challenge(&self, challenge: NamedIdentity) -> Result<()> {
         let NamedIdentity { name, cert, key } = challenge;
-        self.presented
-            .identity()?
+        self.identity()?
             .set_challenge(&name, &cert, &key)
             .map_err(|status| thrown(&status))
     }
@@ -485,7 +461,7 @@ impl NativeServer {
     /// Fails the challenges for a server name again.
     #[napi]
     pub fn remove_challenge(&self, name: String) -> Result<()> {
-        self.presented.identity()?.remove_challenge(&name);
+        self.identity()?.remove_challenge(&name);
         Ok(())
     }
 }

@@ -12,6 +12,10 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+# What a server presents can be trevrpc's development certificate.
+dev-certificate = ["trevrpc/dev-certificate"]
+
 [lints]
 workspace = true
 

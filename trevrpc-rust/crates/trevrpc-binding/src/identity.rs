@@ -11,6 +11,8 @@ use quinn::rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifie
 use quinn::rustls::sign::CertifiedKey;
 use quinn::rustls::{RootCertStore, ServerConfig};
 use trevrpc::Status;
+#[cfg(feature = "dev-certificate")]
+use trevrpc::server::DevelopmentCertificate;
 
 use crate::{certificates, lock, private_key};
 
@@ -281,6 +283,46 @@ impl ResolvesServerCert for Challenged {
             return lock(&self.0.challenges).get(hello.server_name()?).cloned();
         }
         self.0.resolve(hello)
+    }
+}
+
+/// What a server presents: its own certificates, or one for local development.
+#[cfg(feature = "dev-certificate")]
+#[derive(Clone)]
+pub enum Presented {
+    Identity(Arc<Identity>),
+    Development(DevelopmentCertificate),
+}
+
+#[cfg(feature = "dev-certificate")]
+impl Presented {
+    /// The TLS configurations for QUIC and for the TCP listener of a server that accepts `clients`.
+    /// The latter answers ACME challenges, unless it is for a development certificate.
+    #[must_use]
+    pub fn configs(&self, clients: &ClientAuth) -> [ServerConfig; 2] {
+        match self {
+            Self::Identity(identity) => [
+                identity.server_config(clients),
+                identity.tcp_server_config(clients),
+            ],
+            Self::Development(certificate) => {
+                [(); 2].map(|()| clients.server_config(Arc::new(certificate.clone())))
+            }
+        }
+    }
+
+    /// The certificates that can be replaced.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_ARGUMENT` for a development certificate, which replaces itself.
+    pub fn identity(&self) -> Result<&Arc<Identity>, Status> {
+        match self {
+            Self::Identity(identity) => Ok(identity),
+            Self::Development(_) => Err(Status::invalid_argument(
+                "the server has a development certificate",
+            )),
+        }
     }
 }
 

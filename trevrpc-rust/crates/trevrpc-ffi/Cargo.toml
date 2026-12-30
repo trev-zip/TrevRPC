@@ -43,7 +43,7 @@ quinn = { package = "trev-quinn", version = "0.1.8", default-features = false }
 tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
 # By path alone: this crate is only ever built from the workspace.
 trevrpc = { path = "../..", default-features = false, features = ["dev-certificate", "rind"] }
-trevrpc-binding = { path = "../trevrpc-binding" }
+trevrpc-binding = { path = "../trevrpc-binding", features = ["dev-certificate"] }
 # The roots that channels trust by default, as trevrpc's do.
 webpki-roots = "1"
 
