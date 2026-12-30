@@ -215,7 +215,7 @@ cargo build --manifest-path ../trevrpc-rust/Cargo.toml -p trevrpc-ffi --features
 nimble setup
 nim test
 nph --check src tests interop config.nims trevrpc.nimble
-for source in src/trevrpc.nim tests/client.nim tests/server.nim; do
+for source in src/trevrpc.nim tests/bearer.nim tests/client.nim tests/server.nim; do
   nim check --hints:off --styleCheck:usages --styleCheck:error "$source"
 done
 ```

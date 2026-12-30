@@ -20,7 +20,7 @@ task test, "compile the tests, as debug and as release builds, and run them":
   for mode in ["debug", "release"]:
     # With how many calls the server must have seen finish their requests at least.
     for (name, finished) in [
-      ("client", 6), ("server", 0), ("services", 0), ("schema", 0)
+      ("client", 6), ("server", 0), ("services", 0), ("schema", 0), ("bearer", 0)
     ]:
       let program = dir / mode / name
       exec "nim c --hints:off -d:" & mode & " --nimcache:" &

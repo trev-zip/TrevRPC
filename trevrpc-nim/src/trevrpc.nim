@@ -2,13 +2,13 @@
 
 import
   trevrpc/[
-    calls, certificates, client, details, events, importing, options, server, sessions,
-    status, typed,
+    bearer, calls, certificates, client, details, events, importing, options, server,
+    sessions, status, typed,
   ]
 import protobuf_nim/runtime
 
 export client except UnaryCall, answer, startUnary
-export details, options, sessions.Session, status
+export bearer, details, options, sessions.Session, status
 export
   calls.Call, calls.SendResult, calls.TimedMessage, calls.receive, calls.receiveTimed,
   calls.send, calls.setPriority, calls.supersede, calls.trySend

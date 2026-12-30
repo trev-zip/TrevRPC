@@ -112,6 +112,19 @@ The `raw` of a streaming handler's call is its `ServerCall`, with the metadata a
 
 An `RpcError` has the `status` that a call failed with. `status.findDetails(BadRequest)` gives its details that are messages of a type, which a server adds with `newDetail`. `status.retryDelay` says how long the server asks to wait before another try, which it does with `newRetryInfo`.
 
+## Bearer tokens
+
+`bearerMetadata` makes the `authorization` metadata of a token, for the calls of a channel, or for one with `CallOptions`. It fails as `InvalidArgument` for a token that no server would accept:
+
+```nim
+let channel = await client.connect(
+  "https://example.com", ChannelOptions(metadata: bearerMetadata(token))
+)
+channel.setMetadata(bearerMetadata(refreshed)) # For the calls from now on.
+```
+
+In a handler, `bearerToken(call.metadata)`, or `bearerToken(call.raw.metadata)` in a streaming one, gives the token, which the server then has to check. Without a well-formed one the call fails as `Unauthenticated`.
+
 ## Early data
 
 With `earlyData`, the calls of methods whose schema allows it go a round trip early when a channel connects again. A new channel can do that too, with the TLS session of an earlier one to the same server:
@@ -157,7 +170,7 @@ A server whose handlers run on several threads, for which the C ABI is ready, a 
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. The server skips the checking of requests, as there is no protovalidate for Nim, and serves no web page.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, and `tests/schema.nim` tests the options of methods. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/services.nim` does so with an imported proto, `tests/schema.nim` tests the options of methods, and `tests/bearer.nim` bearer tokens. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server
