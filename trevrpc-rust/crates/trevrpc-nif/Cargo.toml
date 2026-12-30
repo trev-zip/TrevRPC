@@ -24,7 +24,7 @@ futures-util = "0.3"
 # The HTTP fallback, whose requests go to Erlang.
 http = "1"
 # Quinn's types only; trevrpc enables its rustls integration.
-quinn = { package = "trev-quinn", version = "0.1.7", default-features = false, features = [
+quinn = { package = "trev-quinn", version = "0.1.8", default-features = false, features = [
   "runtime-tokio",
 ] }
 rustler = "0.39"
