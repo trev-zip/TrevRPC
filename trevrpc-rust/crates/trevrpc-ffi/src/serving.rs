@@ -33,7 +33,9 @@ pub enum Presented {
 impl Presented {
     fn config(&self) -> ServerConfig {
         match self {
-            Self::Identity(identity) => identity.server_config(),
+            Self::Identity(identity) => {
+                identity.server_config(&trevrpc_binding::ClientAuth::default())
+            }
             Self::Development(certificate) => certificate.server_config(),
         }
     }

@@ -9,6 +9,7 @@ mod ahead;
 mod authorize;
 mod channel;
 mod http;
+mod identity;
 mod lazy;
 mod log;
 mod method;
@@ -31,6 +32,9 @@ pub use channel::{Closed, Connect, bounded, connected};
 pub use http::{
     Headed, HttpBody, HttpDispatched, HttpExchange, authority as http_authority, http_fallback,
 };
+pub use identity::{
+    ACME_TLS_ALPN, Certificates, ClientAuth, Identity, challenge_key, is_acme_challenge,
+};
 pub use lazy::LazyChannel;
 pub use log::{LogEvent, forward_log, set_log_level};
 pub use method::Method;
@@ -42,7 +46,7 @@ pub use server::{
     Responded, ServerCall, Stop, TcpPort, listen, route,
 };
 pub use stream::{Event, Reading, Sent, Stream};
-pub use tls::{Configs, Identity, Session, Sessions, add_roots, certificates, private_key};
+pub use tls::{Configs, Session, Sessions, add_roots, certificates, private_key};
 pub use unary::{Done, UnaryResult};
 pub use waiters::Waiters;
 pub use wire::Wire;

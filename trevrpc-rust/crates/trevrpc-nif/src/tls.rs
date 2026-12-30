@@ -21,35 +21,39 @@ use quinn::rustls::sign::CertifiedKey;
 use quinn::rustls::{DigitallySignedStruct, SignatureScheme};
 use rustler::{Encoder, Env, LocalPid, NifResult, ResourceArc, Term};
 use trevrpc::server::DevelopmentCertificate;
+use trevrpc_binding::{ACME_TLS_ALPN, ClientAuth, challenge_key, is_acme_challenge};
 
 use crate::term::{Failure, atoms, binary, iodata, is, send, text};
-
-/// The TLS application protocol of the ACME TLS-ALPN-01 challenge (RFC 8737).
-pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
 
 /// How long a resolver may take. rustls asks for a certificate synchronously, and Quinn while it
 /// holds the lock of its endpoint, so a handshake that waits for one holds every other connection
 /// of the server back.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// `{[Certificate], Key}`, all DER-encoded, the certificate before its chain.
+/// `{[Certificate], Key}`, all DER-encoded, the certificate before its chain. `acme` is whether it
+/// answers an ACME challenge.
 pub fn certified_key(
     certificates: Vec<Term<'_>>,
     key: Term<'_>,
+    acme: bool,
 ) -> NifResult<Result<CertifiedKey, Failure>> {
     let certificates = certificates
         .into_iter()
         .map(|certificate| iodata(certificate).map(CertificateDer::from))
         .collect::<NifResult<Vec<_>>>()?;
     let key = iodata(key)?;
-    Ok(parse_key(certificates, key))
+    Ok(parse_key(certificates, key, acme))
 }
 
 fn parse_key(
     certificates: Vec<CertificateDer<'static>>,
     key: Vec<u8>,
+    acme: bool,
 ) -> Result<CertifiedKey, Failure> {
     let key = PrivateKeyDer::try_from(key).map_err(|error| Failure::Other(error.to_owned()))?;
+    if acme {
+        return Ok(challenge_key(certificates, key)?);
+    }
     let provider = trevrpc::crypto::provider();
     let certified = CertifiedKey::from_der(certificates, key, &provider)?;
     Ok(certified)
@@ -68,13 +72,13 @@ pub enum Credentials {
 }
 
 impl Credentials {
-    /// The TLS configuration for QUIC, or for the TCP listener.
-    pub fn server_config(&self, tcp: bool) -> rustls::ServerConfig {
+    /// The TLS configuration for QUIC, or for the TCP listener, of a server that accepts `clients`.
+    pub fn server_config(&self, clients: &ClientAuth, tcp: bool) -> rustls::ServerConfig {
         match self {
-            Self::Fixed(key) => config(Arc::new(Fixed(Arc::clone(key)))),
-            Self::Development(certificate) => certificate.server_config(),
+            Self::Fixed(key) => clients.server_config(Arc::new(Fixed(Arc::clone(key)))),
+            Self::Development(certificate) => clients.server_config(Arc::new(certificate.clone())),
             Self::Resolver { owner, acme } => {
-                let mut config = config(Arc::new(Resolver {
+                let mut config = clients.server_config(Arc::new(Resolver {
                     owner: *owner,
                     tcp,
                     acme: tcp && *acme,
@@ -86,12 +90,6 @@ impl Credentials {
             }
         }
     }
-}
-
-fn config(resolver: Arc<dyn ResolvesServerCert>) -> rustls::ServerConfig {
-    trevrpc::crypto::server_config_builder()
-        .with_no_client_auth()
-        .with_cert_resolver(resolver)
 }
 
 #[derive(Debug)]
@@ -117,18 +115,18 @@ impl fmt::Debug for Resolver {
 }
 
 /// The answer to a handshake.
-pub struct Resolution(mpsc::SyncSender<Option<Arc<CertifiedKey>>>);
+pub struct Resolution {
+    answer: mpsc::SyncSender<Option<Arc<CertifiedKey>>>,
+    /// Whether it is an ACME challenge.
+    acme: bool,
+}
 
 #[rustler::resource_impl]
 impl rustler::Resource for Resolution {}
 
 impl ResolvesServerCert for Resolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        // A challenge offers its protocol alone (RFC 8737, Section 3).
-        let acme = self.acme
-            && hello
-                .alpn()
-                .is_some_and(|protocols| protocols.eq(std::iter::once(ACME_TLS_ALPN)));
+        let acme = self.acme && is_acme_challenge(&hello);
         let (answer, answered) = mpsc::sync_channel(1);
         send(self.owner, |env| {
             let name = hello.server_name().map_or_else(
@@ -143,7 +141,7 @@ impl ResolvesServerCert for Resolver {
             (
                 atoms::trevrpc_nif(),
                 atoms::certificate(),
-                ResourceArc::new(Resolution(answer)),
+                ResourceArc::new(Resolution { answer, acme }),
                 (name, transport, acme),
             )
                 .encode(env)
@@ -162,17 +160,17 @@ fn certificate_reply<'a>(
     certificate: Term<'a>,
 ) -> NifResult<Term<'a>> {
     if is(certificate, atoms::undefined()) {
-        let _ = resolution.0.try_send(None);
+        let _ = resolution.answer.try_send(None);
         return Ok(atoms::ok().encode(env));
     }
     let (certificates, key) = certificate.decode()?;
-    Ok(match certified_key(certificates, key)? {
+    Ok(match certified_key(certificates, key, resolution.acme)? {
         Ok(key) => {
-            let _ = resolution.0.try_send(Some(Arc::new(key)));
+            let _ = resolution.answer.try_send(Some(Arc::new(key)));
             atoms::ok().encode(env)
         }
         Err(error) => {
-            let _ = resolution.0.try_send(None);
+            let _ = resolution.answer.try_send(None);
             env.error_tuple(error)
         }
     })

@@ -750,25 +750,109 @@ const server = createServer({
 - **Sessions that wait count** towards `maxConnections`, and an `admit` that goes on without its session does too, until it is done. Pass on the signal, or sessions are refused once that many go on.
 - **A browser can ask twice** to open one channel, over WebTransport and then over WebSocket.
 
-| Option                                                                                           | Meaning                                                                                                                                                                                                                                   |
-| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tls`                                                                                            | `cert` and `key`, in PEM. `server.setCertificate()` replaces them, for a renewed certificate, without closing any connection.                                                                                                             |
-| `developmentCertificate`                                                                         | `true`, or a list of hosts: a self-signed certificate for [local development](WebTransport.md#development-certificates) instead of `tls`. `server.developmentCertificate` has its hashes and PEM.                                         |
-| `webTransport`                                                                                   | Serves browsers: `true` for pages of the server's own origin, `{ allowedOrigins, admit }` for [others](#browser-sessions).                                                                                                                |
-| `fetch`                                                                                          | Answers every other HTTP request ([details](HTTP-Fallback.md)), over HTTP/3, HTTP/2 and HTTP/1.1, with a `Response` for a `Request`, so that a web app and its API share a port. Frameworks with a `fetch` handler, such as Hono, fit it. |
-| `authorizer`                                                                                     | Decides [which calls may go on](#authorization).                                                                                                                                                                                          |
-| `metrics`                                                                                        | Hears of [every call that starts and ends](#metrics-and-opentelemetry).                                                                                                                                                                   |
-| `path`                                                                                           | The path of browser sessions, `/trevrpc`.                                                                                                                                                                                                 |
-| `compression`, `streamCompressionMemory`, `fieldCompression`                                     | As for [channels](#compressed-messages) in Node.js.                                                                                                                                                                                       |
-| `earlyData`                                                                                      | Accepts 0-RTT early data, for methods with the `early_data` option.                                                                                                                                                                       |
-| `multipath`                                                                                      | Whether clients may keep [backup paths](Connection-Lifecycle.md#backup-paths) open; `true` by default.                                                                                                                                    |
-| `congestionController`                                                                           | `"cubic"` (the default) or `"bbr3"`, the [congestion controller](Congestion-Control.md) of QUIC connections.                                                                                                                              |
-| `maxFrameSize`, `maxConnections`, `maxStreamsPerConnection`, `maxConcurrentRequests`, and others | The [limits and timeouts](Operations-Limits-and-Security.md) of the Rust server, with its defaults.                                                                                                                                       |
-| `trustedUdpProxies`, `trustedTcpProxies`, `addressValidation`                                    | As in the [Rust server](Operations-Limits-and-Security.md).                                                                                                                                                                               |
+| Option                                                                                           | Meaning                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tls`                                                                                            | `cert` and `key`, in PEM, and `serverNames` for [other names](#server-certificates), or `null` for a server that has [none yet](#certificates-from-acme). `server.setCertificate()` replaces them, for a renewed certificate, without closing any connection. |
+| `clientCertificates`                                                                             | Asks clients for a [certificate](#client-certificates), of the authorities in `ca`.                                                                                                                                                                           |
+| `developmentCertificate`                                                                         | `true`, or a list of hosts: a self-signed certificate for [local development](WebTransport.md#development-certificates) instead of `tls`. `server.developmentCertificate` has its hashes and PEM.                                                             |
+| `webTransport`                                                                                   | Serves browsers: `true` for pages of the server's own origin, `{ allowedOrigins, admit }` for [others](#browser-sessions).                                                                                                                                    |
+| `fetch`                                                                                          | Answers every other HTTP request ([details](HTTP-Fallback.md)), over HTTP/3, HTTP/2 and HTTP/1.1, with a `Response` for a `Request`, so that a web app and its API share a port. Frameworks with a `fetch` handler, such as Hono, fit it.                     |
+| `authorizer`                                                                                     | Decides [which calls may go on](#authorization).                                                                                                                                                                                                              |
+| `metrics`                                                                                        | Hears of [every call that starts and ends](#metrics-and-opentelemetry).                                                                                                                                                                                       |
+| `path`                                                                                           | The path of browser sessions, `/trevrpc`.                                                                                                                                                                                                                     |
+| `compression`, `streamCompressionMemory`, `fieldCompression`                                     | As for [channels](#compressed-messages) in Node.js.                                                                                                                                                                                                           |
+| `earlyData`                                                                                      | Accepts 0-RTT early data, for methods with the `early_data` option.                                                                                                                                                                                           |
+| `multipath`                                                                                      | Whether clients may keep [backup paths](Connection-Lifecycle.md#backup-paths) open; `true` by default.                                                                                                                                                        |
+| `congestionController`                                                                           | `"cubic"` (the default) or `"bbr3"`, the [congestion controller](Congestion-Control.md) of QUIC connections.                                                                                                                                                  |
+| `maxFrameSize`, `maxConnections`, `maxStreamsPerConnection`, `maxConcurrentRequests`, and others | The [limits and timeouts](Operations-Limits-and-Security.md) of the Rust server, with its defaults.                                                                                                                                                           |
+| `trustedUdpProxies`, `trustedTcpProxies`, `addressValidation`                                    | As in the [Rust server](Operations-Limits-and-Security.md).                                                                                                                                                                                                   |
 
 `listen({ host, port, tcpPort, tcp })` resolves with the ports. `close()` cancels the calls that run, and resolves once their handlers are done and the UDP socket is closed, or a second later if the socket is still busy with connections that are closing. While it is, a server of the same process that listens on its port tries the port again for up to 5 seconds.
 
-ACME, which the other servers have, is not there yet.
+### Server certificates
+
+A server can have a certificate for each of several server names, which clients ask for in the TLS handshake (SNI):
+
+```ts
+const server = createServer({
+  tls: {
+    cert,
+    key,
+    serverNames: {
+      "api.example.com": { cert: apiCert, key: apiKey },
+      "*.example.org": { cert: orgCert, key: orgKey },
+    },
+  },
+});
+```
+
+- **`cert` and `key` are the default**, for clients that ask for a name without a certificate of its own, or for none, as those that connect to an IP address do.
+- **Names** are DNS names in any case, and international ones in Punycode. The `*` of `*.example.org` stands for one label: `a.example.org`, but neither `example.org` nor `a.b.example.org`. A name with a certificate of its own takes that one.
+- **`server.setCertificate(tls)`** takes the same options, and replaces all certificates at once, so give it those of `serverNames` that stay too. Connections that are open keep running. If one certificate is invalid, it throws, and the server keeps those that it has.
+
+The Rust runtime looks the names up, so no handshake waits for the event loop.
+
+#### Certificates from ACME
+
+A server answers the TLS-ALPN-01 challenges of an ACME certificate authority, such as Let's Encrypt, on its TCP port, with the certificates that an ACME client gives it. This gets a certificate with [`acme-client`](https://www.npmjs.com/package/acme-client):
+
+```js
+import * as acme from "acme-client";
+import { createServer } from "trevrpc/server";
+
+const domain = "api.example.com";
+const client = new acme.Client({
+  directoryUrl: acme.directory.letsencrypt.production,
+  accountKey: await acme.crypto.createPrivateEcdsaKey(), // keep it for the next start
+});
+
+async function issue(server) {
+  const [key, csr] = await acme.crypto.createCsr({ altNames: [domain] });
+  const cert = await client.auto({
+    csr,
+    termsOfServiceAgreed: true,
+    challengePriority: ["tls-alpn-01"],
+    // It would connect to the domain itself, which not every network allows from inside.
+    skipChallengeVerification: true,
+    async challengeCreateFn(authorization, challenge, keyAuthorization) {
+      if (challenge.type !== "tls-alpn-01") {
+        throw new Error(`cannot answer ${challenge.type} challenges`);
+      }
+      const [key, cert] = await acme.crypto.createAlpnCertificate(authorization, keyAuthorization);
+      server.setAcmeChallenge(authorization.identifier.value, { cert, key });
+    },
+    async challengeRemoveFn(authorization) {
+      server.removeAcmeChallenge(authorization.identifier.value);
+    },
+  });
+  return { cert, key };
+}
+
+// The certificate authority connects to the server, which has no certificate for others yet.
+const server = createServer({ tls: null });
+await server.listen({ port: 443 });
+server.setCertificate(await issue(server));
+```
+
+- **With `tls: null`,** clients can't connect until `server.setCertificate()` was called.
+- **Keep the certificate and its key, and the account's key,** in a file or a secret store, and start with them. Let's Encrypt issues only a few certificates a week for the same names. Try your setup with its staging directory, `acme.directory.letsencrypt.staging`.
+- **Renew it** from a timer, well before `acme.crypto.readCertificateInfo(cert).notAfter`, with the same two calls: `server.setCertificate(await issue(server))`. With `serverNames`, pass the other certificates too.
+- **Any ACME client works** that lets you answer TLS-ALPN-01 challenges yourself. `server.setAcmeChallenge(name, { cert, key })` takes the certificate of [RFC 8737](https://www.rfc-editor.org/rfc/rfc8737#section-3) for a name, which only connections that offer the ALPN `acme-tls/1` and nothing else see, and `server.removeAcmeChallenge(name)` takes it away. `setAcmeChallenge()` throws until the server listens, without its TCP port, and with a `developmentCertificate`.
+
+See [Certificates from ACME](Operations-Limits-and-Security.md#certificates-from-acme) for what the deployment needs, such as port 443.
+
+### Client certificates
+
+With `clientCertificates`, a server asks its clients for a certificate (mTLS), and accepts those that one of your authorities issued:
+
+```ts
+const server = createServer({
+  tls,
+  clientCertificates: { ca: await readFile("clients-ca.pem") },
+});
+```
+
+A client without one is refused, unless `required: false` lets it in. See [Client certificates](Operations-Limits-and-Security.md#client-certificates) for what that covers and what it doesn't. A Node.js client gives its own with the `cert` and `key` of [`tls`](#nodejs). `createServer()` throws for `clientCertificates` without a `ca`, and `listen()` rejects if there is no certificate in it, or an invalid one.
 
 ### Metrics and OpenTelemetry
 

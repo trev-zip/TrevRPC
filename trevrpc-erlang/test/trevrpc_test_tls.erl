@@ -8,7 +8,7 @@
 -compile(nowarn_untyped_record).
 -include_lib("public_key/include/public_key.hrl").
 
--export([credentials/0, self_signed/0, self_signed/1, self_signed/2]).
+-export([acme_challenge/1, credentials/0, client/0, self_signed/0, self_signed/1, self_signed/2]).
 
 %% TLS 1.3 takes neither DSA keys nor SHA-1 signatures, pkix_test_data's
 %% defaults.
@@ -28,6 +28,20 @@ credentials() ->
     #{
         cert => sign(proplists:get_value(cert, Server), CaKey),
         key => public_key:der_decode(KeyType, KeyDer),
+        cacerts => [sign(CaCert, CaKey)]
+    }.
+
+%% The certificate and key of a client, with the CA that issued it. Each call
+%% makes a new CA.
+client() ->
+    #{cert := CaCert, key := CaKey} = Ca = public_key:pkix_test_root_cert("client CA", ?KEY),
+    #{client_config := Client} = public_key:pkix_test_data(#{
+        server_chain => #{root => ?KEY, intermediates => [], peer => ?KEY},
+        client_chain => #{root => Ca, intermediates => [], peer => ?KEY}
+    }),
+    #{
+        cert => sign(proplists:get_value(cert, Client), CaKey),
+        key => proplists:get_value(key, Client),
         cacerts => [sign(CaCert, CaKey)]
     }.
 
@@ -53,6 +67,18 @@ self_signed(Name, Opts) ->
     ),
     Signed = sign(Cert, Key),
     #{cert => Signed, key => Key, cacerts => [Signed]}.
+
+%% The certificate that answers a TLS-ALPN-01 challenge for the DNS name `Name`
+%% (RFC 8737), with its key. Its critical extension is what sets it apart.
+acme_challenge(Name) ->
+    Digest = crypto:hash(sha256, <<"key authorization">>),
+    Identifier = #'Extension'{
+        extnID = {1, 3, 6, 1, 5, 5, 7, 1, 31}, critical = true, extnValue = <<4, 32, Digest/binary>>
+    },
+    #{cert := Cert, key := Key} = public_key:pkix_test_root_cert(
+        Name, [{extensions, [san(Name), Identifier]} | ?KEY]
+    ),
+    #{cert => sign(Cert, Key), key => Key}.
 
 san(Name) ->
     #'Extension'{

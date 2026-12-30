@@ -154,6 +154,13 @@ pub fn certificate_from_dynamic(
   certificate: Dynamic,
 ) -> Result(Certificate, String)
 
+/// Whose certificates a server accepts from its clients: those that the
+/// authorities in the PEM file `ca_file` issued. A client without one is
+/// refused if they are `required`, and one with another either way.
+pub type ClientCertificates {
+  ClientCertificates(ca_file: String, required: Bool)
+}
+
 pub type Config {
   Config(
     /// The UDP port, 0 for any free one.
@@ -184,6 +191,11 @@ pub type Config {
     /// `certificate` resolver, then required, for the challenge
     /// certificate.
     acme_tls_alpn: Bool,
+    /// Asks every client for a certificate, for native calls, browser sessions
+    /// and the requests of `http_fallback` alike. A client that resumes a TLS
+    /// session is not asked again. None are asked by default. See
+    /// `trevrpc_server`.
+    client_certificates: Option(ClientCertificates),
     routes: List(Route),
     /// Whether to listen on TCP for QMux over TLS, by default on the UDP
     /// port's number.
@@ -290,6 +302,7 @@ pub fn config(
     development_certificate: None,
     certificate: None,
     acme_tls_alpn: False,
+    client_certificates: None,
     routes:,
     tcp: True,
     tcp_port: None,

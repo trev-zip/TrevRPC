@@ -15,6 +15,7 @@ import { createServer } from "../../src/node/server.js";
 import {
   Echo,
   aborted,
+  certificate,
   dial,
   echo as handlers,
   echoClient,
@@ -837,16 +838,3 @@ test("the server cannot be imported in a browser, and the client is the browser'
   assert.notEqual(browser.code, 0);
   assert.match(browser.output, /ERR_PACKAGE_PATH_NOT_EXPORTED/);
 });
-
-/** A certificate for localhost and its key, in PEM. */
-async function certificate() {
-  const { execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  const { stdout } = await promisify(execFile)("openssl", [
-    ..."req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 10".split(" "),
-    ..."-subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout - -out -".split(" "),
-    ..."-addext basicConstraints=critical,CA:FALSE".split(" "),
-  ]);
-  const [, key, cert] = stdout.match(/^(-+BEGIN PRIVATE.*?END PRIVATE KEY-+\n)(.*)$/s);
-  return { key, cert };
-}

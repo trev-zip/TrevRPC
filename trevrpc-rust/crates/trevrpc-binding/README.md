@@ -20,7 +20,7 @@ For the servers of Node.js, Erlang and the C ABI:
 - **Reports of a server's calls,** that each started and how it finished, for metrics in the other language: those that wait to be taken are bounded, as a server can refuse calls faster than the language hears of it. Erlang and the C ABI do not use it yet.
 - **Reading requests ahead,** as clients do responses.
 - **HTTP requests that are no calls:** the same two sides as for calls, with the head of a response and the parts of its body, and the request's body in parts.
-- **The certificate a server presents,** which can be replaced while it runs.
+- **The TLS of a server:** the certificates it presents, by server name, which can be replaced while it runs, those that answer the TLS-ALPN-01 challenges of an ACME certificate authority, and the authorities whose certificates it asks its clients for. The C ABI has one certificate only so far, and Erlang, which asks a function for each, shares the last part.
 
 For the log of the other language, in Erlang and Node.js so far: **what the runtime reports** as `tracing` events, such as connections that a server turns away, up to a level that can change, below which they cost next to nothing.
 

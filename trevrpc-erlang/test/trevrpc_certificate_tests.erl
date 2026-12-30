@@ -233,7 +233,7 @@ failure_case() ->
     end.
 
 acme_case() ->
-    Challenge = credentials("challenge.test"),
+    Challenge = trevrpc_test_tls:acme_challenge("trevrpc.test"),
     Normal = credentials("trevrpc.test"),
     {Server, _Port, TcpPort} = start_server(
         fun

@@ -26,8 +26,8 @@ use trevrpc::server::{
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{BoxStream, Delivery, RpcKind, Status};
 use trevrpc_binding::{
-    Cancelled, Dispatched, Handler, Identity, Incoming, Limit, Listen, Reported, ReportedCalls,
-    Stop, TcpPort, authorize, listen, report_calls, route,
+    Cancelled, Certificates, ClientAuth, Dispatched, Handler, Identity, Incoming, Limit, Listen,
+    Reported, ReportedCalls, Stop, TcpPort, authorize, listen, report_calls, route,
 };
 
 use crate::Bridge;
@@ -115,6 +115,24 @@ pub struct NativeServerOptions {
     pub field_compression: bool,
     /// `"cubic"` or `"bbr3"`, or none for the default.
     pub congestion_controller: Option<String>,
+    /// Which clients the server accepts, or none for all.
+    pub client_certificates: Option<ClientCertificateOptions>,
+}
+
+/// The certificates that a server asks its clients for.
+#[napi(object, object_to_js = false)]
+pub struct ClientCertificateOptions {
+    /// The authorities that issue them, in PEM or DER.
+    pub ca: Vec<Uint8Array>,
+    /// Whether clients without one are refused.
+    pub required: bool,
+}
+
+fn client_auth(options: Option<ClientCertificateOptions>) -> Result<ClientAuth> {
+    let Some(ClientCertificateOptions { ca, required }) = options else {
+        return Ok(ClientAuth::default());
+    };
+    ClientAuth::new(ca, required).map_err(|status| thrown(&status))
 }
 
 /// `sessions` are those that wait for JavaScript to admit them, which hears of them through `calls`.
@@ -213,19 +231,52 @@ enum Presented {
 }
 
 impl Presented {
-    fn config(&self) -> rustls::ServerConfig {
+    /// The TLS configurations for QUIC and for the TCP listener.
+    fn configs(&self, clients: &ClientAuth) -> [rustls::ServerConfig; 2] {
         match self {
-            Self::Identity(identity) => identity.server_config(),
-            Self::Development(certificate) => certificate.server_config(),
+            Self::Identity(identity) => [
+                identity.server_config(clients),
+                identity.tcp_server_config(clients),
+            ],
+            Self::Development(certificate) => {
+                [(); 2].map(|()| clients.server_config(Arc::new(certificate.clone())))
+            }
+        }
+    }
+
+    /// The certificates that can be replaced, which a development certificate cannot.
+    fn identity(&self) -> Result<&Identity> {
+        match self {
+            Self::Identity(identity) => Ok(identity),
+            Self::Development(_) => Err(invalid("the server has a development certificate")),
         }
     }
 }
 
-/// The certificate chain and private key of a server, in PEM or DER.
+/// The certificate chain and private key of a server, in PEM or DER, and those for the clients that
+/// ask for certain server names.
 #[napi(object, object_to_js = false)]
 pub struct IdentityOptions {
     pub cert: Uint8Array,
     pub key: Uint8Array,
+    pub server_names: Vec<NamedIdentity>,
+}
+
+/// What a server presents to the clients that ask for the server name `name`.
+#[napi(object, object_to_js = false)]
+pub struct NamedIdentity {
+    pub name: String,
+    pub cert: Uint8Array,
+    pub key: Uint8Array,
+}
+
+fn certificates(identity: &IdentityOptions) -> Result<Certificates> {
+    let default = Certificates::new(&identity.cert, &identity.key);
+    let all = identity.server_names.iter().fold(
+        default,
+        |certificates, NamedIdentity { name, cert, key }| certificates?.with_name(name, cert, key),
+    );
+    all.map_err(|status| thrown(&status))
 }
 
 /// A server. bridge.js numbers it.
@@ -235,6 +286,7 @@ pub struct NativeServer {
     runtime: &'static Runtime,
     server: Server,
     presented: Presented,
+    clients: ClientAuth,
     udp_proxies: Vec<IpPrefix>,
     tcp_proxies: Vec<IpPrefix>,
     stop: Stop,
@@ -266,14 +318,13 @@ impl NativeServer {
         };
         let mut settings = server_options(&mut options, &calls, Arc::clone(&bridge.admissions))?;
         let presented = match (identity, development) {
-            (Some(identity), _) => Presented::Identity(Arc::new(
-                Identity::new(&identity.cert, &identity.key).map_err(|status| thrown(&status))?,
-            )),
+            (Some(identity), _) => Presented::Identity(Arc::new(certificates(&identity)?.into())),
             (None, Some(certificate)) => {
                 settings = settings.with_development_certificate(Some(certificate.0.clone()));
                 Presented::Development(certificate.0.clone())
             }
-            (None, None) => return Err(invalid("a server needs a certificate")),
+            // It has none yet.
+            (None, None) => Presented::Identity(Arc::default()),
         };
         if options.fetch {
             let fallback = fallback(calls.clone(), Arc::clone(&bridge.requests));
@@ -306,6 +357,7 @@ impl NativeServer {
             runtime: runtime()?,
             server,
             presented,
+            clients: client_auth(options.client_certificates)?,
             udp_proxies: prefixes(&options.trusted_udp_proxies)?,
             tcp_proxies: prefixes(&options.trusted_tcp_proxies)?,
             stop,
@@ -342,7 +394,7 @@ impl NativeServer {
             tcp_proxies: self.tcp_proxies.clone(),
             bind_timeout: Duration::ZERO,
         };
-        let (quic, tcp) = (self.presented.config(), self.presented.config());
+        let [quic, tcp] = self.presented.configs(&self.clients);
         let listening = listen(
             self.server.clone(),
             quic,
@@ -409,15 +461,35 @@ impl NativeServer {
         self.stop.stop();
     }
 
-    /// Presents another certificate to the clients that connect from now on.
+    /// Throws what is wrong with the certificates, as a server does that is given them.
+    #[napi]
+    pub fn check_identity(identity: IdentityOptions) -> Result<()> {
+        certificates(&identity).map(drop)
+    }
+
+    /// Presents other certificates to the clients that connect from now on.
     #[napi]
     pub fn set_identity(&self, identity: IdentityOptions) -> Result<()> {
-        match &self.presented {
-            Presented::Identity(current) => current
-                .replace(&identity.cert, &identity.key)
-                .map_err(|status| thrown(&status)),
-            Presented::Development(_) => Err(invalid("the server has a development certificate")),
-        }
+        let current = self.presented.identity()?;
+        current.present(certificates(&identity)?);
+        Ok(())
+    }
+
+    /// Answers the TLS-ALPN-01 challenges for a server name with this certificate from now on.
+    #[napi]
+    pub fn set_challenge(&self, challenge: NamedIdentity) -> Result<()> {
+        let NamedIdentity { name, cert, key } = challenge;
+        self.presented
+            .identity()?
+            .set_challenge(&name, &cert, &key)
+            .map_err(|status| thrown(&status))
+    }
+
+    /// Fails the challenges for a server name again.
+    #[napi]
+    pub fn remove_challenge(&self, name: String) -> Result<()> {
+        self.presented.identity()?.remove_challenge(&name);
+        Ok(())
     }
 }
 

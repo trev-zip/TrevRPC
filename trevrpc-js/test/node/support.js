@@ -1,6 +1,11 @@
 // What the tests of Node.js share: servers with a development certificate, and channels to them.
+import { execFile } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 
 import { Echo } from "../../build/interop/gen/interop_pb.js";
 import { connect, createClient } from "../../src/node/index.js";
@@ -166,5 +171,44 @@ export async function until(condition, what = "the condition") {
       throw new Error(`${typeof what === "function" ? what() : what} did not come true`);
     }
     await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+/**
+ * A certificate for `name` and its key, in PEM, which `issuer` issued, another certificate and key, or
+ * else itself. It can issue others if `isAuthority`. With `challenge` it answers a TLS-ALPN-01 challenge
+ * (RFC 8737) that has this digest, 32 bytes in hexadecimal.
+ */
+export async function certificate({
+  name = "localhost",
+  issuer,
+  isAuthority = false,
+  challenge,
+} = {}) {
+  const directory = await mkdtemp(join(tmpdir(), "trevrpc-certificate-"));
+  try {
+    const extensions = [
+      `subjectAltName=DNS:${name}`,
+      `basicConstraints=critical,CA:${isAuthority ? "TRUE" : "FALSE"}`,
+    ];
+    if (challenge !== undefined) {
+      extensions.push(`1.3.6.1.5.5.7.1.31=critical,DER:0420${challenge}`);
+    }
+    const options = extensions.flatMap((extension) => ["-addext", extension]);
+    if (issuer !== undefined) {
+      const files = [join(directory, "issuer.pem"), join(directory, "issuer-key.pem")];
+      await Promise.all([writeFile(files[0], issuer.cert), writeFile(files[1], issuer.key)]);
+      options.push("-CA", files[0], "-CAkey", files[1]);
+    }
+    const { stdout } = await promisify(execFile)("openssl", [
+      ..."req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 10".split(" "),
+      ..."-keyout - -out - -subj".split(" "),
+      `/CN=${name}`,
+      ...options,
+    ]);
+    const [, key, cert] = stdout.match(/^(-+BEGIN PRIVATE.*?END PRIVATE KEY-+\n)(.*)$/s);
+    return { key, cert };
+  } finally {
+    await rm(directory, { recursive: true });
   }
 }

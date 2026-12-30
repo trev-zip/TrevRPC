@@ -7,6 +7,7 @@ returns, and PEM.
 
 -export([
     credentials/1,
+    client_authorities/1,
     resolve/2,
     pem_certificate/2,
     certificate/1,
@@ -70,6 +71,41 @@ credentials(#{certfile := CertFile, keyfile := KeyFile}) ->
     end;
 credentials(_Opts) ->
     {error, no_certificate}.
+
+-doc """
+Whose certificates a server accepts from its clients, as the runtime takes
+them, from `client_cacerts` (DER certificates) or `client_cacertfile` (a PEM
+file), and `client_certificate_required`. Empty without them. A mistake in them
+is an error, so that it never lets every client in.
+""".
+-spec client_authorities(map()) -> {ok, map()} | {error, term()}.
+client_authorities(#{client_cacerts := _, client_cacertfile := _}) ->
+    {error, {invalid_option, client_cacertfile}};
+client_authorities(#{client_certificate_required := Required}) when not is_boolean(Required) ->
+    {error, {invalid_option, client_certificate_required}};
+client_authorities(#{client_cacerts := CaCerts} = Opts) ->
+    try lists:all(fun is_binary/1, CaCerts) andalso CaCerts =/= [] of
+        true -> {ok, authorities(CaCerts, Opts)};
+        false -> {error, {invalid_option, client_cacerts}}
+    catch
+        error:_ -> {error, {invalid_option, client_cacerts}}
+    end;
+client_authorities(#{client_cacertfile := File} = Opts) ->
+    maybe
+        {ok, CaCerts} ?= read_certificates(File),
+        {ok, authorities(CaCerts, Opts)}
+    end;
+client_authorities(#{client_certificate_required := _}) ->
+    %% Required of whom?
+    {error, {invalid_option, client_certificate_required}};
+client_authorities(#{}) ->
+    {ok, #{}}.
+
+authorities(CaCerts, Opts) ->
+    #{
+        client_cacerts => CaCerts,
+        client_certificate_required => maps:get(client_certificate_required, Opts, true)
+    }.
 
 -doc """
 What a resolver has a handshake present. The resolver runs in a process of

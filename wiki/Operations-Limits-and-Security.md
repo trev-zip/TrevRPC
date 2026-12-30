@@ -6,35 +6,56 @@ TrevRPC exposes explicit runtime knobs instead of hiding transport behavior. Pro
 
 Every transport requires TLS. QUIC transports (native QUIC and WebTransport) use TLS 1.3, a QUIC requirement. The TCP fallbacks (QMux over TLS and QMux over WebSocket) run on a TLS listener and are negotiated by ALPN, so the TCP port needs the same certificate and trust setup. See [TCP Fallback](TCP-Fallback.md).
 
-| Transport              | ALPN                | Who configures it                                                                                                                              |
-| ---------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Native QUIC            | `trevrpc/1`         | Go `Dial`/`Listen` and Rust `ChannelConfig::quic_config`/`Server::quic_config` set it.                                                         |
-| HTTP/3                 | `h3`                | Set by `Listen` / `Server::quic_config` when WebTransport or an HTTP fallback is on.                                                           |
-| WebTransport           | `h3`                | Same as HTTP/3; the browser negotiates it.                                                                                                     |
-| QMux over TLS (native) | `qmux-02.trevrpc-1` | Always served on the TCP listener. Go `Dial`/`Listen` set it; Rust uses `Server::tcp_tls_config` and `ChannelConfig::with_tcp_fallback`.       |
-| HTTP/2                 | `h2`                | Served on the TCP listener when an HTTP fallback is set, which alone uses it.                                                                  |
-| QMux over WebSocket    | `http/1.1`          | Served on the TCP listener when WebTransport is enabled or an HTTP fallback is set; the WebSocket subprotocol is `qmux-02.trevrpc-1`.          |
-| ACME TLS-ALPN-01       | `acme-tls/1`        | Kept on the TCP listener when your server TLS configuration lists it, for an ACME client; never on QUIC. See [below](#certificates-from-acme). |
+| Transport              | ALPN                | Who configures it                                                                                                                                                     |
+| ---------------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native QUIC            | `trevrpc/1`         | Go `Dial`/`Listen` and Rust `ChannelConfig::quic_config`/`Server::quic_config` set it.                                                                                |
+| HTTP/3                 | `h3`                | Set by `Listen` / `Server::quic_config` when WebTransport or an HTTP fallback is on.                                                                                  |
+| WebTransport           | `h3`                | Same as HTTP/3; the browser negotiates it.                                                                                                                            |
+| QMux over TLS (native) | `qmux-02.trevrpc-1` | Always served on the TCP listener. Go `Dial`/`Listen` set it; Rust uses `Server::tcp_tls_config` and `ChannelConfig::with_tcp_fallback`.                              |
+| HTTP/2                 | `h2`                | Served on the TCP listener when an HTTP fallback is set, which alone uses it.                                                                                         |
+| QMux over WebSocket    | `http/1.1`          | Served on the TCP listener when WebTransport is enabled or an HTTP fallback is set; the WebSocket subprotocol is `qmux-02.trevrpc-1`.                                 |
+| ACME TLS-ALPN-01       | `acme-tls/1`        | Kept on the TCP listener when your server TLS configuration lists it, for an ACME client, and always in Node.js; never on QUIC. See [below](#certificates-from-acme). |
 
-You supply the TLS material: `ListenOptions.TLSConfig` in Go, a `quinn::rustls::ServerConfig` in Rust (cloned for the TCP listener, which `Server::tcp_tls_config` finishes), and `certfile` and `keyfile` (or `cert` and `key`) in Erlang. Go and Rust clients take `DialOptions.TLSConfig` and a `quinn::rustls::ClientConfig` respectively (reused by `with_tcp_fallback`), which is also where client certificates (mTLS) go; Erlang channels take `cacertfile` or `cacerts`, and use the OS trust store without them.
+You supply the TLS material: `ListenOptions.TLSConfig` in Go, a `quinn::rustls::ServerConfig` in Rust (cloned for the TCP listener, which `Server::tcp_tls_config` finishes), `certfile` and `keyfile` (or `cert` and `key`) in Erlang, and `tls` in Node.js. Go and Rust clients take `DialOptions.TLSConfig` and a `quinn::rustls::ClientConfig` respectively (reused by `with_tcp_fallback`), which is also where a client's own certificate goes ([mTLS](#client-certificates)); Erlang channels take `cacertfile` or `cacerts`, and use the OS trust store without them.
 
 The TLS handshake on TCP is bounded to 10 seconds (Go: `ListenOptions.TLSHandshakeTimeout`).
 
 Use real certificates and trust roots in production. Self-signed certificates and `serverCertificateHashes` (browsers, ECDSA, at most 14 days) are for development and tests. `serverCertificateHashes` applies to WebTransport only; the browser WebSocket fallback needs a certificate the browser trusts. Android clients use the device trust store.
 
+### Client certificates
+
+A server can ask its clients for a certificate, and accept only those that your authorities issued (mTLS):
+
+| Server  | Authorities                                                                        | Let in clients without a certificate          |
+| ------- | ---------------------------------------------------------------------------------- | --------------------------------------------- |
+| Go      | `ClientCAs` of the `tls.Config`, with `ClientAuth: tls.RequireAndVerifyClientCert` | `ClientAuth: tls.VerifyClientCertIfGiven`     |
+| Rust    | A rustls `WebPkiClientVerifier` in the `ServerConfig`                              | Its builder's `allow_unauthenticated()`       |
+| Erlang  | `client_cacertfile`, or `client_cacerts` in DER                                    | `client_certificate_required => false`        |
+| Gleam   | `client_certificates: Some(server.ClientCertificates(ca_file, required))`          | `required: False`                             |
+| Node.js | `clientCertificates: { ca }`                                                       | `clientCertificates: { ca, required: false }` |
+
+- **It covers everything on the server's two ports,** as browsers and native clients share them: native calls over QUIC and TCP, browser sessions, and the requests of the [HTTP fallback](HTTP-Fallback.md). A browser without a certificate can then not even load a page from the server, and whether one presents a certificate for a WebTransport session is up to the browser. Serve browsers from another server if only native clients have certificates.
+- **A client with a certificate of another authority, or an expired one,** is refused also where a certificate isn't required.
+- **Refused clients** fail their calls with `Unavailable`, as for any connection that is lost. With TLS 1.3, the client's side of the handshake is done before the server has seen the certificate, so a channel can report that it is ready first.
+- **Handlers and authorizers don't see the certificate.** It says that the client may connect, not who it is, so [authorize](#request-metadata-authorization) calls as well if that matters.
+- **Resumed sessions** began with a certificate that was verified, so no client gets around that by [resuming one](Connection-Lifecycle.md#tls-resumption-and-0-rtt), also with 0-RTT early data. But only Go checks again whether the certificate has expired since. To the other servers, a client can go on resuming sessions with an expired one until the server restarts, as they keep sessions in memory only.
+- **Revoked certificates** aren't checked for in Erlang and Node.js. A Rust server's verifier can take revocation lists, and a Go server can check them in `VerifyConnection`.
+- **Mistakes fail the start** in Erlang and Node.js: authorities that are missing, empty or can't be read never let every client in. The authorities stay the same while the server runs, whatever becomes of its own certificate.
+- **ACME challenges** need no client certificate with TLS 1.3, which certificate authorities use.
+
 ### Certificates from ACME
 
-The servers take their certificates from your TLS configuration, or the Erlang server from its [`certificate` resolver](Erlang-Guide.md#certificate-resolvers-and-acme), so an ACME client library (Go [`autocert`](https://pkg.go.dev/golang.org/x/crypto/acme/autocert), Rust [`rustls-acme`](https://crates.io/crates/rustls-acme), Erlang and Gleam [`autocert`](Erlang-Guide.md#autocert)) can get them from Let's Encrypt or another ACME certificate authority and keep them renewed. The TrevRPC runtimes have no ACME client of their own; the Erlang one is a package of its own, in TrevRPC's repository, that any TLS server on the BEAM can use.
+The servers take their certificates from your TLS configuration, or the Erlang server from its [`certificate` resolver](Erlang-Guide.md#certificate-resolvers-and-acme), so an ACME client library (Go [`autocert`](https://pkg.go.dev/golang.org/x/crypto/acme/autocert), Rust [`rustls-acme`](https://crates.io/crates/rustls-acme), Erlang and Gleam [`autocert`](Erlang-Guide.md#autocert), Node.js [`acme-client`](JavaScript-Guide.md#certificates-from-acme)) can get them from Let's Encrypt or another ACME certificate authority and keep them renewed. The TrevRPC runtimes have no ACME client of their own; the Erlang one is a package of its own, in TrevRPC's repository, that any TLS server on the BEAM can use.
 
-The libraries answer the **TLS-ALPN-01** challenge (RFC 8737) from their certificate resolver: the certificate authority opens a TLS connection that offers only the ALPN `acme-tls/1`, and the resolver presents a challenge certificate. The TCP listener keeps `acme-tls/1` when your TLS configuration lists it, as `autocert.Manager.TLSConfig()` and `rustls-acme`'s `AcmeState::challenge_rustls_config()` do, or the Erlang server's `acme_tls_alpn` is on, and closes the connection after the handshake. QUIC never offers it. See the [Go Guide](Go-Guide.md#certificates-from-acme), the [Rust Guide](Rust-Guide.md#certificates-from-acme) and the [Erlang Guide](Erlang-Guide.md#autocert) for the code.
+The libraries answer the **TLS-ALPN-01** challenge (RFC 8737) from their certificate resolver: the certificate authority opens a TLS connection that offers only the ALPN `acme-tls/1`, and the resolver presents a challenge certificate. In Node.js, the application hands the server that certificate with `setAcmeChallenge()`. The TCP listener keeps `acme-tls/1` when your TLS configuration lists it, as `autocert.Manager.TLSConfig()` and `rustls-acme`'s `AcmeState::challenge_rustls_config()` do, or the Erlang server's `acme_tls_alpn` is on, or always in Node.js, and closes the connection after the handshake. QUIC never offers it. See the [Go Guide](Go-Guide.md#certificates-from-acme), the [Rust Guide](Rust-Guide.md#certificates-from-acme), the [Erlang Guide](Erlang-Guide.md#autocert) and the [JavaScript Guide](JavaScript-Guide.md#certificates-from-acme) for the code.
 
 TLS-ALPN-01 only works when:
 
-- **The certificate authority reaches the TCP listener on port 443** of the name being validated. It always validates over TCP, so a QUIC-only server (Go `DisableTCP`, Rust without `serve_with_tcp`, or Erlang `tcp => false`) can't use it; use HTTP-01, which needs a plain-HTTP listener on port 80 outside TrevRPC, or DNS-01 instead.
+- **The certificate authority reaches the TCP listener on port 443** of the name being validated. It always validates over TCP, so a QUIC-only server (Go `DisableTCP`, Rust without `serve_with_tcp`, Erlang `tcp => false`, or Node.js `tcp: false`) can't use it; use HTTP-01, which needs a plain-HTTP listener on port 80 outside TrevRPC, or DNS-01 instead.
 - **Nothing terminates TLS in front of the listener.** A load balancer that passes TLS through, with or without a PROXY header, is fine.
 - **Every replica can answer the challenge.** The certificate authority may reach any instance behind the name, so with several replicas the ACME client's state, including its pending challenges, must be shared, or one instance must get the certificate and distribute it.
 
-No server caches the leaf certificate: each handshake asks the resolver, so renewed certificates are served at once. An Erlang server given `cert` or `certfile` reads its certificate once, when it starts; give it a `certificate` resolver to renew it.
+No server caches the leaf certificate: each handshake asks the resolver, so renewed certificates are served at once. An Erlang server given `cert` or `certfile` reads its certificate once, when it starts; give it a `certificate` resolver to renew it. A Node.js server presents the certificates of the last `setCertificate()`.
 
 ## Request Metadata Authorization
 

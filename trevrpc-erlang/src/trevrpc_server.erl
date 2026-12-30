@@ -67,6 +67,15 @@ the protocols served is one, which asks the resolver with
 connection is closed once the handshake completed. QUIC never offers it,
 as certificate authorities validate that challenge over TCP only.
 
+With `client_cacertfile => File`, a PEM file of certificate authorities, or
+`client_cacerts`, the same as DER certificates, the server asks every client for
+a certificate that one of them issued, and refuses clients without one, or with
+`client_certificate_required => false` only those with another. That goes for
+everything on its two ports: native calls, browser sessions and the requests of
+the HTTP fallback. A client that resumes a TLS session is not asked again. No
+handler learns which certificate a client has. Authorities that are missing or
+cannot be read fail the start.
+
 With `validate_all_addresses => true`, every connection attempt over
 QUIC from an address QUIC has not validated must first prove it: the
 UDP socket answers its Initial packet with a Retry, and keeps no state
@@ -366,6 +375,9 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     development_certificate => trevrpc_dev_certificate:certificate(),
     certificate => certificate_resolver(),
     acme_tls_alpn => boolean(),
+    client_cacerts => [public_key:der_encoded(), ...],
+    client_cacertfile => file:filename_all(),
+    client_certificate_required => boolean(),
     tcp => boolean(),
     tcp_port => inet:port_number(),
     trusted_tcp_proxies => [prefix()],
@@ -537,6 +549,7 @@ init(Opts) ->
     _ = application:ensure_all_started(telemetry),
     maybe
         {ok, Credentials} ?= trevrpc_certificate:credentials(Opts),
+        {ok, Authorities} ?= trevrpc_certificate:client_authorities(Opts),
         {ok, Compression} ?=
             case trevrpc_compression:encode(maps:get(compression, Opts, #{})) of
                 {ok, Encoded} -> {ok, Encoded};
@@ -551,7 +564,8 @@ init(Opts) ->
         {ok, Tcp} ?= prefixes(trusted_tcp_proxies, Opts),
         {ok, Validators} ?= validators(Opts),
         Proxies = #{trusted_udp_proxies => Udp, trusted_tcp_proxies => Tcp},
-        listen(Opts, Credentials, maps:merge(Compression, Proxies), Validators)
+        Checked = maps:merge(Proxies, Authorities),
+        listen(Opts, Credentials, maps:merge(Compression, Checked), Validators)
     end.
 
 %% A route's options are checked once, so that a mistake fails

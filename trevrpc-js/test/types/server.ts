@@ -127,12 +127,24 @@ const server: Server = createServer({
   webTransport: { allowedOrigins: ["http://localhost:5173"], admit },
   authorizer: chainAuthorizers(bearerAuthorizer("token"), authorize),
   interceptors: [authenticate, rateLimit],
+  clientCertificates: { ca: ["PEM", new Uint8Array()], required: false },
   addressValidation: { aboveRate: 1000 },
   congestionController: "bbr3",
   fetch: (request, { protocol }) => new Response(`${request.url} ${protocol}`),
   onError: (error, context) => console.error(context?.method, error),
 }).addService(Echo, implementation);
+createServer({
+  tls: { cert: "", key: "", serverNames: { "*.example.com": { cert: "", key: "" } } },
+});
+createServer({ tls: null });
+// @ts-expect-error a certificate without its key
+createServer({ tls: { cert: "", key: "", serverNames: { "a.example.com": { cert: "" } } } });
+// @ts-expect-error no authorities
+createServer({ developmentCertificate: true, clientCertificates: { required: true } });
 const { port, tcpPort } = await server.listen({ port: 4433 });
+server.setCertificate({ cert: "", key: "", serverNames: {} });
+server.setAcmeChallenge("example.com", { cert: "", key: "" });
+server.removeAcmeChallenge("example.com");
 port satisfies number;
 tcpPort satisfies number | undefined;
 

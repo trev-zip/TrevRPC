@@ -24,12 +24,12 @@ One identifier names both: **`qmux-02.trevrpc-1`**. It is the TLS ALPN of QMux o
 
 A server has one UDP socket for QUIC and, for the fallbacks, **one TCP listener**. Connections on the TCP listener are dispatched on the TLS ALPN:
 
-| ALPN                | Served as                                                                                                              | When                                |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| `qmux-02.trevrpc-1` | Native TrevRPC over QMux over TLS                                                                                      | Always                              |
-| `h2`                | The [HTTP fallback](HTTP-Fallback.md) over HTTP/2                                                                      | An HTTP fallback                    |
-| `http/1.1` or none  | WebSocket upgrade on the HTTP path, carrying QMux. The upgrade must offer subprotocol `qmux-02.trevrpc-1` (else `400`) | WebTransport enabled, or a fallback |
-| `acme-tls/1`        | An ACME TLS-ALPN-01 challenge: closed after the handshake, which presented the resolver's challenge certificate        | Your TLS configuration lists it     |
+| ALPN                | Served as                                                                                                              | When                                               |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `qmux-02.trevrpc-1` | Native TrevRPC over QMux over TLS                                                                                      | Always                                             |
+| `h2`                | The [HTTP fallback](HTTP-Fallback.md) over HTTP/2                                                                      | An HTTP fallback                                   |
+| `http/1.1` or none  | WebSocket upgrade on the HTTP path, carrying QMux. The upgrade must offer subprotocol `qmux-02.trevrpc-1` (else `400`) | WebTransport enabled, or a fallback                |
+| `acme-tls/1`        | An ACME TLS-ALPN-01 challenge: closed after the handshake, which presented the challenge's certificate                 | Your TLS configuration lists it; always in Node.js |
 
 With an [HTTP fallback](HTTP-Fallback.md), HTTP/1.1 also serves every request for another path. See [Certificates from ACME](Operations-Limits-and-Security.md#certificates-from-acme) for `acme-tls/1`.
 

@@ -237,7 +237,8 @@ export function bytesOf(value) {
   return typeof value === "string" ? new TextEncoder().encode(value) : byteView(value);
 }
 
-function bytesList(values) {
+/** One value of `bytesOf()`, or an array of them. */
+export function bytesList(values) {
   return (Array.isArray(values) ? values : [values]).map(bytesOf);
 }
 

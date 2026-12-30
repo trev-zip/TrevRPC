@@ -430,13 +430,41 @@ export interface ServerIdentity {
   key: string | Uint8Array;
 }
 
+/** The certificates of a server. */
+export interface ServerCertificates extends ServerIdentity {
+  /**
+   * Other certificates, for the clients that ask for these server names (SNI): DNS names, with
+   * international ones in Punycode, or `*.example.com` for the names with one label in place of the `*` that
+   * have no certificate of their own here. `cert` and `key` are for the clients that ask for any other
+   * name, or for none, as those that connect to an IP address do.
+   */
+  serverNames?: Readonly<Record<string, ServerIdentity>>;
+}
+
+/** Whose certificates a server accepts from its clients. */
+export interface ClientCertificates {
+  /**
+   * The certificates of the authorities that issue those of the clients, in PEM, of which one string
+   * can have several, or in DER. The authorities of the web are never among them.
+   */
+  ca: string | Uint8Array | readonly (string | Uint8Array)[];
+  /**
+   * Whether a client that has no certificate is refused; true by default. One with a certificate of
+   * another authority, or an expired one, is refused either way.
+   */
+  required?: boolean;
+}
+
 /**
  * Options of a server, which needs `tls` or `developmentCertificate`. Native QUIC, and QMux over TLS
  * on the TCP port, are always served. A limit or timeout of 0 turns it off.
  */
 export interface ServerOptions extends ServiceOptions {
-  /** The server's certificate. `Server.setCertificate()` replaces it. */
-  tls?: ServerIdentity;
+  /**
+   * The server's certificates, which `Server.setCertificate()` replaces. With null, it has none until
+   * that is called, and no client can connect before; an ACME certificate authority can.
+   */
+  tls?: ServerCertificates | null;
   /**
    * Presents a self-signed certificate that rotates, for local development, for these hosts, or
    * for `localhost`, `127.0.0.1` and `::1` if true. Clients trust it by its hash or its PEM (see
@@ -444,6 +472,12 @@ export interface ServerOptions extends ServiceOptions {
    * `fetchServerCertificateHashes: true`.
    */
   developmentCertificate?: true | readonly string[];
+  /**
+   * Asks clients for a certificate, on every connection to the server's ports: native ones, browser
+   * sessions, and the HTTP requests that `fetch` answers. Without this, it asks for none. No handler
+   * learns which certificate a client has. A client that resumes a TLS session is not asked again.
+   */
+  clientCertificates?: ClientCertificates;
   /**
    * Serves browsers, over WebTransport and QMux over WebSocket. `true` admits pages of the
    * server's own origin, `allowedOrigins` pages of others too, such as
@@ -575,8 +609,21 @@ export class Server {
    * once.
    */
   listen(options?: ListenOptions): Promise<ServerAddress>;
-  /** Presents another certificate to clients that connect from now on, such as a renewed one. */
-  setCertificate(tls: ServerIdentity): void;
+  /**
+   * Presents other certificates to clients that connect from now on, such as renewed ones, in place of
+   * all that the server has, those of `serverNames` too. Throws for invalid ones, and then the server
+   * keeps those that it has.
+   */
+  setCertificate(tls: ServerCertificates): void;
+  /**
+   * Answers the TLS-ALPN-01 challenges (RFC 8737) of an ACME certificate authority for `serverName` with
+   * this certificate, which an ACME client makes, until `removeAcmeChallenge()`. Only connections that
+   * offer the protocol of these challenges, `acme-tls/1`, and no other see it. The server must listen
+   * on TCP, on port 443 as clients on the internet see it.
+   */
+  setAcmeChallenge(serverName: string, tls: ServerIdentity): void;
+  /** Fails the challenges for `serverName` again, as before `setAcmeChallenge()`. */
+  removeAcmeChallenge(serverName: string): void;
   /**
    * The development certificate now, or undefined without one: the hashes of it and of the one
    * that replaces it, for `ConnectOptions.serverCertificateHashes`, and both in PEM, for

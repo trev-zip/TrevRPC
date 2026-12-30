@@ -2115,6 +2115,48 @@ pub fn certificate_resolver_test() {
   remove(dir)
 }
 
+/// This runtime's client has no certificate: a server that requires one refuses
+/// it, and one that only asks for one does not.
+pub fn client_certificates_test() {
+  let #(cert_file, key_file, dir) = credentials()
+  let routes = greeter_trevrpc.routes(handlers())
+  let serve = fn(ca_file, required) {
+    server.start(
+      server.Config(
+        ..server.config(0, cert_file, key_file, routes),
+        client_certificates: Some(server.ClientCertificates(ca_file:, required:)),
+      ),
+    )
+  }
+  [True, False]
+  |> list.each(fn(required) {
+    // Any certificate does as an authority that issued none.
+    let assert Ok(srv) = serve(cert_file, required)
+    let assert Ok(port) = server.port(srv)
+    let config =
+      channel.Config(
+        ..channel.config("127.0.0.1", port),
+        transport: channel.Quic,
+        server_name: Some("localhost"),
+        ca_file: Some(cert_file),
+      )
+    // It may be connected before the server refuses it.
+    let is_refused = case channel.connect(config, 10_000) {
+      Ok(ch) -> {
+        let reply =
+          greeter_trevrpc.say_hello(ch, hello("alice"), client.options())
+        channel.close(ch)
+        result.is_error(reply)
+      }
+      Error(_) -> True
+    }
+    is_refused |> should.equal(required)
+    server.stop(srv)
+  })
+  serve(key_file, True) |> result.is_error |> should.be_true
+  remove(dir)
+}
+
 pub fn certificate_resolver_errors_test() {
   server.certificate_from_pem("", "")
   |> should.equal(Error("no certificate in the PEM"))

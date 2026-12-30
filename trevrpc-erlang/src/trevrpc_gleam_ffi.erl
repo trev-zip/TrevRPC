@@ -66,9 +66,10 @@
 -type kind() :: unary | server_streaming | client_streaming | bidirectional_streaming.
 -type server_config() ::
     {config, inet:port_number(), binary(), binary(), option(pid()), option(gleam_resolver()),
-        boolean(), [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()),
-        [binary()], [binary()], boolean(), [binary()], option(trevrpc_http_request:handler()),
-        boolean(), boolean(), option(pos_integer()), boolean(), trevrpc_server:congestion_control(),
+        boolean(), option({client_certificates, binary(), boolean()}),
+        [{binary(), trevrpc_server:route()}], boolean(), option(inet:port_number()), [binary()],
+        [binary()], boolean(), [binary()], option(trevrpc_http_request:handler()), boolean(),
+        boolean(), option(pos_integer()), boolean(), trevrpc_server:congestion_control(),
         option(pos_integer()), option(pos_integer()), option(pos_integer()),
         option(non_neg_integer()), option(pos_integer()), option(validator()),
         option(gleam_authorizer()), [trevrpc_server:interceptor()], boolean()}.
@@ -397,10 +398,10 @@ streamed({error, Status}) -> {error, to_status(Status)}.
 
 -spec start(server_config()) -> {ok, pid()} | {error, binary()}.
 start(
-    {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Routes, Tcp, TcpPort,
-        TrustedProxies, TrustedUdpProxies, WebTransport, Origins, Fallback, MisdirectedCheck,
-        ValidateAll, ValidationRate, EarlyData, CongestionControl, MaxFrame, MaxStreams,
-        MaxRequests, Grace, StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
+    {config, Port, CertFile, KeyFile, DevCertificate, Resolver, AcmeTlsAlpn, Clients, Routes, Tcp,
+        TcpPort, TrustedProxies, TrustedUdpProxies, WebTransport, Origins, Fallback,
+        MisdirectedCheck, ValidateAll, ValidationRate, EarlyData, CongestionControl, MaxFrame,
+        MaxStreams, MaxRequests, Grace, StreamIdle, Validator, Authorizer, Interceptors, Telemetry}
 ) ->
     Invalid = [Origin || Origin <- Origins, trevrpc_admission:normalize_origin(Origin) =:= error],
     Files = CertFile =/= <<>> orelse KeyFile =/= <<>>,
@@ -427,7 +428,7 @@ start(
         [] ->
             {ok, CredentialOpts} = Credentials,
             Opts = options(
-                CredentialOpts#{
+                (maps:merge(CredentialOpts, clients(Clients)))#{
                     port => Port,
                     routes => maps:from_list(Routes),
                     tcp => Tcp,
@@ -466,6 +467,11 @@ start(
         [Path | _] ->
             {error, <<"two routes for ", Path/binary>>}
     end.
+
+clients(none) ->
+    #{};
+clients({some, {client_certificates, CaFile, Required}}) ->
+    #{client_cacertfile => CaFile, client_certificate_required => Required}.
 
 %% A Gleam authorizer and interceptor as the server takes them. A Gleam
 %% `Interceptor` is the server's own, so that ready-made ones, such as the

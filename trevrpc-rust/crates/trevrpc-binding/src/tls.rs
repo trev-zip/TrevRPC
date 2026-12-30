@@ -1,4 +1,4 @@
-//! TLS: the configurations that channels share, the sessions they resume, and what servers present.
+//! TLS: the configurations that channels share, and the sessions they resume.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -9,9 +9,7 @@ use quinn::rustls::client::{
 };
 use quinn::rustls::pki_types::pem::PemObject as _;
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use quinn::rustls::server::{ClientHello, ResolvesServerCert};
-use quinn::rustls::sign::CertifiedKey;
-use quinn::rustls::{ClientConfig, NamedGroup, RootCertStore, ServerConfig};
+use quinn::rustls::{ClientConfig, NamedGroup, RootCertStore};
 use trevrpc::Status;
 
 use crate::{Waiters, Wake, lock};
@@ -112,53 +110,6 @@ pub fn private_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, Status> {
 
 fn is_pem(bytes: &[u8]) -> bool {
     bytes.windows(11).any(|window| window == b"-----BEGIN ")
-}
-
-/// The certificate a server presents, which can be replaced while it serves.
-#[derive(Debug)]
-pub struct Identity(Mutex<Arc<CertifiedKey>>);
-
-impl Identity {
-    /// The certificate `chain`, in PEM or DER, whose private key is `key`.
-    ///
-    /// # Errors
-    ///
-    /// `INVALID_ARGUMENT` when they are invalid or do not match.
-    pub fn new(chain: &[u8], key: &[u8]) -> Result<Self, Status> {
-        certified_key(chain, key).map(|key| Self(Mutex::new(key)))
-    }
-
-    /// Presents another certificate to the clients that connect from now on.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::new`], and then the last one stays.
-    pub fn replace(&self, chain: &[u8], key: &[u8]) -> Result<(), Status> {
-        let certified = certified_key(chain, key)?;
-        *lock(&self.0) = certified;
-        Ok(())
-    }
-
-    /// The TLS configuration of a server that presents it.
-    #[must_use]
-    pub fn server_config(self: &Arc<Self>) -> ServerConfig {
-        trevrpc::crypto::server_config_builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::<Self>::clone(self))
-    }
-}
-
-impl ResolvesServerCert for Identity {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&lock(&self.0)))
-    }
-}
-
-fn certified_key(chain: &[u8], key: &[u8]) -> Result<Arc<CertifiedKey>, Status> {
-    let provider = trevrpc::crypto::provider();
-    CertifiedKey::from_der(certificates(chain)?, private_key(key)?, &provider)
-        .map(Arc::new)
-        .map_err(|error| Status::invalid_argument(format!("invalid certificate: {error}")))
 }
 
 struct Ticket {

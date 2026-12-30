@@ -12,7 +12,7 @@ use trevrpc::server::{
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{CompressMessages, CompressStream, Delivery, MethodDelivery, RpcKind};
 
-use trevrpc_binding::{Listen, Stop, TcpPort, admission, authorize, listen, route};
+use trevrpc_binding::{ClientAuth, Listen, Stop, TcpPort, admission, authorize, listen, route};
 
 use crate::call::{Dispatchers, dispatch};
 use crate::hooks::{Finishes, Telemetry, ask, ask_admission};
@@ -20,7 +20,7 @@ use crate::http::Fallback;
 use crate::runtime;
 use crate::term::{
     Failure, atoms, binary, compression, congestion_control, decode_priority, encode_addr, intern,
-    limit, option, optional, optional_term, send, text, timeout,
+    iodata, limit, option, optional, optional_term, send, text, timeout,
 };
 use crate::tls::{Credentials, Development, certified_key};
 
@@ -266,7 +266,7 @@ fn credentials(term: Term<'_>, owner: LocalPid) -> NifResult<Result<Credentials,
         if kind != atoms::fixed() {
             return Err(Error::BadArg);
         }
-        let key = certified_key(certificates, key)?;
+        let key = certified_key(certificates, key, false)?;
         return Ok(key.map(|key| Credentials::Fixed(Arc::new(key))));
     }
     let (kind, value): (Atom, Term<'_>) = term.decode()?;
@@ -281,6 +281,20 @@ fn credentials(term: Term<'_>, owner: LocalPid) -> NifResult<Result<Credentials,
     } else {
         return Err(Error::BadArg);
     }))
+}
+
+/// The clients that a server accepts: those with a certificate from one of the DER-encoded
+/// `client_cacerts`, or everyone without the option.
+fn clients(options: Term<'_>) -> NifResult<Result<ClientAuth, Failure>> {
+    let Some(authorities) = option::<Vec<Term<'_>>>(options, atoms::client_cacerts())? else {
+        return Ok(Ok(ClientAuth::default()));
+    };
+    let authorities = authorities
+        .into_iter()
+        .map(iodata)
+        .collect::<NifResult<Vec<_>>>()?;
+    let required = option(options, atoms::client_certificate_required())?.unwrap_or(true);
+    Ok(ClientAuth::new(authorities, required).map_err(Failure::from))
 }
 
 /// Starts a server that the calling process owns, which hears `{trevrpc_nif, stopped, Reason}` once
@@ -299,6 +313,10 @@ fn server_start<'a>(
     let dispatchers = Dispatchers::new(dispatchers);
     let credentials = match credentials(presented, owner)? {
         Ok(credentials) => credentials,
+        Err(error) => return Ok(env.error_tuple(error)),
+    };
+    let clients = match clients(options)? {
+        Ok(clients) => clients,
         Err(error) => return Ok(env.error_tuple(error)),
     };
     let stop = Stop::default();
@@ -329,8 +347,8 @@ fn server_start<'a>(
     }
     let listening = runtime().block_on(listen(
         server,
-        credentials.server_config(false),
-        credentials.server_config(true),
+        credentials.server_config(&clients, false),
+        credentials.server_config(&clients, true),
         addresses(options)?,
         stop.requested(),
     ));

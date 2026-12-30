@@ -23,7 +23,7 @@ import { requestValidation } from "../validator.js";
 import { Admission } from "./admission.js";
 import { checkAuthorized } from "./authorizer.js";
 import { Sent, checked, nativeBridge, reportUncaught } from "./bridge.js";
-import { bytesOf, nativeCompression } from "./channel.js";
+import { bytesList, bytesOf, nativeCompression } from "./channel.js";
 import { AuthorizationContext, CallContext, addressOf } from "./context.js";
 import { HttpExchange } from "./http.js";
 import { Incoming } from "./incoming.js";
@@ -70,6 +70,8 @@ export class Server {
   #native;
   #id;
   #development;
+  /** Whether it listens on TCP, once it listens. */
+  #isTcp = false;
   #authorizer;
   #admit;
   #interceptors;
@@ -109,6 +111,7 @@ export class Server {
     const {
       tls,
       developmentCertificate,
+      clientCertificates,
       authorizer,
       interceptors,
       validator,
@@ -119,7 +122,7 @@ export class Server {
     if ((tls === undefined) === (developmentCertificate === undefined)) {
       throw invalidArgument("a server needs either tls or developmentCertificate");
     }
-    if (tls !== undefined && (tls.cert === undefined || tls.key === undefined)) {
+    if (tls != null && (tls.cert === undefined || tls.key === undefined)) {
       throw invalidArgument("tls needs a cert and a key");
     }
     if (authorizer !== undefined && typeof authorizer !== "function") {
@@ -128,6 +131,7 @@ export class Server {
     if (fetch !== undefined && typeof fetch !== "function") {
       throw invalidArgument("fetch must be a function");
     }
+    checkClientCertificates(clientCertificates);
     const admit = options.webTransport?.admit;
     if (admit !== undefined && typeof admit !== "function") {
       throw invalidArgument("webTransport.admit must be a function");
@@ -260,6 +264,7 @@ export class Server {
       const [udp, tcpListening] = await this.#bridge.operation((operation) =>
         checked(() => this.#native.listen(operation, id, host, port, tcp, tcpPort)),
       );
+      this.#isTcp = tcpListening !== 0;
       return { host, port: udp, tcpPort: tcpListening === 0 ? undefined : tcpListening };
     } catch (error) {
       end();
@@ -324,7 +329,7 @@ export class Server {
       return;
     }
     const options = this.#options;
-    const { webTransport = false, tls } = options;
+    const { webTransport = false, tls, clientCertificates } = options;
     const origins = webTransport === true ? [] : (webTransport.allowedOrigins ?? []);
     const settings = {
       webTransport: webTransport !== false,
@@ -345,6 +350,13 @@ export class Server {
       trustedTcpProxies: options.trustedTcpProxies ?? [],
       addressValidationRate:
         options.addressValidation === "always" ? 0 : options.addressValidation?.aboveRate,
+      clientCertificates:
+        clientCertificates === undefined
+          ? undefined
+          : {
+              ca: bytesList(clientCertificates.ca),
+              required: clientCertificates.required !== false,
+            },
     };
     for (const name of LimitOptions) {
       settings[name] = options[name];
@@ -360,7 +372,7 @@ export class Server {
             this.#bridge.native,
             id,
             settings,
-            tls === undefined ? undefined : identityOf(tls),
+            tls == null ? undefined : identityOf(tls),
             this.#development,
             this.#routes.map(({ path, descriptor, settings: method }) =>
               methodOptions(
@@ -380,16 +392,49 @@ export class Server {
     this.#maxAdmitting = this.#native.maxConnections ?? Infinity;
   }
 
-  /** Presents another certificate to the clients that connect from now on, such as a renewed one. */
+  /**
+   * Presents other certificates to the clients that connect from now on, such as renewed ones, in place
+   * of all that it has.
+   */
   setCertificate(tls) {
+    this.#checkOwnCertificate();
+    if (tls == null) {
+      throw invalidArgument("setCertificate needs a cert and a key");
+    }
+    const { NativeServer } = this.#bridge.addon;
+    checked(() => {
+      const identity = identityOf(tls);
+      if (this.#native === undefined) {
+        NativeServer.checkIdentity(identity);
+        this.#options = { ...this.#options, tls };
+      } else {
+        this.#native.setIdentity(identity);
+      }
+    });
+  }
+
+  /**
+   * Answers the TLS-ALPN-01 challenges of an ACME certificate authority for `serverName` with this
+   * certificate, until removeAcmeChallenge(). No other connection sees it.
+   */
+  setAcmeChallenge(serverName, tls) {
+    this.#checkOwnCertificate();
+    if (!this.#isTcp) {
+      throw failedPrecondition("challenges come over TCP, where the server does not listen");
+    }
+    checked(() => this.#native.setChallenge({ name: serverName, ...certificateOf(tls) }));
+  }
+
+  /** Fails the challenges for `serverName` again. */
+  removeAcmeChallenge(serverName) {
+    this.#checkOwnCertificate();
+    checked(() => this.#native?.removeChallenge(serverName));
+  }
+
+  #checkOwnCertificate() {
     if (this.#options.tls === undefined) {
       throw failedPrecondition("the server has a development certificate");
     }
-    if (this.#native === undefined) {
-      this.#options = { ...this.#options, tls };
-      return;
-    }
-    checked(() => this.#native.setIdentity(identityOf(tls)));
   }
 
   /** The hashes and PEM of the development certificate now, or undefined without one. */
@@ -569,8 +614,39 @@ export class Server {
   }
 }
 
-function identityOf({ cert, key }) {
+/** The addon's certificates of the `tls` option. */
+function identityOf({ serverNames = {}, ...tls }) {
+  return {
+    ...certificateOf(tls),
+    serverNames: Object.entries(serverNames).map(([name, named]) => ({
+      name,
+      ...certificateOf(named),
+    })),
+  };
+}
+
+function certificateOf({ cert, key }) {
+  if (cert === undefined || key === undefined) {
+    throw invalidArgument("a certificate needs a cert and a key");
+  }
   return { cert: bytesOf(cert), key: bytesOf(key) };
+}
+
+/**
+ * Throws unless `clientCertificates`, from the options of a server, names authorities, so that no mistake
+ * in it lets every client in. The addon checks the authorities themselves.
+ */
+function checkClientCertificates(clientCertificates) {
+  if (clientCertificates === undefined) {
+    return;
+  }
+  const { ca, required } = clientCertificates ?? {};
+  if (ca == null) {
+    throw invalidArgument("clientCertificates needs a ca");
+  }
+  if (required !== undefined && typeof required !== "boolean") {
+    throw invalidArgument("clientCertificates.required must be a boolean");
+  }
 }
 
 /** Throws unless `metrics`, from the options of a server, is an object with the callbacks it may have. */

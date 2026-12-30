@@ -48,7 +48,7 @@ use crate::server::ServerCall;
 /// The version of what bridge.js and the addon expect of each other. It goes up with every change to
 /// it, so that a pair of different releases fails when it loads.
 #[napi]
-pub const ABI: u32 = 8;
+pub const ABI: u32 = 9;
 
 /// What a server's handler asks about its call.
 #[napi(object, object_from_js = false)]

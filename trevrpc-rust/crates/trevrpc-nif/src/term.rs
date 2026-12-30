@@ -43,7 +43,8 @@ pub mod atoms {
         idle_timeout, fallback_delay, reprobe_interval, min_quic_connections,
         max_quic_connections, quic_connection_call_rate, quic_connection_byte_rate,
         quic_crowded_dial_wait, quic_connection_idle_timeout, connection_metadata, sessions,
-        before_group, from_layer, infinity, auto, congestion_control,
+        before_group, from_layer, infinity, auto, congestion_control, client_cacerts,
+        client_certificate_required,
     }
 }
 
@@ -84,6 +85,12 @@ impl From<ListenError> for Failure {
 impl From<trevrpc::Error> for Failure {
     fn from(error: trevrpc::Error) -> Self {
         Self::Other(error.to_string())
+    }
+}
+
+impl From<Status> for Failure {
+    fn from(status: Status) -> Self {
+        Self::Other(status.message().to_owned())
     }
 }
 
