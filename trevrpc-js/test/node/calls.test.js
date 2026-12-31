@@ -732,6 +732,52 @@ for (const { name, responses, options, code } of [
   });
 }
 
+for (const { name, response, code } of [
+  { name: "is too large", response: { message: "x".repeat(5000) }, code: Code.ResourceExhausted },
+  { name: "does not encode", response: { index: 1.5 }, code: Code.Internal },
+]) {
+  test(`a handler that reads on its own ends with its call when a response ${name}`, async (t) => {
+    const errors = [];
+    const heard = Promise.withResolvers();
+    const echo = await echoClient(
+      t,
+      {
+        async *bidi(requests, { signal }) {
+          const reading = requests.recv().catch((error) => error);
+          try {
+            yield response;
+            assert.fail("the call should have ended");
+          } finally {
+            heard.resolve({
+              isAborted: signal.aborted,
+              reason: signal.reason,
+              error: await reading,
+            });
+          }
+        },
+      },
+      { maxFrameSize: 2000, maxConcurrentRequests: 1, onError: (error) => errors.push(error) },
+    );
+    const call = await echo.bidi();
+    const status = await call.status.catch((thrown) => thrown);
+    assert.ok(failsWith(code)(status));
+
+    const { isAborted, reason, error } = await heard.promise;
+    assert.ok(isAborted);
+    assert.equal(error, reason);
+    assert.ok(failsWith(code, status.statusMessage)(reason));
+    // Only a mistake of the handler's is reported, and once.
+    assert.equal(errors.length, code === Code.Internal ? 1 : 0);
+    // The handler is done, and no longer counts towards the limit.
+    let next;
+    const calling = AbortSignal.timeout(5_000);
+    while (next === undefined && !calling.aborted) {
+      next = await echo.unary({ message: "next" }).catch(() => undefined);
+    }
+    assert.equal(next?.message, "next");
+  });
+}
+
 test("the signal says that the client's connection was lost", async (t) => {
   const started = Promise.withResolvers();
   const reasons = [];
