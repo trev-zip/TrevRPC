@@ -980,7 +980,8 @@ fn a_missing_trevrpc_plugin_says_how_to_install_it() {
             // No escripts that mix escript.install put in the user's ~/.mix.
             .env("MIX_HOME", temp.path().join("mix"))
             // Nor programs of the user's Nimble packages.
-            .env("NIMBLE_DIR", temp.path().join("nimble"))
+            .env_remove("NIMBLE_DIR")
+            .env("HOME", temp.path())
             .arg("generate")
             .arg(format!("--{language}"))
             .arg("out")
@@ -1849,10 +1850,13 @@ fn the_gleam_generator_is_installed_only_into_a_gleam_project() {
 /// A Git repository with a Nim project, whose files protoc-gen-nim and protoc-gen-trevrpc-nim
 /// generate, with a `nimble` that records how it was run in `runs` as all of `PATH`, but for what it
 /// runs: `nimble install` puts a generator that answers with nothing, and `--version` with its
-/// version, in the directory of its package in `NIMBLE_DIR`, and links to it in `bin` there.
+/// version, in the directory of its package in `--nimbleDir`, or else in `~/.nimble`, and links to it
+/// in `bin` there. As Nimble does with `--global`, it ignores `NIMBLE_DIR`.
 #[cfg(unix)]
 struct Nim {
     temp: tempfile::TempDir,
+    /// Whether the user has a `NIMBLE_DIR`.
+    chosen: bool,
 }
 
 #[cfg(unix)]
@@ -1870,40 +1874,61 @@ impl Nim {
             &bin.join("nimble"),
             &format!(
                 "#!/bin/sh\necho \"nimble $*\" >> \"{}\"\n\
-                 url=${{4%@*}}\nversion=9.9.9\ncase $4 in *@*) version=${{4##*@}} ;; esac\n\
+                 dir=$HOME/.nimble\n\
+                 for arg in \"$@\"; do case $arg in --nimbleDir:*) dir=${{arg#*:}} ;; esac; done\n\
+                 url=${{arg%@*}}\nversion=9.9.9\ncase $arg in *@*) version=${{arg##*@}} ;; esac\n\
                  case $url in\n\
                  */trevrpc-nim) package=trevrpc; name=protoc-gen-trevrpc-nim ;;\n\
                  */protobuf-nim) package=protobuf_nim; name=protoc-gen-nim ;;\nesac\n\
-                 dir=$NIMBLE_DIR/pkgs2/$package-$version-{}\n\
-                 mkdir -p \"$dir\" \"$NIMBLE_DIR/bin\"\n\
+                 bin=$dir/bin\ndir=$dir/pkgs2/$package-$version-{}\n\
+                 mkdir -p \"$dir\" \"$bin\"\n\
                  printf '#!/bin/sh\\n[ \"$1\" = --version ] && echo \"%s %s\" && exit 0\\n\
                  cat > /dev/null\\nprintf \"\\\\020\\\\001\"\\n' $name $version > \"$dir/$name\"\n\
-                 chmod +x \"$dir/$name\"\nln -sf \"$dir/$name\" \"$NIMBLE_DIR/bin/$name\"\n",
+                 chmod +x \"$dir/$name\"\nln -sf \"$dir/$name\" \"$bin/$name\"\n",
                 temp.path().join("runs").display(),
                 Self::CHECKSUM,
             ),
         );
-        Self { temp }
+        Self {
+            temp,
+            chosen: false,
+        }
     }
 
     fn repo(&self) -> PathBuf {
         self.temp.path().join("repo")
     }
 
+    /// Nimble's directory.
+    fn dir(&self) -> PathBuf {
+        let dir = if self.chosen {
+            "nimble packages"
+        } else {
+            "home/.nimble"
+        };
+        self.temp.path().join(dir)
+    }
+
     /// The program that Nimble installed with `package`.
     fn program(&self, package: &str, version: &str, name: &str) -> PathBuf {
-        self.temp.path().join(format!(
-            "nimble/pkgs2/{package}-{version}-{}/{name}",
+        self.dir().join(format!(
+            "pkgs2/{package}-{version}-{}/{name}",
             Self::CHECKSUM
         ))
     }
 
     /// `trevrpc` `command` of the Nim code, with `args`.
     fn trevrpc(&self, command: &str, args: &[&str]) -> Output {
-        trevrpc()
+        let mut trevrpc = trevrpc();
+        if self.chosen {
+            trevrpc.env("NIMBLE_DIR", self.dir());
+        } else {
+            trevrpc.env_remove("NIMBLE_DIR");
+        }
+        trevrpc
             .current_dir(self.repo())
             .env("PATH", self.temp.path().join("bin"))
-            .env("NIMBLE_DIR", self.temp.path().join("nimble"))
+            .env("HOME", self.temp.path().join("home"))
             .args([command, "--nim", "src/gen"])
             .args(args)
             .args((command == "generate").then_some("proto"))
@@ -1983,6 +2008,40 @@ fn install_installs_the_nim_generators_with_nimble() {
     assert_eq!(nim.runs().lines().count(), 3);
 }
 
+/// With `NIMBLE_DIR`, Nimble installs the generators there, where trevrpc then finds them.
+#[cfg(unix)]
+#[test]
+fn install_installs_the_nim_generators_into_the_users_nimble_directory() {
+    let mut nim = Nim::new();
+    nim.chosen = true;
+    let dir = nim.dir();
+    let install = |quote: &str| {
+        let dir = dir.display();
+        format!("nimble install --global {quote}--nimbleDir:{dir}{quote}")
+    };
+
+    // Without --install, the error has the command that does the same, for a shell.
+    let output = nim.trevrpc("generate", &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    let hint = format!("`{} https://trev.zip/llc/trevrpc-nim`", install("\""));
+    assert!(stderr.contains(&hint), "{stderr}");
+
+    for _ in 0..2 {
+        let output = nim.trevrpc("generate", &["--install"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        // The second time, they are there.
+        assert_eq!(
+            nim.runs(),
+            ["protobuf-nim", "trevrpc-nim"]
+                .map(|name| format!("{} --accept https://trev.zip/llc/{name}\n", install("")))
+                .concat()
+        );
+    }
+    assert!(!nim.temp.path().join("home/.nimble").exists());
+}
+
 /// The generators of the versions that `nimble.paths` names run, rather than those installed last,
 /// whose versions `trevrpc validate` tells from the code's.
 #[cfg(unix)]
@@ -1990,7 +2049,7 @@ fn install_installs_the_nim_generators_with_nimble() {
 fn a_nim_project_runs_the_generators_of_its_dependencies() {
     let nim = Nim::new();
     for args in [&["--trevrpc-version", "1.14.1"][..], &[]] {
-        let _ = fs::remove_dir_all(nim.temp.path().join("nimble/bin"));
+        let _ = fs::remove_dir_all(nim.dir().join("bin"));
         let output = nim.trevrpc("generate", &[args, &["--install"]].concat());
         assert!(
             output.status.success(),

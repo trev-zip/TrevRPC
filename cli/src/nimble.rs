@@ -80,15 +80,36 @@ pub fn find(
     })
 }
 
-/// The directory where Nimble links to the programs of the packages it installs: `bin` in its own,
-/// which is `NIMBLE_DIR`, or else `~/.nimble`.
+/// An environment variable that isn't empty.
+fn set(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The directory that the user chose for Nimble's packages, if any.
+fn chosen() -> Option<PathBuf> {
+    set("NIMBLE_DIR")
+}
+
+/// The directory where Nimble links to the programs of the packages that [`install`] has it install:
+/// `bin` in its own, which is `NIMBLE_DIR`, or else `~/.nimble`.
 pub fn bin() -> Option<PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let dir = set("NIMBLE_DIR").map(PathBuf::from).or_else(|| {
+    let dir = chosen().or_else(|| {
         let home = set("HOME").or_else(|| set("USERPROFILE"))?;
-        Some(PathBuf::from(home).join(".nimble"))
+        Some(home.join(".nimble"))
     })?;
     Some(dir.join("bin"))
+}
+
+/// The arguments that have Nimble build a package and link to its programs in [`bin`], before those
+/// that say which one. Without `--global`, Nimble installs what the project of the current directory
+/// needs, which may be another version, and links to none that is installed already. With it, Nimble
+/// ignores `NIMBLE_DIR`, and has to be told.
+pub fn install() -> Vec<String> {
+    let mut args = vec!["install".to_owned(), "--global".to_owned()];
+    args.extend(chosen().map(|dir| format!("--nimbleDir:{}", dir.display())));
+    args
 }
 
 /// The program that `path`, in Nimble's [`bin`], runs, in its package's directory. Nimble links to it,

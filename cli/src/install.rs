@@ -61,7 +61,10 @@ impl Package {
                 format!("`uv tool install {spec}` or `pip install {spec}`")
             }
             Self::Mix(_) => format!("`mix escript.install hex {}`", self.spec(version)),
-            Self::Nimble(_) => format!("`nimble install --global {}`", self.spec(version)),
+            Self::Nimble(_) => {
+                let install = shown(&nimble::install());
+                format!("`nimble {install} {}`", self.spec(version))
+            }
             Self::Gleam(_) => {
                 return format!(
                     "run again with --install in a Gleam project to add it as a dev dependency, \
@@ -143,13 +146,25 @@ pub struct Installer {
     advice: Option<String>,
 }
 
+/// Arguments as a shell takes them, those with a space in quotes.
+fn shown(args: &[String]) -> String {
+    let quoted = args.iter().map(|arg| {
+        if arg.contains(' ') {
+            format!("\"{arg}\"")
+        } else {
+            arg.clone()
+        }
+    });
+    quoted.collect::<Vec<_>>().join(" ")
+}
+
 impl fmt::Display for Installer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let program = self.program.file_stem().map_or_else(
             || self.program.display().to_string(),
             |stem| stem.to_string_lossy().into_owned(),
         );
-        write!(f, "`{program} {}`", self.args.join(" "))?;
+        write!(f, "`{program} {}`", shown(&self.args))?;
         if let Some(dir) = &self.dir {
             write!(f, " in {}", dir.display())?;
         }
@@ -217,13 +232,12 @@ impl Installer {
                     Some(project),
                 ))
             }
-            // Without --global, Nimble installs what the project of the current directory needs, which
-            // may be another version, and links to none that is installed already.
-            Package::Nimble(_) => Ok(Self::command(
-                find("nimble")?,
-                &["install", "--global", "--accept", &spec],
-                None,
-            )),
+            Package::Nimble(_) => {
+                let install = nimble::install();
+                let mut args = install.iter().map(String::as_str).collect::<Vec<_>>();
+                args.extend(["--accept", &spec]);
+                Ok(Self::command(find("nimble")?, &args, None))
+            }
         }
     }
 
@@ -902,21 +916,16 @@ mod tests {
                 root
             ))
         );
+        // It depends on the user's NIMBLE_DIR.
+        let nimble = nimble::install();
+        let args = nimble.iter().map(String::as_str);
+        let args = args.chain(["--accept", "https://example.com/x@1.14.1"]);
         assert_eq!(
             at(Package::Nimble(nimble::Package {
                 name: "x",
                 repository: "https://example.com/x",
             })),
-            Ok(install(
-                "nimble",
-                &[
-                    "install",
-                    "--global",
-                    "--accept",
-                    "https://example.com/x@1.14.1"
-                ],
-                None
-            ))
+            Ok(install("nimble", &args.collect::<Vec<_>>(), None))
         );
         // Outside a project: installed for the user, pipx forced to replace another version.
         let loose = Project::new();
