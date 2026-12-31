@@ -319,16 +319,40 @@ server.addInterceptor newRateLimit(
 
 ```nim
 server.onCallFinished = proc(report: CallReport) =
-  let path = if report.registered: report.path else: "unknown"
-  calls.inc(labels = [path, $report.status.code])
-  seconds.observe(report.elapsed.nanoseconds.float / 1e9, labels = [path])
+  echo report.path, " ", report.status.code, " ", report.elapsed
 ```
 
 - A `CallReport` has the `path` and `kind` of the method, the `transport` and the `peer`, and the `requestSize`. Once the call finished, it also has its `status`, the `responseSize` and the time that it took, `elapsed`. Both reports of a call have the same `call` number.
 - The `path` is whatever the client sent unless the method is `registered`, so don't make it a label then: clients could have you keep any number of them.
 - Set them before `start`. They run on the event loop, so they should be quick. While 16384 reports wait for it, the calls that start are left out, both as they start and as they finish, and `unreported` counts them.
 
-There is no integration with OpenTelemetry.
+For [Prometheus](https://prometheus.io), the package [`metrics`](https://github.com/status-im/nim-metrics) counts them, and serves the counts over HTTP from a thread of its own. Add it with `nimble add metrics`, and compile the program with `-d:metrics`, without which it counts nothing, and `MetricsHttpServerRef.new` fails:
+
+```nim
+import chronos, metrics, metrics/chronos_httpserver, trevrpc
+
+declareCounter rpc_server_calls, "The calls that ended.", ["method", "code"]
+declareHistogram rpc_server_call_duration_seconds,
+  "How long calls took.",
+  ["method", "transport"],
+  buckets = [0.001, 0.005, 0.025, 0.1, 0.5, 2.5, 10.0]
+
+proc record(report: CallReport) {.gcsafe, raises: [].} =
+  let path = if report.registered: report.path else: "unknown"
+  rpc_server_calls.inc(labelValues = [path, $report.status.code])
+  rpc_server_call_duration_seconds.observe(
+    report.elapsed.nanoseconds.float / 1e9, labelValues = [path, $report.transport]
+  )
+
+server.onCallFinished = record
+await server.start()
+
+# Starts the thread that answers the requests.
+let exporter = MetricsHttpServerRef.new("127.0.0.1", Port(9464)).tryGet()
+await exporter.start() # http://127.0.0.1:9464/metrics
+```
+
+The OpenTelemetry Collector can read them from there too, with its `prometheus` receiver. There are no traces, as Nim has no OpenTelemetry SDK. To pass the trace context of a call on to the calls that its handler makes, copy `traceparent` and `tracestate` to their metadata, from `call.metadata`, or from `call.raw.metadata` in a streaming handler.
 
 ### HTTP requests
 
@@ -462,7 +486,7 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+Traces for OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
 
 ## Tests
 
