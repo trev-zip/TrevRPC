@@ -663,7 +663,7 @@ What [reports of calls](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim
 
 ### Android
 
-The Android client (`trevrpc-kotlin`, on Cronet when this was measured) runs in an Android emulator on the bench host: an x86_64 guest under KVM, with a software GPU and QEMU's user-mode networking, which carries the guest's packets over sockets on the host. It calls the Go server over HTTP/3, in the QUIC columns, and over HTTP/2 with QUIC off, in the QMux columns, and runs `unary`, `server-stream`, `client-stream`, `bidi` and `paced` over one connection, without compression, as well as the [validation scenarios](#checking-on-the-client). So its numbers measure the emulator as much as Cronet, and they spread widely between runs over loopback: its three single-worker `unary` runs over HTTP/3 carried 188 to 821 calls per second.
+The Android client (`trevrpc-kotlin`, on Cronet when this was measured) ran in an Android emulator on the bench host: an x86_64 guest under KVM, with a software GPU and QEMU's user-mode networking, which carries the guest's packets over sockets on the host. It called the Go server over HTTP/3, in the QUIC columns, and over HTTP/2 with QUIC off, in the QMux columns, and ran `unary`, `server-stream`, `client-stream`, `bidi` and `paced` over one connection, without compression, as well as the [validation scenarios](#checking-on-the-client). So its numbers measured the emulator as much as Cronet, and they spread widely between runs over loopback: its three single-worker `unary` runs over HTTP/3 carried 188 to 821 calls per second.
 
 `--table comparison` for the Android client, in thousands of messages per second, next to Go's client against the same server:
 

@@ -188,8 +188,8 @@ trevrpc-py/interop/generate.sh
 it also refreshes the plugin's `_options_pb.py`, and leaves the plugins' versions out of the headers so that a
 release or a `protoc-gen-py` update doesn't make the bindings stale; the `trevrpc-py-generated` check compares both
 
-the release publishes `trevrpc` as the wheels of `.#trevrpc-py-wheels`, one for each platform that `trevrpc-rust` is
-built for, and builds the distributions of `protoc-gen-trevrpc-py` from its Nix source, not from its build output. The
+the release publishes `trevrpc` as the wheels of `.#trevrpc-py-wheels`, one for each platform that `trevrpc-py-native`
+is built for, and builds the distributions of `protoc-gen-trevrpc-py` from its Nix source, not from its build output. The
 `trevrpc-py-wheels` check installs and loads the wheel for Linux on x86-64, and the `trevrpc-py-release` check builds the
 plugin's distributions as the release does and checks what PyPI gets: `twine check --strict`, the version it shares with
 the runtime, its entry point, and no tests. Run them after changing a package's files or metadata:
