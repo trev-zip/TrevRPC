@@ -2,9 +2,13 @@
 //!
 //! rustls verifies a client's certificate in full handshakes only. It keeps the certificates with the
 //! session, and takes them from there without another look when the client resumes it, so a client
-//! could go on resuming sessions after its certificate has expired. [`check_certificates`] has it miss
-//! such a session instead, as if it had never been stored: the client gets a full handshake, in which
-//! its certificate is verified, and none of its 0-RTT data is accepted.
+//! could go on resuming sessions after its certificate has expired or was revoked. [`check_clients`]
+//! has it miss such a session instead, as if it had never been stored: the client gets a full
+//! handshake, in which its certificate is verified, and none of its 0-RTT data is accepted.
+//!
+//! The dates of the certificates are checked for every server. Whether they were revoked only the
+//! server's verifier knows, which rustls keeps to itself, so the application has to hand it over too
+//! (see [`crate::ServerTlsConfig`]).
 //!
 //! rustls hands its session store and its ticketer nothing but the encoded session, whose format it
 //! documents nowhere, and has no other place to tell whose session it is before it resumes it. So this
@@ -13,30 +17,69 @@
 //! with certificates that nobody checked. The tests below fail then.
 
 use std::fmt::Debug;
-use std::sync::{Arc, Once};
+use std::ptr;
+use std::sync::{Arc, Mutex, Once, Weak};
 use std::time::Duration;
 
-use quinn::rustls::ServerConfig;
-use quinn::rustls::pki_types::UnixTime;
+use quinn::rustls::pki_types::{CertificateDer, UnixTime};
+use quinn::rustls::server::danger::ClientCertVerifier;
 use quinn::rustls::server::{ProducesTickets, StoresServerSessions};
 use quinn::rustls::time_provider::TimeProvider;
+use quinn::rustls::{Error, ServerConfig};
+
+use crate::sync::MutexExt as _;
 
 /// The tags of DER values.
 const BIT_STRING: u8 = 0x03;
 const SEQUENCE: u8 = 0x30;
 
 /// Has a server with this configuration resume a session of a client with a certificate only while
-/// every certificate that the client sent is valid, by the configuration's clock. A raw public key is
-/// always valid.
-pub fn check_certificates(tls: &mut ServerConfig) {
-    tls.session_storage = Arc::new(Checked {
-        sessions: Arc::clone(&tls.session_storage),
-        clock: Arc::clone(&tls.time_provider),
-    });
-    tls.ticketer = Arc::new(Checked {
-        sessions: Arc::clone(&tls.ticketer),
-        clock: Arc::clone(&tls.time_provider),
-    });
+/// every certificate that the client sent is valid, by the configuration's clock, and `verifier`, if
+/// there is one, accepts them. A raw public key is always valid.
+///
+/// A store or a ticketer that already has these checks, from another configuration, gets the clock and
+/// the verifier of this one in place of its own. It keeps its verifier if this one has none.
+pub fn check_clients(tls: &mut ServerConfig, verifier: Option<&Arc<dyn ClientCertVerifier>>) {
+    static STORES: Wrappers<dyn StoresServerSessions> = Wrappers::new();
+    static TICKETERS: Wrappers<dyn ProducesTickets> = Wrappers::new();
+
+    tls.session_storage = STORES.wrap(&tls.session_storage, &tls.time_provider, verifier);
+    tls.ticketer = TICKETERS.wrap(&tls.ticketer, &tls.time_provider, verifier);
+}
+
+/// The [`Checked`] in use. An application that keeps the sessions of one configuration for the next may
+/// hand one back, and a `dyn StoresServerSessions` doesn't say that it is one. Wrapping it once more
+/// would keep the last verifier, whose lists are out of date, and add another with each update.
+struct Wrappers<S: ?Sized>(Mutex<Vec<Weak<Checked<S>>>>);
+
+impl<S: ?Sized> Wrappers<S> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn wrap(
+        &self,
+        sessions: &Arc<S>,
+        clock: &Arc<dyn TimeProvider>,
+        verifier: Option<&Arc<dyn ClientCertVerifier>>,
+    ) -> Arc<Checked<S>> {
+        let mut wrappers = self.0.lock_unpoisoned();
+        wrappers.retain(|wrapper| wrapper.strong_count() > 0);
+        let wrapped = wrappers
+            .iter()
+            .find(|wrapper| ptr::addr_eq(wrapper.as_ptr(), Arc::as_ptr(sessions)))
+            .and_then(Weak::upgrade);
+        let (sessions, last) = wrapped.as_ref().map_or((sessions, None), |wrapped| {
+            (&wrapped.sessions, wrapped.verifier.as_ref())
+        });
+        let checked = Arc::new(Checked {
+            sessions: Arc::clone(sessions),
+            clock: Arc::clone(clock),
+            verifier: verifier.or(last).cloned(),
+        });
+        wrappers.push(Arc::downgrade(&checked));
+        checked
+    }
 }
 
 /// A session store or a ticketer that finds only the sessions that may be resumed.
@@ -44,6 +87,7 @@ pub fn check_certificates(tls: &mut ServerConfig) {
 struct Checked<S: ?Sized> {
     sessions: Arc<S>,
     clock: Arc<dyn TimeProvider>,
+    verifier: Option<Arc<dyn ClientCertVerifier>>,
 }
 
 impl<S: ?Sized> Checked<S> {
@@ -55,22 +99,57 @@ impl<S: ?Sized> Checked<S> {
             });
             return false;
         };
-        match certificates[..] {
-            [] => return true,
-            // It has no dates, and a client that has one sends nothing else.
-            [key] if is_public_key(key) => return true,
-            _ => {}
-        }
-        let valid = self.clock.current_time().is_some_and(|now| {
-            certificates.iter().all(|certificate| {
+        self.check(&certificates)
+            .inspect_err(|error| tracing::debug!(%error, "TLS session not resumed"))
+            .is_ok()
+    }
+
+    /// Fails unless a full handshake would let in a client with these certificates.
+    fn check(&self, certificates: &[&[u8]]) -> Result<(), Error> {
+        let Some((&end_entity, intermediates)) = certificates.split_first() else {
+            return match &self.verifier {
+                Some(verifier)
+                    if verifier.offer_client_auth() && verifier.client_auth_mandatory() =>
+                {
+                    Err(Error::NoCertificatesPresented)
+                }
+                _ => Ok(()),
+            };
+        };
+        let now = || {
+            self.clock
+                .current_time()
+                .ok_or(Error::FailedToGetCurrentTime)
+        };
+        // A public key has no dates, and a client that has one sends nothing else.
+        if !(intermediates.is_empty() && is_public_key(end_entity)) {
+            let now = now()?;
+            let valid = |certificate: &&[u8]| {
                 validity(certificate)
                     .is_some_and(|(not_before, not_after)| not_before <= now && now <= not_after)
-            })
-        });
-        if !valid {
-            tracing::debug!("TLS session not resumed: a client certificate is not valid now");
+            };
+            if !certificates.iter().all(valid) {
+                return Err(Error::General(
+                    "a client certificate is not valid now".to_owned(),
+                ));
+            }
         }
-        valid
+        let Some(verifier) = &self.verifier else {
+            return Ok(());
+        };
+        // It asks clients for no certificates any more, and rustls's own panics when it is given one.
+        if !verifier.offer_client_auth() {
+            return Err(Error::General(
+                "the server has stopped asking for client certificates".to_owned(),
+            ));
+        }
+        let intermediates: Vec<_> = intermediates
+            .iter()
+            .map(|&certificate| CertificateDer::from(certificate))
+            .collect();
+        verifier
+            .verify_client_cert(&CertificateDer::from(end_entity), &intermediates, now()?)
+            .map(|_| ())
     }
 }
 

@@ -13,6 +13,7 @@ use quinn::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use trevrpc::ServerTlsConfig;
 use trevrpc::server::Server;
 use trevrpc::tcp::{IpPrefix, TcpFallback};
 use trevrpc::udp::QuicEndpoint;
@@ -85,7 +86,7 @@ impl Serving {
 /// TLS configuration of `(cert, tls)`. Clients trust it through `cert`.
 pub async fn serve(
     server: Server,
-    tls: (CertificateDer<'static>, ServerConfig),
+    tls: (CertificateDer<'static>, impl Into<ServerTlsConfig>),
 ) -> Result<Serving, BoxError> {
     serve_with(server, tls, Vec::new(), |tcp| tcp).await
 }
@@ -94,10 +95,11 @@ pub async fn serve(
 /// the TCP fallback as `configure_tcp` adjusts it.
 pub async fn serve_with(
     server: Server,
-    (cert, tls): (CertificateDer<'static>, ServerConfig),
+    (cert, tls): (CertificateDer<'static>, impl Into<ServerTlsConfig>),
     trusted_udp_proxies: Vec<IpPrefix>,
     configure_tcp: impl FnOnce(TcpFallback) -> TcpFallback,
 ) -> Result<Serving, BoxError> {
+    let tls = tls.into();
     let endpoint = QuicEndpoint::server(
         server.quic_config(tls.clone())?,
         LOOPBACK,

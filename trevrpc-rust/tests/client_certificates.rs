@@ -5,28 +5,26 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use quinn::rustls;
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, SerialNumber};
 use rustls::client::{ClientSessionStore, Resumption};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
-use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use trevrpc::client::{CallOptions, Channel, ChannelConfig, QmuxTransport, StreamingRpcTransport};
 use trevrpc::fallback::{FallbackBody, HttpFallback};
 use trevrpc::server::{
     AuthorizationRequest, Authorizer, Finish, Interceptor, RequestContext, RouteOptions, Server,
     ServerOptions, WebTransportAdmission,
 };
-use trevrpc::{BoxStream, ClientCertificates, RpcKind, Status};
+use trevrpc::{BoxStream, ClientCertificates, RpcKind, ServerTlsConfig, Status};
 
 use crate::early_data::{CountedTickets, Relay};
 use crate::greeter::{self, greeter_paths};
-use crate::support::{self, Serving, TestResult, WebTransportRpc, webtransport};
+use crate::support::{self, ClientVerifier, Serving, TestResult, WebTransportRpc, webtransport};
 use crate::tcp_integration::{
     connect_tls_with, http1_exchange, http2_request, http2_sender_on, http3_exchange,
     http3_sender_with, unary_frame, websocket_session_on,
@@ -111,59 +109,18 @@ impl tower_service::Service<http::Request<FallbackBody>> for Record {
     }
 }
 
-/// Counts the certificates that it verifies, which is once in a full handshake and never in one that
-/// resumes a session.
-#[derive(Debug)]
-struct CountedVerifier {
-    inner: Arc<dyn ClientCertVerifier>,
-    verified: Arc<AtomicUsize>,
+/// The serial number of the client's certificate.
+const SERIAL: u64 = 1;
+
+/// A client whose certificate an intermediate authority issued.
+struct Identity {
+    root: CertificateDer<'static>,
+    intermediate: Issuer<'static, KeyPair>,
+    chain: Chain,
+    key: PrivateKeyDer<'static>,
 }
 
-impl ClientCertVerifier for CountedVerifier {
-    fn client_auth_mandatory(&self) -> bool {
-        self.inner.client_auth_mandatory()
-    }
-
-    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-        self.inner.root_hint_subjects()
-    }
-
-    fn verify_client_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
-    ) -> Result<ClientCertVerified, rustls::Error> {
-        self.verified.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .verify_client_cert(end_entity, intermediates, now)
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls12_signature(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.inner.supported_verify_schemes()
-    }
-}
-
-/// An authority, and the chain and key of a client whose certificate an intermediate issued.
-fn identity() -> TestResult<(CertificateDer<'static>, Chain, PrivateKeyDer<'static>)> {
+fn identity() -> TestResult<Identity> {
     let authority = |name: &str| -> TestResult<CertificateParams> {
         let mut params = CertificateParams::new([name.to_owned()])?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -176,42 +133,50 @@ fn identity() -> TestResult<(CertificateDer<'static>, Chain, PrivateKeyDer<'stat
     let intermediate = params.signed_by(&key, &issuer)?;
     let issuer = Issuer::new(params, key);
     let key = KeyPair::generate()?;
-    let client = CertificateParams::new(["client".to_owned()])?.signed_by(&key, &issuer)?;
-    Ok((
-        root.into(),
-        vec![client.into(), intermediate.into()],
-        PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-    ))
+    let mut params = CertificateParams::new(["client".to_owned()])?;
+    params.serial_number = Some(SerialNumber::from(SERIAL));
+    let client = params.signed_by(&key, &issuer)?;
+    Ok(Identity {
+        root: root.into(),
+        intermediate: issuer,
+        chain: vec![client.into(), intermediate.into()],
+        key: PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+    })
+}
+
+impl Identity {
+    fn roots(&self) -> TestResult<rustls::RootCertStore> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.root.clone())?;
+        Ok(roots)
+    }
 }
 
 struct Fixture {
     server: Serving,
     record: Record,
-    /// How many certificates the server verified.
-    verified: Arc<AtomicUsize>,
-    chain: Chain,
-    key: PrivateKeyDer<'static>,
+    verifier: Arc<ClientVerifier>,
+    identity: Identity,
 }
 
-/// Serves with every transport to clients with a certificate and to those without one.
+/// Serves with every transport to clients with a certificate and to those without one. Asks the
+/// verifier about clients that resume too.
 async fn fixture() -> TestResult<Fixture> {
-    let (root, chain, key) = identity()?;
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(root)?;
-    let verifier = CountedVerifier {
-        inner: WebPkiClientVerifier::builder_with_provider(
-            roots.into(),
+    let identity = identity()?;
+    let verifier = ClientVerifier::new(
+        WebPkiClientVerifier::builder_with_provider(
+            identity.roots()?.into(),
             trevrpc::crypto::provider(),
         )
         .allow_unauthenticated()
         .build()?,
-        verified: Arc::default(),
-    };
-    let checks = Arc::clone(&verifier.verified);
+    );
     let (cert, server_key) = support::self_signed_key()?;
-    let tls = trevrpc::crypto::server_config_builder()
-        .with_client_cert_verifier(Arc::new(verifier))
-        .with_single_cert(vec![cert.clone()], server_key)?;
+    let tls = ServerTlsConfig::with_client_cert_verifier(
+        trevrpc::crypto::server_config_builder(),
+        Arc::<ClientVerifier>::clone(&verifier),
+        |builder| builder.with_single_cert(vec![cert.clone()], server_key),
+    )?;
 
     let record = Record::default();
     let mut server = Server::new();
@@ -256,9 +221,8 @@ async fn fixture() -> TestResult<Fixture> {
     Ok(Fixture {
         server: support::serve(server, (cert, tls)).await?,
         record,
-        verified: checks,
-        chain,
-        key,
+        verifier,
+        identity,
     })
 }
 
@@ -270,7 +234,8 @@ impl Fixture {
         roots.add(self.server.cert.clone())?;
         let builder = trevrpc::crypto::client_config_builder().with_root_certificates(roots);
         let mut tls = if certified {
-            builder.with_client_auth_cert(self.chain.clone(), self.key.clone_key())?
+            builder
+                .with_client_auth_cert(self.identity.chain.clone(), self.identity.key.clone_key())?
         } else {
             builder.with_no_client_auth()
         };
@@ -282,7 +247,7 @@ impl Fixture {
 
     fn expected(&self, certified: bool) -> Chain {
         if certified {
-            self.chain.clone()
+            self.identity.chain.clone()
         } else {
             Chain::new()
         }
@@ -354,11 +319,12 @@ async fn visit(
     tickets: &CountedTickets,
 ) -> TestResult {
     let uri = |port: u16| format!("https://localhost:{port}/page");
+    let before = tickets.count();
     match way {
         Way::Quic => {
             let channel = connect_channel(server.udp, tls).await?;
             calls(&channel).await?;
-            tickets.received().await?;
+            tickets.received_after(before).await?;
             channel.close();
         }
         Way::WebTransport => {
@@ -368,13 +334,13 @@ async fn visit(
                 .connect(webtransport::ConnectRequest::new(uri))
                 .await?;
             calls(&WebTransportRpc::new(session.clone())).await?;
-            tickets.received().await?;
+            tickets.received_after(before).await?;
             session.close(0, "done").await?;
         }
         Way::Qmux => {
             let transport = QmuxTransport::connect(server.tcp, "localhost", tls).await?;
             calls(&transport).await?;
-            tickets.received().await?;
+            tickets.received_after(before).await?;
             transport.close();
         }
         Way::WebSocket => {
@@ -386,14 +352,14 @@ async fn visit(
             send.write_all(&unary_frame("websocket")?).await?;
             send.finish()?;
             recv.read_to_end(usize::MAX).await?;
-            tickets.received().await?;
+            tickets.received_after(before).await?;
             session.close(0, "done");
         }
         Way::Http1 => {
             let tls = connect_tls_with(server.tcp, with_alpn(tls, b"http/1.1")).await?;
             let request = "GET /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
             ensure_eq!(http1_exchange(tls, request).await?.0, http::StatusCode::OK);
-            tickets.received().await?;
+            tickets.received_after(before).await?;
         }
         Way::Http2 => {
             let tls = connect_tls_with(server.tcp, with_alpn(tls, b"h2")).await?;
@@ -401,7 +367,7 @@ async fn visit(
             let request = http::Request::get(uri(server.tcp.port())).body(())?;
             let (status, _, _) = http2_request(&sender, request, Bytes::new()).await?;
             ensure_eq!(status, http::StatusCode::OK);
-            tickets.received().await?;
+            tickets.received_after(before).await?;
         }
         Way::Http3 => {
             let tls = with_alpn(tls, trevrpc::HTTP3_ALPN);
@@ -409,7 +375,7 @@ async fn visit(
             let request = http::Request::get(uri(server.udp.port())).body(())?;
             let (response, _) = http3_exchange(&mut sender, request, Bytes::new()).await?;
             ensure_eq!(response.status(), http::StatusCode::OK);
-            tickets.received().await?;
+            tickets.received_after(before).await?;
         }
     }
     Ok(())
@@ -424,7 +390,7 @@ async fn sees_the_certificates(way: Way) -> TestResult {
     };
     for certified in [true, false] {
         let (tls, tickets) = fixture.client(certified)?;
-        let verified = fixture.verified.load(Ordering::SeqCst);
+        let full = fixture.verifier.full_handshakes();
         for connection in ["full", "resumed"] {
             within!(
                 TEST_TIMEOUT,
@@ -444,19 +410,59 @@ async fn sees_the_certificates(way: Way) -> TestResult {
         }
         // Only the first handshake was a full one.
         ensure_eq!(
-            fixture.verified.load(Ordering::SeqCst),
-            verified.saturating_add(usize::from(certified))
+            fixture.verifier.full_handshakes(),
+            full.saturating_add(usize::from(certified))
         );
     }
+    fixture.server.stop(TEST_TIMEOUT).await
+}
+
+/// Has the client's certificate revoked while it has a session, and visits the server again.
+async fn refuses_a_revoked_client(way: Way) -> TestResult {
+    let fixture = fixture().await?;
+    let (tls, tickets) = fixture.client(true)?;
+    let visit = || async {
+        within!(
+            TEST_TIMEOUT,
+            visit(way, &fixture.server, tls.clone(), &tickets)
+        )
+    };
+    for _ in 0..2 {
+        visit().await??;
+    }
+    ensure_eq!(fixture.verifier.full_handshakes(), 1);
+    ensure_eq!(fixture.verifier.verified(), 2);
+    fixture.record.take();
+
+    let Identity { intermediate, .. } = &fixture.identity;
+    fixture.verifier.replace(support::revoking(
+        fixture.identity.roots()?,
+        intermediate,
+        &[SERIAL],
+    )?);
+    ensure!(visit().await?.is_err(), "the client got in");
+    // Neither with its session nor with its certificate.
+    ensure!(fixture.verifier.verified() > 3, "it resumed no session");
+    ensure_eq!(fixture.verifier.full_handshakes(), 1);
+    ensure_eq!(fixture.record.take(), []);
     fixture.server.stop(TEST_TIMEOUT).await
 }
 
 macro_rules! over_each_way {
     ($($name:ident: $way:ident,)*) => {
         $(
-            #[tokio::test]
-            async fn $name() -> TestResult {
-                sees_the_certificates(Way::$way).await
+            mod $name {
+                use super::*;
+
+                #[tokio::test]
+                async fn calls_see_the_certificates() -> TestResult {
+                    sees_the_certificates(Way::$way).await
+                }
+
+                #[tokio::test]
+                async fn a_revoked_client_is_refused() -> TestResult {
+                    refuses_a_revoked_client(Way::$way).await
+                }
             }
         )*
     };

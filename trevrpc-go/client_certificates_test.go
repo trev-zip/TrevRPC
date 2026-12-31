@@ -281,6 +281,52 @@ func TestEarlyCallsSeeTheCertificatesOfTheirClient(t *testing.T) {
 	}
 }
 
+// A client whose certificate is revoked while it holds a session is refused when
+// it resumes, and none of its early calls runs.
+func TestVerifyConnectionRefusesClientsThatResume(t *testing.T) {
+	pki := newTestPKI(t)
+	identity := newTestClientIdentity(t)
+	var revoked atomic.Bool
+	var refused atomic.Int32
+	serverTLS := pki.server.Clone()
+	serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
+	serverTLS.ClientCAs = identity.roots
+	serverTLS.VerifyConnection = func(state tls.ConnectionState) error {
+		if !revoked.Load() {
+			return nil
+		}
+		if state.DidResume {
+			refused.Add(1)
+		}
+		return errors.New("revoked")
+	}
+	listener, recorder := startCertificateListener(t, ListenOptions{TLSConfig: serverTLS, EarlyData: true})
+	client := identity.client(pki, true)
+
+	first := dialEarly(t, listener.Addr().String(), client.client)
+	callClientCertificates(t, first)
+	awaitSession(t, client)
+	_ = first.Close()
+	recorder.take()
+
+	revoked.Store(true)
+	// The relay holds back what completes the client's handshake.
+	relay := startQUICRelay(t, listener.Addr())
+	relay.answer()
+	resumed := dialEarly(t, relay.addr(), client.client)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+	defer cancel()
+	if _, err := Unary(ctx, resumed, clientCertificatesMethod, &testMessage{}, newTestMessage, WithEarlyData()); StatusFromError(err).Code != CodeUnavailable {
+		t.Errorf("the call returned %v, want Unavailable", err)
+	}
+	if refused.Load() == 0 {
+		t.Error("VerifyConnection was not called for a client that resumed")
+	}
+	if seen := recorder.take(); len(seen) != 0 {
+		t.Errorf("the hooks saw %+v", seen)
+	}
+}
+
 func TestCallsDoNotSeeCertificatesThatNobodyVerified(t *testing.T) {
 	pki := newTestPKI(t)
 	identity := newTestClientIdentity(t)

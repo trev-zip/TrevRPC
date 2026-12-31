@@ -436,6 +436,29 @@ impl Authorizer for BillingOnly {
 
 `verify_server_name` compares the DNS names and IP addresses of a certificate; a crate such as [`x509-parser`](https://crates.io/crates/x509-parser) reads the rest. See [Authorizing by certificate](Operations-Limits-and-Security.md#authorizing-by-certificate) for what else there is to know, such as what a proxy does to it.
 
+#### Revoked certificates
+
+rustls asks the verifier in full handshakes only, so a client whose certificate was revoked can go on [resuming TLS sessions](Connection-Lifecycle.md#tls-resumption-and-0-rtt). For a verifier that may refuse a client that it accepted before, such as one with revocation lists, build the configuration with `trevrpc::ServerTlsConfig`. It has the verifier asked in both cases, and `quic_config` and `tcp_tls_config` take it in place of the `ServerConfig`:
+
+```rust
+let verifier = quinn::rustls::server::WebPkiClientVerifier::builder_with_provider(
+    Arc::new(authorities),
+    trevrpc::crypto::provider(),
+)
+.with_crls(revoked) // CertificateRevocationListDer
+.build()?;
+let tls = trevrpc::ServerTlsConfig::with_client_cert_verifier(
+    trevrpc::crypto::server_config_builder(),
+    verifier,
+    |builder| builder.with_single_cert(certificates, key),
+)?;
+```
+
+- **Set anything else in the closure,** such as a `session_storage` or a `ticketer` of your own, which are checked too.
+- **To update the lists while the server runs,** pass a `ClientCertVerifier` of your own that asks another one, and replace that. For QUIC alone, you can instead make a new `ServerTlsConfig` and pass what `quic_config` makes of it to the endpoint's `set_server_config`; the TCP listener keeps its configuration while it serves.
+- **Each resumption then costs** the verification of the client's certificates, with their signatures, as in a full handshake. Servers that pass a plain `ServerConfig` don't pay for that.
+- **Open connections stay open.** See [Client certificates](Operations-Limits-and-Security.md#client-certificates) for that and for the other servers.
+
 ### Observability
 
 The server logs each call and its failures as `tracing` events; configure a `tracing` subscriber to see them. The event that ends a call has the status it failed with as its `error` field, and a call that failed with an `Internal` status also logs an `ERROR` event with it, "RPC failed with an internal error". The handler's span (see `Interceptor` above) is the current span of both when an interceptor set one, so a subscriber that adds trace IDs ties them to the call. The TCP listener also logs each failed or timed-out TLS handshake (target `trevrpc::tcp`) and each WebSocket upgrade it accepts, rejects or loses (target `trevrpc::websocket`) at `DEBUG`, one event per connection. Target `trevrpc::connections` logs, at `DEBUG`, each QUIC and TCP connection opening, what it negotiated (ALPN, and the client a proxy named), and its close, plus the start and end of a shutdown's drain. A connection that holds up a shutdown shows as one that never closed. No module path starts with that target, so enabling it does not enable the per-call events. The separate crate `trevrpc-opentelemetry` instruments servers and clients with OpenTelemetry, following its semantic conventions for RPC with `rpc.system.name` `trevrpc`:

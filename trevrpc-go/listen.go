@@ -43,8 +43,9 @@ type ListenOptions struct {
 	// every config that GetConfigForClient returns too, which Listen can't check.
 	//
 	// crypto/tls does not call VerifyPeerCertificate for a client that resumes
-	// a session, whose certificate was verified when the session began, and
-	// calls VerifyConnection only after the calls that run from early data.
+	// a session, whose certificate was verified when the session began. It does
+	// call VerifyConnection for one, before any call runs from its early data,
+	// so check there whether a certificate has been revoked since.
 	TLSConfigVerifiesClients bool
 	// QUICConfig optionally tunes the QUIC connections. It is cloned. Flow
 	// control windows and stream limits are capped by the Server's limits, and

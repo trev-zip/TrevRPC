@@ -22,7 +22,7 @@ use crate::server_transport::try_acquire_permit;
 use crate::shards::Shards;
 use crate::tcp::TcpFallback;
 use crate::udp::{QuicEndpoint, RetryPolicy};
-use crate::{Error, Result};
+use crate::{Error, Result, ServerTlsConfig};
 use crate::{http3, native, tcp};
 
 /// Pause after a TCP accept failure, such as running out of file descriptors.
@@ -71,7 +71,9 @@ impl Server {
     /// while every certificate that the client sent is valid, by the `time_provider` of `tls`, and
     /// otherwise does a full handshake. That holds for a `session_storage` and a `ticketer` of your
     /// own too, which the configuration wraps for it, but not for a configuration that you build
-    /// without this. Clients with raw public keys, which don't expire, go on resuming.
+    /// without this. Clients with raw public keys, which don't expire, go on resuming. A client whose
+    /// certificate was revoked goes on resuming too, unless `tls` is a [`ServerTlsConfig`] that has its
+    /// verifier asked about that.
     ///
     /// Datagrams (the messages of [`crate::Delivery::Unreliable`] directions) are not flow controlled, so the configuration
     /// bounds what the transport buffers for the datagram reader of each connection: 128 KiB,
@@ -80,7 +82,8 @@ impl Server {
     /// it holds for calls whose request has not arrived yet. The datagrams it buffers to send are
     /// bounded to 16 KiB per connection, so that new messages do not queue behind old ones on a
     /// slow link.
-    pub fn quic_config(&self, mut tls: quinn::rustls::ServerConfig) -> Result<quinn::ServerConfig> {
+    pub fn quic_config(&self, tls: impl Into<ServerTlsConfig>) -> Result<quinn::ServerConfig> {
+        let (mut tls, verifier) = tls.into().into_parts();
         self.check_compression()?;
         #[cfg(feature = "dev-certificate")]
         if let Some(certificate) = self.options().development_certificate() {
@@ -96,7 +99,7 @@ impl Server {
         } else {
             0
         };
-        crate::resumption::check_certificates(&mut tls);
+        crate::resumption::check_clients(&mut tls, verifier.as_ref());
         let crypto =
             quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(Error::transport)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));

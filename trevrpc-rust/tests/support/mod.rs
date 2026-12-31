@@ -4,6 +4,7 @@
 //! The library itself ships no `WebTransport` or HTTP/3 client; these exist only to exercise the
 //! server's `WebTransport` path.
 
+mod client_verifier;
 #[macro_use]
 mod ensure;
 mod serving;
@@ -14,6 +15,7 @@ mod wire;
 mod within;
 pub mod webtransport;
 
+pub use client_verifier::{ClientVerifier, revoking};
 pub use ensure::AssertionFailed;
 pub use serving::{Serving, client_tls, self_signed, self_signed_key, serve, serve_with};
 pub use slow_link::SlowLink;

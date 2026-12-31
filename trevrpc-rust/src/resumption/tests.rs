@@ -1,6 +1,5 @@
 //! Handshakes in memory, with a server whose clock the tests set.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use quinn::rustls::client::danger::HandshakeSignatureValid;
@@ -9,8 +8,8 @@ use quinn::rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature_wi
 use quinn::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, ServerName, SubjectPublicKeyInfoDer,
 };
-use quinn::rustls::server::WebPkiClientVerifier;
-use quinn::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use quinn::rustls::server::danger::ClientCertVerified;
+use quinn::rustls::server::{ClientCertVerifierBuilder, WebPkiClientVerifier};
 use quinn::rustls::sign::CertifiedKey;
 use quinn::rustls::{
     ALL_VERSIONS, CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct,
@@ -19,11 +18,14 @@ use quinn::rustls::{
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, PublicKeyData as _,
-    date_time_ymd,
+    SerialNumber, date_time_ymd,
 };
 
+use self::client_verifier::{ClientVerifier, revoking};
 use super::*;
-use crate::sync::MutexExt as _;
+
+#[path = "../../tests/support/client_verifier.rs"]
+mod client_verifier;
 
 /// TLS 1.3, and TLS 1.2 with the crypto provider features that turn it on in rustls, such as `rind`.
 const VERSIONS: &[&SupportedProtocolVersion] = ALL_VERSIONS;
@@ -111,9 +113,12 @@ impl ResolvesClientCert for Presented {
     }
 }
 
-/// Lets in the clients that have a raw public key.
+/// Lets in the clients that have a raw public key, unless they are `banned`.
 #[derive(Debug)]
-struct RawKeys(WebPkiSupportedAlgorithms);
+struct RawKeys {
+    algorithms: WebPkiSupportedAlgorithms,
+    banned: bool,
+}
 
 impl ClientCertVerifier for RawKeys {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
@@ -126,6 +131,9 @@ impl ClientCertVerifier for RawKeys {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
+        if self.banned {
+            return Err(Error::General("banned".to_owned()));
+        }
         Ok(ClientCertVerified::assertion())
     }
 
@@ -145,11 +153,11 @@ impl ClientCertVerifier for RawKeys {
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
         let key = SubjectPublicKeyInfoDer::from(cert.as_ref());
-        verify_tls13_signature_with_raw_key(message, &key, dss, &self.0)
+        verify_tls13_signature_with_raw_key(message, &key, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.supported_schemes()
+        self.algorithms.supported_schemes()
     }
 
     fn requires_raw_public_keys(&self) -> bool {
@@ -194,19 +202,52 @@ impl Authority {
 
     /// A client's certificate, which it sends with `others`.
     fn client(&self, years: (i32, i32), others: &[&Self]) -> Arc<CertifiedKey> {
+        self.issue(&params("client", years), others)
+    }
+
+    /// A client's certificate with a serial number, by which it can be revoked.
+    fn numbered_client(&self, serial: u64) -> Arc<CertifiedKey> {
+        let mut params = params("client", (2029, 2031));
+        params.serial_number = Some(SerialNumber::from(serial));
+        self.issue(&params, &[])
+    }
+
+    fn issue(&self, params: &CertificateParams, others: &[&Self]) -> Arc<CertifiedKey> {
         let key = KeyPair::generate().unwrap();
-        let certificate = params("client", years).signed_by(&key, &self.issuer);
+        let certificate = params.signed_by(&key, &self.issuer);
         let mut chain = vec![certificate.unwrap().into()];
         chain.extend(others.iter().map(|other| other.certificate.clone()));
         let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
         Arc::new(CertifiedKey::from_der(chain, key, &crate::crypto::provider()).unwrap())
     }
+
+    /// Verifies its clients.
+    fn verifier(&self) -> ClientCertVerifierBuilder {
+        WebPkiClientVerifier::builder_with_provider(
+            roots(&self.certificate),
+            crate::crypto::provider(),
+        )
+    }
+
+    /// [`Authority::verifier`] once the clients with these serial numbers were revoked.
+    fn revoking(&self, serials: &[u64]) -> Arc<dyn ClientCertVerifier> {
+        let roots = Arc::unwrap_or_clone(roots(&self.certificate));
+        revoking(roots, &self.issuer, serials).unwrap()
+    }
+}
+
+fn roots(certificate: &CertificateDer<'static>) -> Arc<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.clone()).unwrap();
+    Arc::new(roots)
 }
 
 /// A server and a client that keeps the sessions it gets.
 struct Pair {
     clock: Arc<Clock>,
     server: ServerConfig,
+    /// Who the server asks about clients that resume.
+    verifier: Option<Arc<dyn ClientCertVerifier>>,
     client: Arc<ClientConfig>,
     presented: Arc<Presented>,
     name: &'static str,
@@ -225,21 +266,11 @@ impl Pair {
                 .unwrap();
         let certificate = CertificateDer::from(certified.cert);
         let key = PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into());
-        let roots = |certificate: &CertificateDer<'static>| {
-            let mut roots = RootCertStore::empty();
-            roots.add(certificate.clone()).unwrap();
-            Arc::new(roots)
-        };
         let builder = crate::crypto::server_config_builder();
         let mut server = match authority {
-            Some(authority) => builder.with_client_cert_verifier(
-                WebPkiClientVerifier::builder_with_provider(
-                    roots(&authority.certificate),
-                    crate::crypto::provider(),
-                )
-                .build()
-                .unwrap(),
-            ),
+            Some(authority) => {
+                builder.with_client_cert_verifier(authority.verifier().build().unwrap())
+            }
             None => builder.with_no_client_auth(),
         }
         .with_single_cert(vec![certificate.clone()], key)
@@ -258,10 +289,24 @@ impl Pair {
         Self {
             clock,
             server,
+            verifier: None,
             client: Arc::new(client),
             presented,
             name: "localhost",
         }
+    }
+
+    /// Gives the server a new configuration, which keeps its sessions and asks `verifier` about its
+    /// clients, also when they resume.
+    fn verify_with(&mut self, verifier: Arc<dyn ClientCertVerifier>) {
+        let mut server = crate::crypto::server_config_builder()
+            .with_client_cert_verifier(Arc::clone(&verifier))
+            .with_cert_resolver(Arc::clone(&self.server.cert_resolver));
+        server.time_provider = Arc::clone(&self.server.time_provider);
+        server.session_storage = Arc::clone(&self.server.session_storage);
+        server.ticketer = Arc::clone(&self.server.ticketer);
+        self.server = server;
+        self.verifier = Some(verifier);
     }
 
     fn present(&self, certificate: &Arc<CertifiedKey>) {
@@ -271,7 +316,7 @@ impl Pair {
     /// Connects once more, and says how the server took it.
     fn connect(&self) -> Result<HandshakeKind, Error> {
         let mut config = self.server.clone();
-        check_certificates(&mut config);
+        check_clients(&mut config, self.verifier.as_ref());
         let mut server = ServerConnection::new(Arc::new(config)).unwrap();
         let name = ServerName::try_from(self.name).unwrap();
         let mut client = ClientConnection::new(Arc::clone(&self.client), name).unwrap();
@@ -302,6 +347,14 @@ impl Pair {
     #[track_caller]
     fn connects(&self, kind: HandshakeKind) {
         assert_eq!(self.connect(), Ok(kind));
+    }
+
+    #[track_caller]
+    fn is_refused_as_revoked(&self) {
+        assert_eq!(
+            self.connect(),
+            Err(Error::InvalidCertificate(CertificateError::Revoked))
+        );
     }
 
     #[track_caller]
@@ -419,30 +472,156 @@ fn clients_without_a_certificate_go_on_resuming() {
     });
 }
 
-#[test]
-fn clients_with_a_raw_public_key_go_on_resuming() {
+/// A server that lets in clients with raw public keys and has a client with one, for each way to keep
+/// sessions.
+fn with_raw_public_keys(test: impl Fn(Pair, fn(bool) -> Arc<dyn ClientCertVerifier>)) {
     let provider = crate::crypto::provider();
     let key = KeyPair::generate().unwrap();
     let public = CertificateDer::from(key.subject_public_key_info());
     let private = PrivateKeyDer::Pkcs8(key.serialize_der().into());
     let private = provider.key_provider.load_private_key(private).unwrap();
     let key = Arc::new(CertifiedKey::new(vec![public], private));
+    let verifier = |banned| -> Arc<dyn ClientCertVerifier> {
+        let algorithms = crate::crypto::provider().signature_verification_algorithms;
+        Arc::new(RawKeys { algorithms, banned })
+    };
     for ticketer in [false, true] {
         let mut pair = Pair::new(&version::TLS13, ticketer, None);
-        let algorithms = provider.signature_verification_algorithms;
-        let mut server = crate::crypto::server_config_builder()
-            .with_client_cert_verifier(Arc::new(RawKeys(algorithms)))
-            .with_cert_resolver(Arc::clone(&pair.server.cert_resolver));
-        server.time_provider = Arc::clone(&pair.server.time_provider);
-        server.ticketer = Arc::clone(&pair.server.ticketer);
-        pair.server = server;
+        pair.verify_with(verifier(false));
         Arc::make_mut(&mut pair.client).client_auth_cert_resolver =
             Arc::new(AlwaysResolvesClientRawPublicKeys::new(Arc::clone(&key)));
+        test(pair, verifier);
+    }
+}
+
+#[test]
+fn clients_with_a_raw_public_key_go_on_resuming() {
+    with_raw_public_keys(|mut pair, _| {
+        for verifier in [None, pair.verifier.take()] {
+            pair.verifier = verifier;
+            pair.clock.set(year(2030));
+            pair.connects(HandshakeKind::Full);
+            pair.connects(HandshakeKind::Resumed);
+            pair.clock.set(year(2050));
+            pair.connects(HandshakeKind::Resumed);
+            Arc::make_mut(&mut pair.client).resumption = Resumption::in_memory_sessions(8);
+        }
+    });
+}
+
+#[test]
+fn a_client_whose_raw_public_key_was_banned_is_refused() {
+    with_raw_public_keys(|mut pair, verifier| {
         pair.connects(HandshakeKind::Full);
         pair.connects(HandshakeKind::Resumed);
-        pair.clock.set(year(2050));
+        pair.verify_with(verifier(true));
+        assert_eq!(pair.connect(), Err(Error::General("banned".to_owned())));
+    });
+}
+
+#[test]
+fn a_revoked_certificate_ends_the_sessions_of_its_client() {
+    let authority = Authority::root("root");
+    with_each(Some(&authority), |mut pair| {
+        let verifier = ClientVerifier::new(authority.revoking(&[]));
+        pair.verify_with(Arc::<ClientVerifier>::clone(&verifier));
+        pair.present(&authority.numbered_client(1));
+        pair.connects(HandshakeKind::Full);
         pair.connects(HandshakeKind::Resumed);
-    }
+        // The certificate of another client.
+        verifier.replace(authority.revoking(&[2]));
+        pair.connects(HandshakeKind::Resumed);
+        verifier.replace(authority.revoking(&[1, 2]));
+        pair.is_refused_as_revoked();
+        // One with a new certificate gets in, with the session it has.
+        pair.present(&authority.numbered_client(3));
+        pair.connects(HandshakeKind::Full);
+        pair.connects(HandshakeKind::Resumed);
+        assert_eq!(verifier.full_handshakes(), 2);
+    });
+}
+
+#[test]
+fn a_new_configuration_checks_the_sessions_of_the_last() {
+    let authority = Authority::root("root");
+    with_each(Some(&authority), |mut pair| {
+        pair.verify_with(authority.revoking(&[]));
+        pair.present(&authority.numbered_client(1));
+        pair.connects(HandshakeKind::Full);
+        pair.connects(HandshakeKind::Resumed);
+        pair.verify_with(authority.revoking(&[1]));
+        pair.is_refused_as_revoked();
+    });
+}
+
+/// The sessions come from a configuration that has the checks already, as the one that
+/// `tcp_tls_config` returned has.
+#[test]
+fn sessions_are_checked_once_and_by_the_newest_verifier() {
+    let authority = Authority::root("root");
+    with_each(Some(&authority), |mut pair| {
+        pair.present(&authority.numbered_client(1));
+        pair.verify_with(authority.revoking(&[]));
+        pair.connects(HandshakeKind::Full);
+        for _ in 0..3 {
+            let last = ClientVerifier::new(authority.revoking(&[1]));
+            pair.verify_with(Arc::<ClientVerifier>::clone(&last));
+            check_clients(&mut pair.server, pair.verifier.as_ref());
+            let newest = ClientVerifier::new(authority.revoking(&[]));
+            pair.verify_with(Arc::<ClientVerifier>::clone(&newest));
+            check_clients(&mut pair.server, pair.verifier.as_ref());
+            pair.connects(HandshakeKind::Resumed);
+            assert_eq!((last.verified(), newest.verified()), (0, 1));
+        }
+        // Without a verifier of its own, a configuration keeps the last one.
+        pair.verify_with(authority.revoking(&[1]));
+        check_clients(&mut pair.server, pair.verifier.as_ref());
+        pair.verifier = None;
+        pair.is_refused_as_revoked();
+    });
+}
+
+#[test]
+fn a_verifier_gets_the_intermediate_certificates_of_a_session() {
+    let authority = Authority::root("root");
+    let intermediate = authority.intermediate((2029, 2031));
+    with_each(Some(&authority), |mut pair| {
+        pair.verify_with(authority.verifier().build().unwrap());
+        pair.present(&intermediate.client((2029, 2031), &[&intermediate]));
+        pair.connects(HandshakeKind::Full);
+        pair.connects(HandshakeKind::Resumed);
+    });
+}
+
+#[test]
+fn a_client_without_a_certificate_resumes_until_one_is_required() {
+    let authority = Authority::root("root");
+    with_each(Some(&authority), |mut pair| {
+        pair.verify_with(
+            authority
+                .verifier()
+                .allow_unauthenticated()
+                .build()
+                .unwrap(),
+        );
+        pair.connects(HandshakeKind::Full);
+        pair.connects(HandshakeKind::Resumed);
+        pair.verify_with(authority.verifier().build().unwrap());
+        assert_eq!(pair.connect(), Err(Error::NoCertificatesPresented));
+    });
+}
+
+#[test]
+fn a_server_that_asks_for_no_certificates_any_more_resumes_no_client_with_one() {
+    let authority = Authority::root("root");
+    with_each(Some(&authority), |mut pair| {
+        pair.verify_with(authority.verifier().build().unwrap());
+        pair.present(&authority.client((2029, 2031), &[]));
+        pair.connects(HandshakeKind::Full);
+        pair.verify_with(WebPkiClientVerifier::no_client_auth());
+        pair.connects(HandshakeKind::Full);
+        pair.connects(HandshakeKind::Resumed);
+    });
 }
 
 #[test]
@@ -476,6 +655,7 @@ fn a_session_in_another_format_is_refused() {
             let checked = Checked {
                 sessions: Arc::new(()),
                 clock: Arc::<Clock>::clone(&clock),
+                verifier: None,
             };
             assert!(checked.may_resume(&session));
             for length in 0..session.len() {

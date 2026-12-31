@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tracing_subscriber::layer::SubscriberExt as _;
 use trevrpc::client::{CallOptions, Channel, ChannelConfig, ChannelEvent, RpcTransport};
 use trevrpc::server::{RequestContext, RouteOptions, Server, ServerOptions};
-use trevrpc::{BoxStream, RpcKind, TransportKind};
+use trevrpc::{BoxStream, RpcKind, ServerTlsConfig, TransportKind};
 
 use crate::greeter;
 use crate::support::{self, Serving, TestResult};
@@ -149,7 +149,12 @@ impl CountedTickets {
 
     /// Waits for a session ticket, which follows the handshake.
     pub async fn received(&self) -> TestResult {
-        until("a session ticket", || self.count() > 0).await
+        self.received_after(0).await
+    }
+
+    /// Waits for another session ticket than the first `count`.
+    pub async fn received_after(&self, count: usize) -> TestResult {
+        until("a session ticket", || self.count() > count).await
     }
 }
 
@@ -894,7 +899,7 @@ async fn serve(early_data: bool) -> TestResult<(Serving, Arc<Counts>)> {
 /// [`serve`] with a TLS configuration of its own.
 pub async fn serve_tls(
     early_data: bool,
-    tls: (CertificateDer<'static>, rustls::ServerConfig),
+    tls: (CertificateDer<'static>, impl Into<ServerTlsConfig>),
 ) -> TestResult<(Serving, Arc<Counts>)> {
     let counts = Arc::new(Counts::default());
     let mut server = Server::new();

@@ -68,6 +68,7 @@ mod serve;
 pub mod server;
 #[cfg(test)]
 mod server_call_lifecycle;
+mod server_tls;
 mod server_transport;
 mod shards;
 pub mod status;
@@ -111,6 +112,7 @@ pub use message_options::{MessageOptions, SupersedeFilter};
 pub use message_timing::MessageTiming;
 pub use priority::Priority;
 pub use response::ResponseEnvelope;
+pub use server_tls::ServerTlsConfig;
 pub use status::{Code, Detail, Status};
 pub use stream::BoxStream;
 pub use transport_kind::TransportKind;

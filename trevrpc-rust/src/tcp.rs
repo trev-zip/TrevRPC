@@ -357,13 +357,15 @@ impl Server {
     /// [`Server::quic_config`] never offers it, as certificate authorities validate that
     /// challenge over TCP only.
     ///
-    /// Sessions of clients whose certificates are no longer valid are not resumed, as
+    /// Sessions of clients whose certificates are no longer valid, or which the verifier of a
+    /// [`ServerTlsConfig`](crate::ServerTlsConfig) no longer accepts, are not resumed, as
     /// [`Server::quic_config`] has it.
     #[must_use]
     pub fn tcp_tls_config(
         &self,
-        mut tls: quinn::rustls::ServerConfig,
+        tls: impl Into<crate::ServerTlsConfig>,
     ) -> Arc<quinn::rustls::ServerConfig> {
+        let (mut tls, verifier) = tls.into().into_parts();
         #[cfg(feature = "dev-certificate")]
         if let Some(certificate) = self.options().development_certificate() {
             tls.cert_resolver = Arc::new(certificate.clone());
@@ -382,7 +384,7 @@ impl Server {
         if acme {
             tls.alpn_protocols.push(ACME_TLS_ALPN.to_vec());
         }
-        crate::resumption::check_certificates(&mut tls);
+        crate::resumption::check_clients(&mut tls, verifier.as_ref());
         Arc::new(tls)
     }
 }
