@@ -714,6 +714,60 @@ proc testUrgencies(client: Client, certificate: DevelopmentCertificate) {.async.
   await channel.close()
   await server.stop()
 
+proc testIdle(client: Client, certificate: DevelopmentCertificate) {.async.} =
+  ## The idle timeout of a server counts while a handler waits for a request, and not while it is busy
+  ## with something else. Only messages that take almost 3 seconds would fail this on a busy machine.
+  type Before = enum
+    Nothing ## The handler asks for no request before it is busy.
+    Received ## It got one.
+    GaveUp ## It stopped waiting for the next one.
+
+  let
+    log = newAsyncQueue[string]()
+    resume = newAsyncEvent()
+    server = newServer(
+      ServerOptions(
+        address: "127.0.0.1",
+        developmentCertificate: certificate,
+        streamIdleTimeout: 3.seconds,
+      )
+    )
+  server.handle(Collect) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    let before = Before(call.metadata[0][1][0])
+    if before != Nothing:
+      doAssert (await call.receive()) == some(bytes("one"))
+    if before == GaveUp:
+      doAssert not await call.receive().withTimeout(100.milliseconds)
+    log.add "busy"
+    await resume.wait()
+    try:
+      log.add (await call.receive()).get.text
+    except RpcError as error:
+      log.add error.msg
+    # The client is silent from here on.
+    discard await call.receive()
+    raiseAssert "no request came"
+  await server.start()
+  let channel = await client.connect(server, certificate)
+
+  var calls: seq[StreamingCall]
+  for before in Before:
+    let options = CallOptions(metadata: @[("before", @[byte(before.ord)])])
+    calls.add channel.stream(Collect, options = options)
+    if before != Nothing:
+      doAssert await calls[^1].send(bytes("one"))
+    await log.expect(@["busy"])
+  await sleepAsync(4.seconds)
+  for call in calls:
+    doAssert await call.send(bytes("two"))
+  resume.fire()
+  await log.expect(@["two", "two", "two"])
+  for call in calls:
+    let status = expectError(Unavailable, await call.receive().wait(Patience))
+    doAssert status.message == "request stream idle timeout", status.message
+  await channel.close()
+  await server.stop()
+
 proc testStops(certificate: DevelopmentCertificate) {.async.} =
   ## Whoever asks last wins, however stops and starts overlap.
   let server =
@@ -827,6 +881,7 @@ proc main() {.async.} =
   when defined(posix):
     await testSignals(certificate)
   await client.testUrgencies(certificate)
+  await client.testIdle(certificate)
   await testStops(certificate)
   await client.close()
   echo "ok"

@@ -5,7 +5,7 @@ What the runtimes of the Python client ([`trevrpc-pyo3`](../trevrpc-pyo3)), the 
 For the clients, of which those of Node.js and Erlang have their own code still:
 
 - **Streaming calls:** a task that reads the responses ahead, and the state that the other language's threads take them from and hand their requests to.
-- **Whether the application waits** for a response, on which the idle timeout of a call depends, for the clients of Node.js and Erlang, which send it what they read ahead.
+- **Whether the application waits** for a response, on which the idle timeout of a call depends, for the clients of Node.js and Erlang, which send it what they read ahead. The servers need the same for requests.
 - **Method descriptors,** and how a call is made with one.
 - **Channels:** one that connects when it is first needed (Kotlin and Swift), connecting with one TLS configuration for QUIC and for TCP, and how calls end when their channel closes.
 - **Following a device** from one network to another, and keeping backup paths over its other networks (Kotlin and Swift, and Node.js for the latter).
@@ -19,7 +19,7 @@ For the servers of Node.js, Erlang and the C ABI:
 - **Authorizers:** a question to the other language for each call, whose answer the runtime waits for without holding a thread, and which goes to the call's handler with what the authorizer found.
 - **Admission of browser sessions:** a question to the other language for each session, which waits for the answer in the same way and only for a few seconds. The C ABI does not use it yet.
 - **Reports of a server's calls,** that each started and how it finished, for metrics in the other language: those that wait to be taken are bounded, as a server can refuse calls faster than the language hears of it. Erlang does not use it yet.
-- **Reading requests ahead,** as clients do responses.
+- **Reading requests ahead,** as clients do responses, with an idle timeout that counts only while the handler waits.
 - **HTTP requests that are no calls:** the same two sides as for calls, with the head of a response and the parts of its body, and the request's body in parts.
 - **The TLS of a server:** the certificates it presents, by server name, which can be replaced while it runs, those that answer the TLS-ALPN-01 challenges of an ACME certificate authority, and the authorities whose certificates it asks its clients for. The C ABI has no names and authorities yet, and Erlang, which asks a function for each certificate, shares the last part.
 

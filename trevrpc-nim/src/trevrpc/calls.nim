@@ -13,6 +13,8 @@ type
 
   CallQueue* = ref object of EventQueue ## A queue with calls in it.
     calls*: Table[uint64, Call]
+    idles*: bool
+      ## Whether requests have an idle timeout, for which the library has to know when a handler waits.
 
   Call* = ref object of RootObj ## A call, of a client or to a server.
     queue*: CallQueue ## Private, as are the others that only the package uses.
@@ -23,6 +25,7 @@ type
     writable: AsyncEvent ## Fires for room and for the end.
     batch: Batch ## The messages that were taken, but not received yet.
     readable: bool ## Whether the library has more to take.
+    receivers: int ## How many wait for a message, if the queue `idles`.
     begun*: bool ## Whether a message arrived, also if it was received since.
     unreadable: bool
       ## Whether a message made no sense, so that later ones are not taken.
@@ -192,6 +195,26 @@ proc take*(call: Call): bool =
       call.begun = true
   true
 
+proc setAwaited(call: Call, awaited: bool) =
+  ## Tells the library, which reads ahead, whether somebody waits for the next message.
+  if call.isOpen:
+    # An HTTP request has no idle timeout, and refuses this.
+    discard trevrpc_call_await(call.queue.raw, call.handle, uint32(awaited))
+
+proc waitAwaited(call: Call) {.async: (raises: [CancelledError]).} =
+  ## Waits for `changed`, which the idle timeout of the requests counts.
+  inc call.receivers
+  call.setAwaited(true)
+  try:
+    await call.changed.wait()
+  except CancelledError as error:
+    # Others may still wait.
+    if call.receivers == 1:
+      call.setAwaited(false)
+    raise error
+  finally:
+    dec call.receivers
+
 proc arrived*(
     call: Call
 ): Future[bool] {.async: (raises: [CancelledError, RpcError]).} =
@@ -202,7 +225,10 @@ proc arrived*(
         raise newRpcError(call.finished.get)
       return false
     call.changed.clear()
-    await call.changed.wait()
+    if call.queue.idles:
+      await call.waitAwaited()
+    else:
+      await call.changed.wait()
   true
 
 proc next*(call: Call): FfiMessage =

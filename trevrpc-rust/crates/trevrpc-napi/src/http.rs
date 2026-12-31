@@ -43,6 +43,7 @@ fn dispatch(
         id,
         queue: Arc::clone(&queue),
         credit: Credit::default(),
+        attention: None,
         client_certificates: parts.extensions.get().cloned().unwrap_or_default(),
     });
     lock(table).insert(id, Arc::clone(&exchange));

@@ -18,12 +18,13 @@ use quinn::rustls::ServerConfig;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::AbortHandle;
-use trevrpc::server::{CancellationSource, RequestContext, RouteOptions, Server};
+use trevrpc::server::{CancellationSource, RequestContext, RequestStream, RouteOptions, Server};
 use trevrpc::tcp::{self, IpPrefix, TcpFallback};
 use trevrpc::udp::{self, QuicEndpoint, SocketClosing};
 use trevrpc::{BoxStream, Error, MessageOptions, RpcKind, Status};
 
 use crate::ahead::{Ahead, BYTES, Ready, Taken, poll_batch};
+use crate::attention::{Attended, Attention};
 use crate::{Wake, lock};
 
 /// How long a stopped server waits for its UDP socket to close, so that the next one can bind it
@@ -599,7 +600,7 @@ pub struct Incoming {
     /// The request message, of a method that has one.
     pub body: Option<Bytes>,
     /// The request messages, of a method that streams them.
-    pub requests: Option<BoxStream<Bytes>>,
+    pub requests: Option<RequestStream>,
 }
 
 /// Registers a method of `server`, whose calls `dispatch` hands to the other language.
@@ -627,7 +628,7 @@ pub fn route<H: Handler>(
         .options()
         .stream_idle_timeout()
         .filter(|_| !matches!(kind, RpcKind::ClientStreaming));
-    server.route_streaming_with_options(path, kind, options, move |context, body, requests| {
+    server.route_request_stream(path, kind, options, move |context, body, requests| {
         let (body, requests) = if matches!(kind, RpcKind::ServerStreaming) {
             (Some(body), None)
         } else {
@@ -659,32 +660,46 @@ pub fn route<H: Handler>(
 pub struct Requests<W: Wake> {
     wake: W,
     state: Mutex<RequestState<W::Waiter>>,
+    /// For a call with an idle timeout, whether the handler waits for a message.
+    attention: Option<Attention>,
 }
 
 struct RequestState<T> {
     /// The messages, and how they ended: with `OK` once the client finished them.
     ahead: Ahead,
     waiters: Vec<T>,
+    /// How many messages were taken, of a call with an idle timeout.
+    taken: u64,
 }
 
 impl<W: Wake> Requests<W> {
-    pub fn new(wake: W) -> Self {
-        Self::reading_ahead(wake, BYTES)
+    /// Those of a call, for [`Self::read_call`] to read `requests`.
+    pub fn new(wake: W, requests: &RequestStream) -> Self {
+        Self::reading_ahead(wake, BYTES, Attention::to(requests))
     }
 
     /// Some of which this many bytes are read ahead.
-    pub(crate) fn reading_ahead(wake: W, bytes: usize) -> Self {
+    pub(crate) fn reading_ahead(wake: W, bytes: usize, attention: Option<Attention>) -> Self {
         Self {
             wake,
             state: Mutex::new(RequestState {
                 ahead: Ahead::new(bytes),
                 waiters: Vec::new(),
+                taken: 0,
             }),
+            attention,
         }
     }
 
+    /// Reads the requests of a call until they end, as far ahead as there is room. Their idle timeout
+    /// counts only while the handler [awaits](Self::awaits) them.
+    pub async fn read_call(&self, requests: RequestStream) {
+        self.read(Attended::new(requests, self.attention.as_ref()))
+            .await;
+    }
+
     /// Reads `messages` until they end, as far ahead as there is room.
-    pub async fn read(&self, mut messages: BoxStream<Bytes>) {
+    pub async fn read(&self, mut messages: impl Stream<Item = Result<Bytes, Error>> + Unpin) {
         let mut batch = Vec::new();
         loop {
             let room = std::future::poll_fn(|cx| lock(&self.state).ahead.poll_room(cx)).await;
@@ -712,11 +727,35 @@ impl<W: Wake> Requests<W> {
     /// Takes every message read so far, or how they ended after the last of them.
     #[must_use]
     pub fn take(&self) -> Taken {
-        let (taken, reader) = lock(&self.state).ahead.take();
+        let (taken, reader) = {
+            let mut state = lock(&self.state);
+            let taken = state.ahead.take();
+            if let (Some(_), (Taken::Messages(messages), _)) = (&self.attention, &taken) {
+                let messages = u64::try_from(messages.len()).unwrap_or(u64::MAX);
+                state.taken = state.taken.saturating_add(messages);
+            }
+            taken
+        };
         if let Some(reader) = reader {
             reader.wake();
         }
         taken
+    }
+
+    /// Says that the handler, which took every message so far, waits for the next one, until that
+    /// arrives or [`Self::gives_up`] says that it does no longer.
+    pub fn awaits(&self) {
+        if let Some(attention) = &self.attention {
+            let taken = lock(&self.state).taken;
+            attention.wants(taken.saturating_add(1));
+        }
+    }
+
+    /// Says that the handler waits no longer, though no message came.
+    pub fn gives_up(&self) {
+        if let Some(attention) = &self.attention {
+            attention.gives_up();
+        }
     }
 
     /// What [`Self::take`] would find now, which leaves it there.
@@ -732,5 +771,117 @@ impl<W: Wake> Requests<W> {
         }
         state.waiters.push(waiter);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::{Instant, sleep, timeout};
+    use trevrpc::Code;
+
+    use super::Requests;
+    use crate::Taken;
+    use crate::testing::{IDLE, Signals, idling_requests};
+
+    /// The requests of a call with an idle timeout, on the test's own paused runtime, that a task
+    /// reads ahead of the handler, which is the test.
+    struct Reading {
+        requests: Arc<Requests<Signals>>,
+        sent: mpsc::UnboundedSender<Bytes>,
+    }
+
+    impl Reading {
+        async fn start() -> Self {
+            let (sent, stream) = idling_requests().await;
+            let requests = Arc::new(Requests::new(Signals, &stream));
+            let reading = Arc::clone(&requests);
+            tokio::spawn(async move { reading.read_call(stream).await });
+            Self { requests, sent }
+        }
+
+        fn send(&self) {
+            self.sent.send(Bytes::new()).expect("the call reads");
+        }
+
+        /// Checks that there is nothing, not even an end, after more than the timeout.
+        async fn stays_quiet(&self) {
+            sleep(IDLE.saturating_mul(5)).await;
+            assert!(matches!(self.requests.take(), Taken::Nothing));
+        }
+
+        /// Waits for something to take.
+        async fn next(&self) -> Taken {
+            let (waiter, woken) = oneshot::channel();
+            if self.requests.wait(waiter).is_none() {
+                let woken = timeout(IDLE.saturating_mul(100), woken).await;
+                woken.expect("something in time").expect("a waker");
+            }
+            self.requests.take()
+        }
+
+        /// Checks that so many messages are there, or come next.
+        async fn takes(&self, messages: usize) {
+            let taken = self.next().await;
+            assert!(matches!(taken, Taken::Messages(taken) if taken.len() == messages));
+        }
+
+        /// Checks that the requests fail once the handler waited for `left`.
+        async fn ends_after(&self, left: Duration) {
+            let started = Instant::now();
+            self.requests.awaits();
+            let Taken::End(end) = self.next().await else {
+                panic!("the requests should end");
+            };
+            assert_eq!(started.elapsed(), left);
+            assert_eq!(end.code(), Code::Unavailable);
+            assert_eq!(end.message(), "request stream idle timeout");
+        }
+    }
+
+    /// A client that waits for the handler, which takes its time, did not stop sending.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_timeout_counts_only_while_the_handler_waits() {
+        let reading = Reading::start().await;
+        reading.stays_quiet().await;
+        for _ in 0..2 {
+            reading.requests.awaits();
+            sleep(IDLE / 2).await;
+            reading.send();
+            reading.takes(1).await;
+            reading.stays_quiet().await;
+        }
+        reading.ends_after(IDLE).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_waits_of_a_handler_add_up_after_one_was_given_up() {
+        let reading = Reading::start().await;
+        for _ in 0..2 {
+            reading.requests.awaits();
+            sleep(IDLE / 4).await;
+            reading.requests.gives_up();
+            reading.stays_quiet().await;
+        }
+        reading.ends_after(IDLE / 2).await;
+    }
+
+    /// The handler says that it waits, but there is a message already that it was not told of.
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_does_not_wait_for_a_message_that_arrived() {
+        let reading = Reading::start().await;
+        reading.send();
+        reading.send();
+        reading.requests.awaits();
+        sleep(IDLE.saturating_mul(5)).await;
+        reading.requests.awaits();
+        sleep(IDLE.saturating_mul(5)).await;
+        reading.takes(2).await;
+        reading.stays_quiet().await;
+        reading.ends_after(IDLE).await;
     }
 }

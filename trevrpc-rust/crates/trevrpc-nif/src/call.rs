@@ -15,8 +15,11 @@ use bytes::Bytes;
 use rustler::{Atom, Encoder, Env, LocalPid, Monitor, NifResult, ResourceArc, Term};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
-use trevrpc::{BoxStream, Metadata, Status};
-use trevrpc_binding::{Cancelled, Dispatched, Handler, Incoming, Limit, Responded, authorized};
+use trevrpc::server::RequestStream;
+use trevrpc::{Metadata, Status};
+use trevrpc_binding::{
+    Attended, Attention, Cancelled, Dispatched, Handler, Incoming, Limit, Responded, authorized,
+};
 
 use crate::hooks::{Authorizing, Registered, encode_left};
 use crate::server::RunningServer;
@@ -105,6 +108,8 @@ pub struct Process {
     state: Mutex<ProcessState>,
     /// The batches of requests the runtime may send.
     credit: Semaphore,
+    /// For a call whose requests have an idle timeout, which messages the process waits for.
+    attention: Option<Attention>,
 }
 
 #[derive(Default)]
@@ -112,7 +117,7 @@ struct ProcessState {
     /// The process, once it registered.
     pid: Option<LocalPid>,
     /// The request messages, until then.
-    requests: Option<BoxStream<Bytes>>,
+    requests: Option<RequestStream>,
     forwarder: Option<AbortHandle>,
 }
 
@@ -171,6 +176,7 @@ pub fn dispatch(
     let process = Process {
         id: next_id(),
         dispatcher,
+        attention: requests.as_ref().and_then(Attention::to),
         state: Mutex::new(ProcessState {
             requests,
             ..ProcessState::default()
@@ -197,8 +203,9 @@ pub fn dispatch(
 }
 
 /// Sends the request messages to the handler, in batches of what has arrived.
-async fn forward(call: Arc<Call>, handler: LocalPid, mut requests: BoxStream<Bytes>) {
+async fn forward(call: Arc<Call>, handler: LocalPid, requests: RequestStream) {
     let process = call.handler();
+    let mut requests = Attended::new(requests, process.attention.as_ref());
     let mut batch = Vec::new();
     loop {
         if let Ok(credit) = process.credit.acquire().await {
@@ -260,6 +267,16 @@ fn call_start(env: Env<'_>, call: ResourceArc<ServerCall>) -> Atom {
 #[rustler::nif]
 fn call_ack(call: ResourceArc<ServerCall>) -> Atom {
     call.0.handler().credit.add_permits(1);
+    atoms::ok()
+}
+
+/// Says that the handler waits for the request messages up to `message`, counted from one. For a call
+/// with an idle timeout, which counts only then.
+#[rustler::nif]
+fn call_await(call: ResourceArc<ServerCall>, message: u64) -> Atom {
+    if let Some(attention) = &call.0.handler().attention {
+        attention.wants(message);
+    }
     atoms::ok()
 }
 

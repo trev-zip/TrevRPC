@@ -43,7 +43,7 @@ type
 
   Crew = object
     setUp: SetUp ## Without `kept`, which stays with the thread that made it.
-    validates: bool
+    validates, idles: bool ## What the handlers of each thread are told.
     lock: Lock
     freed: Cond ## Signaled once `isFreed`.
     isFreed: bool ## Whether the threads may end, as what is shared is gone.
@@ -165,7 +165,7 @@ proc serveUntil(
 proc work(member: ptr Member) {.thread.} =
   crew = member.crew
   block:
-    let handlers = Handlers(validatesRequests: crew.validates)
+    let handlers = Handlers(validatesRequests: crew.validates, idles: crew.idles)
     try:
       member.prepare(handlers)
     except RpcError as error:
@@ -253,7 +253,7 @@ proc listen(threads: Threads) {.async: (raises: []).} =
     threads.wake()
 
 proc startThreads*(
-    count: int, setUp: SetUp, validatesRequests: bool
+    count: int, setUp: SetUp, validatesRequests, idles: bool
 ): Threads {.raises: [RpcError].} =
   ## Starts the threads, which set up their handlers.
   let heard = ThreadSignalPtr.new().valueOr:
@@ -261,6 +261,7 @@ proc startThreads*(
   let crew = createShared(Crew)
   crew.setUp = SetUp(run: setUp.run, setUp: setUp.setUp, argument: setUp.argument)
   crew.validates = validatesRequests
+  crew.idles = idles
   crew.heard = heard
   initLock(crew.lock)
   initCond(crew.freed)

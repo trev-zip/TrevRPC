@@ -19,14 +19,15 @@ use napi_derive::napi;
 use tokio::runtime::Runtime;
 use tokio::task::AbortHandle;
 use trevrpc::server::{
-    AddressValidation, DevelopmentCertificate, RouteOptions, Server, ServerOptions,
+    AddressValidation, DevelopmentCertificate, RequestStream, RouteOptions, Server, ServerOptions,
     WebTransportAdmission,
 };
 use trevrpc::tcp::IpPrefix;
-use trevrpc::{BoxStream, ClientCertificates, Delivery, RpcKind, Status};
+use trevrpc::{ClientCertificates, Delivery, RpcKind, Status};
 use trevrpc_binding::{
-    Cancelled, Certificates, ClientAuth, Dispatched, Handler, Identity, Incoming, Limit, Listen,
-    Presented, Reported, ReportedCalls, Stop, TcpPort, authorize, listen, report_calls, route,
+    Attended, Attention, Cancelled, Certificates, ClientAuth, Dispatched, Handler, Identity,
+    Incoming, Limit, Listen, Presented, Reported, ReportedCalls, Stop, TcpPort, authorize, listen,
+    report_calls, route,
 };
 
 use crate::Bridge;
@@ -533,6 +534,8 @@ pub struct Reports {
     pub id: i64,
     pub queue: Arc<Queue>,
     pub credit: Credit,
+    /// For a call whose requests have an idle timeout, which messages JavaScript waits for.
+    pub attention: Option<Attention>,
     /// The certificates of the client, for JavaScript to ask for.
     pub client_certificates: ClientCertificates,
 }
@@ -578,6 +581,7 @@ impl Calls {
             id,
             queue: Arc::clone(&self.queue),
             credit: Credit::default(),
+            attention: requests.as_ref().and_then(Attention::to),
             client_certificates: context.client_certificates().clone(),
         };
         let call = ServerCall::new(context, reports, limit);
@@ -592,11 +596,16 @@ impl Calls {
 }
 
 /// Passes the request messages of a call to JavaScript.
-fn forward(call: Arc<ServerCall>, mut requests: BoxStream<bytes::Bytes>) -> AbortHandle {
+fn forward(call: Arc<ServerCall>, requests: RequestStream) -> AbortHandle {
     let task = tokio::spawn(async move {
         let Reports {
-            id, queue, credit, ..
+            id,
+            queue,
+            credit,
+            attention,
+            ..
         } = call.handler();
+        let mut requests = Attended::new(requests, attention.as_ref());
         let end = credit
             .forward(queue, *id, |cx| {
                 poll_stream(&mut requests, cx)

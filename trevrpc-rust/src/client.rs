@@ -11,6 +11,7 @@ use crate::MessageTiming;
 use crate::codec::{Decode, Encode, EncodeError, Prost};
 use crate::datagram::ResponseLimits;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
+use crate::idle::IdleTime;
 use crate::message_flow::Supersede;
 use crate::message_options::{MessageOptions, SupersedeFilter};
 use crate::priority::PriorityChanges;
@@ -1538,17 +1539,11 @@ pub struct ResponseStream<T, C = Prost> {
     max_body_size: usize,
     max_messages: Option<usize>,
     max_stream_body_size: Option<usize>,
-    stream_idle_timeout: Option<Duration>,
     messages: usize,
     stream_body_size: usize,
     deadline: Option<Instant>,
-    /// Whether the application waits for the response; see [`Self::set_awaited`].
-    awaited: bool,
-    /// When the application has waited `stream_idle_timeout` for the next frame, while it waits.
-    idle_at: Option<Instant>,
-    /// What was left of `stream_idle_timeout` when the application stopped waiting for the next
-    /// frame.
-    idle_left: Option<Duration>,
+    /// How long the application waited for the next frame; see [`Self::set_awaited`].
+    idle: IdleTime,
     /// The timer of the wait for the next frame, when it ends, and what it ends with.
     wait: Option<(Pin<Box<tokio::time::Sleep>>, TimeoutReason)>,
     state: ResponseState,
@@ -1604,13 +1599,10 @@ where
             max_body_size,
             max_messages,
             max_stream_body_size,
-            stream_idle_timeout,
             messages: 0,
             stream_body_size: 0,
             deadline,
-            awaited: true,
-            idle_at: None,
-            idle_left: None,
+            idle: IdleTime::new(stream_idle_timeout),
             wait: None,
             state: ResponseState::default(),
             headers: None,
@@ -1665,12 +1657,8 @@ where
     /// The stream has to be polled again after a change.
     #[doc(hidden)]
     pub fn set_awaited(&mut self, awaited: bool) {
-        if self.awaited != awaited {
-            self.awaited = awaited;
+        if self.idle.set_awaited(awaited) {
             self.wait = None;
-            if let Some(idle_at) = self.idle_at.take() {
-                self.idle_left = Some(idle_at.saturating_duration_since(Instant::now()));
-            }
         }
     }
 
@@ -1720,20 +1708,12 @@ where
 
         if let Poll::Ready(frame) = self.inner.as_mut().poll_next(cx) {
             self.wait = None;
-            self.idle_at = None;
-            self.idle_left = None;
+            self.idle.restart();
             return Poll::Ready(frame.transpose());
         }
 
         if self.wait.is_none() {
-            if self.awaited && self.idle_at.is_none() {
-                self.idle_at = self
-                    .idle_left
-                    .take()
-                    .or(self.stream_idle_timeout)
-                    .and_then(|timeout| Instant::now().checked_add(timeout));
-            }
-            self.wait = next_timeout(self.deadline, self.idle_at)
+            self.wait = next_timeout(self.deadline, self.idle.runs_out())
                 .map(|(at, reason)| (Box::pin(tokio::time::sleep_until(at)), reason));
         }
 

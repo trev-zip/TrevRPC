@@ -11,7 +11,7 @@
 
 // The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 // function does.
-#define TREVRPC_ABI_VERSION 8
+#define TREVRPC_ABI_VERSION 9
 
 // A number that is not known, or a time that has none.
 #define TREVRPC_UNKNOWN UINT64_MAX
@@ -541,7 +541,9 @@ typedef struct TrevrpcServerOptions {
   uint32_t max_call_bytes;
   // How long a client may take to send the start of a call. The default is 10 seconds.
   uint32_t request_timeout_ms;
-  // How long a streaming call may go without a message. The default is none.
+  // How long a streaming call may go without a request while its handler waits for one, which
+  // `trevrpc_call_await` says, and without a response. It then fails as `UNAVAILABLE` (14). The
+  // default is none.
   uint32_t stream_idle_timeout_ms;
   // How long a connection hears nothing of its client before it counts as lost. The default is 30
   // seconds.
@@ -1095,6 +1097,23 @@ enum TrevrpcResult trevrpc_call_requests_received(const struct TrevrpcQueue *que
                                                   uint64_t call,
                                                   struct TrevrpcRequestsReceived *received);
 
+// Says whether the handler of a call to a server waits for a request message. The call reads ahead of
+// the handler, so only this tells a client that is silent from one that waits for the handler:
+// `stream_idle_timeout_ms` counts for the requests while the handler waits, and never if nobody says so.
+// Without that option, this does nothing.
+//
+// Call it with `waits` nonzero once the handler wants a message and `trevrpc_call_receive` had none. That
+// holds until the next message arrives, or until this is called with 0, by a handler that gives up. The
+// waits for one message add up. Once they took as long as the timeout, a `REQUESTS_ENDED` event says that
+// the requests failed.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_await(const struct TrevrpcQueue *queue,
+                                      uint64_t call,
+                                      uint32_t waits);
+
 // Sends the response headers of a call to a server, once, before its first response. Those of a unary
 // or client-streaming one go with the response. Without this, a call has none.
 //
@@ -1296,6 +1315,23 @@ enum TrevrpcResult trevrpc_call_stats(const struct TrevrpcQueue *queue,
 enum TrevrpcResult trevrpc_call_requests_received(const struct TrevrpcQueue *queue,
                                                   uint64_t call,
                                                   struct TrevrpcRequestsReceived *received);
+
+// Says whether the handler of a call to a server waits for a request message. The call reads ahead of
+// the handler, so only this tells a client that is silent from one that waits for the handler:
+// `stream_idle_timeout_ms` counts for the requests while the handler waits, and never if nobody says so.
+// Without that option, this does nothing.
+//
+// Call it with `waits` nonzero once the handler wants a message and `trevrpc_call_receive` had none. That
+// holds until the next message arrives, or until this is called with 0, by a handler that gives up. The
+// waits for one message add up. Once they took as long as the timeout, a `REQUESTS_ENDED` event says that
+// the requests failed.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed.
+enum TrevrpcResult trevrpc_call_await(const struct TrevrpcQueue *queue,
+                                      uint64_t call,
+                                      uint32_t waits);
 
 // Sends the response headers of a call to a server, once, before its first response. Those of a unary
 // or client-streaming one go with the response. Without this, a call has none.

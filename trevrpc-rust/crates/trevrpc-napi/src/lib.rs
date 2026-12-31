@@ -50,7 +50,7 @@ use crate::server::ServerCall;
 /// The version of what bridge.js and the addon expect of each other. It goes up with every change to
 /// it, so that a pair of different releases fails when it loads.
 #[napi]
-pub const ABI: u32 = 11;
+pub const ABI: u32 = 12;
 
 /// What a server's handler asks about its call.
 #[napi(object, object_from_js = false)]
@@ -280,15 +280,23 @@ impl Bridge {
         Ok(())
     }
 
-    /// Says that the application waits for the parts of a client's call up to `part`: one is the
-    /// headers, and the messages follow. For a call with an idle timeout, which counts only then.
+    /// Says that the application waits for the parts of a call's incoming side up to `part`, counted
+    /// from one. In a client's call the first is the headers, and the messages follow; in one to a
+    /// server they are the messages. For a call with an idle timeout, which counts only then.
     #[napi]
     pub fn awaits(&self, id: i64, part: f64) -> Result<()> {
         let part = convert::whole(part).ok_or_else(|| convert::invalid("not a part"))?;
-        if let Some(stream) = self.stream(id)
-            && let Some(attention) = &stream.attention
+        let part = u64::try_from(part).unwrap_or(u64::MAX);
+        if id > 0 {
+            if let Some(stream) = self.stream(id)
+                && let Some(attention) = &stream.attention
+            {
+                attention.wants(part);
+            }
+        } else if let Some(call) = self.call(id)
+            && let Some(attention) = &call.handler().attention
         {
-            attention.wants(u64::try_from(part).unwrap_or(u64::MAX));
+            attention.wants(part);
         }
         Ok(())
     }

@@ -396,7 +396,7 @@ impl Stream for HttpBody {
 impl<W: Wake> crate::Requests<W> {
     /// The body of an HTTP request, for [`Self::read`] to read an [`HttpBody`].
     pub fn http(wake: W) -> Self {
-        Self::reading_ahead(wake, BODY_AHEAD)
+        Self::reading_ahead(wake, BODY_AHEAD, None)
     }
 }
 

@@ -24,6 +24,7 @@ use crate::connection_stats::StatsSource;
 use crate::datagram::{Announced, MessageCount};
 use crate::fallback::HttpFallback;
 use crate::framing::DEFAULT_MAX_FRAME_SIZE;
+use crate::idle::IdleTime;
 use crate::limits::{SharedTally, Tally};
 use crate::message_flow::{Failure, Supersede};
 use crate::message_options::{MessageOptions, SupersedeFilter};
@@ -52,7 +53,7 @@ type UnaryHandler =
 type StreamingHandlerFuture =
     Pin<Box<dyn Future<Output = Result<BoxStream<Vec<u8>>>> + Send + 'static>>;
 type StreamingHandler =
-    Arc<dyn Fn(RequestContext, Bytes, BoxStream<Bytes>) -> StreamingHandlerFuture + Send + Sync>;
+    Arc<dyn Fn(RequestContext, Bytes, RequestStream) -> StreamingHandlerFuture + Send + Sync>;
 /// Routes keyed by the full method path, `/<service>/<method>`.
 type RouteMap = HashMap<String, Route>;
 
@@ -1713,6 +1714,13 @@ impl ServerOptions {
 
     /// Sets the maximum time the request or response side of a stream may be quiet before the call
     /// fails with `Unavailable` (none by default).
+    ///
+    /// The request side counts only while the handler waits for a request, so the time it takes over
+    /// one does not. A wait that was given up, such as by dropping the future of `next()` in
+    /// `tokio::select!`, counts as going on until the next request: a handler that also waits for
+    /// something else reads its requests in a task of their own, or takes no longer than this over
+    /// the rest. The response side counts whenever the handler has no response to send, whatever it
+    /// waits for.
     #[must_use]
     pub const fn with_stream_idle_timeout(mut self, stream_idle_timeout: Option<Duration>) -> Self {
         self.stream_idle_timeout = stream_idle_timeout;
@@ -2450,6 +2458,25 @@ impl Server {
         F: Fn(RequestContext, Bytes, BoxStream<Bytes>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<BoxStream<Vec<u8>>>> + Send + 'static,
     {
+        self.route_request_stream(path, kind, options, move |context, body, requests| {
+            handler(context, body, Box::pin(requests))
+        });
+    }
+
+    /// Registers a streaming route handler like [`Server::route_streaming_with_options`], for a
+    /// wrapper that reads the requests ahead of the application and says when that waits for them,
+    /// with [`RequestStream::set_awaited`].
+    #[doc(hidden)]
+    pub fn route_request_stream<F, Fut>(
+        &mut self,
+        path: impl Into<String>,
+        kind: RpcKind,
+        options: RouteOptions,
+        handler: F,
+    ) where
+        F: Fn(RequestContext, Bytes, RequestStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<BoxStream<Vec<u8>>>> + Send + 'static,
+    {
         self.insert_route(
             path.into(),
             Route::Streaming {
@@ -2817,8 +2844,7 @@ impl Server {
         };
         completion.set_deadline(deadline);
         let stream_limits = StreamLimits::from_options(self.options(), deadline);
-        let request_body =
-            limit_stream(request_body, stream_limits, "request", cancellation.clone());
+        let request_body = RequestStream::new(request_body, stream_limits, cancellation.clone());
 
         let Some(Route::Streaming {
             kind,
@@ -3047,7 +3073,7 @@ fn invoke_streaming_handler(
     handler: &StreamingHandler,
     context: RequestContext,
     body: Bytes,
-    request_body: BoxStream<Bytes>,
+    request_body: RequestStream,
 ) -> std::result::Result<StreamingHandlerFuture, Status> {
     catch_unwind(AssertUnwindSafe(|| handler(context, body, request_body)))
         .map_err(|_| Status::internal("RPC handler panicked"))
@@ -3150,36 +3176,50 @@ impl StreamLimits {
     }
 }
 
-struct LimitedStream {
+/// The request messages of a streaming call, within the server's limits.
+#[doc(hidden)]
+pub struct RequestStream {
     inner: BoxStream<Bytes>,
     limits: StreamLimits,
     timer: StreamTimer,
-    direction: &'static str,
     cancellation: CancellationToken,
     messages: usize,
     body_size: usize,
     done: bool,
 }
 
-fn limit_stream(
-    inner: BoxStream<Bytes>,
-    limits: StreamLimits,
-    direction: &'static str,
-    cancellation: CancellationToken,
-) -> BoxStream<Bytes> {
-    Box::pin(LimitedStream {
-        inner,
-        limits,
-        timer: StreamTimer::new(limits),
-        direction,
-        cancellation,
-        messages: 0,
-        body_size: 0,
-        done: false,
-    })
+impl RequestStream {
+    fn new(inner: BoxStream<Bytes>, limits: StreamLimits, cancellation: CancellationToken) -> Self {
+        Self {
+            inner,
+            limits,
+            timer: StreamTimer::new(limits),
+            cancellation,
+            messages: 0,
+            body_size: 0,
+            done: false,
+        }
+    }
+
+    /// Whether the stream has an idle timeout, for which [`Self::set_awaited`] matters.
+    #[must_use]
+    pub const fn idles(&self) -> bool {
+        self.limits.idle_timeout.is_some()
+    }
+
+    /// Says whether the application waits for the requests, for a wrapper that reads ahead of it:
+    /// the time of [`ServerOptions::with_stream_idle_timeout`] runs only while it does, so that a
+    /// client that waits for the application is not taken for one that stopped sending. The waits
+    /// for one message add up. Without this, whoever polls the stream is taken to wait for it, until
+    /// the next message.
+    ///
+    /// The stream has to be polled again after a change.
+    pub fn set_awaited(&mut self, awaited: bool) {
+        self.timer.idle.set_awaited(awaited);
+    }
 }
 
-impl Stream for LimitedStream {
+impl Stream for RequestStream {
     type Item = Result<Bytes>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -3189,7 +3229,7 @@ impl Stream for LimitedStream {
         }
         let polled = this
             .timer
-            .poll_item(&mut this.inner, this.direction, &this.cancellation, cx);
+            .poll_item(&mut this.inner, "request", &this.cancellation, cx);
         let body = match std::task::ready!(polled) {
             Ok(Some(body)) => body,
             Ok(None) => {
@@ -3205,7 +3245,7 @@ impl Stream for LimitedStream {
             }
         };
         let checked = check_stream_limits(
-            this.direction,
+            "request",
             this.limits,
             &mut this.messages,
             &mut this.body_size,
@@ -3225,10 +3265,9 @@ impl Stream for LimitedStream {
 /// a timer for every item instead took a tenth of a server's time in a busy server-stream.
 struct StreamTimer {
     deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    idle_timeout: Option<Duration>,
-    idle: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// The stream returned `Pending` since it last yielded, which armed the idle timer.
-    waiting: bool,
+    idle: IdleTime,
+    /// The timer of `idle`, once it had to be armed.
+    idle_timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl StreamTimer {
@@ -3239,9 +3278,8 @@ impl StreamTimer {
                     deadline,
                 )))
             }),
-            idle_timeout: limits.idle_timeout,
-            idle: None,
-            waiting: false,
+            idle: IdleTime::new(limits.idle_timeout),
+            idle_timer: None,
         }
     }
 
@@ -3264,7 +3302,7 @@ impl StreamTimer {
     }
 
     /// Polls `inner` for its next item, failing once the deadline passes or once the idle timeout
-    /// runs out after `inner` returned `Pending`.
+    /// runs out after `inner` returned `Pending`, while somebody waits for it.
     fn poll_next<T>(
         &mut self,
         inner: &mut BoxStream<T>,
@@ -3276,19 +3314,17 @@ impl StreamTimer {
             return Poll::Ready(Err(StreamTimeoutReason::Deadline));
         }
         if let Poll::Ready(item) = inner.as_mut().poll_next(cx) {
-            self.waiting = false;
+            self.idle.restart();
             return Poll::Ready(Ok(item));
         }
-        if let Some(timeout) = self.idle_timeout {
-            let idle = self
-                .idle
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
-            if !self.waiting {
-                self.waiting = true;
-                let now = tokio::time::Instant::now();
-                idle.as_mut().reset(now.checked_add(timeout).unwrap_or(now));
+        if let Some(at) = self.idle.runs_out() {
+            let timer = self
+                .idle_timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+            if timer.deadline() != at {
+                timer.as_mut().reset(at);
             }
-            if idle.as_mut().poll(cx).is_ready() {
+            if timer.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Err(StreamTimeoutReason::Idle));
             }
         }
@@ -3612,6 +3648,7 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::StreamExt;
+    use tokio::sync::mpsc;
 
     use crate::{Code, Error, ResponseFrame, RpcKind, RpcRequest, Status};
 
@@ -3619,7 +3656,8 @@ mod tests {
 
     use super::{
         Authorizer, CancellationSource, CancellationToken, MetadataValueAuthorizer, Metrics,
-        RequestContext, RpcFinished, Server, ServerOptions, StreamLimits, check_stream_limits,
+        RequestContext, RequestStream, RpcFinished, Server, ServerOptions, StreamLimits,
+        check_stream_limits,
     };
 
     #[test]
@@ -3724,8 +3762,7 @@ mod tests {
         ] {
             let cancellation = CancellationToken::new();
             let messages = crate::stream::from_iter([bytes::Bytes::from_static(b"one")]);
-            let mut requests =
-                super::limit_stream(messages, limits, "request", cancellation.clone());
+            let mut requests = super::RequestStream::new(messages, limits, cancellation.clone());
             assert!(matches!(requests.next().await, Some(Ok(_))));
             if let Some(source) = source {
                 cancellation.cancel(source);
@@ -4703,6 +4740,79 @@ mod tests {
             .expect("status frame should be ok");
         assert_eq!(status_code(&status), Some(Code::Unavailable));
         assert!(response.next().await.is_none());
+    }
+
+    const IDLE: Duration = Duration::from_secs(1);
+
+    /// The requests of a call with an idle timeout, which the test sends.
+    fn idling_requests() -> (mpsc::UnboundedSender<bytes::Bytes>, RequestStream) {
+        let (sent, received) = mpsc::unbounded_channel();
+        let messages = futures_util::stream::unfold(received, |mut received| async move {
+            let message = received.recv().await?;
+            Some((Ok(message), received))
+        });
+        let options = ServerOptions::new().with_stream_idle_timeout(Some(IDLE));
+        let limits = StreamLimits::from_options(&options, None);
+        let requests = RequestStream::new(Box::pin(messages), limits, CancellationToken::new());
+        assert!(requests.idles());
+        (sent, requests)
+    }
+
+    /// Checks that `requests` have nothing for `time`.
+    async fn stay_quiet(requests: &mut RequestStream, time: Duration) {
+        let next = tokio::time::timeout(time, requests.next()).await;
+        assert!(next.is_err(), "{next:?} came");
+    }
+
+    /// Checks that `requests` fail once they were waited for as long as `left`, and then end.
+    async fn idle_after(requests: &mut RequestStream, left: Duration) {
+        let started = tokio::time::Instant::now();
+        let failed = requests.next().await.expect("a failure");
+        let status = failed.expect_err("nothing was sent").into_status();
+        assert_eq!(started.elapsed(), left);
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "request stream idle timeout");
+        assert!(requests.next().await.is_none());
+    }
+
+    /// Whoever polls the requests waits for them, unless they say that they do not.
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_that_polls_its_requests_waits_for_them() {
+        let (sent, mut requests) = idling_requests();
+        // Nobody polls them.
+        tokio::time::sleep(IDLE * 5).await;
+        for _ in 0..3 {
+            stay_quiet(&mut requests, IDLE * 3 / 4).await;
+            sent.send(bytes::Bytes::new()).expect("the call runs");
+            assert!(matches!(requests.next().await, Some(Ok(_))));
+        }
+        // A handler that dropped a receive can't say so.
+        stay_quiet(&mut requests, IDLE / 4).await;
+        idle_after(&mut requests, IDLE * 3 / 4).await;
+    }
+
+    /// A wrapper that reads ahead of the handler says when that waits.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_time_of_requests_runs_only_while_they_are_awaited() {
+        let (sent, mut requests) = idling_requests();
+        requests.set_awaited(false);
+        stay_quiet(&mut requests, IDLE * 5).await;
+        requests.set_awaited(true);
+        stay_quiet(&mut requests, IDLE * 3 / 4).await;
+        requests.set_awaited(false);
+        stay_quiet(&mut requests, IDLE * 5).await;
+        // What is there wins over a wait that is over by now.
+        requests.set_awaited(true);
+        stay_quiet(&mut requests, IDLE / 8).await;
+        tokio::time::sleep(IDLE).await;
+        sent.send(bytes::Bytes::new()).expect("the call runs");
+        assert!(matches!(requests.next().await, Some(Ok(_))));
+        // The waits for one message add up, and the message starts them over.
+        stay_quiet(&mut requests, IDLE / 4).await;
+        requests.set_awaited(false);
+        stay_quiet(&mut requests, IDLE * 5).await;
+        requests.set_awaited(true);
+        idle_after(&mut requests, IDLE * 3 / 4).await;
     }
 
     #[tokio::test]

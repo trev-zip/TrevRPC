@@ -130,7 +130,7 @@ async fn run(
 ) {
     let read = async {
         if let Some(requests) = &exchange.handler().requests {
-            requests.read(Box::pin(body)).await;
+            requests.read(body).await;
         }
         std::future::pending::<()>().await;
     };

@@ -60,7 +60,7 @@ use runtime::{Runtime, Trust};
 
 /// The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
 /// function does.
-pub const TREVRPC_ABI_VERSION: u32 = 8;
+pub const TREVRPC_ABI_VERSION: u32 = 9;
 
 /// A number that is not known, or a time that has none.
 pub const TREVRPC_UNKNOWN: u64 = u64::MAX;

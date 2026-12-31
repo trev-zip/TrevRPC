@@ -17,6 +17,7 @@ let
   Fail = newMethod("/test.v1.Test/Fail", Unary)
   Halt = newMethod("/test.v1.Test/Halt", Unary)
   Chat = newMethod("/test.v1.Test/Chat", BidirectionalStreaming)
+  Collect = newMethod("/test.v1.Test/Collect", ClientStreaming)
 
 type Gate = object ## What a thread waits at, without its event loop.
   lock: Lock
@@ -120,6 +121,9 @@ proc setUp(handlers: Handlers) =
   handlers.handle(Chat) do(call: ServerCall) {.async.}:
     while (let request = await call.receive(); request.isSome):
       doAssert await call.send(request.get)
+  handlers.handle(Collect) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+    while (let request = await call.receive(); request.isSome):
+      result.add request.get
 
 proc local(certificate: DevelopmentCertificate): ServerOptions =
   ServerOptions(address: "127.0.0.1", developmentCertificate: certificate)
@@ -212,6 +216,23 @@ proc testCalls(client: Client, certificate: DevelopmentCertificate) {.async.} =
   for call in holding:
     await call.cancelAndWait()
     doAssert (await hear(2)) == @["cancelled", "finished Cancelled"]
+  await channel.close()
+  await server.stop()
+
+proc testIdle(client: Client, certificate: DevelopmentCertificate) {.async.} =
+  ## The idle timeout of the options counts on each thread while a handler waits for a request.
+  var options = certificate.local
+  options.streamIdleTimeout = 200.milliseconds
+  let server = newServer(options, 3, setUp)
+  await server.start()
+  let channel = await client.connect(server, certificate)
+  # As many at a time as there are threads, each of which gets one.
+  var calls: seq[StreamingCall]
+  for _ in 1 .. 3:
+    calls.add channel.stream(Collect)
+  for call in calls:
+    let status = expectError(Unavailable, await within(call.receive()))
+    doAssert status.message == "request stream idle timeout", status.message
   await channel.close()
   await server.stop()
 
@@ -690,6 +711,7 @@ proc main() {.async.} =
   await testMistakes(certificate)
   await client.testComputing(certificate)
   await client.testCalls(certificate)
+  await client.testIdle(certificate)
   await client.testArgument(certificate)
   await client.testFailures(certificate)
   await client.testStop(certificate)

@@ -572,7 +572,12 @@ export interface ServerOptions extends ServiceOptions {
   maxStreamBodySize?: number;
   /** How long a client may take to send the start of a request; 10 seconds by default. */
   initialRequestTimeoutMs?: number;
-  /** How long a stream may be idle; unlimited by default. */
+  /**
+   * How long a streaming call may go without a request while its handler waits for one, and without a
+   * response; unlimited by default. The first fails the receive of the handler, and the second the
+   * call, with `Unavailable`. The time that a handler takes over a request does not count for the
+   * first.
+   */
   streamIdleTimeoutMs?: number;
   /** How long a client may be silent before its connection is closed; 30 seconds by default. */
   connectionIdleTimeoutMs?: number;

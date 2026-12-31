@@ -60,6 +60,7 @@ proc newServer*(options: ServerOptions): Server =
   Server(
     options: options,
     validatesRequests: options.validateRequests,
+    idles: options.streamIdleTimeout.boundMs notin [0'u32, noBound],
     run: Run(changed: newAsyncEvent()),
   )
 
@@ -279,7 +280,9 @@ proc setUpThreads(
     server: Server, stops: uint64
 ): Future[Registered] {.async: (raises: [CancelledError, RpcError]).} =
   ## Has the threads of the server set up their handlers.
-  let threads = startThreads(server.threadCount, server.setUp, server.validatesRequests)
+  let threads = startThreads(
+    server.threadCount, server.setUp, server.validatesRequests, server.idles
+  )
   server.threads = threads
   while not threads.areReady:
     await threads.change()

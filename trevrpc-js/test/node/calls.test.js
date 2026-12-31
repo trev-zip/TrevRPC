@@ -1078,6 +1078,67 @@ test("the stream idle timeout counts only while someone receives", async (t) => 
   await assert.rejects(call.recv(), failsWith(Code.Unavailable, "response stream idle timeout"));
 });
 
+test("the stream idle timeout of a server counts only while a handler receives", async (t) => {
+  const waits = Object.fromEntries(["got", "resume"].map((name) => [name, []]));
+  const once = (name, index) => {
+    waits[name][index] ??= Promise.withResolvers();
+    return waits[name][index];
+  };
+  const received = [];
+  let started = 0;
+  const receives = [
+    async (requests) => (await requests.recv()).message,
+    async (requests) => (await requests.recvAvailable()).map(({ message }) => message).join(""),
+    async (requests) => {
+      // Leaving the loop waits for nothing more.
+      for await (const { message } of requests) {
+        return message;
+      }
+    },
+  ];
+  const echo = await echoClient(
+    t,
+    {
+      async clientStream(requests) {
+        const index = started;
+        started += 1;
+        const receive = receives[index % receives.length];
+        const isUnread = index >= receives.length;
+        if (!isUnread) {
+          assert.equal(await receive(requests), "a");
+        }
+        once("got", index).resolve();
+        await once("resume", index).promise;
+        received[index] = await receive(requests);
+        // The client is silent now.
+        await requests.recv();
+      },
+    },
+    { streamIdleTimeoutMs: 2_000 },
+  );
+  const calls = [];
+  for (let index = 0; index < 2 * receives.length; index += 1) {
+    const call = await echo.clientStream();
+    if (index < receives.length) {
+      await call.send({ message: "a" });
+    }
+    await once("got", index).promise;
+    calls.push(call);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  await Promise.all(
+    calls.map(async (call, index) => {
+      await call.send({ message: "b" });
+      once("resume", index).resolve();
+      await assert.rejects(call.status, failsWith(Code.Unavailable, "request stream idle timeout"));
+    }),
+  );
+  assert.deepEqual(
+    received,
+    calls.map(() => "b"),
+  );
+});
+
 test("values that are no limits fail a call of Node.js before it starts", async (t) => {
   const echo = await echoClient(t);
   for (const options of [

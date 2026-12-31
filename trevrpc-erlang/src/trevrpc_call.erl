@@ -74,6 +74,9 @@ echo(Call) ->
     deadline :: deadline(),
     %% What the server's authorizer and interceptors passed on.
     context = #{} :: map(),
+    %% Whether the requests have an idle timeout, which has to know when the
+    %% handler waits for one.
+    idles :: boolean(),
     owner :: pid()
 }).
 
@@ -87,13 +90,16 @@ echo(Call) ->
 -type hooks() :: #{
     routes := tuple(),
     authorizer := trevrpc_server:authorizer() | undefined,
-    interceptors := [trevrpc_server:interceptor()]
+    interceptors := [trevrpc_server:interceptor()],
+    %% Whether the server has a stream idle timeout.
+    idles := boolean()
 }.
 
 %% The process dictionary's keys, as a process handles one call: the requests
-%% that arrived and what follows them, how far the response came, and the
-%% trailers.
+%% that arrived and what follows them, how many arrived in all if they have an
+%% idle timeout, and the trailers.
 -define(REQUESTS, {?MODULE, requests}).
+-define(ARRIVED, {?MODULE, arrived}).
 -define(TRAILERS, {?MODULE, trailers}).
 
 -doc "The method path, `/package.Service/Method`.".
@@ -270,8 +276,9 @@ bidirectional call, decoded with the route's codec if it has one.
 `eof` means the client sent every request. A message the codec cannot
 decode returns an `invalid_argument` status, and one the server's
 validator rejects returns the status the validator gave (see `m:trevrpc_validator`); either way, the call can go on reading. With a
-`stream_idle_timeout`, a message that does not come within it ends the
-request side with an `unavailable` status.
+`stream_idle_timeout`, a message that does not come while this waits that
+long ends the request side with an `unavailable` status. The time between
+two calls of this does not count, however long the handler takes.
 """.
 -spec recv(call()) -> {ok, term()} | eof | {error, trevrpc_status:status()}.
 recv(#call{route = #route{kind = Kind}} = Call) when
@@ -282,7 +289,7 @@ recv(#call{route = #route{kind = Kind}} = Call) when
 recv(_Call) ->
     erlang:error(badarg).
 
-next(#call{resource = Resource, id = Id} = Call) ->
+next(Call) ->
     case get(?REQUESTS) of
         {[Message | Rest], End} ->
             put(?REQUESTS, {Rest, End}),
@@ -292,16 +299,48 @@ next(#call{resource = Resource, id = Id} = Call) ->
         {[], {error, _Status} = Error} ->
             Error;
         _ ->
-            receive
-                {trevrpc, Id, Messages, more} ->
-                    ok = trevrpc_nif:call_ack(Resource),
-                    put(?REQUESTS, {Messages, more});
-                {trevrpc, Id, Messages, eof} ->
-                    put(?REQUESTS, {Messages, eof});
-                {trevrpc, Id, Messages, {error, Status}} ->
-                    put(?REQUESTS, {Messages, {error, trevrpc_nif:status(Status)}})
-            end,
+            ok = read(Call),
             next(Call)
+    end.
+
+%% Waits for the next requests, and takes them. The runtime reads ahead of the
+%% process, so of requests with an idle timeout, which counts only while the
+%% process waits, it has to know when that is: from when nothing is there until
+%% the next request goes to the process.
+read(#call{idles = false} = Call) ->
+    take(Call, infinity);
+read(#call{idles = true, resource = Resource} = Call) ->
+    case take(Call, 0) of
+        ok ->
+            ok;
+        timeout ->
+            ok = trevrpc_nif:call_await(Resource, arrived() + 1),
+            take(Call, infinity)
+    end.
+
+%% Takes the requests that arrive within `Timeout`.
+take(#call{resource = Resource, id = Id} = Call, Timeout) ->
+    receive
+        {trevrpc, Id, Messages, more} ->
+            ok = trevrpc_nif:call_ack(Resource),
+            arrived(Call, Messages, more);
+        {trevrpc, Id, Messages, eof} ->
+            arrived(Call, Messages, eof);
+        {trevrpc, Id, Messages, {error, Status}} ->
+            arrived(Call, Messages, {error, trevrpc_nif:status(Status)})
+    after Timeout ->
+        timeout
+    end.
+
+arrived(#call{idles = Idles}, Messages, End) ->
+    _ = Idles andalso put(?ARRIVED, arrived() + length(Messages)),
+    put(?REQUESTS, {Messages, End}),
+    ok.
+
+arrived() ->
+    case get(?ARRIVED) of
+        undefined -> 0;
+        Arrived -> Arrived
     end.
 
 decode(#call{route = Route}, Message, Failure) ->
@@ -520,7 +559,11 @@ authorize(#{authorizer := Authorizer} = Hooks, Authorization, Reported) ->
 deadline_in(infinity) -> infinity;
 deadline_in(Left) -> erlang:monotonic_time(millisecond) + Left.
 
-handle(#{routes := Routes} = Hooks, {call, Index, Resource, Id, Body, Metadata, Left}, Context) ->
+handle(
+    #{routes := Routes, idles := Idles} = Hooks,
+    {call, Index, Resource, Id, Body, Metadata, Left},
+    Context
+) ->
     case trevrpc_nif:call_start(Resource) of
         cancelled ->
             ok;
@@ -532,6 +575,7 @@ handle(#{routes := Routes} = Hooks, {call, Index, Resource, Id, Body, Metadata, 
                 metadata = Metadata,
                 deadline = deadline_in(Left),
                 context = Context,
+                idles = Idles,
                 owner = self()
             },
             finish(Call, intercepted(Hooks, Call, Body))

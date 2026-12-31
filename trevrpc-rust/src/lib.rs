@@ -41,6 +41,7 @@ pub mod framing;
 mod http1;
 mod http2;
 mod http3;
+mod idle;
 mod latest;
 mod limits;
 mod message_flow;

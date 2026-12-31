@@ -18,6 +18,7 @@
     authorization_reply/2,
     call_start/1,
     call_ack/1,
+    call_await/2,
     call_send_small/3,
     call_send_large/3,
     call_headers/2,
@@ -76,6 +77,7 @@
     authorization_reply/2,
     call_start/1,
     call_ack/1,
+    call_await/2,
     call_send/3,
     call_headers/2,
     call_finish/3,
@@ -201,6 +203,8 @@ authorization_reply(_Authorization, _Answer) -> erlang:nif_error(not_loaded).
 call_start(_Call) -> erlang:nif_error(not_loaded).
 -spec call_ack(resource()) -> ok.
 call_ack(_Call) -> erlang:nif_error(not_loaded).
+-spec call_await(resource(), pos_integer()) -> ok.
+call_await(_Call, _Message) -> erlang:nif_error(not_loaded).
 -spec call_send(resource(), iodata(), tag()) -> ok | wait | closed.
 call_send(Call, Message, Tag) ->
     case is_large(Message) of

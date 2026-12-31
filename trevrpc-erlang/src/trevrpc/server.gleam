@@ -273,7 +273,7 @@ pub type Config {
     graceful_shutdown_timeout: Option(Int),
     /// Milliseconds a streaming call's request side may go without a
     /// message while its handler waits for one, and its handler without
-    /// sending a response, not counting those waits; the call then fails
+    /// sending a response, whatever it waits for; the call then fails
     /// with `Unavailable`. None by default, so that quiet streams work.
     stream_idle_timeout: Option(Int),
     /// Checks request messages before handlers see them: see

@@ -771,7 +771,7 @@ mod tests {
 
     use super::{Event, Reading, Sending, Stream, Taking};
     use crate::ahead::{BATCH, MESSAGES};
-    use crate::testing::{Frames, IDLE, message, runtime};
+    use crate::testing::{Frames, IDLE, Signals, message, runtime};
     use crate::{Closed, Taken, Wake, lock};
 
     /// Tells a test that a waiter was woken.
@@ -903,19 +903,6 @@ mod tests {
             assert_eq!(taken, MESSAGES);
         }
         call.cancel("done");
-    }
-
-    /// Tells an asynchronous test that a waiter was woken.
-    struct Signals;
-
-    impl Wake for Signals {
-        type Waiter = oneshot::Sender<()>;
-
-        fn wake(&self, waiters: Vec<Self::Waiter>) {
-            for waiter in waiters {
-                let _ = waiter.send(());
-            }
-        }
     }
 
     /// A call with an idle timeout, on the test's own paused runtime, that gets the frames that the

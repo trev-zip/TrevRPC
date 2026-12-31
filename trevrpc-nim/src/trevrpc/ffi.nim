@@ -341,6 +341,7 @@ proc trevrpc_call_requests_received*(
   queue: ptr FfiQueue, call: uint64, received: ptr FfiRequestsReceived
 ): FfiResult
 
+proc trevrpc_call_await*(queue: ptr FfiQueue, call: uint64, waits: uint32): FfiResult
 proc trevrpc_call_send_headers*(
   queue: ptr FfiQueue, call: uint64, headers: ptr FfiMetadata, len: csize_t
 ): FfiResult

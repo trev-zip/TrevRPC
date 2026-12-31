@@ -480,8 +480,8 @@ impl Shared {
                 requests,
             } = incoming;
             let ahead = requests
-                .is_some()
-                .then(|| Requests::new(Arc::clone(&self.events)));
+                .as_ref()
+                .map(|requests| Requests::new(Arc::clone(&self.events), requests));
             let reports = Reports::new(self, id, route.user_data, ahead);
             let call = ServerCall::new(context, reports, limit);
             let answering = Answering {
@@ -506,7 +506,7 @@ impl Shared {
         call.reports().resume();
         let task = tokio::spawn(async move {
             if let Some(requests) = &call.reports().requests {
-                requests.read(messages).await;
+                requests.read_call(messages).await;
             }
         });
         ControlFlow::Break(dispatched.with_requests(task.abort_handle()))
@@ -681,6 +681,19 @@ impl Reports {
         };
         self.resume();
         Ok(messages)
+    }
+
+    /// Whether the application waits for the next request message, on which the call's idle timeout
+    /// depends.
+    pub fn set_awaited(&self, awaited: bool) -> Result<(), TrevrpcResult> {
+        let requests = self.requests.as_ref();
+        let requests = requests.ok_or(TrevrpcResult::InvalidArgument)?;
+        if awaited {
+            requests.awaits();
+        } else {
+            requests.gives_up();
+        }
+        Ok(())
     }
 }
 

@@ -667,6 +667,7 @@ static void test_authorize(Test *test) {
     CHECK(trevrpc_call_cancel(queue, asked) == TREVRPC_RESULT_INVALID_ARGUMENT);
     CHECK(trevrpc_call_supersede(queue, asked, 1, 0) == TREVRPC_RESULT_INVALID_ARGUMENT);
     CHECK(trevrpc_call_stats(queue, asked, &stats) == TREVRPC_RESULT_INVALID_ARGUMENT);
+    CHECK(trevrpc_call_await(queue, asked, 1) == TREVRPC_RESULT_INVALID_ARGUMENT);
     /* Only this accepts it. */
     CHECK(trevrpc_call_end(queue, asked, NULL) == TREVRPC_RESULT_INVALID_ARGUMENT);
     CHECK(trevrpc_call_accept(test->client, handle) == TREVRPC_RESULT_INVALID_ARGUMENT);
@@ -741,6 +742,56 @@ static void test_authorize(Test *test) {
         closed |= event.kind == TREVRPC_EVENT_KIND_CHANNEL_CLOSED && event.handle == channel;
         trevrpc_event_release(&event);
     }
+}
+
+/* The idle timeout of the requests counts only while the handler says that it waits for one. */
+static void test_idle(Test *test) {
+    TrevrpcQueue *queue = test->queues[0];
+    TrevrpcServerOptions options = {0};
+    options.routes = test->routes;
+    options.routes_len = ROUTES;
+    options.stream_idle_timeout_ms = 1000;
+    uint64_t server = start(test, options);
+    TrevrpcEvent event = next_kind(queue, TREVRPC_EVENT_KIND_SERVER_LISTENING, server);
+    uint32_t port;
+    CHECK(trevrpc_server_ports(queue, server, &port, NULL) == TREVRPC_RESULT_OK);
+    uint64_t handle, channel = try_connect(test, port, bytes(test->roots, test->roots_len));
+    CHECK(channel);
+
+    CHECK(trevrpc_call_start(test->client, channel, test->methods[UPLOAD - 1], text(""), NULL,
+                             &handle) == TREVRPC_RESULT_OK);
+    event = next(queue);
+    CHECK(event.kind == TREVRPC_EVENT_KIND_CALL_RECEIVED && event.user_data == UPLOAD);
+    uint64_t answer = event.handle;
+    trevrpc_event_release(&event);
+    send(test->client, handle, "one");
+    expect_message(queue, answer, "one");
+
+    /* It gives up, and takes its time. */
+    CHECK(trevrpc_call_await(queue, answer, 1) == TREVRPC_RESULT_OK);
+    CHECK(trevrpc_call_await(queue, answer, 0) == TREVRPC_RESULT_OK);
+    size_t count;
+    CHECK(trevrpc_queue_poll(queue, &event, 1, 2000, &count) == TREVRPC_RESULT_OK && count == 0);
+    send(test->client, handle, "two");
+    expect_message(queue, answer, "two");
+
+    CHECK(trevrpc_call_await(queue, answer, 1) == TREVRPC_RESULT_OK);
+    event = next_kind(queue, TREVRPC_EVENT_KIND_REQUESTS_ENDED, answer);
+    CHECK(event.code == UNAVAILABLE && is(event.text, "request stream idle timeout"));
+    trevrpc_event_release(&event);
+    CHECK(trevrpc_call_await(queue, answer, 1) == TREVRPC_RESULT_OK);
+    CHECK(succeed(queue, answer, "enough") == TREVRPC_RESULT_OK);
+    expect_message(test->client, handle, "enough");
+    ended(test, handle, 0, "");
+    CHECK(trevrpc_call_await(queue, answer, 1) == TREVRPC_RESULT_ENDED);
+
+    CHECK(trevrpc_channel_close(test->client, channel) == TREVRPC_RESULT_OK);
+    do {
+        event = next(test->client);
+        trevrpc_event_release(&event);
+    } while (event.kind != TREVRPC_EVENT_KIND_CHANNEL_CLOSED);
+    CHECK(trevrpc_server_stop(queue, server) == TREVRPC_RESULT_OK);
+    CHECK(stopped(queue, server, "") == 0);
 }
 
 /* Takes the reports of a call that started and finished, and returns the latter's. */
@@ -945,6 +996,7 @@ int main(int argc, char **argv) {
     test_queues(&test);
     test_stop(&test, options);
     test_authorize(&test);
+    test_idle(&test);
     test_metrics(&test);
     test_unreported(&test);
 

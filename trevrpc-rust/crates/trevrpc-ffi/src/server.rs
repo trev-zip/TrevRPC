@@ -103,7 +103,9 @@ pub struct TrevrpcServerOptions {
     pub max_call_bytes: u32,
     /// How long a client may take to send the start of a call. The default is 10 seconds.
     pub request_timeout_ms: u32,
-    /// How long a streaming call may go without a message. The default is none.
+    /// How long a streaming call may go without a request while its handler waits for one, which
+    /// `trevrpc_call_await` says, and without a response. It then fails as `UNAVAILABLE` (14). The
+    /// default is none.
     pub stream_idle_timeout_ms: u32,
     /// How long a connection hears nothing of its client before it counts as lost. The default is 30
     /// seconds.
@@ -803,6 +805,32 @@ pub unsafe extern "C" fn trevrpc_call_requests_received(
         // SAFETY: the caller's; it is not null.
         unsafe { received.write(read) };
         Ok(())
+    })
+}
+
+/// Says whether the handler of a call to a server waits for a request message. The call reads ahead of
+/// the handler, so only this tells a client that is silent from one that waits for the handler:
+/// `stream_idle_timeout_ms` counts for the requests while the handler waits, and never if nobody says so.
+/// Without that option, this does nothing.
+///
+/// Call it with `waits` nonzero once the handler wants a message and `trevrpc_call_receive` had none. That
+/// holds until the next message arrives, or until this is called with 0, by a handler that gives up. The
+/// waits for one message add up. Once they took as long as the timeout, a `REQUESTS_ENDED` event says that
+/// the requests failed.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_call_await(
+    queue: *const TrevrpcQueue,
+    call: u64,
+    waits: u32,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let queue = unsafe { queue_ref(queue) }?;
+        queue.incoming(call, |call| call.reports().set_awaited(waits != 0))
     })
 }
 

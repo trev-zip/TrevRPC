@@ -1,16 +1,19 @@
-//! Whether the application waits for a response, for the bindings that send it what they read ahead.
+//! Whether the application waits for the peer of a call, for the bindings that read ahead of it.
 
+use std::pin::Pin;
 use std::sync::Mutex;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 
-use trevrpc::client::ResponseStream;
+use bytes::Bytes;
+use futures_util::Stream;
+use trevrpc::server::RequestStream;
 
 use crate::lock;
 
 /// Whether the application waits for what the runtime reads next of a call, on which its idle timeout
-/// depends. The parts of a response are numbered from one as they go to the application, such as the
-/// headers and each message. The application names the last part it waits for, so what is on its way
-/// to it counts as there.
+/// depends. The parts that the peer sends are numbered from one as they go to the application, such as
+/// the headers of a response, and each message. The application names the last part it waits for, so
+/// what is on its way to it counts as there.
 #[derive(Default)]
 pub struct Attention(Mutex<Parts>);
 
@@ -59,19 +62,54 @@ impl Attention {
         parts.delivered = parts.delivered.saturating_add(1);
     }
 
-    /// Tells `response`, before it is polled, whether the application waits for it, and has the task
-    /// woken once that changes.
-    pub fn attend<T, C>(&self, response: &mut ResponseStream<T, C>, cx: &Context<'_>)
-    where
-        C: trevrpc::codec::Decode<T>,
-    {
-        let awaited = {
-            let mut parts = lock(&self.0);
-            let awaited = parts.is_awaited();
-            parts.reader = Some((awaited, cx.waker().clone()));
-            awaited
+    /// Whether the application waits, which the reading task tells the response or the requests before
+    /// it polls them. The task is woken once that changes.
+    #[must_use]
+    pub fn attend(&self, cx: &Context<'_>) -> bool {
+        let mut parts = lock(&self.0);
+        let awaited = parts.is_awaited();
+        parts.reader = Some((awaited, cx.waker().clone()));
+        awaited
+    }
+
+    /// That of a handler for the messages of `requests`, if these have an idle timeout.
+    #[must_use]
+    pub fn to(requests: &RequestStream) -> Option<Self> {
+        requests.idles().then(Self::default)
+    }
+}
+
+/// The request messages of a call to a server, for the task that reads them ahead of the handler. With
+/// an [`Attention`], which is to be told what messages the handler waits for, their idle timeout counts
+/// only while it does.
+pub struct Attended<'a> {
+    requests: RequestStream,
+    attention: Option<&'a Attention>,
+}
+
+impl<'a> Attended<'a> {
+    #[must_use]
+    pub const fn new(requests: RequestStream, attention: Option<&'a Attention>) -> Self {
+        Self {
+            requests,
+            attention,
+        }
+    }
+}
+
+impl Stream for Attended<'_> {
+    type Item = trevrpc::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(attention) = self.attention else {
+            return Pin::new(&mut self.requests).poll_next(cx);
         };
-        response.set_awaited(awaited);
+        self.requests.set_awaited(attention.attend(cx));
+        let next = Pin::new(&mut self.requests).poll_next(cx);
+        if matches!(next, Poll::Ready(Some(Ok(_)))) {
+            attention.delivered();
+        }
+        next
     }
 }
 
@@ -115,7 +153,7 @@ mod tests {
             let end = tokio::spawn(async move {
                 loop {
                     let next = poll_fn(|cx| {
-                        reading.attend(&mut response, cx);
+                        response.set_awaited(reading.attend(cx));
                         pin!(response.recv_timed()).poll(cx)
                     });
                     match next.await {

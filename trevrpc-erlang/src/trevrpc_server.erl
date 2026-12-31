@@ -398,9 +398,9 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     max_stream_body_size => pos_integer() | infinity,
     initial_request_timeout => timeout(),
     %% How long a streaming call's request side may go without a message
-    %% while its handler waits for one, and its handler without sending a
-    %% response message; the call then fails with `unavailable`. None by
-    %% default.
+    %% while its handler waits for one in trevrpc_call:recv/1, and its
+    %% handler without sending a response message, whatever it waits for; the
+    %% call then fails with `unavailable`. None by default.
     stream_idle_timeout => pos_integer() | infinity,
     connection_idle_timeout => pos_integer() | infinity,
     %% How long data sent on a TCP connection may stay unacknowledged before
@@ -766,6 +766,7 @@ listen(Opts, Credentials, Encoded, Validators) ->
         ]),
         authorizer => maps:get(authorizer, Opts, undefined),
         interceptors => maps:get(interceptors, Opts, []),
+        idles => maps:get(stream_idle_timeout, Opts, infinity) =/= infinity,
         fallback => Fallback
     },
     Schedulers = lists:seq(1, erlang:system_info(schedulers_online)),

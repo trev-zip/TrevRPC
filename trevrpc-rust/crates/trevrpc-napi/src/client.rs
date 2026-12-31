@@ -749,7 +749,7 @@ impl Stream {
             response.set_priority(priority);
         }
         if let Some(attention) = &self.attention {
-            attention.attend(response, cx);
+            response.set_awaited(attention.attend(cx));
         }
     }
 

@@ -524,6 +524,7 @@ export class Server {
     const context = new CallContext(this.#bridge, route, arrived, authorization?.take());
     const call = new ServerCall(this.#bridge, route, context, arrived, {
       maxFrameSize: this.#maxFrameSize,
+      idles: this.#options.streamIdleTimeoutMs > 0,
       onError: (error) => this.#report(error, context),
     });
     this.#bridge.adopt(arrived.id, call);
@@ -788,7 +789,7 @@ class ServerCall {
   #ended = false;
   #isTouched = false;
 
-  constructor(bridge, route, context, { id }, { maxFrameSize, onError }) {
+  constructor(bridge, route, context, { id }, { maxFrameSize, idles, onError }) {
     this.#bridge = bridge;
     this.#native = bridge.native;
     this.#id = id;
@@ -797,7 +798,9 @@ class ServerCall {
     this.#maxFrameSize = maxFrameSize;
     this.#onError = onError;
     if (route.settings.streamsRequest) {
-      this.#incoming = new Incoming(bridge.native, id, (body) => this.#decode(body));
+      // The addon reads ahead of the handler, so it has to be told when that waits.
+      const awaits = idles ? (message) => this.#awaits(message) : undefined;
+      this.#incoming = new Incoming(bridge.native, id, (body) => this.#decode(body), awaits);
     }
     if (route.settings.streamsResponse) {
       const isReliable = route.settings.responseDelivery === Delivery.Reliable;
@@ -944,6 +947,13 @@ class ServerCall {
     this.#room ??= deferred();
     const room = this.#room.promise;
     return turn === undefined ? room : room.then(() => turn);
+  }
+
+  /** Tells the addon that the handler waits for this request, or one before it. */
+  #awaits(message) {
+    if (!this.#ended) {
+      this.#native.awaits(this.#id, message);
+    }
   }
 
   #decode(body) {

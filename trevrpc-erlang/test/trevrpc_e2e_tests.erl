@@ -13,6 +13,8 @@
 -define(SLEEP, <<"/test.Echo/Sleep">>).
 -define(PARK, <<"/test.Echo/Park">>).
 -define(FALL_QUIET, <<"/test.Echo/FallQuiet">>).
+-define(DRIVEN_UPLOAD, <<"/test.Echo/DrivenUpload">>).
+-define(DRIVEN_BIDI, <<"/test.Echo/DrivenBidi">>).
 -define(CRASH, <<"/test.Echo/Crash">>).
 -define(TICK, <<"/test.Echo/Tick">>).
 -define(PLAIN, <<"/test.Compressed/Plain">>).
@@ -39,6 +41,8 @@ routes() ->
         ?SLEEP => #{kind => unary, handler => fun(_Request, _Call) -> timer:sleep(infinity) end},
         ?PARK => #{kind => bidirectional_streaming, handler => fun park/1},
         ?FALL_QUIET => #{kind => server_streaming, handler => fun fall_quiet/2},
+        ?DRIVEN_UPLOAD => #{kind => client_streaming, handler => fun driven/1},
+        ?DRIVEN_BIDI => #{kind => bidirectional_streaming, handler => fun driven/1},
         ?CRASH => #{kind => unary, handler => fun(_Request, _Call) -> erlang:error(boom) end},
         ?TICK => #{kind => server_streaming, handler => fun tick/2},
         ?PLAIN => #{kind => unary, handler => fun counted_unary/2, compression => message},
@@ -193,6 +197,24 @@ fall_quiet(Request, Call) ->
 park(_Call) ->
     trevrpc_e2e_parked ! {parked, self()},
     timer:sleep(infinity).
+
+%% Reports its pid as a parked handler does, and does what it is told: it
+%% receives, and says what it got, sends, or returns.
+driven(Call) ->
+    trevrpc_e2e_parked ! {parked, self()},
+    obey(Call).
+
+obey(Call) ->
+    receive
+        {recv, Test} ->
+            Test ! {self(), trevrpc_call:recv(Call)},
+            obey(Call);
+        {send, Message} ->
+            ok = trevrpc_call:send(Call, Message),
+            obey(Call);
+        {return, Result} ->
+            Result
+    end.
 
 start_server(Credentials, Opts) ->
     trevrpc_test_support:start_server(Credentials, #{routes => routes()}, Opts).
@@ -826,7 +848,8 @@ stream_limits(Transport) ->
                     {"response message limit", fun response_messages_test/1},
                     {"response body limit", fun response_body_test/1},
                     {"client stream idle timeout", fun client_idle_test/1},
-                    {"a slow process is no idle server", fun slow_process_test/1}
+                    {"a slow process is no idle server", fun slow_process_test/1},
+                    {"a slow handler is no idle client", fun slow_handler_test/1}
                 ]
             ]
         end}.
@@ -1040,6 +1063,72 @@ slow_process_test(#{credentials := Credentials}) ->
         %% Shorter than the timeout, so it ends only with the waits before.
         ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(GivenUp, 2900)),
         ?assertMatch({error, ?IDLE("response")}, trevrpc_client:recv(Quiet, 20000))
+    after
+        unregister(trevrpc_e2e_parked),
+        trevrpc_channel:close(Channel),
+        trevrpc_server:stop(Server)
+    end.
+
+%% The request side of a server's idle timeout counts only while the handler
+%% waits: the handlers outlast a pause longer than it, whatever they did before,
+%% and get what arrived in it and after it. One that then waits for a client that
+%% stays quiet still gets the status. Only messages that take 3 s, or responses
+%% that come 2.5 s late, would fail it on a busy machine.
+slow_handler_test(#{credentials := Credentials}) ->
+    Server = start_server(Credentials, #{stream_idle_timeout => 3000}),
+    Channel = connect(Credentials, Server),
+    register(trevrpc_e2e_parked, self()),
+    Start = fun(Open, Method) ->
+        {ok, Call} = trevrpc_client:Open(Channel, Method, #{timeout => 60000}),
+        receive
+            {parked, Handler} -> {Call, Handler}
+        after 5000 -> error(not_parked)
+        end
+    end,
+    Receives = fun(Handler) ->
+        Handler ! {recv, self()},
+        receive
+            {Handler, Received} -> Received
+        after 20000 -> error(nothing_received)
+        end
+    end,
+    Send = fun({Call, _}, Message) -> ok = trevrpc_client:send(Call, Message) end,
+    try
+        %% Its handler asks for nothing before the pause.
+        {_, UnreadHandler} = Unread = Start(client_stream, ?DRIVEN_UPLOAD),
+        %% Those of the others got a message.
+        {UploadCall, UploadHandler} = Upload = Start(client_stream, ?DRIVEN_UPLOAD),
+        {_, ChatHandler} = Chat = Start(bidi, ?DRIVEN_BIDI),
+        %% The requests of this one end before its handler asks for the last.
+        {ClosedCall, ClosedHandler} = Closed = Start(client_stream, ?DRIVEN_UPLOAD),
+        [Send(Call, <<"a">>) || Call <- [Upload, Chat, Closed]],
+        [
+            ?assertEqual({ok, <<"a">>}, Receives(Handler))
+         || Handler <- [UploadHandler, ChatHandler, ClosedHandler]
+        ],
+        Send(Closed, <<"b">>),
+        ok = trevrpc_client:close_send(ClosedCall),
+
+        %% A bidirectional handler must not be silent itself.
+        lists:foreach(
+            fun(_) ->
+                ChatHandler ! {send, <<"tick">>},
+                timer:sleep(500)
+            end,
+            lists:seq(1, 8)
+        ),
+
+        ?assertEqual({ok, <<"b">>}, Receives(ClosedHandler)),
+        ?assertEqual(eof, Receives(ClosedHandler)),
+        [Send(Call, <<"b">>) || Call <- [Unread, Upload, Chat]],
+        [
+            ?assertEqual({ok, <<"b">>}, Receives(Handler))
+         || Handler <- [UnreadHandler, UploadHandler, ChatHandler]
+        ],
+        Quiet = Receives(UploadHandler),
+        ?assertMatch({error, ?IDLE("request")}, Quiet),
+        UploadHandler ! {return, Quiet},
+        ?assertMatch({error, ?IDLE("request")}, trevrpc_client:recv(UploadCall))
     after
         unregister(trevrpc_e2e_parked),
         trevrpc_channel:close(Channel),

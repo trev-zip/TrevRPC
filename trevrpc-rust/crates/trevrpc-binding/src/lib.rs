@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use admission::{Admission, admission};
 pub use ahead::{Message, Ready, Taken};
-pub use attention::Attention;
+pub use attention::{Attended, Attention};
 pub use authorize::{Authorization, authorize, authorized};
 pub use channel::{Closed, Connect, bounded, connected};
 pub use http::{
