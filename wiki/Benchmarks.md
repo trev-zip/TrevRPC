@@ -154,7 +154,7 @@ xychart-beta horizontal
 
 ## About these benchmarks
 
-TrevRPC has two layers of benchmarks: microbenchmarks inside the Go and Rust runtimes, and a load tool that runs the native clients against the servers over QUIC and QMux, next to each language's stock gRPC and Connect libraries as baselines. The Go, Rust and Erlang runtimes and the Python and Swift clients take part in the load tool; the [Node.js](#nodejs) and [Nim](#nim) clients and servers do too, with figures in sections of their own; the browser client runs in Chromium, next to plain JSON, connect-web and gRPC-Web ([Browsers](#browsers)); and the Kotlin client runs on Cronet in an Android emulator, over HTTP/3 and HTTP/2 ([Android](#android)).
+TrevRPC has two layers of benchmarks: microbenchmarks inside the Go and Rust runtimes, and a load tool that runs the native clients against the servers over QUIC and QMux, next to each language's stock gRPC and Connect libraries as baselines. The Go, Rust and Erlang runtimes and the Python and Swift clients take part in the load tool; the [Node.js](#nodejs) and [Nim](#nim) clients and servers do too, with figures in sections of their own; the browser client runs in Chromium, next to plain JSON, connect-web and gRPC-Web ([Browsers](#browsers)); and the Kotlin client runs in an Android emulator ([Android](#android)), whose figures are still from when it ran on Cronet, over HTTP/3 and HTTP/2.
 
 Timings depend on the machine and on whatever else runs on it, so compare results from the same machine only. CI never gates on timings: `nix flake check` runs each benchmark once, and the load tool with a very short matrix, only to keep them working.
 
@@ -663,7 +663,7 @@ What [reports of calls](https://trev.zip/llc/TrevRPC/src/branch/main/trevrpc-nim
 
 ### Android
 
-The Android client (`trevrpc-kotlin`, on Cronet) runs in an Android emulator on the bench host: an x86_64 guest under KVM, with a software GPU and QEMU's user-mode networking, which carries the guest's packets over sockets on the host. It calls the Go server over HTTP/3, in the QUIC columns, and over HTTP/2 with QUIC off, in the QMux columns, and runs `unary`, `server-stream`, `client-stream`, `bidi` and `paced` over one connection, without compression, as well as the [validation scenarios](#checking-on-the-client). So its numbers measure the emulator as much as Cronet, and they spread widely between runs over loopback: its three single-worker `unary` runs over HTTP/3 carried 188 to 821 calls per second.
+The Android client (`trevrpc-kotlin`, on Cronet when this was measured) runs in an Android emulator on the bench host: an x86_64 guest under KVM, with a software GPU and QEMU's user-mode networking, which carries the guest's packets over sockets on the host. It calls the Go server over HTTP/3, in the QUIC columns, and over HTTP/2 with QUIC off, in the QMux columns, and runs `unary`, `server-stream`, `client-stream`, `bidi` and `paced` over one connection, without compression, as well as the [validation scenarios](#checking-on-the-client). So its numbers measure the emulator as much as Cronet, and they spread widely between runs over loopback: its three single-worker `unary` runs over HTTP/3 carried 188 to 821 calls per second.
 
 `--table comparison` for the Android client, in thousands of messages per second, next to Go's client against the same server:
 
