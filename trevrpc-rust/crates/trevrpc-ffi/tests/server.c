@@ -193,12 +193,12 @@ static void test_renewal(Test *test, char **files) {
     CHECK(channel);
 
     /* One that is no certificate leaves the old one. */
-    CHECK(trevrpc_server_set_certificate(queue, server, new, old_key) ==
+    CHECK(trevrpc_server_set_certificate(queue, server, new, old_key, NULL, 0) ==
           TREVRPC_RESULT_INVALID_ARGUMENT);
     disconnect(test, channel);
     channel = try_connect(test, port, old);
     CHECK(channel);
-    CHECK(trevrpc_server_set_certificate(queue, server, new, new_key) == TREVRPC_RESULT_OK);
+    CHECK(trevrpc_server_set_certificate(queue, server, new, new_key, NULL, 0) == TREVRPC_RESULT_OK);
     disconnect(test, channel);
     CHECK(!try_connect(test, port, old));
     channel = try_connect(test, port, new);
@@ -266,7 +266,7 @@ static void test_options(Test *test) {
     taken.port = test->port;
     CHECK(stopped(queue, start(test, taken), "cannot listen on UDP") == UNAVAILABLE);
     /* A development certificate replaces itself. */
-    CHECK(trevrpc_server_set_certificate(queue, test->server, text("x"), text("y")) ==
+    CHECK(trevrpc_server_set_certificate(queue, test->server, text("x"), text("y"), NULL, 0) ==
           TREVRPC_RESULT_INVALID_ARGUMENT);
 }
 

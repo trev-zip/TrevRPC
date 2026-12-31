@@ -114,6 +114,7 @@ task test, "compile the tests, as debug and as release builds, and run them":
       ("metrics", 0),
       ("validation", 0),
       ("acme", 0),
+      ("certificates", 0),
     ]:
       echo mode, " ", name
       test name, dir / mode / name, "-d:" & mode, finished

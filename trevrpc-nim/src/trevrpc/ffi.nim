@@ -95,7 +95,9 @@ type
 
   FfiChannelOptions* {.importc: "TrevrpcChannelOptions", header: header.} = object
     url*, server_name*, root_certificates*: FfiBytes
-    only_root_certificates*, transport*: uint32
+    only_root_certificates*: uint32
+    certificate*, private_key*: FfiBytes
+    transport*: uint32
     tcp_host*: FfiBytes
     tcp_port*: uint32
     connect_timeout_ms*, idle_timeout_ms*, tcp_user_timeout_ms*: uint32
@@ -150,12 +152,23 @@ type
     has_priority*, urgency*, incremental*: uint32
     user_data*: uint64
 
+  FfiNamedCertificate* {.importc: "TrevrpcNamedCertificate", header: header.} = object
+    server_name*, certificate*, private_key*: FfiBytes
+
+  FfiNamedCertificates* {.importc: "const TrevrpcNamedCertificate *", header: header.} =
+    distinct pointer ## The first of some.
+
   FfiServerOptions* {.importc: "TrevrpcServerOptions", header: header.} = object
     address*: FfiBytes
     port*, tcp_port*, no_tcp*: uint32
     certificate*, private_key*: FfiBytes
+    named_certificates*: FfiNamedCertificates
+    named_certificates_len*: csize_t
     certificate_later*: uint32
     development_certificate*: ptr FfiDevelopmentCertificate
+    verify_clients*: uint32
+    client_authorities*: FfiBytes
+    optional_client_certificates*: uint32
     routes*: ptr FfiRoute
     routes_len*: csize_t
     queues*: FfiQueues
@@ -313,7 +326,12 @@ proc trevrpc_server_ports*(
 ): FfiResult
 
 proc trevrpc_server_set_certificate*(
-  queue: ptr FfiQueue, server: uint64, certificate: FfiBytes, private_key: FfiBytes
+  queue: ptr FfiQueue,
+  server: uint64,
+  certificate: FfiBytes,
+  private_key: FfiBytes,
+  named: FfiNamedCertificates,
+  named_len: csize_t,
 ): FfiResult
 
 proc trevrpc_server_set_challenge*(
@@ -333,6 +351,16 @@ proc trevrpc_call_info*(
   queue: ptr FfiQueue, call: uint64, info: ptr FfiCallInfo
 ): FfiResult
 
+proc trevrpc_call_client_certificate*(
+  queue: ptr FfiQueue,
+  call: uint64,
+  index: csize_t,
+  certificate: ptr byte,
+  capacity: csize_t,
+  len: ptr csize_t,
+): FfiResult
+
+proc trevrpc_certificate_is_for*(certificate: FfiBytes, name: FfiBytes): uint32
 proc trevrpc_call_stats*(
   queue: ptr FfiQueue, call: uint64, stats: ptr FfiStats
 ): FfiResult

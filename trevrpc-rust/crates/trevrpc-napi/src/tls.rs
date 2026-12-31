@@ -11,7 +11,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use trevrpc::Status;
-use trevrpc_binding::{certificates, lock, private_key};
+use trevrpc_binding::{certificates, lock, with_client_identity};
 
 /// Whom a channel trusts, and what it presents.
 #[derive(Clone, PartialEq, Eq)]
@@ -95,14 +95,7 @@ impl Trust {
                     },
                 })),
         };
-        let Some((chain, key)) = &self.identity else {
-            return Ok(builder.with_no_client_auth());
-        };
-        builder
-            .with_client_auth_cert(certificates(chain)?, private_key(key)?)
-            .map_err(|error| {
-                Status::invalid_argument(format!("invalid client certificate: {error}"))
-            })
+        with_client_identity(builder, self.identity.as_ref())
     }
 }
 

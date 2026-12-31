@@ -1,4 +1,4 @@
-## Self-signed certificates for local development.
+## The certificates of servers and of their clients, and self-signed ones for local development.
 
 import ./ffi, ./status
 
@@ -11,9 +11,40 @@ type
   DevelopmentCertificate* = ref CertificateObj
     ## Replaces itself before it expires. Browsers take it by its hash, and other clients as a root.
 
+  NamedCertificate* = object
+    ## A certificate of a server for the clients that ask for one name.
+    name*: string
+      ## A DNS name, or one such as `*.example.com` for all names with one label in place of the `*` that
+      ## have no certificate of their own.
+    certificate*, privateKey*: string
+      ## The certificate and those that signed it, and its key, in PEM.
+
+  ClientCertificates* = object
+    ## Has a server ask its clients for a certificate, and refuse those with one that none of these
+    ## authorities issued.
+    authorities*: string
+      ## Their certificates, in PEM. A server does not start without any.
+    optional*: bool ## Whether to let in clients without a certificate, too.
+
 proc `=copy`(target: var CertificateObj, source: CertificateObj) {.error.}
 proc `=destroy`(certificate: CertificateObj) =
   trevrpc_development_certificate_free(certificate.raw)
+
+proc view*(named: seq[NamedCertificate]): seq[FfiNamedCertificate] =
+  ## Private. Points at `named`, which must outlive it.
+  result = newSeqOfCap[FfiNamedCertificate](named.len)
+  for index in 0 ..< named.len:
+    result.add FfiNamedCertificate(
+      server_name: named[index].name.view,
+      certificate: named[index].certificate.view,
+      private_key: named[index].privateKey.view,
+    )
+
+proc isFor*(certificate: openArray[byte], name: string): bool =
+  ## Whether a certificate, in DER, is for a DNS name or an IP address, by its subject alternative names.
+  ## This tells the clients of a server apart, whose `clientCertificates` it verified, and verifies nothing
+  ## itself. One for `*.example.com` is for `a.example.com` too.
+  trevrpc_certificate_is_for(certificate.view, name.view) != 0
 
 proc newDevelopmentCertificate*(
     hosts: seq[string] = @[]

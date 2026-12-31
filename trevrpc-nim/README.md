@@ -96,6 +96,8 @@ proc main() {.async.} =
 waitFor main()
 ```
 
+For a server that asks its clients for a certificate, give the channel one, with its key, in PEM: `ChannelOptions(certificate: readFile("client.pem"), privateKey: readFile("client-key.pem"))`. The same options have `rootCertificates`, for a server whose certificate is from an authority of your own.
+
 The calls take `CallOptions` too, for metadata and a timeout. The response of a client-streaming method is what `receive` returns after `finish`.
 
 A channel that lost its connection connects again by itself. `waitUntilConnected` waits for that. `nextState` waits until the state is another than the last one that the program saw, so that no change is missed between two waits. Both fail as `Cancelled` once the channel is closed:
@@ -202,6 +204,52 @@ On Windows, `SIGTERM` is chronos' own, and comes when the program's console clos
 
 `certificate` and `privateKey` of the `ServerOptions` are the certificate, with those that signed it, and its key, in PEM. `server.setCertificate(certificate, privateKey)` replaces them for the clients that connect from now on, such as when they are renewed. The connections that are open go on. If the certificate is invalid, it raises `InvalidArgument`, and the server keeps the one it has. While the server isn't running, only the next `start` finds that out.
 
+A server for several names can have a certificate for each, by the name that clients ask for in the TLS handshake (SNI):
+
+```nim
+let server = newServer(
+  ServerOptions(
+    port: 443,
+    certificate: readFile("example.com.pem"),
+    privateKey: readFile("example.com-key.pem"),
+    namedCertificates: @[
+      NamedCertificate(
+        name: "api.example.org",
+        certificate: readFile("example.org.pem"),
+        privateKey: readFile("example.org-key.pem"),
+      )
+    ],
+  )
+)
+```
+
+- **A `name`** is a DNS name, or one such as `*.example.org` for all names with one label in place of the `*` that have no certificate of their own. Whoever asks for another name, or for none, such as a client that connects to an IP address, gets `certificate`.
+- **`server.setCertificate(certificate, privateKey, namedCertificates)`** replaces all of them at once, so give it those that stay, too. Without the last argument, only `certificate` is left. If one is invalid, the server keeps all that it has.
+
+#### Client certificates
+
+With `clientCertificates`, a server asks its clients for a certificate (mTLS), and accepts those that one of your authorities issued:
+
+```nim
+var options = ServerOptions(
+  port: 443, certificate: readFile("cert.pem"), privateKey: readFile("key.pem")
+)
+options.clientCertificates =
+  some(ClientCertificates(authorities: readFile("clients-ca.pem")))
+let server = newServer(options)
+
+server.addAuthorizer do(request: AuthorizationRequest) {.async.}:
+  let certificates = request.clientCertificates
+  if certificates.len == 0 or not certificates[0].isFor("billing.internal"):
+    raise newRpcError(PermissionDenied, "only billing may call this")
+```
+
+- **A client without a certificate** is refused, unless `optional: true` lets it in. One with a certificate of another authority, or an expired one, always is. Its calls fail as `Unavailable`. Without an authority in `authorities`, or with an invalid one, `start` raises `InvalidArgument`, rather than to let in everyone.
+- **`clientCertificates` of an `AuthorizationRequest`, a `ServerCall` or an `HttpRequest`** has what the client showed and the server verified, in DER: its own certificate first, then those that it sent along. Only the first says who the client is. It copies them for each call that asks, and raises `Cancelled` once the call is over.
+- **`isFor`** says whether a certificate is for a DNS name or an IP address, by its subject alternative names, as Nim has no library that reads one. It verifies nothing itself.
+
+See [Client certificates](https://trev.zip/llc/TrevRPC/wiki/Operations-Limits-and-Security#client-certificates) for what that covers, such as browsers, revoked certificates and proxies.
+
 #### Certificates from ACME
 
 A server answers the TLS-ALPN-01 challenges of an ACME certificate authority, such as Let's Encrypt, on its TCP port, with the certificates that an ACME client gives it. That can be any client that leaves answering these challenges to others. This one is [dehydrated](https://dehydrated.io), a shell script that runs on its own next to the server. It keeps its files in `/var/lib/myapp/acme`, with this `config`:
@@ -306,7 +354,7 @@ server.addAuthorizer do(request: AuthorizationRequest) {.async.}:
 
 - It accepts a call by returning, and refuses it by raising, as a handler fails one: with the status of an `RpcError`, and as `Internal` with anything else, which goes to `onAuthorizerError`, or to the standard error output without one.
 - Several run in the order in which they were added, and all of them must accept a call. None runs after the first that refuses it.
-- An `AuthorizationRequest` has the `path` of the method, the `kind` that the client called it as, its `metadata` and `info`. What one sets with `setValue`, later ones, the interceptors and the handler get with `value`.
+- An `AuthorizationRequest` has the `path` of the method, the `kind` that the client called it as, its `metadata`, `info` and [`clientCertificates`](#client-certificates). What one sets with `setValue`, later ones, the interceptors and the handler get with `value`.
 - It can wait. It is cancelled when the call ends before, and `stop` waits for it.
 - It must have no side effects, such as counting calls: a client sends a call again whose stream compression the server does not take, and that is authorized again. An interceptor sees it once.
 
@@ -419,7 +467,7 @@ server.handleHttp do(request: HttpRequest) {.async.}:
       break # The client is gone.
 ```
 
-- A request has its `httpMethod`, `authority`, `path`, `query`, `version`, `headers` and `peer`. `request.headers.header("range")` is the first value of a header, or an empty string.
+- A request has its `httpMethod`, `authority`, `path`, `query`, `version`, `headers`, `peer` and [`clientCertificates`](#client-certificates). `request.headers.header("range")` is the first value of a header, or an empty string.
 - `receive` gives the parts of its body, and none after the last. They have no limit but the one that the handler sets.
 - `send` waits while the client is slower than the handler. Without `respond` before it, the status is 200. It returns false once the client takes no more, which is right away for a request of `HEAD`, whose response has no body. One without a body, which those with status 204 and 304 are too, can end the request as soon as `respond` sent it, which cancels the handler, so do what is left before that.
 - What the handler raises, an `RpcError` too, goes to `onError`. The client gets status 500, or sees that the response was cut off once that has begun. The handler is cancelled when its client is gone or the server stops, which then answers 503 if the response has not begun.
@@ -526,13 +574,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-Traces for OpenTelemetry, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests run on Linux with glibc on x86-64, on macOS on Apple silicon, and as programs for Windows only under Wine, with Nim 2.2 and its default memory management, ORC. Nothing of it has run on Windows itself.
+Traces for OpenTelemetry. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests run on Linux with glibc on x86-64, on macOS on Apple silicon, and as programs for Windows only under Wine, with Nim 2.2 and its default memory management, ORC. Nothing of it has run on Windows itself.
 
 ## Tests
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, `tests/server.nim` serves and calls itself, and `tests/threads.nim` does with several threads. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/acme.nim` answers the challenges of an ACME certificate authority, as whom it connects with `openssl`. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/validation.nim` the checks of requests, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, `tests/server.nim` serves and calls itself, and `tests/threads.nim` does with several threads. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/acme.nim` answers the challenges of an ACME certificate authority, as whom it connects with `openssl`. `tests/certificates.nim` tests the certificates of servers for several names, and those of clients. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/validation.nim` the checks of requests, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server

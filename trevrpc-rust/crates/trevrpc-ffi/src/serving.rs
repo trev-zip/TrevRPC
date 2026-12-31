@@ -12,9 +12,9 @@ use tokio::task::JoinHandle;
 use trevrpc::server::{RequestContext, Server, ServerOptions};
 use trevrpc::{Delivery, MessageOptions, Metadata, Priority, RpcKind, Status};
 use trevrpc_binding::{
-    Authorization, Cancelled, ClientAuth, Dispatched, Event as Wait, Handler, Identity, Incoming,
-    Limit, Listen, Message, Method, Presented, Ready, Reported, Requests, Responded, ServerCall,
-    Stop, Taken, authorize, authorized, listen, lock, report_calls,
+    Authorization, Cancelled, Certificates, ClientAuth, Dispatched, Event as Wait, Handler,
+    Identity, Incoming, Limit, Listen, Message, Method, Presented, Ready, Reported, Requests,
+    Responded, ServerCall, Stop, Taken, authorize, authorized, listen, lock, report_calls,
 };
 
 use crate::authorizing::{Question, ask};
@@ -36,6 +36,7 @@ pub struct Settings {
     /// Whether the application takes the HTTP requests that are no calls.
     pub http_requests: bool,
     pub presented: Presented,
+    pub clients: ClientAuth,
     pub listen: Listen,
 }
 
@@ -188,15 +189,15 @@ impl Queue {
         })
     }
 
-    pub fn set_certificate(
+    /// Has a server present `certificates`, unless something is wrong with them.
+    pub fn set_certificates(
         &self,
         server: u64,
-        chain: &[u8],
-        key: &[u8],
+        certificates: Result<Certificates, Status>,
     ) -> Result<(), TrevrpcResult> {
-        self.identity(server)?
-            .replace(chain, key)
-            .map_err(|_| TrevrpcResult::InvalidArgument)
+        let identity = self.identity(server)?;
+        identity.present(certificates.map_err(|_| TrevrpcResult::InvalidArgument)?);
+        Ok(())
     }
 
     pub fn set_challenge(
@@ -310,6 +311,7 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
             options: mut settings,
             http_requests,
             presented,
+            clients,
             listen: at,
         } = options.settings?;
         let turns = Turns::new(if options.queues.is_empty() {
@@ -342,7 +344,7 @@ async fn run(options: ServeOptions, stop: Stopping, ports: Arc<OnceLock<Ports>>,
             })
         };
         register(&mut server, options.routes, &turns, &stop.cancels)?;
-        let [quic, tcp] = presented.configs(&ClientAuth::default());
+        let [quic, tcp] = presented.configs(&clients);
         let listening = listen(server, quic, tcp, at, stop.requested).await?;
         let _ = ports.set(Ports {
             udp: listening.udp_port,

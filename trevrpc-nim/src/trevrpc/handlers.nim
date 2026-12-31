@@ -554,6 +554,48 @@ proc info*(request: AuthorizationRequest): CallInfo {.raises: [RpcError].} =
     raise newRpcError(Cancelled, CallOver)
   request.handlers.callInfo(request.handle)
 
+proc certificatesOf(
+    queue: EventQueue, handle: uint64
+): seq[seq[byte]] {.raises: [RpcError].} =
+  ## Those of the client of a call, or of an HTTP request, that is not over.
+  while true:
+    var
+      certificate: seq[byte]
+      len: csize_t
+    # The first time only asks how long it is.
+    for _ in 1 .. 2:
+      certificate.setLen(int(len))
+      trevrpc_call_client_certificate(
+        queue.raw,
+        handle,
+        csize_t(result.len),
+        certificate.first,
+        csize_t(certificate.len),
+        addr len,
+      )
+        .check(CallOver)
+    if len == 0:
+      return
+    result.add certificate
+
+proc clientCertificates*(
+    call: ServerCall | HttpRequest
+): seq[seq[byte]] {.raises: [RpcError].} =
+  ## The certificates, in DER, that the client showed and the server verified, if its options have it ask
+  ## for one: first the client's own, and then those that it sent along, or none if it has none. They stay
+  ## the same while the connection lasts.
+  if not call.isOpen:
+    raise newRpcError(Cancelled, CallOver)
+  call.queue.certificatesOf(call.handle)
+
+proc clientCertificates*(
+    request: AuthorizationRequest
+): seq[seq[byte]] {.raises: [RpcError].} =
+  ## As those of the `ServerCall`, while it is being authorized.
+  if request.over:
+    raise newRpcError(Cancelled, CallOver)
+  request.handlers.certificatesOf(request.handle)
+
 proc stats*(call: ServerCall): ConnectionStats {.raises: [RpcError].} =
   ## What the transport knows about the call's connection now.
   if not call.isOpen:

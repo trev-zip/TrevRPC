@@ -12,8 +12,10 @@ use trevrpc_ffi::{
     trevrpc_runtime_new,
 };
 
-/// A `TrevrpcTransport`.
+/// A `TrevrpcTransport` each.
 pub const QUIC: u32 = 1;
+#[allow(dead_code, reason = "some tests use QUIC alone")]
+pub const QMUX_TCP: u32 = 2;
 
 pub const fn bytes(text: &[u8]) -> TrevrpcBytes {
     TrevrpcBytes {
@@ -32,6 +34,12 @@ unsafe impl Send for Queue {}
 impl Queue {
     /// Takes the next event, which must come, and returns its kind, status code and message.
     pub async fn next(self) -> (TrevrpcEventKind, u32, Vec<u8>) {
+        let (_, kind, code, message) = self.next_with_handle().await;
+        (kind, code, message)
+    }
+
+    /// As `next`, and the handle of what the event is about first.
+    pub async fn next_with_handle(self) -> (u64, TrevrpcEventKind, u32, Vec<u8>) {
         tokio::task::spawn_blocking(move || {
             let queue = self;
             let mut events = Vec::<TrevrpcEvent>::with_capacity(1);
@@ -54,7 +62,7 @@ impl Queue {
                 } else {
                     std::slice::from_raw_parts(event.message.data, event.message.len).to_vec()
                 };
-                let taken = (event.kind, event.code, message);
+                let taken = (event.handle, event.kind, event.code, message);
                 trevrpc_event_release(event);
                 taken
             }

@@ -455,6 +455,12 @@ namespace TrevRpc.Native
         /// </summary>
         public uint only_root_certificates;
         /// <summary>
+        ///  The client's own certificate and those that signed it, and its private key, in PEM, for servers
+        ///  that ask for one. Both or neither.
+        /// </summary>
+        public TrevrpcBytes certificate;
+        public TrevrpcBytes private_key;
+        /// <summary>
         ///  A `TrevrpcTransport`.
         /// </summary>
         public uint transport;
@@ -523,8 +529,9 @@ namespace TrevRpc.Native
         /// </summary>
         public uint early_data;
         /// <summary>
-        ///  A session of an earlier channel to the same server name that trusted the same roots, for the
-        ///  first QUIC connection to resume, or null. It is only read until the function returns.
+        ///  A session of an earlier channel to the same server name that trusted the same roots, and had the
+        ///  same certificate, for the first QUIC connection to resume, or null. It is only read until the
+        ///  function returns.
         /// </summary>
         public TrevrpcSession* session;
         /// <summary>

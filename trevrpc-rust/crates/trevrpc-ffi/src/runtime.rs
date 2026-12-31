@@ -7,7 +7,9 @@ use tokio::runtime::{Builder, Handle};
 use tokio::task::{JoinHandle, JoinSet};
 use trevrpc::Status;
 use trevrpc::client::Channel;
-use trevrpc_binding::{Configs, add_roots, block_signals, lock, with_signals_blocked};
+use trevrpc_binding::{
+    Configs, add_roots, block_signals, lock, with_client_identity, with_signals_blocked,
+};
 
 use std::sync::{Arc, Mutex};
 
@@ -18,13 +20,15 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long it waits for a server to tell its clients that it stops.
 const SERVER_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// Whom a channel trusts.
+/// Whom a channel trusts, and what it shows servers of itself.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Trust {
     /// Whether it trusts the Mozilla roots.
     pub mozilla: bool,
     /// PEM certificates it trusts too.
     pub roots: Vec<u8>,
+    /// The certificate chain and private key of the client.
+    pub identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Trust {
@@ -42,9 +46,8 @@ impl Trust {
                     "invalid trust roots: no certificates in them",
                 ));
             }
-            Ok(trevrpc::crypto::client_config_builder()
-                .with_root_certificates(store)
-                .with_no_client_auth())
+            let builder = trevrpc::crypto::client_config_builder().with_root_certificates(store);
+            with_client_identity(builder, trust.identity.as_ref())
         })
     }
 }

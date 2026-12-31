@@ -34,6 +34,9 @@ type
     serverName*: string ## The name in the server's certificate, if not the URL's host.
     rootCertificates*: string ## PEM certificates to trust besides the Mozilla roots.
     onlyRootCertificates*: bool ## Whether to trust `rootCertificates` alone.
+    certificate*, privateKey*: string
+      ## The client's own certificate and those that signed it, and its key, in PEM, for servers that ask
+      ## for one.
     transport*: Transport
     tcpHost*: string
       ## Where the server listens on TCP, if not at the URL's host and port.
@@ -59,7 +62,7 @@ type
       ## Whether calls of methods that allow it go a round trip early when the channel reconnects.
     session*: Session
       ## What the first connection resumes: that of an earlier channel to the same server name, which
-      ## trusted the same certificates.
+      ## trusted the same certificates, and had the same one itself.
     metadata*: Metadata ## Joins every call's own.
     validateRequests*: bool
       ## Whether to check requests against the rules of their method before they are sent.
@@ -71,11 +74,16 @@ type
     tcpPort*: uint16 ## The TCP port, if not the UDP port's number.
     noTcp*: bool
     certificate*, privateKey*: string
-      ## The certificate and those that signed it, and its key, in PEM.
+      ## The certificate and those that signed it, and its key, in PEM, for all clients but those that
+      ## ask for a name in `namedCertificates`.
+    namedCertificates*: seq[NamedCertificate]
     certificateLater*: bool
-      ## Whether to start also without these, such as for an ACME client to get the first ones (see
+      ## Whether to start also without any of these, such as for an ACME client to get the first ones (see
       ## `setAcmeChallenge`). No client can connect until `setCertificate`.
     developmentCertificate*: DevelopmentCertificate ## Instead of those.
+    clientCertificates*: Option[ClientCertificates]
+      ## Whether to ask clients for a certificate, on both ports. A call has the ones of its client in
+      ## `clientCertificates`.
     webTransport*: bool
       ## Whether to take calls over WebTransport and WebSocket, for browsers.
     httpPath*: string ## The path that browsers call at, if not `/trevrpc`.

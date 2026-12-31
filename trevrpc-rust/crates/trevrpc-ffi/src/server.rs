@@ -12,7 +12,9 @@ use trevrpc::server::{
 };
 use trevrpc::tcp::IpPrefix;
 use trevrpc::{Code, Detail, Metadata, Priority, Status};
-use trevrpc_binding::{Identity, Listen, Presented, Reported, TcpPort};
+use trevrpc_binding::{
+    Certificates, ClientAuth, Listen, Presented, Reported, TcpPort, certificate_is_for,
+};
 
 use crate::serving::{Route, ServeOptions, Settings};
 use crate::{
@@ -47,6 +49,17 @@ pub struct TrevrpcRoute {
     pub user_data: u64,
 }
 
+/// The certificate of a server for the clients that ask for one server name.
+#[repr(C)]
+pub struct TrevrpcNamedCertificate {
+    /// A DNS name, or one such as `*.example.com` for all names with one label in place of the `*` that
+    /// have no certificate of their own.
+    pub server_name: TrevrpcBytes,
+    /// The certificate and those that signed it, and the private key, in PEM.
+    pub certificate: TrevrpcBytes,
+    pub private_key: TrevrpcBytes,
+}
+
 /// How to serve. Zero every field that is not set. As a timeout or a limit, `TREVRPC_NONE` is none,
 /// and 0 the default.
 #[repr(C)]
@@ -60,15 +73,27 @@ pub struct TrevrpcServerOptions {
     pub tcp_port: u32,
     /// Nonzero to not listen on TCP.
     pub no_tcp: u32,
-    /// The certificate and those that signed it, and the private key, in PEM.
+    /// The certificate and those that signed it, and the private key, in PEM, for all clients but those
+    /// that ask for a name that has another one.
     pub certificate: TrevrpcBytes,
     pub private_key: TrevrpcBytes,
-    /// Nonzero to start also when both are empty, such as for an ACME client to get the first
+    /// The certificates for other server names.
+    pub named_certificates: *const TrevrpcNamedCertificate,
+    pub named_certificates_len: usize,
+    /// Nonzero to start also when there are none of these, such as for an ACME client to get the first
     /// certificate (see `trevrpc_server_set_challenge`). No client can connect until
     /// `trevrpc_server_set_certificate`.
     pub certificate_later: u32,
     /// Or a certificate for local development, of which the server keeps what it needs.
     pub development_certificate: *const TrevrpcDevelopmentCertificate,
+    /// Nonzero to ask clients for a certificate that one of `client_authorities` issued, on both ports,
+    /// and to refuse those with another or without one.
+    pub verify_clients: u32,
+    /// The certificates of these authorities, in PEM. Without any, or an invalid one, the server does not
+    /// start, nor with these without `verify_clients`.
+    pub client_authorities: TrevrpcBytes,
+    /// Nonzero to let in clients without a certificate. `trevrpc_call_client_certificate` tells them apart.
+    pub optional_client_certificates: u32,
     pub routes: *const TrevrpcRoute,
     pub routes_len: usize,
     /// The queues that take the calls, so that each thread of a program can handle its share, or none
@@ -339,8 +364,9 @@ fn settings(
     strings: Strings,
     (udp_port, tcp): (u16, TcpPort),
     presented: Result<Presented, Status>,
+    clients: Result<ClientAuth, Status>,
 ) -> Result<Settings, Status> {
-    let presented = presented?;
+    let (presented, clients) = (presented?, clients?);
     if let Presented::Development(certificate) = &presented {
         server = server.with_development_certificate(Some(certificate.clone()));
     }
@@ -367,6 +393,7 @@ fn settings(
         options: server,
         http_requests: options.http_requests != 0,
         presented,
+        clients,
         listen: Listen {
             address: SocketAddr::new(ip, udp_port),
             tcp,
@@ -377,6 +404,52 @@ fn settings(
     })
 }
 
+/// The certificates that a server presents, or what is wrong with them.
+///
+/// # Safety
+///
+/// The bytes of all of them are valid.
+unsafe fn certificates(
+    certificate: TrevrpcBytes,
+    private_key: TrevrpcBytes,
+    named: &[TrevrpcNamedCertificate],
+) -> Result<Result<Certificates, Status>, TrevrpcResult> {
+    // SAFETY: the caller's.
+    let (chain, key) = unsafe { (certificate.as_slice()?, private_key.as_slice()?) };
+    if chain.is_empty() || key.is_empty() {
+        return Ok(Err(Status::invalid_argument(
+            "a server needs a certificate and its private key",
+        )));
+    }
+    let mut certificates = Certificates::new(chain, key);
+    for named in named {
+        // SAFETY: the caller's.
+        let (name, chain, key) = unsafe {
+            (
+                named.server_name.to_text()?,
+                named.certificate.as_slice()?,
+                named.private_key.as_slice()?,
+            )
+        };
+        certificates = certificates.and_then(|others| others.with_name(&name, chain, key));
+    }
+    Ok(certificates)
+}
+
+/// Which clients a server lets in, or what is wrong with that.
+fn clients(options: &TrevrpcServerOptions, authorities: &[u8]) -> Result<ClientAuth, Status> {
+    if options.verify_clients != 0 {
+        return ClientAuth::new([authorities], options.optional_client_certificates == 0);
+    }
+    if authorities.is_empty() && options.optional_client_certificates == 0 {
+        return Ok(ClientAuth::default());
+    }
+    // Rather than to let in everyone.
+    Err(Status::invalid_argument(
+        "client_authorities and optional_client_certificates need verify_clients",
+    ))
+}
+
 /// What a server is started with.
 ///
 /// # Safety
@@ -384,7 +457,7 @@ fn settings(
 /// What `options` points to is valid.
 unsafe fn serve_options(options: &TrevrpcServerOptions) -> Result<ServeOptions, TrevrpcResult> {
     // SAFETY: the caller's.
-    let (strings, compression, routes, queues, certificate, key, development) = unsafe {
+    let (strings, compression, routes, queues, named, authorities, development) = unsafe {
         let strings = Strings {
             address: options.address.to_text()?,
             http_path: options.http_path.to_text()?,
@@ -401,8 +474,8 @@ unsafe fn serve_options(options: &TrevrpcServerOptions) -> Result<ServeOptions, 
             )?,
             array(options.routes, options.routes_len)?,
             array(options.queues, options.queues_len)?,
-            options.certificate.as_slice()?,
-            options.private_key.as_slice()?,
+            array(options.named_certificates, options.named_certificates_len)?,
+            options.client_authorities.as_slice()?,
             options.development_certificate.as_ref(),
         )
     };
@@ -428,21 +501,32 @@ unsafe fn serve_options(options: &TrevrpcServerOptions) -> Result<ServeOptions, 
     };
     let presented = match development {
         Some(certificate) => Ok(Presented::Development(certificate.0.clone())),
-        None if options.certificate_later != 0 && certificate.is_empty() && key.is_empty() => {
+        None if options.certificate_later != 0
+            && options.certificate.len == 0
+            && options.private_key.len == 0
+            && named.is_empty() =>
+        {
             Ok(Presented::Identity(Arc::default()))
         }
-        None if certificate.is_empty() || key.is_empty() => Err(Status::invalid_argument(
-            "a server needs a certificate and its private key",
-        )),
         None => {
-            Identity::new(certificate, key).map(|identity| Presented::Identity(identity.into()))
+            // SAFETY: the caller's.
+            unsafe { certificates(options.certificate, options.private_key, named) }?
+                .map(|certificates| Presented::Identity(Arc::new(certificates.into())))
         }
     };
+    let clients = clients(options, authorities);
     let server = server_options(options)?.with_compression(compression);
     Ok(ServeOptions {
         routes: routes.collect::<Result<_, TrevrpcResult>>()?,
         queues: queues.collect::<Result<_, TrevrpcResult>>()?,
-        settings: settings(server, options, strings, (udp_port, tcp), presented),
+        settings: settings(
+            server,
+            options,
+            strings,
+            (udp_port, tcp),
+            presented,
+            clients,
+        ),
         authorize: options.authorize != 0,
         reported: Reported {
             starts: options.report_starts != 0,
@@ -496,18 +580,9 @@ pub unsafe extern "C" fn trevrpc_development_certificate_pem(
     guard(|| {
         // SAFETY: the caller's.
         let certificate = unsafe { certificate.as_ref() }.ok_or(TrevrpcResult::InvalidArgument)?;
-        if len.is_null() || (pem.is_null() && capacity != 0) {
-            return Err(TrevrpcResult::InvalidArgument);
-        }
         let text = certificate.0.pem().map_err(|_| TrevrpcResult::Internal)?;
-        // SAFETY: the caller's; `len` is not null, nor is `pem` if anything is copied.
-        unsafe {
-            len.write(text.len());
-            if capacity != 0 {
-                ptr::copy_nonoverlapping(text.as_ptr(), pem, text.len().min(capacity));
-            }
-        }
-        Ok(())
+        // SAFETY: the caller's.
+        unsafe { copy_bytes(text.as_bytes(), pem, capacity, len) }
     })
 }
 
@@ -613,30 +688,34 @@ pub unsafe extern "C" fn trevrpc_server_ports(
     })
 }
 
-/// Has a server present another certificate, in PEM, to the clients that connect from now on, such as
-/// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has. The challenges stay.
+/// Has a server present other certificates, in PEM, to the clients that connect from now on, such as
+/// when one is renewed. They take the place of all that it has, also of those for server names, of which
+/// `named` has the `named_len` new ones. With `INVALID_ARGUMENT` it keeps those it has. The challenges
+/// stay.
 ///
 /// # Safety
 ///
 /// `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `certificate` and
-/// `private_key` are valid.
+/// `private_key` are valid. `named` points to `named_len` certificates, unless it is null, whose bytes
+/// are valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trevrpc_server_set_certificate(
     queue: *const TrevrpcQueue,
     server: u64,
     certificate: TrevrpcBytes,
     private_key: TrevrpcBytes,
+    named: *const TrevrpcNamedCertificate,
+    named_len: usize,
 ) -> TrevrpcResult {
     guard(|| {
         // SAFETY: the caller's.
-        let (queue, certificate, key) = unsafe {
+        let (queue, certificates) = unsafe {
             (
                 queue_ref(queue)?,
-                certificate.as_slice()?,
-                private_key.as_slice()?,
+                certificates(certificate, private_key, array(named, named_len)?)?,
             )
         };
-        queue.set_certificate(server, certificate, key)
+        queue.set_certificates(server, certificates)
     })
 }
 
@@ -747,6 +826,83 @@ pub unsafe extern "C" fn trevrpc_call_info(
         unsafe { info.write(read) };
         Ok(())
     })
+}
+
+/// Writes a certificate, in DER, of the client of a call to a server, of one that is to be authorized, or
+/// of an HTTP request, to `certificate`, up to `capacity` bytes of it, and how many it has to `len`. The
+/// one at `index` 0 is the client's own, and the others are what it sent along, such as those of
+/// intermediate authorities. `len` is 0 after the last. There are only certificates that the server
+/// verified, with `verify_clients`, and they stay the same.
+///
+/// # Safety
+///
+/// `queue` came from `trevrpc_queue_new` and is not freed. `certificate` has room for `capacity` bytes,
+/// and `len` for a number.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_call_client_certificate(
+    queue: *const TrevrpcQueue,
+    call: u64,
+    index: usize,
+    certificate: *mut u8,
+    capacity: usize,
+    len: *mut usize,
+) -> TrevrpcResult {
+    guard(|| {
+        // SAFETY: the caller's.
+        let queue = unsafe { queue_ref(queue) }?;
+        let certificates = queue.client_certificates(call)?;
+        let read = certificates.get(index).map_or(&[][..], AsRef::as_ref);
+        // SAFETY: the caller's.
+        unsafe { copy_bytes(read, certificate, capacity, len) }
+    })
+}
+
+/// Returns 1 if a certificate, in DER, is for `name`, a DNS name or an IP address, by its subject
+/// alternative names, and 0 otherwise, also for an invalid one. It verifies nothing: this tells apart the
+/// clients whose certificates `trevrpc_call_client_certificate` gives.
+///
+/// # Safety
+///
+/// The bytes of `certificate` and `name` are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trevrpc_certificate_is_for(
+    certificate: TrevrpcBytes,
+    name: TrevrpcBytes,
+) -> u32 {
+    let is_for = guard(|| {
+        // SAFETY: the caller's.
+        let (certificate, name) = unsafe { (certificate.as_slice()?, name.to_text()?) };
+        if certificate_is_for(certificate, &name) {
+            Ok(())
+        } else {
+            Err(TrevrpcResult::InvalidArgument)
+        }
+    });
+    u32::from(is_for == TrevrpcResult::Ok)
+}
+
+/// Copies up to `capacity` of `bytes` to `to`, and writes how many they are to `len`.
+///
+/// # Safety
+///
+/// `to` has room for `capacity` bytes, and `len` for a number, unless they are null.
+unsafe fn copy_bytes(
+    bytes: &[u8],
+    to: *mut u8,
+    capacity: usize,
+    len: *mut usize,
+) -> Result<(), TrevrpcResult> {
+    if len.is_null() || (to.is_null() && capacity != 0) {
+        return Err(TrevrpcResult::InvalidArgument);
+    }
+    // SAFETY: the caller's; `len` is not null, nor is `to` if anything is copied.
+    unsafe {
+        len.write(bytes.len());
+        if capacity != 0 {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len().min(capacity));
+        }
+    }
+    Ok(())
 }
 
 /// Reads what the transport knows about the connection of a call to a server into `stats`.

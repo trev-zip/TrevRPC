@@ -9,8 +9,8 @@ use bytes::Bytes;
 use http::request::Parts;
 use http::{HeaderMap, StatusCode, Version};
 use tokio::sync::watch;
-use trevrpc::Status;
 use trevrpc::fallback::{FallbackBody, HttpFallback, RemoteAddr};
+use trevrpc::{ClientCertificates, Status};
 use trevrpc_binding::{
     Cancelled, Handler as _, Headed, HttpBody, HttpDispatched, HttpExchange, Requests, Responded,
     http_authority, http_fallback, lock,
@@ -58,6 +58,7 @@ pub struct HttpRequest {
     exchange: Arc<HttpExchange<Reports>>,
     /// What it asks for, until the application is told.
     unannounced: Mutex<Option<Box<HttpHead>>>,
+    certificates: ClientCertificates,
 }
 
 /// A server whose requests queues have.
@@ -92,6 +93,7 @@ impl Shared {
     ) -> ControlFlow<HttpDispatched<Reports>, http::Request<FallbackBody>> {
         let (parts, body) = request.into_parts();
         let head = Box::new(HttpHead::from(&parts));
+        let certificates = parts.extensions.get().cloned().unwrap_or_default();
         let (id, exchange) = {
             let mut handles = lock(&self.handles);
             if handles.closed {
@@ -104,6 +106,7 @@ impl Shared {
             let request = HttpRequest {
                 exchange: Arc::clone(&exchange),
                 unannounced: Mutex::new(Some(head)),
+                certificates,
             };
             handles.calls.insert(id, Call::Http(Arc::new(request)));
             (id, exchange)
@@ -148,6 +151,10 @@ async fn run(
 impl HttpRequest {
     pub fn reports(&self) -> &Reports {
         self.exchange.handler()
+    }
+
+    pub const fn certificates(&self) -> &ClientCertificates {
+        &self.certificates
     }
 
     pub fn is_over(&self) -> bool {
@@ -213,6 +220,7 @@ mod tests {
         let request = HttpRequest {
             exchange: Arc::clone(&exchange),
             unannounced: Mutex::new(Some(Box::new(HttpHead::from(&parts)))),
+            certificates: ClientCertificates::default(),
         };
         lock(&queue.shared.handles)
             .calls

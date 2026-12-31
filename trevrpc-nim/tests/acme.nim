@@ -2,75 +2,27 @@
 ## also makes the certificates. The library's threads shake hands, so nothing here has to wait for
 ## `openssl` on the event loop.
 
-import std/[os, osproc, strutils]
+import std/strutils
 import chronos
 import trevrpc
-import ./support
+import ./[issuing, support]
 
-const
-  Challenge = "acme-tls/1"
-  Qmux = "qmux-02.trevrpc-1"
-
-type
-  Issued = object ## In PEM.
-    certificate, key: string
-
-  Presented = object ## What a client saw, or nothing if the handshake failed.
-    name, alpn: string
-
-const Nothing = Presented()
-
-proc openssl(arguments: varargs[string]): tuple[output: string, exitCode: int] =
-  execCmdEx(quoteShellCommand(@["openssl"] & @arguments))
-
-proc issue(name: string, extensions: varargs[string]): Issued =
-  ## A certificate that signed itself, whose subject is `name`.
-  let key = getTempDir() / "trevrpc-nim-acme-" & $getCurrentProcessId() & ".pem"
-  defer:
-    removeFile(key)
-  var arguments =
-    @["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"] &
-    @["-nodes", "-days", "10", "-subj", "/CN=" & name, "-keyout", key]
-  for extension in @["basicConstraints=critical,CA:FALSE"] & @extensions:
-    arguments.add ["-addext", extension]
-  let (output, exitCode) = openssl(arguments)
-  doAssert exitCode == 0, output
-  Issued(
-    certificate: output.substr(output.find("-----BEGIN CERTIFICATE-----")),
-    key: readFile(key),
-  )
+const Challenge = "acme-tls/1"
 
 proc issueOwn(name: string): Issued =
-  issue(name, "subjectAltName=IP:127.0.0.1")
+  issue(name, ["basicConstraints=critical,CA:FALSE", "subjectAltName=IP:127.0.0.1"])
 
 proc issueChallenge(name: string): Issued =
   ## What an ACME client answers a challenge with. rustls does not read a certificate that has this
   ## critical extension.
   issue(
     name,
-    "subjectAltName=DNS:a.test",
-    "1.3.6.1.5.5.7.1.31=critical,DER:0420" & "ab".repeat(32),
+    [
+      "basicConstraints=critical,CA:FALSE",
+      "subjectAltName=DNS:a.test",
+      "1.3.6.1.5.5.7.1.31=critical,DER:0420" & "ab".repeat(32),
+    ],
   )
-
-proc presents(server: Server, name: string, alpn = Qmux): Presented =
-  ## What a client is presented that asks for `name`, over TCP, and offers `alpn`.
-  let (output, exitCode) = openssl(
-    "s_client",
-    "-connect",
-    "127.0.0.1:" & $server.tcpPort,
-    "-servername",
-    name,
-    "-alpn",
-    alpn,
-  )
-  if exitCode != 0:
-    doAssert "no peer certificate available" in output, output
-    return Nothing
-  for line in output.splitLines:
-    if line.startsWith("subject="):
-      result.name = line.split('=')[^1].strip
-    elif line.startsWith("ALPN protocol: "):
-      result.alpn = line.split(": ")[1]
 
 template refuses(expected: StatusCode, body: untyped) =
   discard expectError(expected, (body; true))
@@ -98,7 +50,7 @@ proc testAnswers() {.async.} =
       )
     )
     answered = Presented(name: "challenge.test", alpn: Challenge)
-    normal = Presented(name: "own.test", alpn: Qmux)
+    normal = Presented(name: "own.test", alpn: QmuxAlpn)
   await server.start()
   doAssert server.presents("a.test", Challenge) == Nothing
   server.setAcmeChallenge("A.test", challenge.certificate, challenge.key)
@@ -106,7 +58,7 @@ proc testAnswers() {.async.} =
   doAssert server.presents("b.test", Challenge) == Nothing
   # Everyone else sees the certificate of the server.
   doAssert server.presents("a.test") == normal
-  doAssert server.presents("a.test", Challenge & "," & Qmux) == normal
+  doAssert server.presents("a.test", Challenge & "," & QmuxAlpn) == normal
 
   # A new certificate leaves the challenges as they are, and so does what is refused.
   let renewed = issueOwn("renewed.test")

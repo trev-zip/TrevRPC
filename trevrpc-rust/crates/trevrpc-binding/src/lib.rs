@@ -39,7 +39,8 @@ pub use http::{
 #[cfg(feature = "dev-certificate")]
 pub use identity::Presented;
 pub use identity::{
-    ACME_TLS_ALPN, Certificates, ClientAuth, Identity, challenge_key, is_acme_challenge,
+    ACME_TLS_ALPN, Certificates, ClientAuth, Identity, certificate_is_for, challenge_key,
+    is_acme_challenge,
 };
 pub use lazy::LazyChannel;
 pub use log::{LogEvent, forward_log, set_log_level};
@@ -52,7 +53,9 @@ pub use server::{
     Responded, ServerCall, Stop, TcpPort, listen, route,
 };
 pub use stream::{Event, Reading, Sent, Stream};
-pub use tls::{Configs, Session, Sessions, add_roots, certificates, private_key};
+pub use tls::{
+    Configs, Session, Sessions, add_roots, certificates, private_key, with_client_identity,
+};
 pub use unary::{Done, UnaryResult};
 pub use waiters::Waiters;
 pub use wire::Wire;

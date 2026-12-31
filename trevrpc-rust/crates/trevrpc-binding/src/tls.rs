@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use quinn::rustls::client::{
     ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
+    WantsClientCert,
 };
 use quinn::rustls::pki_types::pem::PemObject as _;
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use quinn::rustls::{ClientConfig, NamedGroup, RootCertStore};
+use quinn::rustls::{ClientConfig, ConfigBuilder, NamedGroup, RootCertStore};
 use trevrpc::Status;
 
 use crate::{Waiters, Wake, lock};
@@ -106,6 +107,24 @@ pub fn private_key(bytes: &[u8]) -> Result<PrivateKeyDer<'static>, Status> {
         PrivateKeyDer::try_from(bytes.to_vec()).map_err(str::to_owned)
     };
     key.map_err(|error| Status::invalid_argument(format!("invalid private key: {error}")))
+}
+
+/// The configuration of a client that shows servers that ask for one the certificate chain and private
+/// key in `identity`, each in PEM or DER, or none.
+///
+/// # Errors
+///
+/// `INVALID_ARGUMENT` when they are invalid or do not match.
+pub fn with_client_identity(
+    builder: ConfigBuilder<ClientConfig, WantsClientCert>,
+    identity: Option<&(Vec<u8>, Vec<u8>)>,
+) -> Result<ClientConfig, Status> {
+    let Some((chain, key)) = identity else {
+        return Ok(builder.with_no_client_auth());
+    };
+    builder
+        .with_client_auth_cert(certificates(chain)?, private_key(key)?)
+        .map_err(|error| Status::invalid_argument(format!("invalid client certificate: {error}")))
 }
 
 fn is_pem(bytes: &[u8]) -> bool {

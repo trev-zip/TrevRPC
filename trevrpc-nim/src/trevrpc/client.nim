@@ -121,6 +121,8 @@ proc startConnect(
     server_name: options.serverName.view,
     root_certificates: options.rootCertificates.view,
     only_root_certificates: uint32(options.onlyRootCertificates),
+    certificate: options.certificate.view,
+    private_key: options.privateKey.view,
     transport: uint32(options.transport.ord),
     tcp_host: options.tcpHost.view,
     tcp_port: options.tcpPort,

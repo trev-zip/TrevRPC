@@ -315,6 +315,10 @@ typedef struct TrevrpcChannelOptions {
   struct TrevrpcBytes root_certificates;
   // Nonzero to trust `root_certificates` alone.
   uint32_t only_root_certificates;
+  // The client's own certificate and those that signed it, and its private key, in PEM, for servers
+  // that ask for one. Both or neither.
+  struct TrevrpcBytes certificate;
+  struct TrevrpcBytes private_key;
   // A `TrevrpcTransport`.
   uint32_t transport;
   // Where the server listens on TCP, if that is not the URL's host and port. Both or neither.
@@ -353,8 +357,9 @@ typedef struct TrevrpcChannelOptions {
   // Nonzero for calls of methods that allow it to be sent a round trip early when the channel
   // reconnects.
   uint32_t early_data;
-  // A session of an earlier channel to the same server name that trusted the same roots, for the
-  // first QUIC connection to resume, or null. It is only read until the function returns.
+  // A session of an earlier channel to the same server name that trusted the same roots, and had the
+  // same certificate, for the first QUIC connection to resume, or null. It is only read until the
+  // function returns.
   const struct TrevrpcSession *session;
   // Metadata that joins every call's own, such as a token, and that each connection sends once.
   // `trevrpc_channel_set_metadata` changes it.
@@ -471,6 +476,16 @@ typedef struct TrevrpcMessageOptions {
   uint32_t urgency;
 } TrevrpcMessageOptions;
 
+// The certificate of a server for the clients that ask for one server name.
+typedef struct TrevrpcNamedCertificate {
+  // A DNS name, or one such as `*.example.com` for all names with one label in place of the `*` that
+  // have no certificate of their own.
+  struct TrevrpcBytes server_name;
+  // The certificate and those that signed it, and the private key, in PEM.
+  struct TrevrpcBytes certificate;
+  struct TrevrpcBytes private_key;
+} TrevrpcNamedCertificate;
+
 // A method that a server takes calls of. Zero every field that is not set.
 typedef struct TrevrpcRoute {
   // The server keeps what it needs of it.
@@ -498,15 +513,27 @@ typedef struct TrevrpcServerOptions {
   uint32_t tcp_port;
   // Nonzero to not listen on TCP.
   uint32_t no_tcp;
-  // The certificate and those that signed it, and the private key, in PEM.
+  // The certificate and those that signed it, and the private key, in PEM, for all clients but those
+  // that ask for a name that has another one.
   struct TrevrpcBytes certificate;
   struct TrevrpcBytes private_key;
-  // Nonzero to start also when both are empty, such as for an ACME client to get the first
+  // The certificates for other server names.
+  const struct TrevrpcNamedCertificate *named_certificates;
+  size_t named_certificates_len;
+  // Nonzero to start also when there are none of these, such as for an ACME client to get the first
   // certificate (see `trevrpc_server_set_challenge`). No client can connect until
   // `trevrpc_server_set_certificate`.
   uint32_t certificate_later;
   // Or a certificate for local development, of which the server keeps what it needs.
   const struct TrevrpcDevelopmentCertificate *development_certificate;
+  // Nonzero to ask clients for a certificate that one of `client_authorities` issued, on both ports,
+  // and to refuse those with another or without one.
+  uint32_t verify_clients;
+  // The certificates of these authorities, in PEM. Without any, or an invalid one, the server does not
+  // start, nor with these without `verify_clients`.
+  struct TrevrpcBytes client_authorities;
+  // Nonzero to let in clients without a certificate. `trevrpc_call_client_certificate` tells them apart.
+  uint32_t optional_client_certificates;
   const struct TrevrpcRoute *routes;
   size_t routes_len;
   // The queues that take the calls, so that each thread of a program can handle its share, or none
@@ -1020,17 +1047,22 @@ enum TrevrpcResult trevrpc_server_ports(const struct TrevrpcQueue *queue,
                                         uint32_t *udp,
                                         uint32_t *tcp);
 
-// Has a server present another certificate, in PEM, to the clients that connect from now on, such as
-// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has. The challenges stay.
+// Has a server present other certificates, in PEM, to the clients that connect from now on, such as
+// when one is renewed. They take the place of all that it has, also of those for server names, of which
+// `named` has the `named_len` new ones. With `INVALID_ARGUMENT` it keeps those it has. The challenges
+// stay.
 //
 // # Safety
 //
 // `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `certificate` and
-// `private_key` are valid.
+// `private_key` are valid. `named` points to `named_len` certificates, unless it is null, whose bytes
+// are valid.
 enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *queue,
                                                   uint64_t server,
                                                   struct TrevrpcBytes certificate,
-                                                  struct TrevrpcBytes private_key);
+                                                  struct TrevrpcBytes private_key,
+                                                  const struct TrevrpcNamedCertificate *named,
+                                                  size_t named_len);
 
 // Has a server that listens answer the TLS-ALPN-01 challenges (RFC 8737) of an ACME certificate
 // authority for `server_name`, a DNS name, with this certificate, in PEM, which an ACME client makes.
@@ -1077,6 +1109,33 @@ enum TrevrpcResult trevrpc_server_stop(const struct TrevrpcQueue *queue,
 enum TrevrpcResult trevrpc_call_info(const struct TrevrpcQueue *queue,
                                      uint64_t call,
                                      struct TrevrpcCallInfo *info);
+
+// Writes a certificate, in DER, of the client of a call to a server, of one that is to be authorized, or
+// of an HTTP request, to `certificate`, up to `capacity` bytes of it, and how many it has to `len`. The
+// one at `index` 0 is the client's own, and the others are what it sent along, such as those of
+// intermediate authorities. `len` is 0 after the last. There are only certificates that the server
+// verified, with `verify_clients`, and they stay the same.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `certificate` has room for `capacity` bytes,
+// and `len` for a number.
+enum TrevrpcResult trevrpc_call_client_certificate(const struct TrevrpcQueue *queue,
+                                                   uint64_t call,
+                                                   size_t index,
+                                                   uint8_t *certificate,
+                                                   size_t capacity,
+                                                   size_t *len);
+
+// Returns 1 if a certificate, in DER, is for `name`, a DNS name or an IP address, by its subject
+// alternative names, and 0 otherwise, also for an invalid one. It verifies nothing: this tells apart the
+// clients whose certificates `trevrpc_call_client_certificate` gives.
+//
+// # Safety
+//
+// The bytes of `certificate` and `name` are valid.
+uint32_t trevrpc_certificate_is_for(struct TrevrpcBytes certificate,
+                                    struct TrevrpcBytes name);
 
 // Reads what the transport knows about the connection of a call to a server into `stats`.
 //
@@ -1239,17 +1298,22 @@ enum TrevrpcResult trevrpc_server_ports(const struct TrevrpcQueue *queue,
                                         uint32_t *udp,
                                         uint32_t *tcp);
 
-// Has a server present another certificate, in PEM, to the clients that connect from now on, such as
-// when it is renewed. With `INVALID_ARGUMENT` it keeps the one it has. The challenges stay.
+// Has a server present other certificates, in PEM, to the clients that connect from now on, such as
+// when one is renewed. They take the place of all that it has, also of those for server names, of which
+// `named` has the `named_len` new ones. With `INVALID_ARGUMENT` it keeps those it has. The challenges
+// stay.
 //
 // # Safety
 //
 // `queue` came from `trevrpc_queue_new` and is not freed. The bytes of `certificate` and
-// `private_key` are valid.
+// `private_key` are valid. `named` points to `named_len` certificates, unless it is null, whose bytes
+// are valid.
 enum TrevrpcResult trevrpc_server_set_certificate(const struct TrevrpcQueue *queue,
                                                   uint64_t server,
                                                   struct TrevrpcBytes certificate,
-                                                  struct TrevrpcBytes private_key);
+                                                  struct TrevrpcBytes private_key,
+                                                  const struct TrevrpcNamedCertificate *named,
+                                                  size_t named_len);
 
 // Has a server that listens answer the TLS-ALPN-01 challenges (RFC 8737) of an ACME certificate
 // authority for `server_name`, a DNS name, with this certificate, in PEM, which an ACME client makes.
@@ -1296,6 +1360,33 @@ enum TrevrpcResult trevrpc_server_stop(const struct TrevrpcQueue *queue,
 enum TrevrpcResult trevrpc_call_info(const struct TrevrpcQueue *queue,
                                      uint64_t call,
                                      struct TrevrpcCallInfo *info);
+
+// Writes a certificate, in DER, of the client of a call to a server, of one that is to be authorized, or
+// of an HTTP request, to `certificate`, up to `capacity` bytes of it, and how many it has to `len`. The
+// one at `index` 0 is the client's own, and the others are what it sent along, such as those of
+// intermediate authorities. `len` is 0 after the last. There are only certificates that the server
+// verified, with `verify_clients`, and they stay the same.
+//
+// # Safety
+//
+// `queue` came from `trevrpc_queue_new` and is not freed. `certificate` has room for `capacity` bytes,
+// and `len` for a number.
+enum TrevrpcResult trevrpc_call_client_certificate(const struct TrevrpcQueue *queue,
+                                                   uint64_t call,
+                                                   size_t index,
+                                                   uint8_t *certificate,
+                                                   size_t capacity,
+                                                   size_t *len);
+
+// Returns 1 if a certificate, in DER, is for `name`, a DNS name or an IP address, by its subject
+// alternative names, and 0 otherwise, also for an invalid one. It verifies nothing: this tells apart the
+// clients whose certificates `trevrpc_call_client_certificate` gives.
+//
+// # Safety
+//
+// The bytes of `certificate` and `name` are valid.
+uint32_t trevrpc_certificate_is_for(struct TrevrpcBytes certificate,
+                                    struct TrevrpcBytes name);
 
 // Reads what the transport knows about the connection of a call to a server into `stats`.
 //

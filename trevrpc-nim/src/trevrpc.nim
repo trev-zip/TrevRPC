@@ -13,7 +13,8 @@ export
   calls.Call, calls.SendResult, calls.TimedMessage, calls.receive, calls.receiveTimed,
   calls.send, calls.setPriority, calls.supersede, calls.trySend
 export
-  certificates.DevelopmentCertificate, certificates.hashes,
+  certificates.ClientCertificates, certificates.DevelopmentCertificate,
+  certificates.NamedCertificate, certificates.hashes, certificates.isFor,
   certificates.newDevelopmentCertificate, certificates.pem
 export events.ConnectionStats
 export
@@ -26,9 +27,9 @@ export
   handlers.AuthorizationRequest, handlers.AuthorizerErrorHandler, handlers.CallFinish,
   handlers.CallInfo, handlers.ErrorHandler, handlers.Handlers,
   handlers.RequestsReceived, handlers.ServerCall, handlers.addAuthorizer,
-  handlers.addInterceptor, handlers.handle, handlers.handleHttp, handlers.info,
-  handlers.requestsReceived, handlers.sendHeaders, handlers.setTrailers,
-  handlers.setValue, handlers.stats, handlers.value
+  handlers.addInterceptor, handlers.clientCertificates, handlers.handle,
+  handlers.handleHttp, handlers.info, handlers.requestsReceived, handlers.sendHeaders,
+  handlers.setTrailers, handlers.setValue, handlers.stats, handlers.value
 export
   server.CallReport, server.CallReporter, server.Server, server.join, server.newServer,
   server.port, server.removeAcmeChallenge, server.setAcmeChallenge,

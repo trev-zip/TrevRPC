@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use trevrpc::server::{AuthorizationRequest, RequestContext};
-use trevrpc::{Metadata, Priority, RpcKind, Status, TransportKind};
+use trevrpc::{ClientCertificates, Metadata, Priority, RpcKind, Status, TransportKind};
 use trevrpc_binding::{Asked, Authorization, Cancelled, lock};
 
 use crate::TrevrpcResult;
@@ -17,7 +17,7 @@ use crate::queue::{Call, Queue, Shared};
 use crate::serving::{Turns, gone, why};
 
 /// Who called, and how.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Caller {
     pub kind: RpcKind,
     pub transport: Option<TransportKind>,
@@ -25,6 +25,7 @@ pub struct Caller {
     pub early_data: bool,
     pub priority: Option<Priority>,
     pub time_left: Option<Duration>,
+    pub certificates: ClientCertificates,
 }
 
 impl Caller {
@@ -36,6 +37,7 @@ impl Caller {
             early_data: context.early_data(),
             priority: context.request_priority(),
             time_left: context.time_remaining(),
+            certificates: context.client_certificates().clone(),
         }
     }
 }
@@ -61,7 +63,7 @@ impl Question {
         let left = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
         Caller {
             time_left: self.deadline.map(left),
-            ..self.caller
+            ..self.caller.clone()
         }
     }
 
@@ -132,6 +134,7 @@ impl Shared {
                     early_data: request.early_data,
                     priority: rpc.priority(),
                     time_left: None,
+                    certificates: request.client_certificates.clone(),
                 },
                 deadline: request.deadline,
                 unannounced: Mutex::new(Some((rpc.method.clone(), rpc.metadata.clone()))),
@@ -174,6 +177,14 @@ impl Queue {
             Call::Unary(_) | Call::Streaming(_) | Call::Http(_) => {
                 Err(TrevrpcResult::InvalidArgument)
             }
+        }
+    }
+
+    /// The verified certificates of the client of a call, or of an HTTP request.
+    pub fn client_certificates(&self, id: u64) -> Result<ClientCertificates, TrevrpcResult> {
+        match self.call(id)? {
+            Call::Http(request) => Ok(request.certificates().clone()),
+            _ => self.caller(id).map(|caller| caller.certificates),
         }
     }
 

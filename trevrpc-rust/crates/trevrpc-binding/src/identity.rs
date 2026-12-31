@@ -5,9 +5,12 @@ use std::collections::HashMap;
 use std::iter;
 use std::sync::{Arc, Mutex};
 
-use quinn::rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer};
+use quinn::rustls::client::verify_server_name;
+use quinn::rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer, ServerName};
 use quinn::rustls::server::danger::ClientCertVerifier;
-use quinn::rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use quinn::rustls::server::{
+    ClientHello, ParsedCertificate, ResolvesServerCert, WebPkiClientVerifier,
+};
 use quinn::rustls::sign::CertifiedKey;
 use quinn::rustls::{RootCertStore, ServerConfig};
 use trevrpc::Status;
@@ -112,6 +115,19 @@ impl ClientAuth {
         }
         .with_cert_resolver(resolver)
     }
+}
+
+/// Whether `certificate`, in DER, is for `name`, a DNS name or an IP address, by its subject alternative
+/// names. It does not verify the certificate: this is for languages without a library that reads one, to
+/// tell the clients apart that a [`ClientAuth`] verified.
+#[must_use]
+pub fn certificate_is_for(certificate: &[u8], name: &str) -> bool {
+    let Ok(name) = ServerName::try_from(name) else {
+        return false;
+    };
+    ParsedCertificate::try_from(&CertificateDer::from(certificate))
+        .and_then(|certificate| verify_server_name(&certificate, &name))
+        .is_ok()
 }
 
 /// The certificates of a server: some for a server name each, and one for every client that asks for

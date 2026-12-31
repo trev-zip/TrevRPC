@@ -185,6 +185,8 @@ proc startServing(
     udpProxies = options.trustedUdpProxies.views
     tcpProxies = options.trustedTcpProxies.views
     views = options.dictionaries.view
+    named = options.namedCertificates.view
+    clients = options.clientCertificates.get(ClientCertificates())
   var native = FfiServerOptions(
     address: options.address.view,
     port: options.port,
@@ -192,8 +194,13 @@ proc startServing(
     no_tcp: uint32(options.noTcp),
     certificate: options.certificate.view,
     private_key: options.privateKey.view,
+    named_certificates: FfiNamedCertificates(named.first),
+    named_certificates_len: csize_t(named.len),
     certificate_later: uint32(options.certificateLater),
     development_certificate: options.developmentCertificate.raw,
+    verify_clients: uint32(options.clientCertificates.isSome),
+    client_authorities: clients.authorities.view,
+    optional_client_certificates: uint32(clients.optional),
     routes: routes.first,
     routes_len: csize_t(routes.len),
     queues: FfiQueues(queues.first),
@@ -371,18 +378,31 @@ proc checkOwnCertificate(server: Server) {.raises: [RpcError].} =
     raise newRpcError(FailedPrecondition, "the server has a development certificate")
 
 proc setCertificate*(
-    server: Server, certificate, privateKey: string
+    server: Server,
+    certificate, privateKey: string,
+    namedCertificates: seq[NamedCertificate] = @[],
 ) {.raises: [RpcError].} =
-  ## Presents another certificate, in PEM, to the clients that connect from now on, and once the
-  ## server is started again. A server that is running refuses an invalid one, and keeps the one it has.
+  ## Presents other certificates, in PEM, to the clients that connect from now on, and once the server is
+  ## started again. They take the place of all that it has, so give it the named ones that stay, too. A
+  ## server that is running refuses them if one is invalid, and keeps those it has.
   server.checkOwnCertificate()
   if server.serving:
-    trevrpc_server_set_certificate(
-      server.raw, server.id, certificate.view, privateKey.view
-    )
-      .check("the server is stopped")
+    let
+      named = namedCertificates.view
+      replaced = trevrpc_server_set_certificate(
+        server.raw,
+        server.id,
+        certificate.view,
+        privateKey.view,
+        FfiNamedCertificates(named.first),
+        csize_t(named.len),
+      )
+    if replaced == resInvalidArgument:
+      raise newRpcError(InvalidArgument, "invalid certificate, private key or name")
+    replaced.check("the server is stopped")
   server.options.certificate = certificate
   server.options.privateKey = privateKey
+  server.options.namedCertificates = namedCertificates
 
 proc setAcmeChallenge*(
     server: Server, serverName, certificate, privateKey: string

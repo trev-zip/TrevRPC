@@ -285,6 +285,10 @@ pub struct TrevrpcChannelOptions {
     pub root_certificates: TrevrpcBytes,
     /// Nonzero to trust `root_certificates` alone.
     pub only_root_certificates: u32,
+    /// The client's own certificate and those that signed it, and its private key, in PEM, for servers
+    /// that ask for one. Both or neither.
+    pub certificate: TrevrpcBytes,
+    pub private_key: TrevrpcBytes,
     /// A `TrevrpcTransport`.
     pub transport: u32,
     /// Where the server listens on TCP, if that is not the URL's host and port. Both or neither.
@@ -323,8 +327,9 @@ pub struct TrevrpcChannelOptions {
     /// Nonzero for calls of methods that allow it to be sent a round trip early when the channel
     /// reconnects.
     pub early_data: u32,
-    /// A session of an earlier channel to the same server name that trusted the same roots, for the
-    /// first QUIC connection to resume, or null. It is only read until the function returns.
+    /// A session of an earlier channel to the same server name that trusted the same roots, and had the
+    /// same certificate, for the first QUIC connection to resume, or null. It is only read until the
+    /// function returns.
     pub session: *const TrevrpcSession,
     /// Metadata that joins every call's own, such as a token, and that each connection sends once.
     /// `trevrpc_channel_set_metadata` changes it.
@@ -1054,11 +1059,13 @@ unsafe fn connect_options(
     // SAFETY: the caller's.
     let session = unsafe { options.session.as_ref() }.map(|session| session.0.clone());
     // SAFETY: the caller's.
-    let (url, server_name, roots, tcp_host, metadata, compression) = unsafe {
+    let (url, server_name, roots, certificate, key, tcp_host, metadata, compression) = unsafe {
         (
             options.url.to_text()?,
             options.server_name.to_text()?,
             options.root_certificates.as_slice()?.to_vec(),
+            options.certificate.as_slice()?.to_vec(),
+            options.private_key.as_slice()?.to_vec(),
             options.tcp_host.to_text()?,
             read_metadata(options.metadata, options.metadata_len)?,
             compression(
@@ -1118,6 +1125,8 @@ unsafe fn connect_options(
         trust: Trust {
             mozilla: options.only_root_certificates == 0,
             roots,
+            // One without the other is an error once it is read.
+            identity: (!certificate.is_empty() || !key.is_empty()).then_some((certificate, key)),
         },
         max_message_size: (options.max_message_size != 0).then_some(options.max_message_size),
         session,
