@@ -339,7 +339,9 @@ func (l *Limiter) checkInvariants(t *testing.T) {
 func TestConcurrentCallsShareBucketsSafely(t *testing.T) {
 	clock := newClock()
 	const burst, clients, goroutines, perGoroutine = 50, 8, 16, 200
-	l := New(Options{Default: &Policy{Requests: burst, Window: time.Hour}, MaxBuckets: 64, Now: clock.Now})
+	// Every shard has room for all the clients, so none is evicted, which would
+	// give it a full bucket again, however they hash.
+	l := New(Options{Default: &Policy{Requests: burst, Window: time.Hour}, MaxBuckets: maxShards * clients, Now: clock.Now})
 
 	var allowed [clients]atomic.Int64
 	var wg sync.WaitGroup

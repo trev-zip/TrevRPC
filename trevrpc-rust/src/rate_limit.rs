@@ -887,11 +887,13 @@ mod tests {
         const BURST: u32 = 50;
         const CLIENTS: usize = 8;
         let clock = Clock::new();
+        // Every shard has room for all the clients, so none is evicted, which would give it a full
+        // bucket again, however they hash.
         let limit = Arc::new(RateLimit::new(
             clock
                 .options()
                 .with_default(policy(BURST, 3600))
-                .with_max_buckets(64),
+                .with_max_buckets(MAX_SHARDS * CLIENTS),
         ));
 
         let tasks: Vec<_> = (0..16)
