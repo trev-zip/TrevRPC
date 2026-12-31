@@ -140,10 +140,22 @@ wait_for_certificate(_Manager, _Timeout) ->
 %% Runs Pebble and its mock DNS server, Pebble validating TLS-ALPN-01
 %% challenges on `ValidationPort` of 127.0.0.1, and returns its directory
 %% URL, the ssl options that trust it, and the roots of what it issues.
+%% They bind ports another process may take first, so it retries with fresh
+%% ones.
 start_pebble(Dir, ValidationPort) ->
-    Dns = free_port(udp),
-    Acme = free_port(tcp),
-    Management = free_port(tcp),
+    start_pebble(Dir, ValidationPort, 3).
+
+start_pebble(Dir, ValidationPort, Attempts) ->
+    case try_start_pebble(Dir, ValidationPort) of
+        {ok, Pebble} -> Pebble;
+        {error, _} when Attempts > 1 -> start_pebble(Dir, ValidationPort, Attempts - 1);
+        {error, Reason} -> error({pebble_not_ready, Reason})
+    end.
+
+try_start_pebble(Dir, ValidationPort) ->
+    Dns = free_port(),
+    Acme = free_port(),
+    Management = free_port(),
     {CertFile, KeyFile, PebbleRoot} = pebble_certificate(Dir),
     DnsServer = "127.0.0.1:" ++ integer_to_list(Dns),
     Challtestsrv = start_process(
@@ -165,7 +177,7 @@ start_pebble(Dir, ValidationPort) ->
             "-doh",
             "",
             "-management",
-            "127.0.0.1:" ++ integer_to_list(free_port(tcp))
+            "127.0.0.1:0"
         ],
         []
     ),
@@ -176,7 +188,7 @@ start_pebble(Dir, ValidationPort) ->
                 <<"managementListenAddress">> => address(Management),
                 <<"certificate">> => list_to_binary(CertFile),
                 <<"privateKey">> => list_to_binary(KeyFile),
-                <<"httpPort">> => free_port(tcp),
+                <<"httpPort">> => free_port(),
                 <<"tlsPort">> => ValidationPort,
                 <<"ocspResponderURL">> => <<>>,
                 <<"externalAccountBindingRequired">> => false,
@@ -195,10 +207,25 @@ start_pebble(Dir, ValidationPort) ->
         {customize_hostname_check, [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}
     ],
     Directory = <<"https://", (address(Acme))/binary, "/dir">>,
-    ok = wait_until(fun() -> get(Directory, Ssl) end, 10000),
-    {ok, RootPem} = get(<<"https://", (address(Management))/binary, "/roots/0">>, Ssl),
-    Roots = [Der || {'Certificate', Der, not_encrypted} <- public_key:pem_decode(RootPem)],
-    #{directory => Directory, ssl => Ssl, roots => Roots, processes => [Pebble, Challtestsrv]}.
+    Processes = [Pebble, Challtestsrv],
+    maybe
+        ok ?= wait_until(fun() -> resolve(Dns) end, 10000),
+        ok ?= wait_until(fun() -> get(Directory, Ssl) end, 10000),
+        {ok, RootPem} ?= get(<<"https://", (address(Management))/binary, "/roots/0">>, Ssl),
+        Roots = [Der || {'Certificate', Der, not_encrypted} <- public_key:pem_decode(RootPem)],
+        {ok, #{directory => Directory, ssl => Ssl, roots => Roots, processes => Processes}}
+    else
+        {error, Reason} ->
+            lists:foreach(fun stop_process/1, Processes),
+            {error, Reason}
+    end.
+
+%% Asks the mock DNS server on `Port` for a name over TCP, the only
+%% transport Pebble queries it over. The server keeps running, and answers
+%% over UDP, when another process has its TCP port.
+resolve(Port) ->
+    Opts = [{nameservers, [{{127, 0, 0, 1}, Port}]}, {usevc, true}, {retry, 1}, {timeout, 1000}],
+    inet_res:resolve("trevrpc.test", in, a, Opts, 1000).
 
 address(Port) ->
     <<"127.0.0.1:", (integer_to_binary(Port))/binary>>.
@@ -236,16 +263,23 @@ get(Url, Ssl) ->
         Other -> {error, Other}
     end.
 
-wait_until(Ready, Timeout) when Timeout > 0 ->
+%% Polls `Ready` until it succeeds, for up to `Timeout` milliseconds.
+wait_until(Ready, Timeout) ->
+    poll(Ready, erlang:monotonic_time(millisecond) + Timeout).
+
+poll(Ready, Deadline) ->
     case Ready() of
         {ok, _} ->
             ok;
-        {error, _} ->
-            timer:sleep(50),
-            wait_until(Ready, Timeout - 50)
-    end;
-wait_until(Ready, _Timeout) ->
-    error({pebble_not_ready, Ready()}).
+        {error, _} = Error ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    Error;
+                false ->
+                    timer:sleep(50),
+                    poll(Ready, Deadline)
+            end
+    end.
 
 start_process(Name, Args, Env) ->
     Executable =
@@ -267,13 +301,8 @@ stop_process({Port, OsPid}) ->
         error:badarg -> ok
     end.
 
-%% A loopback port that was free a moment ago.
-free_port(udp) ->
-    {ok, Socket} = gen_udp:open(0, [{ip, {127, 0, 0, 1}}]),
-    {ok, Port} = inet:port(Socket),
-    gen_udp:close(Socket),
-    Port;
-free_port(tcp) ->
+%% A loopback TCP port that was free a moment ago.
+free_port() ->
     {ok, Socket} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
     {ok, Port} = inet:port(Socket),
     gen_tcp:close(Socket),

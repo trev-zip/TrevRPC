@@ -17,7 +17,7 @@ use quinn::rustls::pki_types::pem::PemObject as _;
 use quinn::rustls::pki_types::{CertificateDer, ServerName};
 use rustls_acme::{AcmeConfig, CertEventOk, EventOk};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use trevrpc::Status;
 use trevrpc::client::{Channel, ChannelConfig, TransportKind, TransportPolicy};
@@ -231,7 +231,7 @@ async fn try_start(
     validation_port: u16,
     listener_cert: &CertificateDer<'static>,
 ) -> TestResult<(String, quinn::rustls::RootCertStore, Vec<KillOnDrop>)> {
-    let dns_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_udp_port()?));
+    let dns_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_tcp_port()?));
     let acme_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_tcp_port()?));
     let management_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_tcp_port()?));
 
@@ -303,19 +303,16 @@ async fn try_start(
     Ok((format!("https://{acme_addr}/dir"), roots, vec![dns, pebble]))
 }
 
-fn free_udp_port() -> TestResult<u16> {
-    Ok(std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?
-        .local_addr()?
-        .port())
-}
-
+/// A loopback TCP port that was free a moment ago.
 fn free_tcp_port() -> TestResult<u16> {
     Ok(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
         .local_addr()?
         .port())
 }
 
-/// Asks the DNS server at `addr` for the A record of [`DOMAIN`], which must be 127.0.0.1 only.
+/// Asks the DNS server at `addr` for the A record of [`DOMAIN`], which must be 127.0.0.1 only. It
+/// asks over TCP, the only transport Pebble queries it over: the server keeps running, and answers
+/// over UDP, when another process has its TCP port.
 async fn resolves_to_loopback(addr: SocketAddr) -> TestResult {
     let mut name = Vec::new();
     for label in DOMAIN.split('.') {
@@ -327,11 +324,7 @@ async fn resolves_to_loopback(addr: SocketAddr) -> TestResult {
     let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     query.extend_from_slice(&name);
     query.extend_from_slice(&[0, 1, 0, 1]);
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    socket.send_to(&query, addr).await?;
-    let mut response = [0; 512];
-    let len = within!(Duration::from_secs(1), socket.recv(&mut response))??;
-    let response = response.get(..len).ok_or("oversized DNS response")?;
+    let response = within!(Duration::from_secs(1), dns_exchange(addr, &query))??;
     ensure!(
         response.get(6..8) == Some(&[0, 1][..]),
         "DNS response {response:?} has not one answer"
@@ -352,6 +345,17 @@ async fn resolves_to_loopback(addr: SocketAddr) -> TestResult {
     };
     ensure_eq!([a, b, c, d], [127, 0, 0, 1]);
     Ok(())
+}
+
+/// Sends `query` to the DNS server at `addr` over TCP, where a message follows its length in two
+/// bytes, and returns the response.
+async fn dns_exchange(addr: SocketAddr, query: &[u8]) -> TestResult<Vec<u8>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_u16(u16::try_from(query.len())?).await?;
+    stream.write_all(query).await?;
+    let mut response = vec![0; usize::from(stream.read_u16().await?)];
+    stream.read_exact(&mut response).await?;
+    Ok(response)
 }
 
 /// The body of a successful HTTP/1.0 GET of `path` from `addr`, over TLS for 127.0.0.1.

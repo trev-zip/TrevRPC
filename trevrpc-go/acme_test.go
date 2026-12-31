@@ -177,9 +177,9 @@ func startPebble(t *testing.T, validationPort int) testPebble {
 
 func tryStartPebble(t *testing.T, dir, certFile, keyFile string, validationPort int, client *http.Client) (testPebble, error) {
 	t.Helper()
-	dnsAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTestPort(t, "udp")))
-	acmeAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTestPort(t, "tcp")))
-	managementAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTestPort(t, "tcp")))
+	dnsAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTestPort(t)))
+	acmeAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTestPort(t)))
+	managementAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freeTestPort(t)))
 
 	dns := startTestProcess(t, nil, "pebble-challtestsrv",
 		"-dnsserver", dnsAddr,
@@ -253,18 +253,10 @@ func writeTestKeyPair(t *testing.T, cert tls.Certificate, certFile, keyFile stri
 	}
 }
 
-// freeTestPort returns a loopback port of network that was free a moment ago.
-func freeTestPort(t *testing.T, network string) int {
+// freeTestPort returns a loopback TCP port that was free a moment ago.
+func freeTestPort(t *testing.T) int {
 	t.Helper()
 	var lc net.ListenConfig
-	if network == "udp" {
-		conn, err := lc.ListenPacket(t.Context(), "udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = conn.Close() }()
-		return conn.LocalAddr().(*net.UDPAddr).Port
-	}
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -274,13 +266,15 @@ func freeTestPort(t *testing.T, network string) int {
 }
 
 // waitForTestDNS waits until the mock DNS server at addr resolves
-// acmeTestDomain to 127.0.0.1.
+// acmeTestDomain to 127.0.0.1 over TCP, the only transport Pebble queries it
+// over. The server keeps running, and answers over UDP, when another process
+// has its TCP port.
 func waitForTestDNS(t *testing.T, process *testProcess, addr string) error {
 	t.Helper()
 	resolver := &net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 		},
 	}
 	return waitForTestProcess(process, func(ctx context.Context) error {
