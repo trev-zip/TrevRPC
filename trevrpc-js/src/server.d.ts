@@ -73,10 +73,12 @@ export interface AuthorizationContext {
   /**
    * Aborts when the call ends before its authorizer or handler does, with a TrevRpcError that says
    * why: the client cancelled it (`Cancelled`), its deadline passed (`DeadlineExceeded`), its
-   * connection was lost or the server stops (`Unavailable`), or a request was refused, such as one
-   * that is too large. Receiving requests fails with the same error, after this aborted. They can also fail without
-   * this, as when they time out, and the handler can still answer then. Pass it to what the handler
-   * waits for.
+   * connection was lost or the server stops (`Unavailable`), or the server ended it with the error that
+   * the client gets. It does that for a request or response that is too large (`ResourceExhausted`),
+   * for a request that is not valid, and for a handler that sends no response for longer than
+   * `ServerOptions.streamIdleTimeoutMs` (`Unavailable`). Receiving requests fails with the same error,
+   * after this aborted. They can also fail without this, as when they time out, and the handler can
+   * still answer then. Pass it to what the handler waits for.
    */
   readonly signal: AbortSignal;
   /** How long the client still waits, in milliseconds, or undefined for a call without timeout. */

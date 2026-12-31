@@ -433,7 +433,7 @@ pub fn why(cancelled: Cancelled) -> Status {
         Cancelled::Deadline => Status::deadline_exceeded("the deadline passed"),
         Cancelled::ConnectionLost => Status::unavailable("the connection was lost"),
         Cancelled::Shutdown => Status::unavailable("the server stops"),
-        Cancelled::Refused(status) => status,
+        Cancelled::Failed(status) => status,
     }
 }
 

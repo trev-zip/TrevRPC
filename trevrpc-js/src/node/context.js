@@ -10,11 +10,11 @@ import { invalidArgument } from "../status.js";
 import { CancelReason, checked } from "./bridge.js";
 import { marshalMetadata, priorityCode, priorityOf, unmarshalMetadata } from "./wire.js";
 
-/** What ends a call before its handler does, by the reason, or `refusal` if that is Refused. */
-function cancellation(reason, refusal) {
+/** What ends a call before its handler does, by the reason, or `failure` if that is Failed. */
+function cancellation(reason, failure) {
   switch (reason) {
-    case CancelReason.Refused:
-      return refusal;
+    case CancelReason.Failed:
+      return failure;
     case CancelReason.Deadline:
       return deadlineExceeded("RPC deadline exceeded");
     case CancelReason.ConnectionLost:
@@ -135,8 +135,8 @@ class ArrivedContext {
    * Ends the call before its handler or authorizer does, for a reason of CancelReason and with the
    * error that came with it, and returns what it ends with.
    */
-  cancel(reason, refusal) {
-    this.#cancelled = cancellation(reason, refusal);
+  cancel(reason, failure) {
+    this.#cancelled = cancellation(reason, failure);
     this.#controller?.abort(this.#cancelled);
     return this.#cancelled;
   }
@@ -284,11 +284,11 @@ export class CallContext extends ArrivedContext {
     return this.#messageOptions;
   }
 
-  cancel(reason, refusal) {
+  cancel(reason, failure) {
     // The addon forgets the call next, though its handler may go on for a while.
     this.#lastInfo = this.#info;
     this.keepClientCertificates();
-    return super.cancel(reason, refusal);
+    return super.cancel(reason, failure);
   }
 }
 

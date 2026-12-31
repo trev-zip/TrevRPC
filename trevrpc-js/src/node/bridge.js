@@ -27,8 +27,8 @@ export const CancelReason = Object.freeze({
   Deadline: 1,
   ConnectionLost: 2,
   Shutdown: 3,
-  /** The server refused a request, with the error that comes with this. */
-  Refused: 4,
+  /** The server ended the call by itself, with the error that comes with this. */
+  Failed: 4,
 });
 
 let bridge;

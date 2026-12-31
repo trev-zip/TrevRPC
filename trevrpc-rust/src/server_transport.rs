@@ -821,6 +821,8 @@ impl<W: ResponseWriter> Call<W> {
     async fn answer_unsendable(&mut self, error: &Error) -> RequestPumpSettle {
         let status = error.status();
         tracing::error!(%error, "a response frame cannot be sent; ending the call with a lone STATUS");
+        // For a handler that still runs, as it does when its headers are what cannot be sent.
+        self.cancellation.response_failed(&status);
         self.completion.finish(Some(&status));
         let mut frames = vec![ResponseFrame::Status(wire_status(status))];
         match self.select_write(&mut frames, None).await {

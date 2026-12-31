@@ -687,6 +687,51 @@ test("a handler can answer requests that time out, which do not end its call", a
   assert.equal((await call.closeAndRecv()).message, "answered");
 });
 
+for (const { name, responses, options, code } of [
+  {
+    name: "no response in time",
+    responses: 0,
+    options: { streamIdleTimeoutMs: 100 },
+    code: Code.Unavailable,
+  },
+  {
+    name: "no other response in time",
+    responses: 1,
+    options: { streamIdleTimeoutMs: 100 },
+    code: Code.Unavailable,
+  },
+  {
+    name: "a response too many",
+    responses: 2,
+    options: { maxStreamMessages: 1 },
+    code: Code.ResourceExhausted,
+  },
+]) {
+  test(`the signal has the client's error of a call with ${name}`, async (t) => {
+    const heard = Promise.withResolvers();
+    const echo = await echoClient(
+      t,
+      {
+        async *bidi(requests, { signal }) {
+          for (let index = 0; index < responses; index += 1) {
+            yield { index };
+          }
+          await aborted(signal);
+          const error = await requests.recv().catch((thrown) => thrown);
+          heard.resolve({ error, reason: signal.reason });
+        },
+      },
+      options,
+    );
+    const call = await echo.bidi();
+    const status = await call.status.catch((thrown) => thrown);
+    const { error, reason } = await heard.promise;
+    assert.equal(error, reason);
+    assert.ok(failsWith(code, status.statusMessage)(reason));
+    assert.ok(failsWith(code)(status));
+  });
+}
+
 test("the signal says that the client's connection was lost", async (t) => {
   const started = Promise.withResolvers();
   const reasons = [];

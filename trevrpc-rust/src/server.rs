@@ -370,6 +370,8 @@ struct CancellationState {
     /// How the requests failed. Apart from the source, as they can also fail once the call was
     /// answered, which then does not cancel it.
     request_failure: OnceLock<RequestFailure>,
+    /// The status that the server ended the response with although the handler had not.
+    response_failure: OnceLock<Status>,
 }
 
 /// A cloneable, first-writer-wins RPC cancellation signal.
@@ -392,6 +394,7 @@ impl CancellationToken {
             state: Arc::new(CancellationState {
                 source: watch::channel(None).0,
                 request_failure: OnceLock::new(),
+                response_failure: OnceLock::new(),
             }),
         }
     }
@@ -440,6 +443,17 @@ impl CancellationToken {
             source,
             status: status.clone(),
         });
+    }
+
+    /// The status that the server ended the response with; see [`RequestContext::response_failure`].
+    pub(crate) fn response_failure(&self) -> Option<&Status> {
+        self.state.response_failure.get()
+    }
+
+    /// Records the status that the server ends the response with, unless it had ended it. That does
+    /// not cancel the call.
+    pub(crate) fn response_failed(&self, status: &Status) {
+        self.state.response_failure.get_or_init(|| status.clone());
     }
 
     pub(crate) fn cancel(&self, source: CancellationSource) -> bool {
@@ -1008,6 +1022,23 @@ impl RequestContext {
     #[must_use]
     pub fn request_failure(&self) -> Option<&RequestFailure> {
         self.cancellation.request_failure()
+    }
+
+    /// Returns the status that the server ended the response with by itself, if it did: the stream
+    /// idle timeout ran out, the response had a message that is too large or one too many, or its
+    /// headers were too large to send. It is the status that the client gets, also where the handler
+    /// had already returned its response. It is known before the handler's response stream is dropped
+    /// for it, and before requests that are read elsewhere fail with it.
+    #[must_use]
+    pub fn response_failure(&self) -> Option<&Status> {
+        self.cancellation.response_failure()
+    }
+
+    /// Records the status that a wrapper of handlers in another language ends the response with, in
+    /// place of a handler that did not begin it in time; see [`Self::response_failure`].
+    #[doc(hidden)]
+    pub fn fail_response(&self, status: &Status) {
+        self.cancellation.response_failed(status);
     }
 
     /// Returns whether the call was cancelled or its deadline elapsed.
@@ -2762,7 +2793,11 @@ impl Server {
                                     .with_headers(headers)
                                     .with_metadata(response_metadata.take_metadata()))
                             }
-                            Err(error) => Err(error.into_status()),
+                            Err(error) => {
+                                let status = error.into_status();
+                                cancellation.response_failed(&status);
+                                Err(status)
+                            }
                         }
                     }
                     Ok(Err(error)) => Err(error.into_status()),
@@ -3227,21 +3262,25 @@ impl Stream for RequestStream {
         if this.done {
             return Poll::Ready(None);
         }
-        let polled = this
-            .timer
-            .poll_item(&mut this.inner, "request", &this.cancellation, cx);
-        let body = match std::task::ready!(polled) {
-            Ok(Some(body)) => body,
+        let body = match std::task::ready!(this.timer.poll_next(&mut this.inner, cx)) {
+            Ok(Some(Ok(body))) => body,
             Ok(None) => {
                 this.done = true;
-                // The requests of a call that was cancelled stop where they are, which whoever
-                // reads them on another task than the handler's must not take for their end.
-                let cancelled = this.cancellation.source();
-                return Poll::Ready(cancelled.map(|source| Err(source.status().into())));
+                // The requests of a call that was cancelled, or whose response the server ended,
+                // stop where they are, which whoever reads them on another task than the handler's
+                // must not take for their end.
+                let cancelled = this.cancellation.source().map(CancellationSource::status);
+                let ended = cancelled.or_else(|| this.cancellation.response_failure().cloned());
+                return Poll::Ready(ended.map(|status| Err(status.into())));
             }
-            Err(error) => {
+            Ok(Some(Err(error))) => {
                 this.done = true;
                 return Poll::Ready(Some(Err(error)));
+            }
+            Err(reason) => {
+                this.done = true;
+                reason.cancel(&this.cancellation);
+                return Poll::Ready(Some(Err(reason.status("request").into())));
             }
         };
         let checked = check_stream_limits(
@@ -3281,24 +3320,6 @@ impl StreamTimer {
             idle: IdleTime::new(limits.idle_timeout),
             idle_timer: None,
         }
-    }
-
-    /// Polls `inner` for its next item, failing once the call's deadline passes or once the
-    /// stream's idle timeout runs out while it waits.
-    fn poll_item<T>(
-        &mut self,
-        inner: &mut BoxStream<T>,
-        direction: &'static str,
-        cancellation: &CancellationToken,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<T>>> {
-        Poll::Ready(match std::task::ready!(self.poll_next(inner, cx)) {
-            Ok(item) => item.transpose(),
-            Err(reason) => {
-                reason.cancel(cancellation);
-                Err(Error::from(reason.status(direction)))
-            }
-        })
     }
 
     /// Polls `inner` for its next item, failing once the deadline passes or once the idle timeout
@@ -3563,11 +3584,8 @@ impl Stream for ServerResponseStream {
         if let Some(headers) = this.headers.take() {
             return Poll::Ready(Some(Ok(ResponseFrame::Headers(headers))));
         }
-        let polled = this
-            .timer
-            .poll_item(&mut this.inner, "response", &this.cancellation, cx);
-        let frame = match std::task::ready!(polled) {
-            Ok(Some(body)) => {
+        let frame = match std::task::ready!(this.timer.poll_next(&mut this.inner, cx)) {
+            Ok(Some(Ok(body))) => {
                 // A message that does not fit a frame ends the call here, where the writer has
                 // not yet been given anything it cannot send, and the messages before it still go.
                 let checked = crate::framing::validate_payload_len(body.len(), this.max_frame_size)
@@ -3584,13 +3602,23 @@ impl Stream for ServerResponseStream {
                     Ok(()) => Ok(ResponseFrame::message(body)),
                     Err(error) => {
                         this.done = true;
+                        this.cancellation.response_failed(&error.status());
                         Err(error)
                     }
                 }
             }
-            Err(error) => {
+            Ok(Some(Err(error))) => {
                 this.done = true;
                 Err(error)
+            }
+            Err(reason) => {
+                this.done = true;
+                let status = reason.status("response");
+                match reason {
+                    StreamTimeoutReason::Deadline => reason.cancel(&this.cancellation),
+                    StreamTimeoutReason::Idle => this.cancellation.response_failed(&status),
+                }
+                Err(status.into())
             }
             Ok(None) => {
                 this.done = true;

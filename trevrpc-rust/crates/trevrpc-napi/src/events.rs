@@ -466,7 +466,7 @@ impl Batch {
                     Cancelled::Deadline => (1.0, None),
                     Cancelled::ConnectionLost => (2.0, None),
                     Cancelled::Shutdown => (3.0, None),
-                    Cancelled::Refused(status) => (4.0, Some(status)),
+                    Cancelled::Failed(status) => (4.0, Some(status)),
                 };
                 self.words.push(reason);
                 self.status(status.unwrap_or_else(Status::ok));

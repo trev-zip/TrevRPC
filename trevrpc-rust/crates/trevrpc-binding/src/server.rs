@@ -247,8 +247,9 @@ pub enum Cancelled {
     Deadline,
     ConnectionLost,
     Shutdown,
-    /// The server refused a request, such as one that is too large, and answered with this.
-    Refused(Status),
+    /// The server ended it by itself and answered with this: it refused a request, such as one that
+    /// is too large, or a response, or the handler sent none for longer than the idle timeout.
+    Failed(Status),
 }
 
 impl From<CancellationSource> for Cancelled {
@@ -381,10 +382,14 @@ impl<H> ServerCall<H> {
         if let Some(source) = self.context.cancellation_source() {
             return Some(source.into());
         }
+        // Before how the requests failed, as those of a call that this ended may fail after it.
+        if let Some(status) = self.context.response_failure() {
+            return Some(Cancelled::Failed(status.clone()));
+        }
         let failure = self.context.request_failure()?;
         Some(match failure.source {
             Some(source) => source.into(),
-            None => Cancelled::Refused(failure.status.clone()),
+            None => Cancelled::Failed(failure.status.clone()),
         })
     }
 
@@ -642,9 +647,15 @@ pub fn route<H: Handler>(
         async move {
             match idle_timeout {
                 None => dispatched.started().await,
-                Some(timeout) => tokio::time::timeout(timeout, dispatched.started())
-                    .await
-                    .map_err(|_| Status::unavailable("response stream idle timeout"))?,
+                Some(timeout) => {
+                    let started = tokio::time::timeout(timeout, dispatched.started()).await;
+                    if started.is_err() {
+                        let status = Status::unavailable("response stream idle timeout");
+                        // Before the return drops `dispatched`, which tells the handler why.
+                        dispatched.call.context.fail_response(&status);
+                        return Err(status.into());
+                    }
+                }
             }
             let responses: BoxStream<Vec<u8>> = Box::pin(Responses {
                 dispatched,
@@ -777,16 +788,92 @@ impl<W: Wake> Requests<W> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use bytes::Bytes;
+    use futures_util::StreamExt as _;
     use tokio::sync::{mpsc, oneshot};
     use tokio::time::{Instant, sleep, timeout};
-    use trevrpc::Code;
+    use trevrpc::server::{RouteOptions, Server, ServerOptions};
+    use trevrpc::{Code, ResponseFrame, RpcKind, RpcRequest, Status};
 
-    use super::Requests;
+    use super::{Cancelled, Dispatched, Handler, Limit, Requests, ServerCall, route};
     use crate::Taken;
     use crate::testing::{IDLE, Signals, idling_requests};
+
+    /// Tells the test how its call ended.
+    struct Gone(mpsc::UnboundedSender<Option<Cancelled>>);
+
+    impl Handler for Gone {
+        fn room(&self) {}
+
+        fn gone(&self, cancelled: Option<Cancelled>, _waiting: bool) {
+            self.0.send(cancelled).expect("the test waits");
+        }
+    }
+
+    /// Calls a method whose handler does what `answer` does, and then nothing more. Returns the
+    /// status that the client gets, and what the handler hears.
+    async fn unanswered(
+        options: ServerOptions,
+        answer: impl Fn(&ServerCall<Gone>) + Send + Sync + 'static,
+    ) -> (Status, Option<Cancelled>) {
+        const PATH: &str = "/test.Service/Method";
+        let kind = RpcKind::ServerStreaming;
+        let mut server = Server::new();
+        server.set_options(options);
+        let (heard, mut ends) = mpsc::unbounded_channel();
+        let (path, options) = (PATH.to_owned(), RouteOptions::new());
+        route(&mut server, path, kind, options, move |incoming| {
+            let call = ServerCall::new(incoming.context, Gone(heard.clone()), Limit::MANY);
+            answer(&call);
+            Dispatched::new(call, Arc::new(AtomicBool::new(false)))
+        });
+        let request = RpcRequest::new(PATH).with_kind(kind);
+        let requests = futures_util::stream::empty().boxed();
+        let mut frames = server
+            .handle_streaming_request(request, Bytes::new(), requests)
+            .await;
+        let status = loop {
+            match frames.next().await.expect("a status") {
+                Ok(ResponseFrame::Status(status)) => break status,
+                Ok(_) => {}
+                Err(error) => break error.into_status(),
+            }
+        };
+        drop(frames);
+        (status, ends.recv().await.expect("the end of the call"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handler_hears_the_status_that_the_server_ended_its_call_with() {
+        let idle = || ServerOptions::new().with_stream_idle_timeout(Some(IDLE));
+        let one = ServerOptions::new().with_max_stream_messages(Some(1));
+        let ends = [
+            // Before the headers may go out, which the binding times, and after, which the runtime does.
+            unanswered(idle(), |_| {}).await,
+            unanswered(idle(), ServerCall::start).await,
+            unanswered(one, |call| {
+                call.respond(vec![1], None);
+                call.respond(vec![2], None);
+            })
+            .await,
+        ];
+        let codes = [
+            Code::Unavailable,
+            Code::Unavailable,
+            Code::ResourceExhausted,
+        ];
+        for ((status, cancelled), code) in ends.into_iter().zip(codes) {
+            assert_eq!(status.code(), code);
+            let Some(Cancelled::Failed(heard)) = cancelled else {
+                panic!("the server ended the call, not {cancelled:?}");
+            };
+            assert_eq!(heard.code(), code);
+            assert_eq!(heard.message(), status.message());
+        }
+    }
 
     /// The requests of a call with an idle timeout, on the test's own paused runtime, that a task
     /// reads ahead of the handler, which is the test.

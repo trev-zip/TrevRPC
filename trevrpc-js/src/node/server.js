@@ -757,11 +757,11 @@ class Authorization {
   // Events.
 
   /** The call ended before the authorizer did, or was accepted and gets to no handler. */
-  cancelled(reason, refusal) {
+  cancelled(reason, failure) {
     this.#bridge.forget(this.#id);
     if (!this.#ended) {
       this.#ended = true;
-      this.#context.cancel(reason, refusal);
+      this.#context.cancel(reason, failure);
     }
   }
 }
@@ -1032,8 +1032,8 @@ class ServerCall {
   }
 
   /** The call ended before its handler did: whatever the handler waits for or asks for fails. */
-  cancelled(reason, refusal) {
-    const error = this.#context.cancel(reason, refusal);
+  cancelled(reason, failure) {
+    const error = this.#context.cancel(reason, failure);
     this.#fail(error);
     this.#incoming?.fail(error);
     this.room();

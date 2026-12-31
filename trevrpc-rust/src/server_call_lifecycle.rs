@@ -270,6 +270,10 @@ struct Setup {
     max_frame_size: usize,
     /// The frame limit of the transport's writer, when it is not the server's.
     writer_max_frame_size: Option<usize>,
+    /// The server's limit on the messages of a stream.
+    max_messages: Option<usize>,
+    /// The server's stream idle timeout.
+    idle_timeout: Option<Duration>,
     writes_before_stall: usize,
     failure: RequestFailure,
     /// The priority the request carries.
@@ -289,6 +293,8 @@ impl Setup {
             timeout_nanos: 0,
             max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             writer_max_frame_size: None,
+            max_messages: None,
+            idle_timeout: None,
             writes_before_stall: usize::MAX,
             failure: RequestFailure::Reset,
             priority: None,
@@ -301,7 +307,11 @@ impl Setup {
 
 /// Serves one call of `setup.kind` to `server` over the fake transport, with one request slot.
 async fn serve(mut server: Server, observed: Observed, setup: Setup) -> Harness {
-    server.set_options(ServerOptions::new().with_max_frame_size(setup.max_frame_size));
+    let options = ServerOptions::new()
+        .with_max_frame_size(setup.max_frame_size)
+        .with_max_stream_messages(setup.max_messages)
+        .with_stream_idle_timeout(setup.idle_timeout);
+    server.set_options(options);
     server.set_metrics(observed.clone());
     server.add_interceptor(observed.clone());
     let request = RpcRequest {
@@ -522,14 +532,16 @@ ends_report!(
     Ending::Shutdown
 );
 
-/// Why a call ended, as its context says: what cancelled it, and the code its requests failed with.
-type Why = (Option<CancellationSource>, Option<Code>);
+/// Why a call ended, as its context says: what cancelled it, the code its requests failed with, and
+/// the one that the server ended its response with.
+type Why = (Option<CancellationSource>, Option<Code>, Option<Code>);
 
 fn why(context: &RequestContext) -> Why {
     let failure = context.request_failure();
     (
         context.cancellation_source(),
         failure.map(|failure| failure.status.code()),
+        context.response_failure().map(Status::code),
     )
 }
 
@@ -605,13 +617,19 @@ async fn a_dropped_handler_knows_why_its_call_ended() {
     let connection = Some(CancellationSource::ConnectionLost);
     let stopping = Some(CancellationSource::ServerShutdown);
     for kind in [RpcKind::Unary, RpcKind::BidirectionalStreaming] {
-        dropped_handler_knows_why(kind, reset(), fail, (peer, Some(Code::Cancelled))).await;
-        dropped_handler_knows_why(kind, lost(), fail, (connection, Some(Code::Unavailable))).await;
+        dropped_handler_knows_why(kind, reset(), fail, (peer, Some(Code::Cancelled), None)).await;
+        dropped_handler_knows_why(
+            kind,
+            lost(),
+            fail,
+            (connection, Some(Code::Unavailable), None),
+        )
+        .await;
         // The server refuses the request, which is no cancellation.
-        let too_large = (None, Some(Code::ResourceExhausted));
+        let too_large = (None, Some(Code::ResourceExhausted), None);
         dropped_handler_knows_why(kind, refused(), fail, too_large).await;
-        dropped_handler_knows_why(kind, reset(), stop, (peer, None)).await;
-        dropped_handler_knows_why(kind, reset(), shut_down, (stopping, None)).await;
+        dropped_handler_knows_why(kind, reset(), stop, (peer, None, None)).await;
+        dropped_handler_knows_why(kind, reset(), shut_down, (stopping, None, None)).await;
     }
 }
 
@@ -664,22 +682,119 @@ async fn a_context_knows_how_the_requests_failed_before_their_reader_does() {
     }
 }
 
-/// A call whose response does not fit the frame limit.
+/// Serves a bidirectional call that the server ends with `code` although its handler had not: that
+/// sends `responses`, after `headers` if it has some, and then goes on. Checks that the call's context
+/// says so once the response is dropped, and that whoever reads the requests elsewhere, which the
+/// client does not finish, does not take it for their end.
+async fn server_ends_response(
+    setup: Setup,
+    headers: Option<&'static str>,
+    responses: &'static [&'static str],
+    code: Code,
+) {
+    use futures_util::StreamExt as _;
+
+    let why = Arc::new(Mutex::new(None));
+    let (heard, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let mut server = Server::new();
+    let asked = Arc::clone(&why);
+    let options = RouteOptions::new();
+    server.route_request_stream(
+        PATH,
+        setup.kind,
+        options,
+        move |context, _body, mut requests| {
+            if let Some(headers) = headers {
+                context
+                    .set_response_header("headers", headers)
+                    .expect("a header");
+            }
+            // It reads ahead of the handler, which does not wait for them.
+            requests.set_awaited(false);
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                let end = requests.next().await;
+                let end = end.map(|end| end.expect_err("no message").into_status().code());
+                heard.send(end).expect("the test waits");
+            });
+            let asks = AsksWhy {
+                context,
+                why: Arc::clone(&asked),
+            };
+            async move {
+                let sent =
+                    crate::stream::from_iter(responses.iter().map(|body| body.as_bytes().to_vec()));
+                let responses = sent.chain(futures_util::stream::pending());
+                // Dropped with the stream.
+                let responses = responses.inspect(move |_| {
+                    let _ = &asks;
+                });
+                Ok(responses.boxed())
+            }
+        },
+    );
+    let mut harness = serve(server, Observed::default(), setup).await;
+    ends(&mut harness).await;
+    assert_eq!(harness.wire().status_codes(), [code]);
+    assert_eq!(harness.observed.finishes(), [code]);
+    let why = *why.lock().expect("lock");
+    assert_eq!(why, Some((None, None, Some(code))));
+    let read = tokio::time::timeout(Duration::from_secs(5), reads.recv());
+    assert_eq!(read.await.expect("the requests end"), Some(Some(code)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_response_knows_that_the_server_ended_it() {
+    const LARGE: &str = "larger than any frame of a server whose limit is that of 64 bytes may be";
+
+    let setup = || Setup::new(RpcKind::BidirectionalStreaming);
+    let idle = || Setup {
+        idle_timeout: Some(Duration::from_secs(1)),
+        ..setup()
+    };
+    server_ends_response(idle(), None, &[], Code::Unavailable).await;
+    server_ends_response(idle(), None, &["one"], Code::Unavailable).await;
+    let limited = Setup {
+        max_messages: Some(1),
+        ..setup()
+    };
+    server_ends_response(limited, None, &["one", "two"], Code::ResourceExhausted).await;
+    let small = || Setup {
+        max_frame_size: 64,
+        ..setup()
+    };
+    server_ends_response(small(), None, &[LARGE], Code::ResourceExhausted).await;
+    // These are found only as they are written, while the handler goes on.
+    server_ends_response(small(), Some(LARGE), &[], Code::ResourceExhausted).await;
+}
+
+/// A call whose response does not fit the frame limit, which its context says although the handler
+/// has returned the response by then.
 async fn oversized_response(kind: RpcKind) -> Harness {
+    let kept = Arc::new(Mutex::new(None));
+    let keep = Arc::clone(&kept);
     let mut server = Server::new();
     if kind == RpcKind::Unary {
-        server.route(PATH, |_body| async { Ok(vec![7_u8; 2000]) });
+        server.route_with_context(PATH, move |context, _body| {
+            *keep.lock().expect("lock") = Some(context);
+            async { Ok(vec![7_u8; 2000]) }
+        });
     } else {
-        server.route_streaming(PATH, kind, |_body, _requests| async {
-            let replies: crate::BoxStream<Vec<u8>> =
-                crate::stream::from_iter([b"ok".to_vec(), vec![7_u8; 2000]]);
-            Ok(replies)
+        server.route_streaming_with_context(PATH, kind, move |context, _body, _requests| {
+            *keep.lock().expect("lock") = Some(context);
+            async {
+                let replies: crate::BoxStream<Vec<u8>> =
+                    crate::stream::from_iter([b"ok".to_vec(), vec![7_u8; 2000]]);
+                Ok(replies)
+            }
         });
     }
     let mut setup = Setup::new(kind);
     setup.max_frame_size = 1024;
     let mut harness = serve(server, Observed::default(), setup).await;
     ends(&mut harness).await;
+    let why = kept.lock().expect("lock").as_ref().map(why);
+    assert_eq!(why, Some((None, None, Some(Code::ResourceExhausted))));
     harness
 }
 

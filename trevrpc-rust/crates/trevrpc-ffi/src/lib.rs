@@ -110,8 +110,9 @@ pub enum TrevrpcEventKind {
     ///
     /// A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
     /// cancelled it (1) or is gone (14), its deadline passed (4), the server stops (14), or the
-    /// library refused a request, with the code that it answered with, such as 8 for one that is too
-    /// large and 3 for one that is not valid. One that `trevrpc_call_accept` accepted gets it, with the
+    /// library ended it, with the code and message that it answered with. That is 8 for a request or
+    /// response that is too large, 3 for a request that is not valid, and 14 for a call that got no
+    /// response for longer than `stream_idle_timeout_ms`. One that `trevrpc_call_accept` accepted gets it, with the
     /// code CANCELLED (1), when it ends without `CALL_RECEIVED`: the server does not have its method
     /// or has `max_calls` already, or the client has to send the call again, which then is another one.
     CallEnded = 5,

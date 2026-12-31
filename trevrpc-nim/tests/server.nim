@@ -768,6 +768,36 @@ proc testIdle(client: Client, certificate: DevelopmentCertificate) {.async.} =
   await channel.close()
   await server.stop()
 
+proc testEndedByServer(client: Client, certificate: DevelopmentCertificate) {.async.} =
+  ## Interceptors hear how the server ended a call whose handler had not, as the client does.
+  let
+    log = newAsyncQueue[string]()
+    server = newServer(
+      ServerOptions(
+        address: "127.0.0.1",
+        developmentCertificate: certificate,
+        streamIdleTimeout: 200.milliseconds,
+      )
+    )
+  server.addInterceptor do(call: ServerCall) -> Future[CallFinish] {.async.}:
+    return proc(status: Status) =
+      log.add $status.code & " " & status.message
+  server.handle(Chat) do(call: ServerCall) {.async.}:
+    if call.metadata.len > 0:
+      doAssert await call.send(bytes("one"))
+    await waitForever()
+  await server.start()
+  let channel = await client.connect(server, certificate)
+  for metadata in [@[], @[("send", bytes("one"))]]:
+    let call = channel.stream(Chat, options = CallOptions(metadata: metadata))
+    if metadata.len > 0:
+      doAssert (await call.receive()) == some(bytes("one"))
+    let status = expectError(Unavailable, await call.receive().wait(Patience))
+    doAssert status.message == "response stream idle timeout", status.message
+    await log.expect(@["Unavailable response stream idle timeout"])
+  await channel.close()
+  await server.stop()
+
 proc testStops(certificate: DevelopmentCertificate) {.async.} =
   ## Whoever asks last wins, however stops and starts overlap.
   let server =
@@ -882,6 +912,7 @@ proc main() {.async.} =
     await testSignals(certificate)
   await client.testUrgencies(certificate)
   await client.testIdle(certificate)
+  await client.testEndedByServer(certificate)
   await testStops(certificate)
   await client.close()
   echo "ok"

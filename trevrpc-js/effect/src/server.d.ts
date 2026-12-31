@@ -87,8 +87,8 @@ type ServiceContext<Service> = Service extends EffectService<infer R> ? R : neve
  * server's.
  *
  * Each call runs in a scope of its own, which closes when the handler's effect or stream is over.
- * The end of a call, because the client cancelled it, its deadline passed, its connection was lost or
- * the server stops, interrupts its handler.
+ * The end of a call, because the client cancelled it, its deadline passed, its connection was lost, or
+ * the server stops or ended it, interrupts its handler.
  *
  * The `TrevRpcError` that a handler fails with fails the call with its status, metadata and details,
  * and handlers can fail with nothing else. Defects go to `EffectServerOptions.onError`, and the
