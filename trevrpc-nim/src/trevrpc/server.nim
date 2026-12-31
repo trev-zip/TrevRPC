@@ -156,11 +156,14 @@ proc handle(queue: EventQueue, event: Event) =
 proc stopSoon*(handlers: Handlers) =
   ## Has the server stop that these are the handlers of, without waiting for it: from a handler, which
   ## `stop` would wait for, or from any other proc of its thread. Whoever waits in `join` hears of that,
-  ## and calls `stop` for the rest.
+  ## and calls `stop` for the rest. A `start` that is not done, as while the set-up procs of threads run,
+  ## raises instead, as it does for `stop`.
   if handlers of Server:
     let server = Server(handlers)
     if server.serving:
       discard trevrpc_server_stop(server.raw, server.id)
+    elif not server.threads.isNil:
+      server.threads.stopServer()
   else:
     stopServer()
 

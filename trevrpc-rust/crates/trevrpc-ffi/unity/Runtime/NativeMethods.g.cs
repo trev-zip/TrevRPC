@@ -23,7 +23,7 @@ namespace TrevRpc.Native
         ///  The version of this ABI, which `trevrpc_abi_version` returns. It changes when a struct or a
         ///  function does.
         /// </summary>
-        internal const uint TREVRPC_ABI_VERSION = 9;
+        internal const uint TREVRPC_ABI_VERSION = 10;
 
 
 

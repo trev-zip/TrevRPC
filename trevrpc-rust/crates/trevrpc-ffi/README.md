@@ -99,7 +99,7 @@ The static library exposes the symbols of the zstd it bundles, which can clash w
 
 ## Tests
 
-`cargo test -p trevrpc-ffi` compiles [`tests/client.c`](tests/client.c) and [`tests/server.c`](tests/server.c) against the header and both libraries. It runs the first against a server, and the second serves and calls itself. It also checks the header, and [`tests/reconnect.rs`](tests/reconnect.rs) takes the server away from a channel over QUIC and TCP. After changing the ABI, write the C and C# declarations again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-ffi --test header`.
+`cargo test -p trevrpc-ffi` compiles [`tests/client.c`](tests/client.c) and [`tests/server.c`](tests/server.c) against the header and both libraries. It runs the first against a server, and the second serves and calls itself. It also checks the header, and [`tests/reconnect.rs`](tests/reconnect.rs) takes the server away from a channel over QUIC and TCP. After changing the ABI, raise `TREVRPC_ABI_VERSION`, and write the C and C# declarations again with `TREVRPC_UPDATE_BINDINGS=1 cargo test -p trevrpc-ffi --test header`. The test fails until `VERSIONED` in [`tests/header.rs`](tests/header.rs) has the new version and digest, which it prints.
 
 [`tests/csharp/client`](tests/csharp/client) does the same for the Unity package, and needs the .NET 11 SDK. The `trevrpc-rust-test` check runs it, and so does:
 

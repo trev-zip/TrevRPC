@@ -7,6 +7,11 @@
 
 use std::path::Path;
 
+use trevrpc_ffi::TREVRPC_ABI_VERSION;
+
+/// The version of the ABI, and the digest of the declarations that it stands for.
+const VERSIONED: (u32, u64) = (10, 0xacc4_b09c_949a_0233);
+
 fn check(path: &str, generated: &str) {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
     if std::env::var_os("TREVRPC_UPDATE_BINDINGS").is_some() {
@@ -33,6 +38,28 @@ fn header_is_current() {
         .write(&mut header);
     let header = String::from_utf8(header).expect("a UTF-8 header");
     check("include/trevrpc.h", &header);
+
+    let current = (TREVRPC_ABI_VERSION, digest(&header));
+    assert!(
+        current == VERSIONED,
+        "the ABI is ({}, {:#018x}), and not VERSIONED: if the declarations changed since \
+         the version on main, raise TREVRPC_ABI_VERSION, and then set VERSIONED to that",
+        current.0,
+        current.1,
+    );
+}
+
+/// The FNV-1a hash of the declarations in `header`, without its comments and the version.
+fn digest(header: &str) -> u64 {
+    header
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .filter(|line| !line.starts_with("#define TREVRPC_ABI_VERSION "))
+        .flat_map(|line| line.bytes().chain(*b"\n"))
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 #[test]

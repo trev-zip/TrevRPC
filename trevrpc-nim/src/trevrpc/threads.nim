@@ -51,6 +51,7 @@ type
     ready, done: int ## How many threads tried to set up their handlers, and ended these.
     server: uint64
     serving: ptr FfiQueue ## The queue of `server`, or nil while there is none.
+    isStopped: bool ## Whether it was to stop before it was there, and must not start.
     shared: seq[Shared]
     members: seq[Member] ## Which does not grow, so that they stay where they are.
 
@@ -113,13 +114,19 @@ proc sharedBySetUps*(
     result = crew.shared[sharing].value
   inc sharing
 
-proc stopServer*() =
-  ## Stops the server that this thread has handlers of, without waiting for it.
+proc stopServer(crew: ptr Crew) =
   if crew.isNil:
     return
   withLock crew.lock:
-    if not crew.serving.isNil:
+    if crew.serving.isNil:
+      crew.isStopped = true
+    else:
       discard trevrpc_server_stop(crew.serving, crew.server)
+
+proc stopServer*() =
+  ## Stops the server that this thread has handlers of, without waiting for it. One that still waits for
+  ## the threads does not start.
+  crew.stopServer()
 
 proc tell(crew: ptr Crew, count: var int) =
   withLock crew.lock:
@@ -234,6 +241,10 @@ proc areDone(threads: Threads): bool =
   withLock threads.crew.lock:
     result = threads.crew.done == threads.crew.members.len
 
+proc stopServer*(threads: Threads) =
+  ## As above, from the thread that starts the server.
+  threads.crew.stopServer()
+
 proc wake*(threads: Threads) =
   ## Has those that wait for `change` look again.
   threads.changed.fire()
@@ -308,8 +319,10 @@ proc serve*(
     start: proc(): uint64 {.gcsafe, raises: [RpcError].},
 ) {.raises: [RpcError].} =
   ## Has the threads know the server that `start` starts from `queue` before one of them handles a call,
-  ## which may be to stop it.
+  ## which may be to stop it. Raises if one of them already did.
   withLock threads.crew.lock:
+    if threads.crew.isStopped:
+      raise newRpcError(Cancelled, "the server was stopped")
     threads.crew.server = start()
     threads.crew.serving = queue
 
