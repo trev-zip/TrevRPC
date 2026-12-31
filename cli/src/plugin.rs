@@ -592,8 +592,7 @@ fn metadata_version(executable: &Executable, install: Option<Install>) -> Option
             )
         }
         Install::Package(Package::Nimble(package)) => {
-            // Nimble's bin links to the program in its package's directory.
-            let path = fs::canonicalize(&executable.program).ok()?;
+            let path = nimble::linked(&executable.program)?;
             let (_, version) = nimble::installed(&path, package.name)?;
             Version::parse(version).ok()
         }
@@ -1163,6 +1162,50 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// Where Nimble can't link, on Windows, it writes a script that runs the program in its package's
+    /// directory, and another for Git's shell next to it.
+    #[test]
+    fn nimbles_scripts_for_windows_give_the_version_of_their_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let nim = Some(Install::Package(Package::Nimble(nimble::PROTOBUF_NIM)));
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let script = bin.join("protoc-gen-x.cmd");
+        for version in ["0.2.1", "0.3.0"] {
+            let package =
+                format!("protobuf_nim-{version}-c54adaf32e4c5bc602f8794261eec8a5905f8c11");
+            let dir = temp.path().join("pkgs2").join(&package);
+            fs::create_dir_all(&dir).unwrap();
+            let program = dir.join("protoc-gen-x.exe");
+            fs::write(&program, "").unwrap();
+            for source in [
+                format!(
+                    "@chcp 65001 > nul\n@\"%~dp0\\..\\pkgs2\\{package}\\protoc-gen-x.exe\" %*\n"
+                ),
+                // Without `chcp` in Nimble's configuration, and with Windows' ends of lines.
+                format!("@\"%~dp0\\..\\pkgs2\\{package}\\protoc-gen-x.exe\" %*\r\n"),
+                // For packages on another drive.
+                format!("@chcp 65001 > nul\n@\"{}\" %*\n", program.display()),
+            ] {
+                fs::write(&script, &source).unwrap();
+                assert_eq!(
+                    directory_version(&Executable::at(script.clone()), nim),
+                    Version::parse(version).ok(),
+                    "{source}"
+                );
+            }
+        }
+        // Any other script, and one whose package is gone, say nothing.
+        for source in ["", "@echo off\n", "@\"%~dp0\\..\\x.exe\" %*\n", "@\"%~dp0"] {
+            fs::write(&script, source).unwrap();
+            assert_eq!(
+                directory_version(&Executable::at(script.clone()), nim),
+                None,
+                "{source}"
+            );
+        }
     }
 
     #[test]

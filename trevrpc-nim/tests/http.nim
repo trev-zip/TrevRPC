@@ -455,8 +455,9 @@ proc main() {.async.} =
   for version in Versions:
     await curl.testStreams(version, seen, file)
     await curl.testFailures(version, seen)
-    # A client that is killed says nothing over UDP, which takes until the idle timeout to notice.
-    if version != Http3:
+    # A client that is killed says nothing over UDP, which takes until the idle timeout to notice. Nor
+    # does Wine always close the TCP connection of a program that is killed, as Windows does.
+    if version != Http3 and getEnv("TREVRPC_WINE").len == 0:
       await curl.testGone(version, seen)
   await server.stop()
   for version in Versions:

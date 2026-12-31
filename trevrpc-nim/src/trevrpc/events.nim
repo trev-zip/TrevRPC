@@ -74,18 +74,21 @@ proc handleBatch(queue: EventQueue): bool =
   count == PollBatch
 
 proc run(queue: EventQueue) {.async: (raises: []).} =
+  ## Handles the events until the queue is closed, whose `closeQueue` waits for this to end. It may be
+  ## open again by then, with another task that does this.
+  let
+    raw = queue.raw
+    signal = queue.signal
   try:
     while true:
-      await queue.signal.wait()
-      if queue.raw.isNil:
-        # The signal came just before `close`, whose cancellation is lost then: this must end by
-        # itself, as `close` waits for it.
+      await signal.wait()
+      if queue.raw != raw:
         break
       while queue.handleBatch():
         # Peers can have events come faster than they are handled, which must not keep the event loop
         # from anything else.
         await sleepAsync(ZeroDuration)
-        if queue.raw.isNil:
+        if queue.raw != raw:
           return
   except CancelledError:
     discard
@@ -118,7 +121,10 @@ proc closeQueue*(queue: EventQueue) {.async: (raises: []).} =
   if raw.isNil:
     return
   queue.raw = nil
-  await queue.handling.cancelAndWait()
+  # Not by cancelling it. On Windows, chronos frees what a cancelled wait for a signal has, even if the
+  # event loop is about to use that because the signal came just before.
+  discard signal.fireSync().expect("a signal can be fired")
+  await noCancel queue.handling
   # Nothing calls `wake` after this.
   trevrpc_queue_free(raw)
   discard signal.close()

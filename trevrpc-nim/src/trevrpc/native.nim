@@ -184,8 +184,13 @@ proc findNative(): Native =
 const
   native = findNative()
   systemLibraries =
-    # On the others, the compiler links what the library needs by itself.
-    when defined(linux): "-lm -lpthread -ldl" else: ""
+    # The compiler links whatever else the library needs by itself.
+    when defined(linux):
+      "-lm -lpthread -ldl"
+    elif defined(windows):
+      "-luserenv" # Not for the released library, whose optimization drops what uses it.
+    else:
+      ""
 
 {.passc: "-I" & quote(native.includes).}
 {.passl: quote(native.library) & " " & systemLibraries.}

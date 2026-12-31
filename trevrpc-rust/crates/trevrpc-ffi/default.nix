@@ -11,6 +11,9 @@
   # the package trevrpc-nim-native (see trevrpc-nim/native).
   forNim ? false,
 }:
+let
+  inherit (stdenv.hostPlatform) extensions isWindows;
+in
 trev.libs.mkRustPackage (final: {
   pname = if forNim then "trevrpc-nim-native" else "trevrpc-ffi";
   version = "0.0.0";
@@ -54,16 +57,19 @@ trev.libs.mkRustPackage (final: {
     install -Dm644 -t "$out/lib" "$release/libtrevrpc_ffi.a"
   ''
   + lib.optionalString (!forNim) ''
-    install -Dm755 -t "$out/lib" "$release/libtrevrpc_ffi${stdenv.hostPlatform.extensions.sharedLibrary}"
-    install -Dm755 -t "$out/libexec" "$release/test_ffi_client"
+    install -Dm755 -t "$out/lib" "$release/${
+      # Windows has no prefix for libraries.
+      lib.optionalString (!isWindows) "lib"
+    }trevrpc_ffi${extensions.sharedLibrary}"
+    install -Dm755 -t "$out/libexec" "$release/test_ffi_client${extensions.executable}"
   ''
   + ''
     cp -R crates/trevrpc-ffi/include "$out/include"
     runHook postInstall
   '';
 
-  # What nixpkgs' GCC links every program for Windows with, which trevrpc-nim's release makes one of. The
-  # library itself needs no more than any GCC there has.
+  # What nixpkgs' GCC links every program for Windows with, as trevrpc-nim's release and its tests there
+  # make them. The library itself needs no more than any GCC there has.
   passthru = lib.optionalAttrs stdenv.hostPlatform.isMinGW {
     threads = lib.getLib windows.mcfgthreads;
   };
@@ -72,7 +78,7 @@ trev.libs.mkRustPackage (final: {
     description = "TrevRPC's Rust client and server behind a C ABI";
     homepage = "https://trev.zip/llc/TrevRPC";
     license = lib.licenses.mit;
-    platforms = lib.platforms.unix ++ lib.optionals forNim lib.platforms.windows;
+    platforms = lib.platforms.unix ++ lib.platforms.windows;
     sourceProvenance = [ lib.sourceTypes.fromSource ];
     maintainers = [ lib.maintainers.spotdemo4 ];
   };

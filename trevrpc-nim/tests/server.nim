@@ -1,7 +1,8 @@
 ## Serves, and calls the server, on one event loop.
 
 import std/[os, strutils]
-from std/posix import SIGTERM, getpid, kill
+when defined(posix):
+  from std/posix import SIGTERM, getpid, kill
 import chronos
 import trevrpc, trevrpc/calls
 import ./support
@@ -657,17 +658,19 @@ proc testInterceptors(client: Client, certificate: DevelopmentCertificate) {.asy
   await stopped.cancelAndWait()
   await channel.close()
 
-proc testSignals(certificate: DevelopmentCertificate) {.async.} =
-  ## Whoever waits for a signal of the process gets it, not the library's threads, on which it would end
-  ## the process.
-  let server =
-    newServer(ServerOptions(address: "127.0.0.1", developmentCertificate: certificate))
-  await server.start()
-  for _ in 1 .. 20:
-    let told = waitSignal(SIGTERM)
-    doAssert kill(getpid(), SIGTERM) == 0
-    await told.wait(10.seconds)
-  await server.stop()
+when defined(posix):
+  proc testSignals(certificate: DevelopmentCertificate) {.async.} =
+    ## Whoever waits for a signal of the process gets it, not the library's threads, on which it would
+    ## end the process. On Windows, no thread gets a signal in place of another.
+    let server = newServer(
+      ServerOptions(address: "127.0.0.1", developmentCertificate: certificate)
+    )
+    await server.start()
+    for _ in 1 .. 20:
+      let told = waitSignal(SIGTERM)
+      doAssert kill(getpid(), SIGTERM) == 0
+      await told.wait(10.seconds)
+    await server.stop()
 
 proc testUrgencies(client: Client, certificate: DevelopmentCertificate) {.async.} =
   ## Those above 7 count as 7, for a method, a call and one that changes.
@@ -821,7 +824,8 @@ proc main() {.async.} =
   await testReplaced(certificate)
   await client.testKept(certificate)
   await client.testInterceptors(certificate)
-  await testSignals(certificate)
+  when defined(posix):
+    await testSignals(certificate)
   await client.testUrgencies(certificate)
   await testStops(certificate)
   await client.close()

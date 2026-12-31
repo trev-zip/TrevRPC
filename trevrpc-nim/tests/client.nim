@@ -3,9 +3,9 @@
 ##
 ## usage: client URL ROOTS.pem
 
-import std/[importutils, os]
+import std/[importutils, os, sequtils]
 import chronos, chronos/threadsync
-import trevrpc, trevrpc/events
+import trevrpc, trevrpc/[events, ffi]
 import ./support
 
 privateAccess(EventQueue)
@@ -279,6 +279,26 @@ proc testClose(client: Client, channel: RpcChannel) {.async.} =
   await channel.close()
   await client.close()
 
+type Woken = object ## Whom the library signals an event.
+  loop, test: ThreadSignalPtr
+
+{.push stackTrace: off.}
+proc wakeBoth(context: pointer) {.cdecl, gcsafe, raises: [].} =
+  ## Runs on the library's threads.
+  let woken = cast[ptr Woken](context)
+  discard woken.loop.fireSync()
+  discard woken.test.fireSync()
+
+{.pop.}
+
+proc reuseMemory() =
+  ## Frees what nobody refers to and fills that memory, so that whoever still uses it fails.
+  GC_fullCollect()
+  var blocks: seq[seq[byte]]
+  for size in 1 .. 100:
+    for _ in 1 .. 200:
+      blocks.add newSeqWith(8 * size, 0xff'u8)
+
 proc testCloseWhileWoken(url, roots: string) {.async.} =
   ## Closes clients in the turns of the event loop around the one in which it hears of their events.
   for turns in 0 .. 4:
@@ -287,18 +307,24 @@ proc testCloseWhileWoken(url, roots: string) {.async.} =
       url,
       ChannelOptions(serverName: "localhost", rootCertificates: roots, transport: Quic),
     )
+    var woken = Woken(loop: client.signal, test: ThreadSignalPtr.new().get())
+    doAssert trevrpc_queue_set_wake(client.raw, wakeBoth, addr woken) == resOk
     let call = channel.unary(Echo, message(turns))
-    # Holds up the event loop until the library signals the answer, and leaves the signal for its next
-    # turn.
-    doAssert client.signal.waitSync(10.seconds).get()
-    doAssert client.signal.fireSync().get()
+    # Holds up the event loop until the library signals the answer, which it hears of in its next turn.
+    doAssert woken.test.waitSync(10.seconds).get()
+    # On Windows, another thread hands the signal to the event loop. Nothing says when it did.
+    os.sleep(5)
     for _ in 1 .. turns:
       await sleepAsync(ZeroDuration)
-    await client.close()
+    let closing = client.close()
+    # On Windows, the event loop's next turn still uses what the wait for the signal had.
+    reuseMemory()
+    await closing
     try:
       doAssert (await call).body == message(turns)
     except RpcError as error:
       doAssert error.status.code == Cancelled, error.msg
+    discard woken.test.close()
 
 type Server = object
   url, roots: string

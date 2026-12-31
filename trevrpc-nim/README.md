@@ -159,6 +159,8 @@ await ended # Raises why, if the server ended by itself.
 
 `waitSignal` keeps the signal from the thread that calls it, and from those that this thread starts afterwards. So call it before the program starts threads of its own, which would take the signal otherwise, and end the process. The library's threads never do.
 
+On Windows, `SIGTERM` is chronos' own, and comes when the program's console closes. `waitSignal` fails at once in a program without one, such as a service.
+
 ### Certificates
 
 `certificate` and `privateKey` of the `ServerOptions` are the certificate, with those that signed it, and its key, in PEM. `server.setCertificate(certificate, privateKey)` replaces them for the clients that connect from now on, such as when they are renewed. The connections that are open go on. If the certificate is invalid, it raises `InvalidArgument`, and the server keeps the one it has. While the server isn't running, only the next `start` finds that out.
@@ -486,7 +488,7 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-Traces for OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests only run on Linux, with Nim 2.2 and its default memory management, ORC.
+Traces for OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests run on Linux with glibc on x86-64, on macOS on Apple silicon, and as programs for Windows only under Wine, with Nim 2.2 and its default memory management, ORC. Nothing of it has run on Windows itself.
 
 ## Tests
 
@@ -502,6 +504,8 @@ nim test
 ```
 
 `TREVRPC_FFI` names a directory with another build of the library, such as the output of `nix build .#trevrpc-ffi`.
+
+Every pull request runs them on Linux. The `nim` workflow does on the other systems, weekly and on demand: on macOS, as the package `nix build .#checks.aarch64-darwin.package_trevrpc-nim` there, and for Windows under Wine, on Linux, as `nix build .#trevrpc-nim.windows`. So run the latter, and the former on a Mac, after changing what depends on the system. [`windows.nix`](windows.nix) has how the tests are compiled for Windows. Two tests are left out: that of signals, which Windows doesn't send to threads, and under Wine that of clients that are killed, whose connections Wine doesn't always close.
 
 ## Releases
 

@@ -220,6 +220,13 @@ for source in src/trevrpc.nim src/trevrpc/protovalidate.nim src/protoc_gen_trevr
 done
 ```
 
+the `nim` workflow runs these tests on macOS, and under Wine as programs for Windows, weekly and on demand. After changing what depends on the system, run them for Windows on Linux, and for macOS on a Mac:
+
+```sh
+nix build .#trevrpc-nim.windows
+nix build .#checks.aarch64-darwin.package_trevrpc-nim
+```
+
 with the cross-runtime [interop](interop) suite:
 
 ```sh

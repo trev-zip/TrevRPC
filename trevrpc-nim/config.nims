@@ -5,11 +5,24 @@ import std/os
 let
   ffi = getEnv("TREVRPC_FFI")
   rust = thisDir() / "../trevrpc-rust"
-  testClient =
-    if ffi.len > 0:
-      ffi / "libexec/test_ffi_client"
-    else:
-      rust / "target/debug/test_ffi_client"
+  # Wine, to test on Linux what is compiled for Windows, with the options for Nim that do that. TREVRPC_FFI
+  # is a build for Windows then (see windows.nix).
+  wine = getEnv("TREVRPC_WINE")
+  windowsFlags = getEnv("TREVRPC_WINDOWS_FLAGS")
+
+proc testProgram(path: string): string =
+  ## The file of a program that the tests run.
+  if wine.len > 0:
+    path & ".exe"
+  else:
+    path.toExe
+
+let testClient = testProgram(
+  if ffi.len > 0:
+    ffi / "libexec/test_ffi_client"
+  else:
+    rust / "target/debug/test_ffi_client"
+)
 
 switch("path", thisDir() / "src")
 if ffi.len > 0:
@@ -23,7 +36,18 @@ proc check(program: string, finished = 0) =
   ## Runs a test, next to the server for the client's, which must have seen this many calls finish
   ## their requests at least.
   # The other tests do not call that server. They only get the time limit, and must print no errors.
-  exec quoteShell(testClient) & " --finished=" & $finished & " " & quoteShell(program)
+  let run =
+    if wine.len > 0:
+      quoteShell(wine) & " "
+    else:
+      ""
+  exec run & quoteShell(testClient) & " --finished=" & $finished & " " &
+    quoteShell(program)
+
+proc test(name, program, options: string, finished = 0) =
+  ## Compiles a test, for Windows if Wine is to run it, and runs it.
+  compile "tests" / name & ".nim", testProgram(program), windowsFlags & " " & options
+  check testProgram(program), finished
 
 proc generate(directory: string) =
   ## Writes the modules of the tests' protos with the plugins of protoc.
@@ -90,19 +114,16 @@ task test, "compile the tests, as debug and as release builds, and run them":
       ("validation", 0),
       ("acme", 0),
     ]:
-      let program = dir / mode / name
-      compile "tests" / name & ".nim", program, "-d:" & mode
       echo mode, " ", name
-      check program, finished
+      test name, dir / mode / name, "-d:" & mode, finished
 
   # Once more with modules that are files.
   generate dir / "generated"
   for name in ["services", "validation"]:
-    let program = dir / "generated" / name
-    compile "tests" / name & ".nim",
-      program, "-d:generated --path:" & quoteShell(dir / "generated/modules")
     echo "generated ", name
-    check program
+    test name,
+      dir / "generated" / name,
+      "-d:generated --path:" & quoteShell(dir / "generated/modules")
 
 # begin Nimble config (version 2)
 --noNimblePath

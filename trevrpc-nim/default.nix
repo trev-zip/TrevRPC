@@ -54,6 +54,12 @@ trev.libs.mkNimPackage (final: {
   # The plugins of protoc, which this package provides as the other runtimes' packages provide theirs.
   passthru.protocGen = callPackage ./protoc-gen.nix { inherit (final) version; };
 
+  # The tests as programs for Windows, which Wine runs.
+  passthru.windows = callPackage ./windows.nix {
+    trevrpc-nim = final.finalPackage;
+    trevrpc-ffi = trevrpc-ffi.x86_64-w64-mingw32;
+  };
+
   meta = {
     mainProgram = "protoc-gen-trevrpc-nim";
     description = "A client, server and code generator for TrevRPC, a protobuf RPC framework over QUIC";

@@ -91,6 +91,32 @@ pub fn bin() -> Option<PathBuf> {
     Some(dir.join("bin"))
 }
 
+/// The program that `path`, in Nimble's [`bin`], runs, in its package's directory. Nimble links to it,
+/// and on Windows writes a script that runs it instead, `<name>.cmd`:
+/// `@"%~dp0\..\pkgs2\protobuf_nim-0.3.0-<checksum>\protoc-gen-nim.exe" %*`.
+pub fn linked(path: &Path) -> Option<PathBuf> {
+    let script = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("cmd"));
+    if !script {
+        return fs::canonicalize(path).ok();
+    }
+    let source = fs::read_to_string(path).ok()?;
+    let program = source
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("@\"")?.split_once('"'))?
+        .0;
+    // %~dp0 is the script's directory. Nimble names a program on another drive by its whole path.
+    let program = match program.strip_prefix("%~dp0") {
+        Some(relative) => {
+            let parts = relative.split('\\').filter(|part| !part.is_empty());
+            path.parent()?.join(parts.collect::<PathBuf>())
+        }
+        None => PathBuf::from(program),
+    };
+    fs::canonicalize(program).ok()
+}
+
 /// A line of Nim without its comment. A `#` in quotes starts none: `"chronos#head"`.
 fn code(line: &str) -> &str {
     let mut quoted = false;
