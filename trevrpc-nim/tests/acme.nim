@@ -129,12 +129,14 @@ proc testAnswers() {.async.} =
     doAssert server.presents("a.test", Challenge) == Nothing
   await server.stop()
 
-proc testFirstCertificate(client: Client) {.async.} =
+proc setUpNothing(handlers: Handlers) {.raises: [CatchableError].} =
+  discard
+
+proc testFirstCertificate(client: Client, server: Server) {.async.} =
   ## A server can start before it has a certificate.
   let
     own = issueOwn("own.test")
     challenge = issueChallenge("challenge.test")
-    server = newServer(ServerOptions(address: "127.0.0.1", certificateLater: true))
   await server.start()
   doAssert server.presents("a.test") == Nothing
   server.setAcmeChallenge("a.test", challenge.certificate, challenge.key)
@@ -193,7 +195,9 @@ proc testNotNow() {.async.} =
 proc main() {.async.} =
   let client = newClient()
   await testAnswers()
-  await client.testFirstCertificate()
+  let options = ServerOptions(address: "127.0.0.1", certificateLater: true)
+  await client.testFirstCertificate(newServer(options))
+  await client.testFirstCertificate(newServer(options, 2, setUpNothing))
   await testNotNow()
   await client.close()
   echo "ok"

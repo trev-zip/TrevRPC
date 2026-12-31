@@ -51,7 +51,7 @@ proc serveFile(root: string, request: HttpRequest): HttpResponse {.raises: [IOEr
     return newHttpResponse("not found\n", 404, @[("content-type", PlainText)])
   newHttpResponse(readFile(path), headers = @[("content-type", path.contentType)])
 
-proc serveFiles*(server: Server, root: string) =
+proc serveFiles*(handlers: Handlers, root: string) =
   ## Answers the HTTP requests that are no calls with the files in `root`.
-  server.handleHttp do(request: HttpRequest) -> Future[HttpResponse] {.async.}:
+  handlers.handleHttp do(request: HttpRequest) -> Future[HttpResponse] {.async.}:
     return root.serveFile(request)

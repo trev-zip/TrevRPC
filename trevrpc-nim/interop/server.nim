@@ -11,6 +11,8 @@ type
   ServeOptions* = object
     host*, certificate*, privateKey*, dictionary*, webRoot*: string
     port*: uint16
+    handlerThreads*: int
+      ## How many threads the handlers have for themselves, or none for that of the server.
 
   Streamed = RequestStream[EchoRequest] | MessageStream[EchoRequest, EchoResponse]
 
@@ -212,15 +214,15 @@ proc validatedClientStream[T](call: RequestStream[T]): Future[EchoResponse] {.as
     result.message.add request.get.message
     inc result.index
 
-proc addServices(server: Server) =
-  server.handle(EchoUnary, unary)
-  server.handle(EchoClientStream, clientStream)
-  server.handle(EchoServerStream, serverStream)
-  server.handle(EchoBidi, bidi)
-  server.handle(CompressedEchoUnary, unary)
-  server.handle(CompressedEchoClientStream, compressedClientStream)
-  server.handle(CompressedEchoBidi, compressedBidi)
-  server.handle(CompressedEchoPlain, plain)
+proc addServices(handlers: Handlers) =
+  handlers.handle(EchoUnary, unary)
+  handlers.handle(EchoClientStream, clientStream)
+  handlers.handle(EchoServerStream, serverStream)
+  handlers.handle(EchoBidi, bidi)
+  handlers.handle(CompressedEchoUnary, unary)
+  handlers.handle(CompressedEchoClientStream, compressedClientStream)
+  handlers.handle(CompressedEchoBidi, compressedBidi)
+  handlers.handle(CompressedEchoPlain, plain)
   # As a schema without COMPRESSION_STREAM would have it, so that the server refuses the calls of
   # clients that compress before they know.
   let refusing = ClientStreamingMethod[EchoRequest, EchoResponse](
@@ -232,20 +234,25 @@ proc addServices(server: Server) =
     ),
     rules: EchoClientStream.rules,
   )
-  server.handle(refusing, concatenate)
-  server.handle(UnreliableEchoBidi, unreliable)
-  server.handle(DroppableEchoBidi, droppable)
-  server.handle(EarlyDataEchoUnary, earlyData)
-  server.handle(EditionsEchoUnary, editions)
-  server.handle(ValidatedEchoUnary, validatedUnary)
-  server.handle(ValidatedEchoClientStream, validatedClientStream)
-  server.handle(ValidationBenchUnary, validatedUnary)
-  server.handle(ValidationBenchClientStream, validatedClientStream)
-  server.handle(ValidationBenchStandardUnary, validatedUnary)
-  server.handle(ValidationBenchStandardClientStream, validatedClientStream)
-  server.handle(ValidationBenchCelUnary, validatedUnary)
-  server.handle(ValidationBenchCelClientStream, validatedClientStream)
-  server.addLiveBench()
+  handlers.handle(refusing, concatenate)
+  handlers.handle(UnreliableEchoBidi, unreliable)
+  handlers.handle(DroppableEchoBidi, droppable)
+  handlers.handle(EarlyDataEchoUnary, earlyData)
+  handlers.handle(EditionsEchoUnary, editions)
+  handlers.handle(ValidatedEchoUnary, validatedUnary)
+  handlers.handle(ValidatedEchoClientStream, validatedClientStream)
+  handlers.handle(ValidationBenchUnary, validatedUnary)
+  handlers.handle(ValidationBenchClientStream, validatedClientStream)
+  handlers.handle(ValidationBenchStandardUnary, validatedUnary)
+  handlers.handle(ValidationBenchStandardClientStream, validatedClientStream)
+  handlers.handle(ValidationBenchCelUnary, validatedUnary)
+  handlers.handle(ValidationBenchCelClientStream, validatedClientStream)
+  handlers.addLiveBench()
+
+proc setUp(handlers: Handlers, options: ServeOptions) =
+  handlers.addServices()
+  if options.webRoot.len > 0:
+    handlers.serveFiles(options.webRoot)
 
 proc readToEnd(signal: ThreadSignalPtr) {.thread.} =
   ## Fires once the standard input ends.
@@ -257,8 +264,8 @@ proc readToEnd(signal: ThreadSignalPtr) {.thread.} =
 
 proc serve*(options: ServeOptions, scenarios: seq[string]) {.async.} =
   ## Serves until the standard input ends or a signal says so. `scenarios` are all there are.
-  let server = newServer(
-    ServerOptions(
+  let
+    serverOptions = ServerOptions(
       address: options.host,
       port: options.port,
       certificate: readFile(options.certificate),
@@ -270,10 +277,13 @@ proc serve*(options: ServeOptions, scenarios: seq[string]) {.async.} =
       dictionaries: interopDictionaries(options.dictionary),
       validateRequests: true,
     )
-  )
-  server.addServices()
-  if options.webRoot.len > 0:
-    server.serveFiles(options.webRoot)
+    server =
+      if options.handlerThreads > 0:
+        newServer(serverOptions, options.handlerThreads, options, setUp)
+      else:
+        newServer(serverOptions)
+  if options.handlerThreads == 0:
+    server.setUp(options)
   # Before anyone hears that the server is ready, and before the thread below is there, which would take
   # them otherwise.
   let told = [waitSignal(SIGTERM), waitSignal(SIGINT)]

@@ -157,7 +157,44 @@ await server.stop()
 await ended # Raises why, if the server ended by itself.
 ```
 
-`waitSignal` keeps the signal from the thread that calls it, and from those that this thread starts afterwards. So call it before the program starts threads of its own, which would take the signal otherwise, and end the process. The library's threads never do.
+`waitSignal` keeps the signal from the thread that calls it, and from those that this thread starts afterwards. So call it before the program starts threads of its own, which would take the signal otherwise, and end the process. The library's threads never do, nor do those of a server's handlers.
+
+### Threads
+
+The handlers of a server run on the event loop of the thread that starts it, so one that computes for long holds up all others. `newServer` also takes a number of threads and a proc that sets up the handlers, which `start` calls on each of them:
+
+```nim
+proc setUp(handlers: Handlers) {.raises: [CatchableError].} =
+  let database = waitFor connectDatabase() # One for each thread.
+  handlers.addInterceptor newRateLimit(
+    RateLimitOptions(default: some(RatePolicy(requests: 100, window: 1.seconds)))
+  )
+  handlers.handle(GreeterGreet) do(
+    call: ServerCall, request: GreetRequest
+  ) -> Future[GreetReply] {.async.}:
+    return GreetReply(text: await database.greeting(request.name))
+
+let server = newServer(options, threads = 4, setUp = setUp)
+await server.start()
+```
+
+- `Handlers` has what a server has for its calls: `handle`, `addAuthorizer`, `addInterceptor`, `handleHttp`, `onError` and `onAuthorizerError`. A `Server` is one too, so the same proc can set up one without threads: `setUp(server)`, but not in an async proc if it has a `waitFor`.
+- **Threads share no garbage-collected memory.** What `setUp` makes, such as a counter or a connection to a database, belongs to its thread, and the handlers there can use it without locks. The compiler refuses a `setUp` that captures variables, or that uses a global one with such memory. Global variables without it, such as an `Atomic`, a `Lock` or a method, are for all threads.
+- To tell `setUp` something, give `newServer` an argument, of which each thread gets a copy: `newServer(options, 4, settings, setUp)`, for a `setUp(handlers: Handlers, settings: Settings)`. It can have strings, seqs and tables in it. One with a `ref` or a closure doesn't compile.
+- **A call stays on its thread,** with its authorizers, its interceptors and its handler. It goes to the thread that has the least to do: the least events that wait to be handled, and then the least calls that run. So calls go past a thread whose handler computes. One can still end up behind that handler, if the other threads have more calls open, and all do while every thread computes.
+- **`start` raises what `setUp` does,** once the threads ended: the status of an `RpcError`, or `Internal` with the message of anything else. Every thread has to set up the same methods, in the same order, and as many authorizers and interceptors, or it fails as `FailedPrecondition`.
+- **The thread that starts the server keeps the rest:** `stop`, `join`, `setCertificate`, `setAcmeChallenge`, `removeAcmeChallenge`, `onCallStarted` and `onCallFinished`. Its event loop has to run for those, but not for the calls. `stop` waits for the handlers of every thread, and ends the threads. A later `start` makes new ones, and sets them up again. `setUp` has nothing to close things with: what it opened on a thread stays open when that ends, unless the program closes it.
+- `handlers.stopSoon()` stops the server from a handler, without waiting for it as `stop` does. `join` then returns, and the program calls `stop`.
+
+Without threads is the default, as those only pay off for handlers that compute, or for busy streams. With 64 calls at a time of 64 bytes each, on a machine with 7 cores for client and server:
+
+| Handler                          | 1 thread                   | 2 threads   | 4 threads  |
+| -------------------------------- | -------------------------- | ----------- | ---------- |
+| Unary, which computes for 100 µs | 9,600 calls/s              | 2.0 times   | 3.9 times  |
+| Unary, which returns its request | 102,000-111,000 calls/s    | 4-6% less   | 10% less   |
+| Streams requests or responses    | 1.7-2.1 million messages/s | 12-41% more | 7-53% more |
+
+One thread of its own is as fast as that of the server, and leaves the latter to the rest of the program.
 
 On Windows, `SIGTERM` is chronos' own, and comes when the program's console closes. `waitSignal` fails at once in a program without one, such as a service.
 
@@ -313,7 +350,8 @@ server.addInterceptor newRateLimit(
 - The calls beyond that fail as `ResourceExhausted`, with the time until the next one may come, which `status.retryDelay` reads.
 - A client is its IPv4 address, or the first 64 bits of its IPv6 one (`ipv6Prefix`). Name the load balancers in front of the server in `trustedUdpProxies` and `trustedTcpProxies`, or all of their clients count as one. `key`, a proc that takes the `ServerCall`, names clients in another way, such as by the user that an authorizer or an earlier interceptor found: `call.value(User).get.name`. What it raises fails the call.
 - It keeps 10,000 buckets (`maxBuckets`), one for each client and method, and replaces the least recently used one.
-- A rate limit belongs to the thread that made it, as a server does. Servers of that thread can share one, and then count together. Those of other threads need their own, which count on their own.
+- The [threads](#threads) of a server count together, when their set-up proc makes the rate limit: a client gets as many calls as with one thread. Each has to make the same ones, in the same order. `key` runs on the thread of the call.
+- Otherwise, a rate limit belongs to the thread that made it, as a server does. Servers of that thread can share one, and then count together. Those that different threads make count on their own.
 
 ### Metrics
 
@@ -326,7 +364,7 @@ server.onCallFinished = proc(report: CallReport) =
 
 - A `CallReport` has the `path` and `kind` of the method, the `transport` and the `peer`, and the `requestSize`. Once the call finished, it also has its `status`, the `responseSize` and the time that it took, `elapsed`. Both reports of a call have the same `call` number.
 - The `path` is whatever the client sent unless the method is `registered`, so don't make it a label then: clients could have you keep any number of them.
-- Set them before `start`. They run on the event loop, so they should be quick. While 16384 reports wait for it, the calls that start are left out, both as they start and as they finish, and `unreported` counts them.
+- Set them before `start`. They run on the event loop of the thread that starts the server, also with several [threads](#threads), so they should be quick. While 16384 reports wait for it, the calls that start are left out, both as they start and as they finish, and `unreported` counts them.
 
 For [Prometheus](https://prometheus.io), the package [`metrics`](https://github.com/status-im/nim-metrics) counts them, and serves the counts over HTTP from a thread of its own. Add it with `nimble add metrics`, and compile the program with `-d:metrics`, without which it counts nothing, and `MetricsHttpServerRef.new` fails:
 
@@ -480,7 +518,7 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Model
 
-- **Clients and servers belong to their thread.** The library's threads, two that all of the process share unless the environment variable `TREVRPC_WORKER_THREADS` says otherwise, only signal that thread's event loop, which then takes the events. They run no Nim code that touches garbage-collected memory. Methods belong to no thread: make them once, as global `let`s.
+- **Clients and servers belong to their thread,** and so do the handlers of each of a server's [threads](#threads). The library's threads, two that all of the process share unless the environment variable `TREVRPC_WORKER_THREADS` says otherwise, only signal a thread's event loop, which then takes the events. They run no Nim code that touches garbage-collected memory. Methods belong to no thread: make them once, as global `let`s.
 - **Backpressure.** The library reads a call up to 128 messages or 1 MiB ahead of `receive`, and an HTTP request 128 parts or 64 KiB, and `send` waits while the call has no room, for clients and servers alike.
 - **Cancellation.** Cancelling the future of `unary` or `connect` cancels what it does. A cancelled `receive` loses no message, and a cancelled `send` sent none. The handler of a call that ends early, because its client cancelled it or is gone, its deadline passed, a request was refused, such as one that is too large, or the server stops, is cancelled. One that waits in `receive` or `send` may hear of it there first, by an `RpcError` or by false.
 - **Failures** raise an `RpcError`, whose `status` has the code, message, trailing metadata and details.
@@ -488,13 +526,13 @@ server.handle(Greet) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
 
 ## Not there yet
 
-Traces for OpenTelemetry, a server whose handlers run on several threads, for which the C ABI is ready, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests run on Linux with glibc on x86-64, on macOS on Apple silicon, and as programs for Windows only under Wine, with Nim 2.2 and its default memory management, ORC. Nothing of it has run on Windows itself.
+Traces for OpenTelemetry, certificates of clients, and more than one certificate for a server, by server name. It has no ACME client of its own (see [Certificates from ACME](#certificates-from-acme)). Its tests run on Linux with glibc on x86-64, on macOS on Apple silicon, and as programs for Windows only under Wine, with Nim 2.2 and its default memory management, ORC. Nothing of it has run on Windows itself.
 
 ## Tests
 
 The [interop tests](https://trev.zip/llc/TrevRPC/src/branch/main/interop/README.md) run the client and the server in [`interop/`](interop) against those of the other languages, and browsers against the server: `nix build .#checks.x86_64-linux.interop`. They also run the [load benchmarks](https://trev.zip/llc/TrevRPC/src/branch/main/bench/README.md), whose client `interop/test_bench.nim` tests while the `trevrpc-nim-interop` package builds.
 
-`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, and `tests/server.nim` serves and calls itself. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/acme.nim` answers the challenges of an ACME certificate authority, as whom it connects with `openssl`. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/validation.nim` the checks of requests, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
+`tests/client.nim` runs against the server of `trevrpc-ffi`'s tests, `tests/server.nim` serves and calls itself, and `tests/threads.nim` does with several threads. `tests/http.nim` answers HTTP requests, which it makes with `curl`, one that has HTTP/3. `tests/acme.nim` answers the challenges of an ACME certificate authority, as whom it connects with `openssl`. `tests/services.nim` serves and calls an imported proto, and once more with the files that the plugins of protoc write for it, `tests/schema.nim` tests the options of methods, `tests/bearer.nim` bearer tokens, `tests/authorizers.nim` what authorizes calls, `tests/validation.nim` the checks of requests, `tests/metrics.nim` what a server reports of them, and `tests/ratelimit.nim` rate limits, whose clock it moves by hand. The `trevrpc-nim` package runs them all, as debug and as release builds, and so does `nim test`, with the library that cargo built. The dev shell has Nim, nimble, `protoc` and nph, which formats the code.
 
 ```sh
 cargo build --manifest-path trevrpc-rust/Cargo.toml -p trevrpc-ffi --features test-server
@@ -505,7 +543,7 @@ nim test
 
 `TREVRPC_FFI` names a directory with another build of the library, such as the output of `nix build .#trevrpc-ffi`.
 
-Every pull request runs them on Linux. The `nim` workflow does on the other systems, weekly and on demand: on macOS, as the package `nix build .#checks.aarch64-darwin.package_trevrpc-nim` there, and for Windows under Wine, on Linux, as `nix build .#trevrpc-nim.windows`. So run the latter, and the former on a Mac, after changing what depends on the system. [`windows.nix`](windows.nix) has how the tests are compiled for Windows. Two tests are left out: that of signals, which Windows doesn't send to threads, and under Wine that of clients that are killed, whose connections Wine doesn't always close.
+Every pull request runs them on Linux. The `nim` workflow does on the other systems, weekly and on demand: on macOS, as the package `nix build .#checks.aarch64-darwin.package_trevrpc-nim` there, and for Windows under Wine, on Linux, as `nix build .#trevrpc-nim.windows`. So run the latter, and the former on a Mac, after changing what depends on the system. [`windows.nix`](windows.nix) has how the tests are compiled for Windows. Left out are the tests of signals, which Windows doesn't send to threads, and under Wine that of clients that are killed, whose connections Wine doesn't always close.
 
 ## Releases
 

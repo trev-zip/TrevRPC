@@ -38,6 +38,8 @@ type
 
   FfiRuntime* {.importc: "TrevrpcRuntime", header: header, incompleteStruct.} = object
   FfiQueue* {.importc: "TrevrpcQueue", header: header, incompleteStruct.} = object
+  FfiQueues* {.importc: "const TrevrpcQueue *const *", header: header.} =
+    distinct pointer ## The first of some.
   FfiSession* {.importc: "TrevrpcSession", header: header, incompleteStruct.} = object
   FfiMethod* {.importc: "TrevrpcMethod", header: header, incompleteStruct.} = object
 
@@ -156,7 +158,7 @@ type
     development_certificate*: ptr FfiDevelopmentCertificate
     routes*: ptr FfiRoute
     routes_len*: csize_t
-    queues*: ptr ptr FfiQueue
+    queues*: FfiQueues
     queues_len*: csize_t
     web_transport*: uint32
     http_path*: FfiBytes

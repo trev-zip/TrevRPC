@@ -1,9 +1,9 @@
 ## An interceptor that limits calls with a token bucket for each method and client, as those of the
 ## Go, Rust and Erlang servers do.
 
-import std/[hashes, options, strutils, sysrand, tables]
+import std/[hashes, locks, options, strutils, sysrand, tables]
 import chronos
-import ./details, ./options, ./server, ./siphash, ./status
+import ./details, ./handlers, ./options, ./siphash, ./status, ./threads
 
 {.push raises: [], gcsafe.}
 
@@ -61,16 +61,41 @@ type
       ## When it is full again, which is `interval` later for every token that it lacks.
     newer, older: int ## The buckets that were used after and before it.
 
-  RateLimiter* = ref object ## Private, as are its procs: what a `RateLimit` does.
-    options: RateLimitOptions
-    limits: Table[string, Limit]
-      ## By path. A method under the default joins with its first call. Interceptors only see methods
-      ## that the server has, so clients cannot make this grow.
+  Buckets = object
+    ## Those of a rate limit, which the threads of a server have in common. A thread that uses anything
+    ## but the first three holds the lock.
+    maxBuckets: int
     epoch: Moment ## What the times of the buckets count from.
     secret: SipKey
+    lock: Lock
+    policies: string ## What limits them, which is the same on every thread.
+    numbers: Table[string, uint64]
+      ## Those of the methods by path. One under the default joins with its first call. Interceptors only
+      ## see methods that the server has, so clients cannot make this grow.
     buckets: seq[Bucket]
     indexes: Table[Key, int]
     newest, oldest: int
+
+  OwnBuckets = object ## Those of a limiter that shares them with no other thread.
+    buckets: ptr Buckets
+
+  RateLimiter* = ref object ## Private, as are its procs: what a `RateLimit` does.
+    options: RateLimitOptions
+    limits: Table[string, Limit]
+      ## Of the methods that this thread had calls of, by path.
+    buckets: ptr Buckets
+    own: OwnBuckets
+
+proc freeBuckets(buckets: pointer) {.nimcall.} =
+  let buckets = cast[ptr Buckets](buckets)
+  deinitLock(buckets.lock)
+  reset(buckets[])
+  deallocShared(buckets)
+
+proc `=copy`(target: var OwnBuckets, source: OwnBuckets) {.error.}
+proc `=destroy`(own: OwnBuckets) =
+  if not own.buckets.isNil:
+    freeBuckets(own.buckets)
 
 func hash(key: Key): Hash =
   key.hash
@@ -95,7 +120,7 @@ func inUnits(window: Duration): string =
       result.add name
       return
 
-proc newLimit(policy: RatePolicy, rpcMethod: int): Limit =
+proc newLimit(policy: RatePolicy, rpcMethod: uint64): Limit =
   doAssert policy.requests > 0, "rate limit: requests must be positive"
   doAssert policy.window > ZeroDuration and not policy.window.isInfinite,
     "rate limit: window must be positive and finite"
@@ -103,13 +128,33 @@ proc newLimit(policy: RatePolicy, rpcMethod: int): Limit =
   doAssert interval > 0,
     "rate limit: window must be at least a nanosecond for each request"
   Limit(
-    rpcMethod: uint64(rpcMethod),
+    rpcMethod: rpcMethod,
     interval: interval,
     burst: interval * uint64(policy.requests),
     message:
       "rate limit exceeded: " & $policy.requests & " requests per " &
       policy.window.inUnits,
   )
+
+func text(policy: RatePolicy): string =
+  $policy.requests & "/" & $policy.window.nanoseconds
+
+proc newBuckets(options: RateLimitOptions, policies: string): ptr Buckets =
+  result = createShared(Buckets)
+  result.maxBuckets = options.maxBuckets
+  result.epoch = options.clock()
+  var random: array[sizeof(SipKey), byte]
+  doAssert urandom(random), "rate limit: the system has no random numbers"
+  result.secret = cast[SipKey](random)
+  initLock(result.lock)
+  result.policies = policies
+  result.newest = noBucket
+  result.oldest = noBucket
+
+proc numberOf(buckets: ptr Buckets, path: string): uint64 =
+  ## The number of a method, which every thread has for it.
+  withLock buckets.lock:
+    result = buckets.numbers.mgetOrPut(path, uint64(buckets.numbers.len))
 
 proc newRateLimiter*(options: RateLimitOptions): RateLimiter =
   var options = options
@@ -123,30 +168,46 @@ proc newRateLimiter*(options: RateLimitOptions): RateLimiter =
   doAssert options.ipv6Prefix in 1 .. 128,
     "rate limit: ipv6Prefix must be between 1 and 128"
   doAssert options.maxBuckets > 0, "rate limit: maxBuckets must not be negative"
-  result = RateLimiter(
-    options: options, epoch: options.clock(), newest: noBucket, oldest: noBucket
-  )
+  var policies = $options.maxBuckets
   if options.default.isSome:
     # Checked now instead of with the first call.
     discard newLimit(options.default.get, 0)
+    policies.add " " & options.default.get.text
+  var limited: Table[string, RatePolicy]
   for (path, policy) in options.policies:
     doAssert path.isMethodPath,
       "rate limit: the policy's method " & path & " must be /<service>/<method>"
-    doAssert path notin result.limits, "rate limit: two policies for " & path
-    result.limits[path] = newLimit(policy, result.limits.len)
-  var random: array[sizeof(SipKey), byte]
-  doAssert urandom(random), "rate limit: the system has no random numbers"
-  result.secret = cast[SipKey](random)
+    doAssert not limited.hasKeyOrPut(path, policy),
+      "rate limit: two policies for " & path
+    policies.add " " & path & " " & policy.text
+
+  result = RateLimiter(options: options)
+  let shared = sharedBySetUps(
+    proc(): pointer =
+      newBuckets(options, policies),
+    freeBuckets,
+  )
+  if shared.isNil:
+    result.buckets = newBuckets(options, policies)
+    result.own.buckets = result.buckets
+  else:
+    result.buckets = cast[ptr Buckets](shared)
+    withLock result.buckets.lock:
+      doAssert result.buckets.policies == policies,
+        "rate limit: the policies must be the same on each thread of a server"
+  for path, policy in limited:
+    result.limits[path] = newLimit(policy, result.buckets.numberOf(path))
 
 proc len*(limiter: RateLimiter): int =
   ## How many buckets there are.
-  limiter.buckets.len
+  withLock limiter.buckets.lock:
+    result = limiter.buckets.buckets.len
 
 proc limitOf*(limiter: RateLimiter, path: string): Limit =
   ## The limit of a method, or nil if it has none.
   result = limiter.limits.getOrDefault(path)
   if result.isNil and limiter.options.default.isSome:
-    result = newLimit(limiter.options.default.get, limiter.limits.len)
+    result = newLimit(limiter.options.default.get, limiter.buckets.numberOf(path))
     limiter.limits[path] = result
 
 func clientAt*(limiter: RateLimiter, peer: Option[TransportAddress]): string =
@@ -173,66 +234,73 @@ func clientAt*(limiter: RateLimiter, peer: Option[TransportAddress]): string =
 
 # The buckets are linked in the order in which they were used, so that the oldest is at hand.
 
-proc unlink(limiter: RateLimiter, index: int) =
+proc unlink(buckets: var Buckets, index: int) =
   let
-    newer = limiter.buckets[index].newer
-    older = limiter.buckets[index].older
+    newer = buckets.buckets[index].newer
+    older = buckets.buckets[index].older
   if newer == noBucket:
-    limiter.newest = older
+    buckets.newest = older
   else:
-    limiter.buckets[newer].older = older
+    buckets.buckets[newer].older = older
   if older == noBucket:
-    limiter.oldest = newer
+    buckets.oldest = newer
   else:
-    limiter.buckets[older].newer = newer
+    buckets.buckets[older].newer = newer
 
-proc link(limiter: RateLimiter, index: int) =
+proc link(buckets: var Buckets, index: int) =
   ## Makes a bucket the newest one.
-  limiter.buckets[index].newer = noBucket
-  limiter.buckets[index].older = limiter.newest
-  if limiter.newest == noBucket:
-    limiter.oldest = index
+  buckets.buckets[index].newer = noBucket
+  buckets.buckets[index].older = buckets.newest
+  if buckets.newest == noBucket:
+    buckets.oldest = index
   else:
-    limiter.buckets[limiter.newest].newer = index
-  limiter.newest = index
+    buckets.buckets[buckets.newest].newer = index
+  buckets.newest = index
 
-proc add(limiter: RateLimiter, key: Key, now: uint64): int =
+proc add(buckets: var Buckets, key: Key, now: uint64): int =
   ## Makes a full bucket, instead of the oldest one if there are too many.
   let bucket = Bucket(key: key, fullAt: now)
-  if limiter.buckets.len < limiter.options.maxBuckets:
-    result = limiter.buckets.len
-    limiter.buckets.add bucket
+  if buckets.buckets.len < buckets.maxBuckets:
+    result = buckets.buckets.len
+    buckets.buckets.add bucket
   else:
-    result = limiter.oldest
-    limiter.unlink(result)
-    limiter.indexes.del(limiter.buckets[result].key)
-    limiter.buckets[result] = bucket
-  limiter.indexes[key] = result
+    result = buckets.oldest
+    buckets.unlink(result)
+    buckets.indexes.del(buckets.buckets[result].key)
+    buckets.buckets[result] = bucket
+  buckets.indexes[key] = result
 
-proc wait(limiter: RateLimiter, limit: Limit, client: string): uint64 =
-  ## Takes a token of the client, or returns in how many nanoseconds there is one.
-  let now = uint64((limiter.options.clock() - limiter.epoch).nanoseconds)
-  var key = Key(text: newStringOfCap(sizeof(limit.rpcMethod) + client.len))
-  for value in cast[array[sizeof(limit.rpcMethod), char]](limit.rpcMethod):
-    key.text.add value
-  key.text.add client
-  key.hash = cast[Hash](limiter.secret.sipHash(key.text))
-  var index = limiter.indexes.getOrDefault(key, noBucket)
+proc take(buckets: var Buckets, limit: Limit, key: Key, now: uint64): uint64 =
+  ## Takes a token out of a bucket, or returns in how many nanoseconds there is one.
+  var index = buckets.indexes.getOrDefault(key, noBucket)
   if index == noBucket:
-    index = limiter.add(key, now)
+    index = buckets.add(key, now)
   else:
-    limiter.unlink(index)
-  limiter.link(index)
+    buckets.unlink(index)
+  buckets.link(index)
 
   # The generic cell rate algorithm: a call puts off when the bucket is full by an interval, which
   # must leave that no further away than a whole bucket takes. None of these sums overflows, as
   # `now` and `burst` are below 2^63.
   let
-    missing = max(limiter.buckets[index].fullAt, now) - now
+    missing = max(buckets.buckets[index].fullAt, now) - now
     room = limit.burst - limit.interval
   if missing > room:
     return missing - room
-  limiter.buckets[index].fullAt = now + missing + limit.interval
+  buckets.buckets[index].fullAt = now + missing + limit.interval
+
+proc wait(limiter: RateLimiter, limit: Limit, client: string): uint64 =
+  ## Takes a token of the client, or returns in how many nanoseconds there is one.
+  let
+    buckets = limiter.buckets
+    now = uint64((limiter.options.clock() - buckets.epoch).nanoseconds)
+  var key = Key(text: newStringOfCap(sizeof(limit.rpcMethod) + client.len))
+  for value in cast[array[sizeof(limit.rpcMethod), char]](limit.rpcMethod):
+    key.text.add value
+  key.text.add client
+  key.hash = cast[Hash](buckets.secret.sipHash(key.text))
+  withLock buckets.lock:
+    result = buckets[].take(limit, key, now)
 
 proc charge*(
     limiter: RateLimiter, limit: Limit, client: string
@@ -277,9 +345,10 @@ proc newRateLimit*(options: RateLimitOptions): RateLimit =
   ## Somebody who has many addresses can push the bucket that they emptied out of `maxBuckets`, so
   ## that should be more than the clients that a server expects.
   ##
-  ## A rate limit belongs to the thread that made it, as a server does. Servers of that thread can
-  ## share one, and then count together. Make one for each thread that has servers: each counts on its
-  ## own.
+  ## The threads of a server that has some for its handlers count together, if its set-up proc makes the
+  ## rate limit: with the same policies on each of them, in the same order if there are several. Otherwise
+  ## a rate limit belongs to the thread that made it, as a server does. Servers of that thread can share
+  ## one, and then count together. Those that different threads make count on their own.
   let limiter = newRateLimiter(options)
   return proc(
       call: ServerCall

@@ -95,7 +95,7 @@ impl Asked for Question {
     }
 }
 
-/// Has the application authorize a call, in the next queue that is still there.
+/// Has the application authorize a call, in the queue with the least to do that is still there.
 pub fn ask(
     turns: &Turns,
     user_data: u64,

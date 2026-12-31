@@ -96,6 +96,11 @@ impl EventQueue {
         self.add(lock(&self.items), [item]);
     }
 
+    /// How many items wait to be taken.
+    pub fn waiting(&self) -> usize {
+        lock(&self.items).len()
+    }
+
     fn call_wake(&self) {
         if let Some(wake) = &*lock(&self.wake) {
             // SAFETY: who set it says that it may be called until it is replaced, which takes the

@@ -4,7 +4,7 @@ import std/strutils
 import chronos
 import trevrpc
 import trevrpc/[events, ffi]
-from trevrpc/server {.all.} import ask
+from trevrpc/handlers {.all.} import ask
 import ./support
 
 const Service = "/test.v1.Test/"

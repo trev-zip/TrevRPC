@@ -35,6 +35,8 @@ every scenario.
 The Nim server and client, `trevrpc-nim` on `trevrpc-ffi`, are how interop covers the C ABI. The server
 serves native QUIC, QMux over TLS, WebTransport and QMux over WebSocket, and the app lanes' page. The
 client calls native QUIC and QMux over TLS, falling back from one to the other. Both run every scenario.
+The server has a flag of its own, `--handler-threads N`, which gives its handlers that many threads instead
+of the one that serves. `run.py` doesn't pass it, so name a script that does: `exec trevrpc-interop-nim "$@" --handler-threads 4`.
 
 The Swift client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario: on Linux in the packaged matrix, and in the iOS Simulator in the `ios` workflow.

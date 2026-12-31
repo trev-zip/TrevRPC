@@ -39,3 +39,12 @@ proc required*(flags: Flags, name: string): string =
   if name notin flags:
     refuse("--" & name & " is required")
   flags.getOrDefault(name)
+
+proc bounded*(flags: Flags, name: string, most: int): int =
+  ## The number that `--name` gives, or zero without it.
+  try:
+    result = parseInt(flags.getOrDefault(name, "0"))
+  except ValueError:
+    refuse("--" & name & " is not a number")
+  if result notin 0 .. most:
+    refuse("--" & name & " must be from 0 to " & $most)

@@ -10,6 +10,7 @@ import ./bench/settings
 const usage = """
 usage: trevrpc-interop-nim server --cert <cert.pem> --key <key.pem> [--host 127.0.0.1]
                                   [--port 0] [--web-root <dir>] [--dictionary <file>]
+                                  [--handler-threads <n>]
        trevrpc-interop-nim client --addr <host:port> --ca <cert.pem>
                                   [--server-name localhost] [--transport quic|tcp|auto]
                                   [--tcp-addr <host:port>] [--expect-transport quic|qmux]
@@ -30,15 +31,12 @@ usage: trevrpc-interop-nim server --cert <cert.pem> --key <key.pem> [--host 127.
 
 proc runServer(arguments: seq[string]) =
   let
-    flags =
-      readFlags(arguments, ["cert", "key", "host", "port", "web-root", "dictionary"])
-    port =
-      try:
-        parseUInt(flags.getOrDefault("port", "0"))
-      except ValueError:
-        refuse("--port is not a number")
-  if port > uint(high(uint16)):
-    refuse("--port is not a port")
+    flags = readFlags(
+      arguments,
+      ["cert", "key", "host", "port", "web-root", "dictionary", "handler-threads"],
+    )
+    port = flags.bounded("port", int(high(uint16)))
+    handlerThreads = flags.bounded("handler-threads", 1024)
   waitFor serve(
     ServeOptions(
       host: flags.getOrDefault("host", "127.0.0.1"),
@@ -47,6 +45,7 @@ proc runServer(arguments: seq[string]) =
       privateKey: flags.required("key"),
       dictionary: flags.getOrDefault("dictionary"),
       webRoot: flags.getOrDefault("web-root"),
+      handlerThreads: handlerThreads,
     ),
     scenarioNames,
   )

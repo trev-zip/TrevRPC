@@ -100,6 +100,6 @@ proc reliableFrames(call: ResponseStream[Frame], request: LiveRequest) {.async.}
 proc droppableFrames(call: ResponseStream[Frame], request: LiveRequest) {.async.} =
   await call.send(request, droppable = true)
 
-proc addLiveBench*(server: Server) =
-  server.handle(LiveBenchFrames, reliableFrames)
-  server.handle(LiveBenchDroppableFrames, droppableFrames)
+proc addLiveBench*(handlers: Handlers) =
+  handlers.handle(LiveBenchFrames, reliableFrames)
+  handlers.handle(LiveBenchDroppableFrames, droppableFrames)

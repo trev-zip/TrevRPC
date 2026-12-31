@@ -18,6 +18,36 @@ else:
 
 const Violations = "buf.validate.Violations"
 
+proc handleAccounts(handlers: Handlers, handled: ref int) =
+  handlers.handle(AccountsCreate) do(
+    call: ServerCall, request: Account
+  ) -> Future[Account] {.async.}:
+    inc handled[]
+    return request
+  handlers.handle(AccountsCreateAll) do(call: RequestStream[Account]) -> Future[Account] {.
+    async
+  .}:
+    while (let request = await call.receive(); request.isSome):
+      inc handled[]
+      result.name.add request.get.name
+  handlers.handle(AccountsWatch) do(call: ResponseStream[Account], request: Account) {.
+    async
+  .}:
+    inc handled[]
+    doAssert await call.send(request)
+  handlers.handle(AccountsEdit) do(call: MessageStream[Account, Account]) {.async.}:
+    while (let request = await call.receive(); request.isSome):
+      inc handled[]
+      doAssert await call.send(request.get)
+  handlers.handle(AccountsGreet) do(call: ServerCall, request: Person) -> Future[Empty] {.
+    async
+  .}:
+    inc handled[]
+  handlers.handle(AccountsClear) do(call: ServerCall, request: Empty) -> Future[Empty] {.
+    async
+  .}:
+    inc handled[]
+
 proc newAccountsServer(
     certificate: DevelopmentCertificate, validates: bool, handled: ref int
 ): Server =
@@ -28,34 +58,7 @@ proc newAccountsServer(
       validateRequests: validates,
     )
   )
-  result.handle(AccountsCreate) do(
-    call: ServerCall, request: Account
-  ) -> Future[Account] {.async.}:
-    inc handled[]
-    return request
-  result.handle(AccountsCreateAll) do(call: RequestStream[Account]) -> Future[Account] {.
-    async
-  .}:
-    while (let request = await call.receive(); request.isSome):
-      inc handled[]
-      result.name.add request.get.name
-  result.handle(AccountsWatch) do(call: ResponseStream[Account], request: Account) {.
-    async
-  .}:
-    inc handled[]
-    doAssert await call.send(request)
-  result.handle(AccountsEdit) do(call: MessageStream[Account, Account]) {.async.}:
-    while (let request = await call.receive(); request.isSome):
-      inc handled[]
-      doAssert await call.send(request.get)
-  result.handle(AccountsGreet) do(call: ServerCall, request: Person) -> Future[Empty] {.
-    async
-  .}:
-    inc handled[]
-  result.handle(AccountsClear) do(call: ServerCall, request: Empty) -> Future[Empty] {.
-    async
-  .}:
-    inc handled[]
+  result.handleAccounts(handled)
 
 proc check(status: Status, message: string) =
   ## A request broke a rule, which the detail says too.
@@ -115,6 +118,28 @@ proc testServer(client: Client, certificate: DevelopmentCertificate) {.async.} =
   doAssert (await edited.receive()).get.name == "a"
   discard await edited.send(Account())
   check(expectError(InvalidArgument, await edited.receive()), nameless)
+  await channel.close()
+  await server.stop()
+
+proc testThreads(client: Client, certificate: DevelopmentCertificate) {.async.} =
+  ## The rules, and the methods that have them, are for every thread of a server.
+  let server = newServer(
+    ServerOptions(
+      address: "127.0.0.1", developmentCertificate: certificate, validateRequests: true
+    ),
+    2,
+    proc(handlers: Handlers) =
+      handlers.handleAccounts(new int),
+  )
+  await server.start()
+  let
+    channel = await client.connect(server, certificate)
+    accounts = AccountsClient(channel: channel)
+  # Each of them takes one of two.
+  for _ in 1 .. 2:
+    check(expectError(InvalidArgument, await accounts.create(Account())), nameless)
+  for _ in 1 .. 2:
+    doAssert (await accounts.create(Account(name: "a"))).message.name == "a"
   await channel.close()
   await server.stop()
 
@@ -214,6 +239,7 @@ proc main() {.async.} =
     client = newClient()
   testDetail()
   await client.testServer(certificate)
+  await client.testThreads(certificate)
   await client.testChannel(certificate)
   await client.testOwnRules(certificate)
   await client.close()

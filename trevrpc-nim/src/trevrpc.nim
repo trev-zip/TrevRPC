@@ -2,8 +2,8 @@
 
 import
   trevrpc/[
-    authorizers, bearer, calls, certificates, client, details, events, http, importing,
-    options, ratelimit, server, sessions, status, typed,
+    authorizers, bearer, calls, certificates, client, details, events, handlers, http,
+    importing, options, ratelimit, server, sessions, status, typed,
   ]
 import protobuf_nim/[maps, runtime]
 
@@ -23,14 +23,16 @@ export
   http.HttpHeaders, http.HttpRequest, http.HttpResponse, http.HttpVersion, http.header,
   http.newHttpResponse, http.respond, http.responded, http.send, http.trySend
 export
-  server.AuthorizationRequest, server.AuthorizerErrorHandler, server.CallFinish,
-  server.CallInfo, server.CallReport, server.CallReporter, server.ErrorHandler,
-  server.Server, server.ServerCall, server.addAuthorizer, server.addInterceptor,
-  server.handle, server.handleHttp, server.setValue, server.value,
-  server.RequestsReceived, server.info, server.join, server.newServer, server.port,
-  server.removeAcmeChallenge, server.requestsReceived, server.sendHeaders,
-  server.setAcmeChallenge, server.setCertificate, server.setTrailers, server.start,
-  server.stats, server.stop, server.tcpPort
+  handlers.AuthorizationRequest, handlers.AuthorizerErrorHandler, handlers.CallFinish,
+  handlers.CallInfo, handlers.ErrorHandler, handlers.Handlers,
+  handlers.RequestsReceived, handlers.ServerCall, handlers.addAuthorizer,
+  handlers.addInterceptor, handlers.handle, handlers.handleHttp, handlers.info,
+  handlers.requestsReceived, handlers.sendHeaders, handlers.setTrailers,
+  handlers.setValue, handlers.stats, handlers.value
+export
+  server.CallReport, server.CallReporter, server.Server, server.join, server.newServer,
+  server.port, server.removeAcmeChallenge, server.setAcmeChallenge,
+  server.setCertificate, server.start, server.stop, server.stopSoon, server.tcpPort
 
 export importing.importProto, importing.importServicesFor, typed
 export maps except SipKey, sipHash, longestSearch

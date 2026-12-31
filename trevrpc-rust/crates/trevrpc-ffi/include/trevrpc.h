@@ -509,8 +509,10 @@ typedef struct TrevrpcServerOptions {
   const struct TrevrpcDevelopmentCertificate *development_certificate;
   const struct TrevrpcRoute *routes;
   size_t routes_len;
-  // The queues that take the calls, in turns, so that each thread of a program can handle its
-  // share, or none for the queue that starts the server. A queue that is freed no longer does.
+  // The queues that take the calls, so that each thread of a program can handle its share, or none
+  // for the queue that starts the server. A call goes to the queue with the least events to poll,
+  // then with the least calls to answer, and in turns where that is the same. A queue that is freed
+  // takes no more.
   const struct TrevrpcQueue *const *queues;
   size_t queues_len;
   // Nonzero to take calls over WebTransport and WebSocket, for browsers.
@@ -552,8 +554,8 @@ typedef struct TrevrpcServerOptions {
   // Nonzero to take HTTP requests for names that the certificate is not for.
   uint32_t no_misdirected_request_check;
   // Nonzero to take the HTTP requests that are no calls, such as those of a browser for a web page,
-  // over HTTP/3, HTTP/2 and HTTP/1.1. They arrive as `HTTP_REQUEST` events, in turns with the
-  // calls. Otherwise the server has no HTTP besides that of `web_transport`.
+  // over HTTP/3, HTTP/2 and HTTP/1.1. They arrive as `HTTP_REQUEST` events, in the same
+  // queues as the calls. Otherwise the server has no HTTP besides that of `web_transport`.
   uint32_t http_requests;
   // After how many attempts to connect in a second the next clients must prove their address
   // first, which takes a round trip and keeps a flood of made-up addresses out, or 0 for never.

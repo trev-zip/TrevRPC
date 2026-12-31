@@ -5,7 +5,7 @@
 import std/options
 import chronos
 import protobuf_nim/runtime
-import ./calls, ./client, ./ffi, ./options, ./server, ./status
+import ./calls, ./client, ./ffi, ./handlers, ./options, ./status
 
 {.push raises: [], gcsafe.}
 
@@ -102,9 +102,9 @@ proc clientCheck[Req](
     result = rules.check
 
 proc serverCheck[Req](
-    server: Server, rpcMethod: RpcMethod, rules: RequestRules[Req]
+    handlers: Handlers, rpcMethod: RpcMethod, rules: RequestRules[Req]
 ): RequestCheck[Req] =
-  if server.validatesRequests:
+  if handlers.validatesRequests:
     doAssert rules.known, "cannot validate requests of " & rpcMethod.path & unknownRules
     result = rules.check
 
@@ -274,48 +274,48 @@ proc cancel*(call: ResponseCall | RequestCall) =
 # Servers.
 
 proc handle*[Req, Res, F](
-    server: Server,
+    handlers: Handlers,
     rpcMethod: UnaryMethod[Req, Res],
     handler: proc(call: ServerCall, request: Req): F {.gcsafe, raises: [].},
 ) =
   ## Has `handler`, an async proc, answer the calls of a method with the response that it returns. How
   ## it fails is as for a handler of encoded messages.
-  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
-  server.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+  let check = handlers.serverCheck(rpcMethod.raw, rpcMethod.rules)
+  handlers.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
     let request = decodeMessage[Req](call.request, InvalidArgument)
     enforce(check, request)
     let response: Res = await handler(call, request)
     return encodeMessage(response)
 
 proc handle*[Req, Res, F](
-    server: Server,
+    handlers: Handlers,
     rpcMethod: ServerStreamingMethod[Req, Res],
     handler: proc(call: ResponseStream[Res], request: Req): F {.gcsafe, raises: [].},
 ) =
   ## As above, for a handler that `send`s the responses.
-  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
-  server.handle(rpcMethod.raw) do(call: ServerCall) {.async.}:
+  let check = handlers.serverCheck(rpcMethod.raw, rpcMethod.rules)
+  handlers.handle(rpcMethod.raw) do(call: ServerCall) {.async.}:
     let request = decodeMessage[Req](call.request, InvalidArgument)
     enforce(check, request)
     await handler(ResponseStream[Res](raw: call), request)
 
 proc handle*[Req, Res, F](
-    server: Server,
+    handlers: Handlers,
     rpcMethod: ClientStreamingMethod[Req, Res],
     handler: proc(call: RequestStream[Req]): F {.gcsafe, raises: [].},
 ) =
   ## As above, for a handler that `receive`s the requests and returns the response.
-  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
-  server.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
+  let check = handlers.serverCheck(rpcMethod.raw, rpcMethod.rules)
+  handlers.handle(rpcMethod.raw) do(call: ServerCall) -> Future[seq[byte]] {.async.}:
     let response: Res = await handler(RequestStream[Req](raw: call, check: check))
     return encodeMessage(response)
 
 proc handle*[Req, Res, F](
-    server: Server,
+    handlers: Handlers,
     rpcMethod: BidirectionalMethod[Req, Res],
     handler: proc(call: MessageStream[Req, Res]): F {.gcsafe, raises: [].},
 ) =
   ## As above, for a handler that `receive`s the requests and `send`s the responses.
-  let check = server.serverCheck(rpcMethod.raw, rpcMethod.rules)
-  server.handle(rpcMethod.raw) do(call: ServerCall) {.async.}:
+  let check = handlers.serverCheck(rpcMethod.raw, rpcMethod.rules)
+  handlers.handle(rpcMethod.raw) do(call: ServerCall) {.async.}:
     await handler(MessageStream[Req, Res](raw: call, check: check))

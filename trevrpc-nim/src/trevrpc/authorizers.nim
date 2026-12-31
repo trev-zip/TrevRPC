@@ -1,7 +1,7 @@
 ## The authorizers that servers come with.
 
 import chronos
-import ./bearer, ./server, ./status
+import ./bearer, ./handlers, ./status
 
 {.push raises: [], gcsafe.}
 

@@ -416,6 +416,23 @@ proc testCall(server: Server, certificate: DevelopmentCertificate) {.async.} =
   doAssert (await channel.unary(Echo, @[1'u8])).body == @[1'u8]
   await client.close()
 
+proc testThreads(roots: string, options: ServerOptions) {.async.} =
+  ## Those of a server that has several take the requests in turns.
+  let server = newServer(options, 2) do(handlers: Handlers):
+    handlers.handleHttp do(request: HttpRequest) -> Future[HttpResponse] {.async.}:
+      return newHttpResponse($getThreadId())
+  await server.start()
+  let curl = Curl(server: server, roots: roots)
+  for version in Versions:
+    var threads: seq[string]
+    for _ in 1 .. 4:
+      let reply = await curl.fetch(version, "/")
+      doAssert reply.exit == 0 and reply.status == 200, $reply
+      threads.add reply.body
+    doAssert threads[0 .. 1] == threads[2 .. 3] and threads[0] != threads[1], $threads
+    doAssert $getThreadId() notin threads
+  await server.stop()
+
 proc main() {.async.} =
   let
     certificate = newDevelopmentCertificate()
@@ -463,6 +480,7 @@ proc main() {.async.} =
   for version in Versions:
     await curl.testStop(version, seen)
   await curl.testNone(certificate)
+  await testThreads(roots, options)
   echo "ok"
 
 waitFor main()

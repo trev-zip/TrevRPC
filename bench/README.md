@@ -872,7 +872,8 @@ for the whole run.
 - The Nim client, `trevrpc-interop-nim bench` from `trevrpc-nim`, runs every worker on one chronos
   event loop, which encodes, decodes and handles every message, and its connections on the runtime's
   own threads, two unless `TREVRPC_WORKER_THREADS` says otherwise. The Nim server runs its handlers on
-  one event loop likewise, so its cells measure what one Nim thread serves. The client runs every
+  one event loop likewise, so its cells measure what one Nim thread serves, unless the command is a script
+  that adds `--handler-threads N` for N of them ([interop/README.md](../interop/README.md)). The client runs every
   scenario and compression mode.
 - The Android client, `trevrpc-bench-android` from `trevrpc-kotlin`, runs the
   cell on a phone or emulator that adb reaches. It needs a server whose

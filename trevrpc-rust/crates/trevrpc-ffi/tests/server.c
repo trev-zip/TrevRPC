@@ -521,7 +521,8 @@ static void test_cancelled(Test *test) {
     trevrpc_event_release(&event);
 }
 
-/* The calls take turns, and those of a queue that is freed go to the other. */
+/* The calls take turns while the queues have as much to do, and those of a queue that is freed go to
+ * the other. */
 static void test_queues(Test *test) {
     uint64_t handles[4], answers[4];
     int calls[2] = {0};
@@ -533,6 +534,18 @@ static void test_queues(Test *test) {
         ended(test, handles[index], 0, "");
     }
     CHECK(calls[0] == 2 && calls[1] == 2);
+
+    /* Otherwise they go to the one that has less, as this one does until the call below is answered. */
+    TrevrpcQueue *busy, *free;
+    uint64_t computing, slow = call(test, UNARY, "slow", NULL, &busy, &computing);
+    for (int index = 0; index < 4; index++) {
+        uint64_t answer, handle = call(test, UNARY, "fast", NULL, &free, &answer);
+        CHECK(free != busy);
+        CHECK(succeed(free, answer, "") == TREVRPC_RESULT_OK);
+        ended(test, handle, 0, "");
+    }
+    CHECK(succeed(busy, computing, "") == TREVRPC_RESULT_OK);
+    ended(test, slow, 0, "");
 
     uint64_t held[2];
     for (int index = 0; index < 2; index++) {

@@ -44,7 +44,7 @@ pub struct ServeOptions {
     /// Or what is wrong with them.
     pub settings: Result<Settings, Status>,
     pub routes: Vec<Route>,
-    /// The queues that take the calls, in turns, besides none for the server's own.
+    /// The queues that take the calls, or none for the server's own.
     pub queues: Vec<Arc<Shared>>,
     /// Whether the application authorizes calls.
     pub authorize: bool,
@@ -53,7 +53,9 @@ pub struct ServeOptions {
     pub user_data: u64,
 }
 
-/// The queues that take calls, each its turn.
+/// The queues that take calls: each call goes to the one that has the least to do, and those that have
+/// as little as each other take turns. The thread of one may be busy with a handler that computes for
+/// long, which calls should go past: one at most ends up behind it, as others then have less to do.
 pub struct Turns {
     queues: Box<[Arc<Shared>]>,
     turn: AtomicUsize,
@@ -67,12 +69,21 @@ impl Turns {
         })
     }
 
-    /// The queues, starting with the one whose turn it is.
+    /// The queues, starting with the one that is to take the next call.
     pub fn next(&self) -> impl Iterator<Item = &Arc<Shared>> {
+        let queues = self.queues.len();
         let turn = self.turn.fetch_add(1, Ordering::Relaxed);
-        let first = turn.checked_rem(self.queues.len()).unwrap_or_default();
-        let (before, after) = self.queues.split_at(first);
-        after.iter().chain(before)
+        let turn = turn.checked_rem(queues).unwrap_or_default();
+        let in_turn = self.queues.iter().cycle().skip(turn);
+        let least = if queues > 1 {
+            // The first of them.
+            let loads = in_turn.clone().take(queues).map(|queue| queue.load());
+            let least = loads.enumerate().min_by_key(|(_, load)| *load);
+            least.map_or(0, |(index, _)| index)
+        } else {
+            0
+        };
+        in_turn.skip(least).take(queues)
     }
 
     /// Has the next queue that is still there `receive` what arrived, or goes on with that if none is.
@@ -383,7 +394,7 @@ pub fn register(
 }
 
 /// Hands a call to the queue that authorized it, which has what the application found, or else to the
-/// next one that is still there.
+/// one with the least to do that is still there.
 fn dispatch(
     turns: &Turns,
     route: &Route,
@@ -425,6 +436,20 @@ pub fn why(cancelled: Cancelled) -> Status {
 }
 
 impl Shared {
+    /// How much the application has to do here. First the events that it has not taken: while there
+    /// are any, its thread is busy with something else, or about to take them. Then the calls that it
+    /// has not answered, of which some only wait. A queue that is gone comes last.
+    fn load(&self) -> (usize, usize) {
+        let calls = {
+            let handles = lock(&self.handles);
+            if handles.closed {
+                return (usize::MAX, usize::MAX);
+            }
+            handles.calls.len()
+        };
+        (self.events.waiting(), calls)
+    }
+
     /// Queues a call for the application, or returns it when the queue is gone. `authorized` is the
     /// handle of one that the application authorized, which it keeps, and what it was asked.
     fn receive(
@@ -782,6 +807,12 @@ mod tests {
     /// A queue, and a call to a server that arrived in it.
     fn received(runtime: &Runtime) -> (Queue, Dispatched<Reports>) {
         let queue = Queue::new(Arc::clone(&runtime.threads));
+        let dispatched = arrive(&queue.shared);
+        (queue, dispatched)
+    }
+
+    /// Has a call to a server arrive in a queue.
+    fn arrive(shared: &Arc<Shared>) -> Dispatched<Reports> {
         let path = "/test.v1.Test/Unary".to_owned();
         let route = Route {
             method: Arc::new(Method::new(
@@ -799,13 +830,76 @@ mod tests {
             requests: None,
         };
         let ControlFlow::Break(dispatched) =
-            queue
-                .shared
-                .receive(&route, &Arc::default(), incoming, None)
+            shared.receive(&route, &Arc::default(), incoming, None)
         else {
             panic!("the queue should take the call");
         };
-        (queue, dispatched)
+        dispatched
+    }
+
+    /// Some queues, and what gives them their turns.
+    fn taking_turns(runtime: &Runtime, queues: usize) -> (Vec<Queue>, Arc<Turns>) {
+        let new = || Queue::new(Arc::clone(&runtime.threads));
+        let queues = std::iter::repeat_with(new).take(queues).collect::<Vec<_>>();
+        let shared = queues.iter().map(|queue| Arc::clone(&queue.shared));
+        let turns = Turns::new(shared.collect());
+        (queues, turns)
+    }
+
+    /// The queues that take the next calls, by their index, if none of these does anything.
+    fn takers(queues: &[Queue], turns: &Turns, calls: usize) -> Vec<Option<usize>> {
+        let mut taker = || {
+            let next = turns.next().next()?;
+            let same = |queue: &Queue| Arc::ptr_eq(&queue.shared, next);
+            queues.iter().position(same)
+        };
+        std::iter::repeat_with(&mut taker).take(calls).collect()
+    }
+
+    #[test]
+    fn queues_with_as_much_to_do_take_turns() {
+        let runtime = Runtime::new(1).expect("a runtime");
+        let (queues, turns) = taking_turns(&runtime, 3);
+        let expected = [0, 1, 2, 0, 1, 2].map(Some);
+        assert_eq!(takers(&queues, &turns, 6), expected);
+    }
+
+    #[test]
+    fn a_queue_whose_thread_is_busy_gets_no_more_calls_while_others_are_free() {
+        let runtime = Runtime::new(1).expect("a runtime");
+        let (queues, turns) = taking_turns(&runtime, 2);
+        // Its thread took the call, and computes.
+        let first = arrive(&queues[0].shared);
+        let handle = queues[0].poll(1, Duration::ZERO).pop().expect("the call");
+        assert_eq!(takers(&queues, &turns, 4), [Some(1); 4]);
+        // The other one has more calls, but took them all. A call that nobody took counts for more.
+        let waiting = [(); 3].map(|()| arrive(&queues[1].shared));
+        assert_eq!(queues[1].poll(8, Duration::ZERO).len(), 3);
+        let second = arrive(&queues[0].shared);
+        assert_eq!(takers(&queues, &turns, 4), [Some(1); 4]);
+        // Once it took that and answered both, it has the least to do.
+        let other = queues[0].poll(1, Duration::ZERO).pop().expect("the call");
+        for event in [handle, other] {
+            let response = Ok((Vec::new(), Metadata::new()));
+            assert_eq!(queues[0].answer(event.handle, response), Ok(()));
+        }
+        assert_eq!(takers(&queues, &turns, 4), [Some(0); 4]);
+        drop((first, second, waiting));
+    }
+
+    #[test]
+    fn a_queue_that_is_gone_comes_last() {
+        let runtime = Runtime::new(1).expect("a runtime");
+        let (mut queues, turns) = taking_turns(&runtime, 3);
+        drop(queues.remove(0));
+        let mut calls = Vec::new();
+        for index in [0, 1, 0, 1] {
+            calls.push(arrive(&queues[index].shared));
+        }
+        for taker in takers(&queues, &turns, 6) {
+            assert!(taker.is_some(), "a queue that is there should be next");
+        }
+        drop(calls);
     }
 
     /// The kinds and messages of the events that are there.

@@ -104,6 +104,7 @@ task test, "compile the tests, as debug and as release builds, and run them":
     for (name, finished) in [
       ("client", 6),
       ("server", 0),
+      ("threads", 0),
       ("http", 0),
       ("services", 0),
       ("schema", 0),
