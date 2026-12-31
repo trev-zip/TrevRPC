@@ -543,3 +543,79 @@ func TestShutdownEndsACallWhoseClientStoppedReading(t *testing.T) {
 	}
 	eventually(t, "the request slot to be released", func() bool { return len(listener.runtime.requestLimit) == 0 })
 }
+
+// A handler that outlives a response the server ended by itself hears what the
+// client does, not that the client cancelled the call.
+func TestHandlersHearWhyTheServerEndedTheirResponse(t *testing.T) {
+	const path = "/example.Greeter/EndedByTheServer"
+	// heard is what a goroutine of the handler gets once the call ended.
+	type heard struct{ cause, request error }
+	for _, test := range []struct {
+		name      string
+		configure func(*ServerOptions)
+		responses []string
+		header    string
+		code      Code
+	}{
+		{name: "idle", configure: func(options *ServerOptions) { options.StreamIdleTimeout = 50 * time.Millisecond }, code: CodeUnavailable},
+		{name: "messages", configure: func(options *ServerOptions) { options.MaxStreamMessages = 1 }, responses: []string{"a", "b"}, code: CodeResourceExhausted},
+		{name: "bytes", configure: func(options *ServerOptions) { options.MaxStreamBodySize = 10 }, responses: []string{strings.Repeat("x", 20)}, code: CodeResourceExhausted},
+		{name: "frame", configure: func(options *ServerOptions) { options.MaxFrameSize = 1000 }, responses: []string{strings.Repeat("x", 2000)}, code: CodeResourceExhausted},
+		{name: "headers", configure: func(options *ServerOptions) { options.MaxFrameSize = 1000 }, header: strings.Repeat("x", 2000), code: CodeResourceExhausted},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hears := make(chan heard, 1)
+			pki := newTestPKI(t)
+			listener := startTestListenerWith(t, pki, test.configure, func(server *Server) {
+				RegisterBidirectionalStreaming(server, path, newTestMessage,
+					func(ctx context.Context, requests MessageStream[*testMessage]) (MessageStream[*testMessage], error) {
+						if test.header != "" {
+							if err := SetResponseHeader(ctx, "large", []byte(test.header)); err != nil {
+								return nil, err
+							}
+						}
+						go func() {
+							if test.name == "idle" {
+								// A receive that waits would run into the same timeout.
+								<-ctx.Done()
+							}
+							_, err := requests.Recv()
+							<-ctx.Done()
+							hears <- heard{cause: context.Cause(ctx), request: err}
+						}()
+						return StreamFromSeq(func(yield func(*testMessage, error) bool) {
+							for _, value := range test.responses {
+								if !yield(&testMessage{Value: value}, nil) {
+									return
+								}
+							}
+							<-ctx.Done()
+						}), nil
+					})
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), rpcTestTimeout)
+			defer cancel()
+			call, err := BidirectionalStreaming[*testMessage, *testMessage](ctx, dialNative(t, pki, listener), path, newTestMessage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for err == nil {
+				_, err = call.Recv()
+			}
+			want := StatusFromError(err)
+			if want.Code != test.code {
+				t.Fatalf("the client got %v, want %v", err, test.code)
+			}
+			select {
+			case got := <-hears:
+				for name, err := range map[string]error{"cause": got.cause, "request": got.request} {
+					if status := StatusFromError(err); err == nil || status.Code != want.Code || status.Message != want.Message {
+						t.Errorf("the handler's %s is %v, want %v", name, err, want)
+					}
+				}
+			case <-ctx.Done():
+				t.Fatal("the handler did not hear that the call is over")
+			}
+		})
+	}
+}

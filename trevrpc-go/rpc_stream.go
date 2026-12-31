@@ -296,19 +296,22 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 		}
 	}
 	// A streaming call runs while its request stream is still open, so a reset
-	// of it fails the call through the cause of its context, and so does a
-	// protocol error on what is left of a server-streaming request.
+	// of it fails the call through the cause of its context, and so do a
+	// protocol error on what is left of a server-streaming request, and a
+	// response that the server ends by itself.
 	callCtx := ctx
-	var failCall context.CancelCauseFunc
+	var fail context.CancelCauseFunc
 	if request.rpcKind() != RPCKindUnary {
-		callCtx, failCall = context.WithCancelCause(ctx)
-		defer failCall(nil)
+		callCtx, fail = context.WithCancelCause(ctx)
+		defer fail(nil)
 	}
 	requestCtx, cancelRequest := requestLifetimeContext(callCtx, request)
 	defer cancelRequest()
+	state := requestCtx.Value(handlerContextKey{}).(*callState)
+	state.fail = fail
 	// The client's PRIORITY_UPDATE frames change the response's priority as
 	// they are read, wherever that is.
-	reader.priorityUpdate = requestCtx.Value(handlerContextKey{}).(*callState).updatePriority
+	reader.priorityUpdate = state.updatePriority
 	boundResponseWrites(ctx, requestCtx, stream)
 	// The rest of a call that ends after its message is read in any case.
 	reader.readAhead = requestEndsAfterMessage(request.rpcKind())
@@ -352,7 +355,7 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 		reader.readAhead = true
 		if request.rpcKind() == RPCKindServerStreaming {
 			// The reader is the tail's alone from here.
-			tail = readRequestTail(requestCtx, reader, failCall)
+			tail = readRequestTail(requestCtx, reader, fail)
 			defer tail.stop(stream)
 		}
 		requests := &rpcRequestStream{ctx: requestCtx, reader: reader}
@@ -361,7 +364,7 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 		}
 		if request.rpcKind() == RPCKindClientStreaming || request.rpcKind() == RPCKindBidirectionalStreaming {
 			upload = requests
-			requests.watch = watchRequest(stream, failCall)
+			requests.watch = watchRequest(stream, fail)
 			defer requests.watch.stop()
 			if requests.merge != nil {
 				// Ends the goroutine that reads the request ahead of a call

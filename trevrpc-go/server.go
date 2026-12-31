@@ -2007,6 +2007,9 @@ type serverResponseStream struct {
 	hasPending       bool
 	done             bool
 	cancel           context.CancelFunc
+	// failure is the status of a response that the server ended by itself,
+	// such as one over a limit, and nil when its handler ended it.
+	failure *Status
 	// flow is the call's flow when the route sends its responses as datagrams
 	// or on message streams, and nil otherwise; delivery says which.
 	flow     *datagramFlow
@@ -2091,6 +2094,7 @@ func (s *serverResponseStream) write(ctx context.Context, writer io.Writer, maxF
 		var err error
 		if headers, err = s.headersFrames(maxFrameSize); err != nil {
 			status, cause := s.failureStatus(err)
+			s.failure = status
 			return s.writeFinalFrames(ctx, writer, maxFrameSize, nil, nil, status, cause, beforeStatus)
 		}
 		if headers != nil && (s.readAhead != nil || s.flow != nil) {
@@ -2130,6 +2134,7 @@ func (s *serverResponseStream) write(ctx context.Context, writer io.Writer, maxF
 				break
 			}
 			item.status = s.acceptResponseMessage(item.message)
+			s.failure = item.status
 		}
 		if item.status != nil {
 			final, finalErr = item.status, item.err
@@ -2139,6 +2144,7 @@ func (s *serverResponseStream) write(ctx context.Context, writer io.Writer, maxF
 			// The messages before it are still sent, and then the call ends
 			// with the failure.
 			final, finalErr = s.failureStatus(&FrameTooLargeError{Len: item.message.size, Max: maxFrameSize})
+			s.failure = final
 			break
 		}
 
@@ -2272,6 +2278,10 @@ func (s *serverResponseStream) release() {
 		// The receiver goes first, so it can tell a call the peer or a
 		// deadline ended from one that ends here.
 		s.closeReceiver()
+		if s.failure != nil {
+			// The handler is not done, and hears why the call is.
+			failCall(s.ctx, s.failure)
+		}
 		s.cancel()
 		discardMessageStream(s.responses)
 		s.lease.release()
@@ -2302,7 +2312,8 @@ func (s *serverResponseStream) readNextResponseItem(wait bool) (responseStreamIt
 	if s.readAhead != nil {
 		item, ok, waitErr := s.readAhead.next(wait)
 		if waitErr != nil {
-			return responseStreamItem{status: s.runtime.wireStatus(s.ctx, waitErr, s.request), err: waitErr}, true
+			s.failure = s.runtime.wireStatus(s.ctx, waitErr, s.request)
+			return responseStreamItem{status: s.failure, err: waitErr}, true
 		}
 		if !ok {
 			return responseStreamItem{}, false

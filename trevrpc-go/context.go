@@ -25,6 +25,9 @@ type callState struct {
 	// cancel cancels the context requestLifetimeContext attached the state
 	// to, nil for one that requestContext built.
 	cancel context.CancelFunc
+	// fail cancels that context with a cause, which contextStatus makes the
+	// status of the call. It is nil for a unary call.
+	fail context.CancelCauseFunc
 	// priority is what the handler and the client change of the priority of
 	// the call's response while it runs.
 	priority responsePriority
@@ -261,6 +264,16 @@ func carriedCall(ctx context.Context, request *wireRequest) (context.CancelFunc,
 		return nil, false
 	}
 	return state.cancel, true
+}
+
+// failCall cancels ctx, the context of a streaming call that the server ends
+// by itself while its handler may still run, so that whatever the handler
+// waits for with it ends with status, as the call does for the client. It does
+// nothing to a context that has ended, or that carries no call.
+func failCall(ctx context.Context, status *Status) {
+	if state, ok := ctx.Value(handlerContextKey{}).(*callState); ok && state.fail != nil {
+		state.fail(status.clone())
+	}
 }
 
 // setCallStreams records the call's stream compression, negotiated once the
