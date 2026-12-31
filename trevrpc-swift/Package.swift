@@ -25,7 +25,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/apple/swift-protobuf", from: "1.44.0"),
         // protovalidate for TrevRPCProtoValidate; pre-1.0, so within a minor version.
-        .package(url: "https://trev.zip/llc/protovalidate-swift", .upToNextMinor(from: "0.1.2")),
+        .package(url: "https://trev.zip/llc/protovalidate-swift", .upToNextMinor(from: "0.1.3")),
     ],
     targets: [
         .target(
