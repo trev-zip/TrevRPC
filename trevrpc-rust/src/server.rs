@@ -1751,7 +1751,7 @@ impl ServerOptions {
     /// `tokio::select!`, counts as going on until the next request: a handler that also waits for
     /// something else reads its requests in a task of their own, or takes no longer than this over
     /// the rest. The response side counts whenever the handler has no response to send, whatever it
-    /// waits for.
+    /// waits for, except in a client-streaming call, which has only one, after the requests.
     #[must_use]
     pub const fn with_stream_idle_timeout(mut self, stream_idle_timeout: Option<Duration>) -> Self {
         self.stream_idle_timeout = stream_idle_timeout;
@@ -2944,7 +2944,7 @@ impl Server {
                     instrument_stream(response_body, span),
                     headers,
                     response_metadata,
-                    stream_limits,
+                    stream_limits.of_responses(*kind),
                     self.max_frame_size(),
                     cancellation,
                 )
@@ -3208,6 +3208,16 @@ impl StreamLimits {
             idle_timeout: options.stream_idle_timeout(),
             deadline,
         }
+    }
+
+    /// Those of the responses of a `kind` call. The one response of a client-streaming call comes
+    /// after the requests, however long they take, so that its side is never idle, even once its
+    /// headers went out.
+    const fn of_responses(mut self, kind: RpcKind) -> Self {
+        if matches!(kind, RpcKind::ClientStreaming) {
+            self.idle_timeout = None;
+        }
+        self
     }
 }
 

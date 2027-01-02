@@ -875,6 +875,43 @@ mod tests {
         }
     }
 
+    /// A client-streaming handler answers once, after the requests, though its headers may go out
+    /// before them.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_streaming_handler_takes_its_time_after_the_headers() {
+        const PATH: &str = "/test.Service/Method";
+        let kind = RpcKind::ClientStreaming;
+        let mut server = Server::new();
+        server.set_options(ServerOptions::new().with_stream_idle_timeout(Some(IDLE)));
+        let (heard, mut ends) = mpsc::unbounded_channel();
+        let (path, options) = (PATH.to_owned(), RouteOptions::new());
+        route(&mut server, path, kind, options, move |incoming| {
+            let call = ServerCall::new(incoming.context, Gone(heard.clone()), Limit::MANY);
+            call.start();
+            let answering = Arc::clone(&call);
+            tokio::spawn(async move {
+                sleep(IDLE.saturating_mul(5)).await;
+                answering.end(Ok(Some(vec![1])));
+            });
+            Dispatched::new(call, Arc::new(AtomicBool::new(false)))
+        });
+        let request = RpcRequest::new(PATH).with_kind(kind);
+        let requests = futures_util::stream::pending().boxed();
+        let frames = server
+            .handle_streaming_request(request, Bytes::new(), requests)
+            .await;
+        let frames: Vec<_> = frames.collect().await;
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [Ok(ResponseFrame::Message(_)), Ok(ResponseFrame::Status(status))]
+                    if status.code() == Code::Ok
+            ),
+            "{frames:?}"
+        );
+        assert!(ends.recv().await.expect("the end of the call").is_none());
+    }
+
     /// The requests of a call with an idle timeout, on the test's own paused runtime, that a task
     /// reads ahead of the handler, which is the test.
     struct Reading {
