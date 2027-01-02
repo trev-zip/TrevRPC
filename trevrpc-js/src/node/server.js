@@ -22,7 +22,7 @@ import {
 import { requestValidation } from "../validator.js";
 import { Admission } from "./admission.js";
 import { checkAuthorized } from "./authorizer.js";
-import { Sent, checked, nativeBridge, reportUncaught } from "./bridge.js";
+import { CancelReason, Sent, checked, nativeBridge, reportUncaught } from "./bridge.js";
 import { bytesList, bytesOf, nativeCompression } from "./channel.js";
 import { AuthorizationContext, CallContext, addressOf } from "./context.js";
 import { HttpExchange } from "./http.js";
@@ -898,8 +898,12 @@ class ServerCall {
       try {
         // Sending it fails too, such as for headers that are too large together.
         wait = this.#respond(value);
-      } catch (error) {
-        void this.#leave();
+      } catch (thrown) {
+        // The generator waits for its next turn, and what it started may wait for requests, so the
+        // call ends before its handler does.
+        const context = this.#context;
+        const error = context.run(failure, thrown, context, this.#onError);
+        this.cancelled(CancelReason.Failed, error);
         throw error;
       }
       if (wait !== undefined) {
