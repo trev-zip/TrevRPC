@@ -6,8 +6,8 @@ A handler runs in a process of its own, and only that process can read
 and write the call. The server ends the process when the call's deadline
 passes, when the client cancels it, when the server shuts down (giving
 handlers that trap exits its graceful shutdown timeout first), and, with
-a `stream_idle_timeout`, when a streaming handler sends no response
-message for that long.
+a `stream_idle_timeout`, when a handler that streams responses sends none
+for that long.
 
 ```erlang
 %% A bidirectional handler echoing every request.

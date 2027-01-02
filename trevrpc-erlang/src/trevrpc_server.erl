@@ -398,8 +398,8 @@ cancellation and shutdown end a handler, whether or not it cooperates.
     max_stream_body_size => pos_integer() | infinity,
     initial_request_timeout => timeout(),
     %% How long a streaming call's request side may go without a message
-    %% while its handler waits for one in trevrpc_call:recv/1, and its
-    %% handler without sending a response message, whatever it waits for; the
+    %% while its handler waits for one in trevrpc_call:recv/1, and a handler
+    %% that streams responses without sending one, whatever it waits for; the
     %% call then fails with `unavailable`. None by default.
     stream_idle_timeout => pos_integer() | infinity,
     connection_idle_timeout => pos_integer() | infinity,

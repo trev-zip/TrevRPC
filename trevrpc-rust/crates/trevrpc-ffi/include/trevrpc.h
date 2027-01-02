@@ -64,8 +64,8 @@ typedef enum TrevrpcEventKind {
   // A call to a server only gets it when it ended before `trevrpc_call_end` did that: the client
   // cancelled it (1) or is gone (14), its deadline passed (4), the server stops (14), or the
   // library ended it, with the code and message that it answered with. That is 8 for a request or
-  // response that is too large, 3 for a request that is not valid, and 14 for a call that got no
-  // response for longer than `stream_idle_timeout_ms`. One that `trevrpc_call_accept` accepted gets it, with the
+  // response that is too large, 3 for a request that is not valid, and 14 for a call that streams
+  // responses and got none for longer than `stream_idle_timeout_ms`. One that `trevrpc_call_accept` accepted gets it, with the
   // code CANCELLED (1), when it ends without `CALL_RECEIVED`: the server does not have its method
   // or has `max_calls` already, or the client has to send the call again, which then is another one.
   TREVRPC_EVENT_KIND_CALL_ENDED = 5,
@@ -570,8 +570,8 @@ typedef struct TrevrpcServerOptions {
   // How long a client may take to send the start of a call. The default is 10 seconds.
   uint32_t request_timeout_ms;
   // How long a streaming call may go without a request while its handler waits for one, which
-  // `trevrpc_call_await` says, and without a response. It then fails as `UNAVAILABLE` (14). The
-  // default is none.
+  // `trevrpc_call_await` says, and, if it streams responses, without a response. It then fails as
+  // `UNAVAILABLE` (14). The default is none.
   uint32_t stream_idle_timeout_ms;
   // How long a connection hears nothing of its client before it counts as lost. The default is 30
   // seconds.

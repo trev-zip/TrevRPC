@@ -75,8 +75,8 @@ export interface AuthorizationContext {
    * why: the client cancelled it (`Cancelled`), its deadline passed (`DeadlineExceeded`), its
    * connection was lost or the server stops (`Unavailable`), or the server ended it with the error that
    * the client gets. It does that for a request or response that is too large (`ResourceExhausted`),
-   * for a request that is not valid, and for a handler that sends no response for longer than
-   * `ServerOptions.streamIdleTimeoutMs` (`Unavailable`). Receiving requests fails with the same error,
+   * for a request that is not valid, and for a handler that streams responses and sends none for
+   * longer than `ServerOptions.streamIdleTimeoutMs` (`Unavailable`). Receiving requests fails with the same error,
    * after this aborted. They can also fail without this, as when they time out, and the handler can
    * still answer then. Pass it to what the handler waits for.
    */
@@ -575,10 +575,10 @@ export interface ServerOptions extends ServiceOptions {
   /** How long a client may take to send the start of a request; 10 seconds by default. */
   initialRequestTimeoutMs?: number;
   /**
-   * How long a streaming call may go without a request while its handler waits for one, and without a
-   * response; unlimited by default. The first fails the receive of the handler, and the second the
-   * call, with `Unavailable`. The time that a handler takes over a request does not count for the
-   * first.
+   * How long a streaming call may go without a request while its handler waits for one, and, if it
+   * streams responses, without a response; unlimited by default. The first fails the receive of the
+   * handler, and the second the call, with `Unavailable`. The time that a handler takes over a
+   * request does not count for the first.
    */
   streamIdleTimeoutMs?: number;
   /** How long a client may be silent before its connection is closed; 30 seconds by default. */

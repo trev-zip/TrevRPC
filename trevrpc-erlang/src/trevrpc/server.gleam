@@ -272,9 +272,9 @@ pub type Config {
     /// Milliseconds the handlers get to finish on shutdown.
     graceful_shutdown_timeout: Option(Int),
     /// Milliseconds a streaming call's request side may go without a
-    /// message while its handler waits for one, and its handler without
-    /// sending a response, whatever it waits for; the call then fails
-    /// with `Unavailable`. None by default, so that quiet streams work.
+    /// message while its handler waits for one, and a handler that streams
+    /// responses without sending one, whatever it waits for; the call then
+    /// fails with `Unavailable`. None by default, so that quiet streams work.
     stream_idle_timeout: Option(Int),
     /// Checks request messages before handlers see them: see
     /// `trevrpc/validator`.

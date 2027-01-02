@@ -100,9 +100,9 @@ type
     requestTimeout*: Duration ## How long a client may take to send the start of a call.
     streamIdleTimeout*: Duration
       ## How long a streaming call may go without a request while its handler waits for one in
-      ## `receive`, and without a response. The first fails that `receive`, and the second the call, as
-      ## `Unavailable`. The time that a handler takes over a request does not count for the first. The
-      ## default is no such limit.
+      ## `receive`, and, if it streams responses, without a response. The first fails that `receive`, and
+      ## the second the call, as `Unavailable`. The time that a handler takes over a request does not
+      ## count for the first. The default is no such limit.
     idleTimeout*: Duration
       ## After how long without a sign of the client a connection is lost.
     shutdownTimeout*: Duration ## How long stopping waits for connections to close.

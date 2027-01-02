@@ -129,8 +129,8 @@ pub struct TrevrpcServerOptions {
     /// How long a client may take to send the start of a call. The default is 10 seconds.
     pub request_timeout_ms: u32,
     /// How long a streaming call may go without a request while its handler waits for one, which
-    /// `trevrpc_call_await` says, and without a response. It then fails as `UNAVAILABLE` (14). The
-    /// default is none.
+    /// `trevrpc_call_await` says, and, if it streams responses, without a response. It then fails as
+    /// `UNAVAILABLE` (14). The default is none.
     pub stream_idle_timeout_ms: u32,
     /// How long a connection hears nothing of its client before it counts as lost. The default is 30
     /// seconds.
