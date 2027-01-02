@@ -186,7 +186,7 @@ await server.start()
 - **A call stays on its thread,** with its authorizers, its interceptors and its handler. It goes to the thread that has the least to do: the least events that wait to be handled, and then the least calls that run. So calls go past a thread whose handler computes. One can still end up behind that handler, if the other threads have more calls open, and all do while every thread computes.
 - **`start` raises what `setUp` does,** once the threads ended: the status of an `RpcError`, or `Internal` with the message of anything else. Every thread has to set up the same methods, in the same order, and as many authorizers and interceptors, or it fails as `FailedPrecondition`.
 - **The thread that starts the server keeps the rest:** `stop`, `join`, `setCertificate`, `setAcmeChallenge`, `removeAcmeChallenge`, `onCallStarted` and `onCallFinished`. Its event loop has to run for those, but not for the calls. `stop` waits for the handlers of every thread, and ends the threads. A later `start` makes new ones, and sets them up again. `setUp` has nothing to close things with: what it opened on a thread stays open when that ends, unless the program closes it.
-- `handlers.stopSoon()` stops the server from a handler, without waiting for it as `stop` does. `join` then returns, and the program calls `stop`.
+- `handlers.stopSoon()` stops the server from a handler, without waiting for it as `stop` does. `join` then returns, and the program calls `stop`. In a set-up proc, it has `start` raise `Cancelled`.
 
 Without threads is the default, as those only pay off for handlers that compute, or for busy streams. With 64 calls at a time of 64 bytes each, on a machine with 7 cores for client and server:
 

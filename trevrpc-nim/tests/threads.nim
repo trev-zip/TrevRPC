@@ -468,6 +468,30 @@ proc testStopSoon(client: Client, certificate: DevelopmentCertificate) {.async.}
       await halting.cancelAndWait()
       await channel.close()
 
+proc testStopSoonWhileSettingUp(certificate: DevelopmentCertificate) {.async.} =
+  ## A server that is to stop before its threads are ready does not start, whichever thread says so.
+  let hasty = newServer(certificate.local, 2) do(handlers: Handlers):
+    handlers.setUp()
+    handlers.stopSoon()
+  for _ in 1 .. 2:
+    doAssert (await within(hasty.startFails(Cancelled))) == "the server was stopped"
+
+  let server = newServer(certificate.local, 2) do(handlers: Handlers):
+    handlers.setUp()
+    tell "setting up"
+    settingUp.pass()
+  settingUp.shut()
+  let failing = server.startFails(Cancelled)
+  doAssert (await hear(2)) == @["setting up", "setting up"]
+  server.stopSoon()
+  settingUp.open()
+  doAssert (await within(failing)) == "the server was stopped"
+  # That was for the one start.
+  await server.start()
+  doAssert (await hear(2)) == @["setting up", "setting up"]
+  await within(server.stop())
+  discard heardAll()
+
 proc testOverlaps(client: Client, certificate: DevelopmentCertificate) {.async.} =
   ## Stops, and starts that are given up, while the threads set up their handlers.
   let server = newServer(certificate.local, 2) do(handlers: Handlers):
@@ -716,6 +740,7 @@ proc main() {.async.} =
   await client.testFailures(certificate)
   await client.testStop(certificate)
   await client.testStopSoon(certificate)
+  await testStopSoonWhileSettingUp(certificate)
   await client.testOverlaps(certificate)
   await testStopOnceReady(certificate)
   await client.testRateLimit(certificate)
